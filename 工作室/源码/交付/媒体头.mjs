@@ -1,6 +1,6 @@
 /** 按实际文件签名识别MIME与尺寸；不转码，不以扩展名或声明替代字节。 */
 import fs from 'node:fs';
-import {读取JPEG尺寸,读取WebP尺寸} from './图片头尺寸.mjs';
+import {读取PNG尺寸,读取JPEG尺寸,读取WebP尺寸} from './图片头尺寸.mjs';
 const 错=m=>new Error(m);
 const 映射={'image/png':['图片','.png'],'image/jpeg':['图片','.jpg'],'image/webp':['图片','.webp'],'image/gif':['图片','.gif'],'audio/wav':['音频','.wav'],'audio/mpeg':['音频','.mp3'],'audio/flac':['音频','.flac'],'audio/mp4':['音频','.m4a'],'video/mp4':['视频','.mp4']};
 function 读(fd,n,pos,size){if(pos<0||pos+n>size)throw 错('媒体头越界。');const b=Buffer.alloc(n);if(fs.readSync(fd,b,0,n,pos)!==n)throw 错('媒体截断。');return b;}
@@ -15,7 +15,9 @@ export function 识别媒体文件(文件){
  const fd=fs.openSync(f,'r');let MIME=null,宽,高;try{
   if(!相同(fs.fstatSync(fd,{bigint:true})))throw 错('打开媒体时文件身份或字节发生变化。');
   const b=读(fd,Math.min(s.size,64),0,s.size);
-  if(b.length>=24&&b.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10]))&&b.toString('ascii',12,16)==='IHDR'){MIME='image/png';宽=b.readUInt32BE(16);高=b.readUInt32BE(20);}
+  if(b.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10]))){
+   MIME='image/png';({宽,高}=读取PNG尺寸((n,p)=>读(fd,n,p,s.size),s.size));
+  }
   else if(b.length>=2&&b[0]===255&&b[1]===216){
    MIME='image/jpeg';({宽,高}=读取JPEG尺寸((n,p)=>读(fd,n,p,s.size),s.size));
   }else if(b.length>=12&&b.toString('ascii',0,4)==='RIFF'&&b.toString('ascii',8,12)==='WEBP'){
@@ -28,8 +30,9 @@ export function 识别媒体文件(文件){
    let start=0;if(b.length>=10&&b.toString('ascii',0,3)==='ID3'){if([...b.subarray(6,10)].some(x=>x&128))throw 错('ID3长度无效。');start=10+((b[6]<<21)|(b[7]<<14)|(b[8]<<7)|b[9]);}
    if(start+4<=s.size){const frame=读(fd,4,start,s.size);if(frame[0]===255&&(frame[1]&0xe0)===0xe0&&(frame[1]&6)!==0&&(frame[2]&0xf0)!==0xf0&&(frame[2]&0x0c)!==0x0c)MIME='audio/mpeg';}
   }
+  if(!MIME&&/\.png$/iu.test(f))throw 错('缺少可识别的 PNG 文件头。');
   if(!相同(fs.fstatSync(fd,{bigint:true}))||!相同(fs.lstatSync(f,{bigint:true})))throw 错('媒体识别期间文件身份、时间或字节发生变化。');
- }finally{fs.closeSync(fd);}
+ }catch(e){throw new Error(f+'：'+e.message,{cause:e});}finally{fs.closeSync(fd);}
  if(MIME?.startsWith('image/')&&(!Number.isSafeInteger(宽)||!Number.isSafeInteger(高)||宽<=0||高<=0))throw 错('图片尺寸未能按实际头可靠读取。');
  const mapped=映射[MIME];return {MIME:MIME??'application/octet-stream',扩展名:mapped?.[1]??'.bin',类别:mapped?.[0]??'未知',已识别:!!mapped,...(宽?{宽,高}:{})};
 }

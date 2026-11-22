@@ -27,7 +27,7 @@ function 像素图(rgb) {
     chunk('IDAT', deflateSync(Buffer.from([0, ...rgb]))), chunk('IEND', Buffer.alloc(0))]);
 }
 
-test('只读 Toonflow 校验区分完整证据、错绑、未读齐和待素材', () => {
+test('只读 Toonflow 校验区分完整证据、错绑、未读齐和待素材', async t => {
   const root = fileURLToPath(new URL('../../', import.meta.url));
   const parent = path.join(root, '工作室', '测试'), temp = fs.mkdtempSync(path.join(parent, '.Toonflow读回-'));
   const projectId = 'DEMOQ01', project = path.join(temp, '项目', projectId);
@@ -107,6 +107,17 @@ test('只读 Toonflow 校验区分完整证据、错绑、未读齐和待素材'
     assert.equal(markdownMismatch.交接声明版本, '9.9.9');
     assert.deepEqual(normalResult.来源.map(r => r.SHA256), plan.引用.map(r => r.SHA256));
     assert.equal(normalResult.可送, false);
+    await t.test('只有交接文本、缺文件或无冻结依据时，只报告画布与请求一致', () => {
+      const { 交接文件, 依据SHA256, ...onlyDeclaration } = plan;
+      const missing = check(undefined, undefined, { ...plan, 交接文件: '文档/操作请求/缺件.json' });
+      for (const result of [normalResult, missing, check(undefined, undefined, onlyDeclaration)]) {
+        assert.equal(result.状态, 'blocked');
+        assert.equal(result.结论, '待核交接');
+        assert.equal(result.原因, '画布与请求一致，未核冻结稿。');
+        assert.equal(result.采用交接, undefined);
+      }
+      assert.equal(missing.依据SHA256, undefined);
+    });
     assert.match(check(b => b.nodes.at(-1).data.referenceOrder.in.reverse()).原因, /次序/u);
     const missing = check(b => b.edges.splice(1, 1));
     assert.match(missing.原因, /缺少必需槽/u);
@@ -170,9 +181,10 @@ test('只读 Toonflow 校验区分完整证据、错绑、未读齐和待素材'
       adopt(asset);
     }
     const shot = register('SHOT', '门锁视角'), inline = '先看{{ref 1}}，门钩转到{{ref 2}}的位置才切。';
-    const stored = save(shot, 'SHOT', { 提示词: '先看@图片A，门钩转到@图片B的位置才切。' },
-      [{ asset_id: a, version, role: '门锁未扣', file: 'a.png', 输入标签: '@图片A' },
-        { asset_id: b, version, role: '门锁扣好', file: 'b.png', 输入标签: '@图片B' }]);
+    const shotText = '先看@图片A，门钩转到@图片B的位置才切。';
+    const shotRefs = [{ asset_id: a, version, role: '门锁未扣', file: 'a.png', 输入标签: '@图片A' },
+      { asset_id: b, version, role: '门锁扣好', file: 'b.png', 输入标签: '@图片B' }];
+    const stored = save(shot, 'SHOT', { 提示词: shotText, 参数: { 目标时长秒: 6, 画幅比例: '16:9' } }, shotRefs);
     adopt(shot);
     const adopted = { ...plan, 交接文件: stored.相对路径, 依据SHA256: hash(fs.readFileSync(path.join(project, stored.相对路径))),
       实用正文: inline, 引用: plan.引用.slice(0, 2).map((ref, i) => ({ ...ref,
@@ -186,7 +198,33 @@ test('只读 Toonflow 校验区分完整证据、错绑、未读齐和待素材'
         {type: 'Write', text: '，门钩转到'}, imageTag(d.referenceOrder.in[1], '{{ref 2}}'),
         {type: 'Write', text: '的位置才切。'}]];
     };
-    assert.deepEqual(check(mediaOnly, undefined, adopted).采用交接, { 镜头: shot, 版本: version });
+    await t.test('冻结稿、画布与请求一致时通过，两边同时改时长和画幅会列出两处差异', () => {
+      const matched = check(mediaOnly, undefined, adopted);
+      assert.equal(matched.状态, 'checked');
+      assert.deepEqual(matched.采用交接, { 镜头: shot, 版本: version });
+      const changedParams = { ...params, duration: 12, ratio: '9:16' };
+      const drift = check(saved => {
+        mediaOnly(saved);
+        Object.assign(saved.nodes.at(-1).data, changedParams);
+      }, undefined, { ...adopted, 参数: changedParams });
+      assert.equal(drift.状态, 'blocked');
+      assert.equal(drift.结论, '不符');
+      assert.deepEqual(drift.参数差异, [
+        { 字段: '目标时长秒', 冻结稿: 6, 画布与请求: 12 },
+        { 字段: '画幅比例', 冻结稿: '16:9', 画布与请求: '9:16' }
+      ]);
+      assert.equal(hash(fs.readFileSync(path.join(project, stored.相对路径))), adopted.依据SHA256);
+    });
+    await t.test('已采用的旧稿缺画幅时保留待核状态', () => {
+      const old = register('SHOT', '缺画幅的旧稿');
+      const basis = save(old, 'SHOT', { 提示词: shotText, 参数: { 目标时长秒: 6 } }, shotRefs);
+      adopt(old);
+      const result = check(mediaOnly, undefined, { ...adopted, 交接文件: basis.相对路径,
+        依据SHA256: hash(fs.readFileSync(path.join(project, basis.相对路径))) });
+      assert.equal(result.状态, 'blocked');
+      assert.equal(result.结论, '待核交接');
+      assert.match(result.原因, /冻结稿缺少.*画幅比例/u);
+    });
     const inlinePreview = saved => {
       mediaOnly(saved);
       const piece = saved.nodes.at(-1).data.promptModel[0][1];

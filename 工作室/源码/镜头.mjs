@@ -4,6 +4,7 @@ import { 本地路径, SHA, 发布文件组, 文字 } from './存储.mjs';
 import { 当前引用 } from './资产.mjs';
 import { 编译双包 } from './交付/双编译.mjs';
 import { 识别媒体文件 } from './交付/媒体头.mjs';
+import { 核正文图签 } from './交付/正文图签.mjs';
 import { 整理镜头正文 } from './镜头正文.mjs';
 
 const policy = JSON.parse(readFileSync(new URL('../../配置/提示词策略.json', import.meta.url), 'utf8'));
@@ -106,9 +107,8 @@ export function Toonflow文件夹(ctx, r) {
       const link = file.replaceAll('%', '%25').replaceAll('#', '%23');
       guide.push('', '- ' + label + ' · ' + ref.职责 + ' · ' + ref.资产编号 + ' @ ' + ref.版本号 + ' · [附件](<' + link + '>)');
     }
-    for (const label of shot.正文.match(/@(?:图片|视频|音频)[a-zA-Z0-9_-]+/gu) ?? []) {
-      if (!labels.has(label)) throw Error(shot.资产编号 + ' 正文引用了未绑定的参考：' + label);
-    }
+    const [issue] = 核正文图签(shot.正文, promptPath, shot.参考.length, { 交付标签: labels });
+    if (issue) throw Error(issue.来源 + ' 第 ' + issue.行 + ' 行：' + issue.图签 + '，' + issue.原因 + '。');
   }
   entries.push({ 名称: '交接.md', 内容: Buffer.from(guide.join('\n') + '\n') });
   const key = SHA(JSON.stringify([ctx.uuid, shots.map(s => [s.资产编号, s.清单SHA256])])).slice(0, 24);

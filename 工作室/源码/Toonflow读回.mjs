@@ -3,11 +3,11 @@ import { isDeepStrictEqual as same } from 'node:util';
 import { 本地路径, 文件摘要, 读JSON, SHA, 文字 } from './存储.mjs';
 import { 镜头输入 } from './镜头.mjs';
 import { 识别媒体文件 } from './交付/媒体头.mjs';
+import { 图签表达式, 核正文图签 } from './交付/正文图签.mjs';
 
 const fields = ['ports', 'data', 'outputs'];
 const configKeys = ['model', 'mode', 'duration', 'ratio', 'resolution', 'generateAudio', 'other'];
 const sha256 = /^[a-f0-9]{64}$/u;
-const tag = /\{\{ref\b[^}\r\n]*(?:\}\}|(?=\r?\n|$))|@(?:图片|视频|音频)[A-Za-z0-9_-]+|@\[node:[^\]\r\n]*(?:\]|(?=\r?\n|$))/gu;
 const imageTag = /^(<span style="display: inline-block;">)?<span class="imageReference(?: previewable)?" data-reference-id="([^"]+)" data-value="([^"]+)">(?:<img src="[^"]*" alt="" draggable="false">)?[^<]*<\/span>(<\/span>)?$/u;
 const object = x => x !== null && typeof x === 'object' && !Array.isArray(x);
 const string = x => typeof x === 'string' && x.length > 0;
@@ -71,19 +71,7 @@ function 节点正文(data, slotKeys) {
   return { 正文: lines.join('\n'), 图签问题 };
 }
 
-function 核正文图签(text, 来源, expected, 上游槽位) {
-  return [...text.matchAll(tag)].flatMap(({ 0: 图签, index }) => {
-    const native = /^\{\{ref (\d+)\}\}$/u.exec(图签);
-    const number = /^(?:\{\{ref[ \t]+|@(?:图片|视频|音频))(\d+)\b/u.exec(图签)?.[1];
-    const 槽位 = number === undefined ? null : Number(number);
-    if (native && expected[槽位 - 1]?.图签 === 图签) return [];
-    return [{ 图签, 来源, 行: text.slice(0, index).split('\n').length, 槽位,
-      ...(上游槽位 ? { 上游槽位 } : {}),
-      原因: 图签.startsWith('{{') ? '有效正文的原生图签找不到对应槽' : '有效正文残留其他入口的交付图签' }];
-  });
-}
-
-function 核采用交接(ctx, basis, version, expected, prompt) {
+function 核采用交接(ctx, basis, version, expected, prompt, config) {
   const parts = path.relative(ctx.dir, basis).split(path.sep);
   if (parts.length !== 5 || parts[0] !== '冻结快照' || parts[4] !== 'asset.json') return null;
   const [, id, frozenVersion, manifest] = parts;
@@ -91,9 +79,9 @@ function 核采用交接(ctx, basis, version, expected, prompt) {
   try {
     shot = 镜头输入(ctx, { 资产编号: id, 版本号: frozenVersion });
     if (!projectPath(shot.冻结正文路径, basis) || shot.清单SHA256 !== manifest)
-      return pending('交接文件不是所登记的采用快照。');
+      return stop('待核交接', '画布与请求一致，未核冻结稿。交接文件与登记的采用快照不符。');
     media = shot.参考.map(ref => [ref, (ref.媒体头 ?? 识别媒体文件(ref.来源绝对路径)).类别]);
-  } catch { return pending('无法从当前采用记录读取该 SHOT 与已选附件。'); }
+  } catch { return stop('待核交接', '画布与请求一致，未核冻结稿。无法读取当前采用的 SHOT 与已选附件。'); }
   if (version !== shot.版本号)
     return differs('交接声明版本与当前采用的 SHOT 版本不符。', { 声明版本: version, 采用版本: shot.版本号 });
   const slots = expected.filter(ref => ref.类型 !== 'STRING');
@@ -111,9 +99,20 @@ function 核采用交接(ctx, basis, version, expected, prompt) {
     if (labels.has(label)) return pending('当前采用的 SHOT 有重复交付标签。', { 图签: label });
     labels.set(label, slot.图签);
   }
-  if (shot.正文.trim().replace(tag, mark => labels.get(mark) ?? mark) !== prompt.trim())
+  if (shot.正文.trim().replace(图签表达式, mark => labels.get(mark) ?? mark) !== prompt.trim())
     return differs('节点正文与采用 SHOT 的同版正文不符。');
-  return slots.length === expected.length ? { 镜头: id, 版本: shot.版本号 } : null;
+  const 参数差异 = [], 缺项 = [];
+  for (const [字段, key] of [['目标时长秒', 'duration'], ['画幅比例', 'ratio']]) {
+    const frozen = shot.参数[字段], saved = config[key];
+    if (frozen === undefined || (key === 'ratio' && !(typeof frozen === 'string' && frozen.trim()))) 缺项.push(字段);
+    else if (saved !== frozen && !(key === 'duration' && saved === String(frozen)))
+      参数差异.push({ 字段, 冻结稿: frozen, 画布与请求: saved });
+  }
+  if (参数差异.length)
+    return differs('画布与请求的' + 参数差异.map(d => d.字段).join('、') + '与采用冻结稿不符。', { 镜头: id, 参数差异 });
+  if (缺项.length) return stop('待核交接', '采用冻结稿缺少可核的' + 缺项.join('、') + '。');
+  if (slots.length !== expected.length) return stop('待核交接', '上游文字的采用依据仍待核。');
+  return { 镜头: id, 版本: shot.版本号 };
 }
 
 function 读取画布(workspace, canvas) {
@@ -130,12 +129,13 @@ function 读取画布(workspace, canvas) {
 export function 核对Toonflow读回(ctx, { 交接: plan, 读回: readback }) {
   if (!object(plan) || !object(readback) || !Array.isArray(plan.引用) || !object(plan.参数)
       || configKeys.some(key => !Object.hasOwn(plan.参数, key))
-      || typeof plan.实用正文 !== 'string' || !plan.实用正文.trim()
-      || !sha256.test(plan.依据SHA256 ?? '')) throw Error('请提供完整的同版交接和读回。');
+      || typeof plan.实用正文 !== 'string' || !plan.实用正文.trim()) throw Error('请提供完整的同版交接和读回。');
   const version = 文字(plan.版本, '交接版本');
   const canvas = 文字(plan.画布ID, '画布 ID'), nodeId = 文字(plan.节点ID, '目标节点 ID');
   const workspace = 本地路径(ctx.dir, plan.工作区);
-  const basis = 本地路径(ctx.dir, plan.交接文件);
+  const basis = plan.交接文件 === undefined ? undefined : 本地路径(ctx.dir, plan.交接文件);
+  if (basis ? !sha256.test(plan.依据SHA256 ?? '') : plan.依据SHA256 !== undefined)
+    throw Error('交接文件和有效的依据SHA256须一起填写。');
   const expected = plan.引用;
   if (!expected.every((ref, i) => object(ref) && ref.图签 === '{{ref ' + (i + 1) + '}}'
       && string(ref.源节点) && string(ref.源端口) && ref.目标端口 === 'in' && string(ref.版本)
@@ -144,9 +144,11 @@ export function 核对Toonflow读回(ctx, { 交接: plan, 读回: readback }) {
   const slotKeys = expected.map(ref => edgeKey({ source: ref.源节点, sourceHandle: ref.源端口 }));
   if (new Set(slotKeys).size !== slotKeys.length) throw Error('交接内有重复来源端口。');
   let basisDigest;
-  try { basisDigest = 文件摘要(basis).sha256; }
-  catch { return pending('同版交接文件不可读。'); }
-  if (basisDigest !== plan.依据SHA256) return differs('交接文件指纹已变化。');
+  if (basis) {
+    try { basisDigest = 文件摘要(basis).sha256; }
+    catch { /* 交接文件不可读时仍可独立核画布与请求。 */ }
+    if (basisDigest && basisDigest !== plan.依据SHA256) return differs('交接文件指纹已变化。');
+  }
   const connection = readback.连接;
   if (!string(connection?.id) || connection.state?.canvasId !== canvas
       || !projectPath(connection.state.directory, workspace)) return pending('工作区、画布或连接无法同版定位。');
@@ -212,7 +214,7 @@ export function 核对Toonflow读回(ctx, { 交接: plan, 读回: readback }) {
   const compiled = 节点正文(target.data, slotKeys);
   if (compiled === null) return pending('富文本含尚未核定的块或图签结构，需补实际正文证据。');
   const { 正文: prompt, 图签问题 } = compiled;
-  图签问题.push(...核正文图签(prompt, '节点正文', expected));
+  图签问题.push(...核正文图签(prompt, '节点正文', expected.length));
   const upstream = [], evidence = [];
   for (const [i, ref] of expected.entries()) {
     const output = nodes.get(ref.源节点).outputs[ref.源端口];
@@ -225,7 +227,7 @@ export function 核对Toonflow读回(ctx, { 交接: plan, 读回: readback }) {
       if (!output.value.trim()) return awaiting('已有入边，等待本槽上游正文。', { 图签: ref.图签 });
       const text = output.value.trim();
       upstream.push('参考 ' + (i + 1) + '：\n' + text);
-      图签问题.push(...核正文图签(text, '上游正文 ' + ref.源节点 + '/' + ref.源端口, expected, i + 1));
+      图签问题.push(...核正文图签(text, '上游正文 ' + ref.源节点 + '/' + ref.源端口, expected.length, { 上游槽位: i + 1 }));
       digest = SHA(output.value);
     } else {
       try {
@@ -241,14 +243,14 @@ export function 核对Toonflow读回(ctx, { 交接: plan, 读回: readback }) {
   if (图签问题.length) return differs('有效正文图签异常。', { 图签问题 });
   const effective = [prompt.trim(), ...upstream].filter(Boolean).join('\n\n');
   if (effective !== plan.实用正文) return differs('节点和上游合成的实用正文与交接不符。');
-  const adoption = 核采用交接(ctx, basis, version, expected, prompt);
-  if (adoption?.状态) return adoption;
+  const adoption = basisDigest && 核采用交接(ctx, basis, version, expected, prompt, target.data);
   try {
-    if (文件摘要(snapshot.file).sha256 !== snapshot.before || 文件摘要(basis).sha256 !== plan.依据SHA256)
+    if (文件摘要(snapshot.file).sha256 !== snapshot.before || (basisDigest && 文件摘要(basis).sha256 !== basisDigest))
       return pending('核对期间保存文件或交接发生变化。');
   } catch { return pending('核对期间保存文件或交接不可读。'); }
   const proof = { 保存内容: '与请求声明相符', 交接声明版本: version, 画布SHA256: snapshot.before,
-    依据SHA256: plan.依据SHA256, 来源: evidence, 可送: false };
-  if (!adoption) return stop('待核交接', '交接版本、职责与顺序仍有项目采用记录未能独立证明的部分。', proof);
+    ...(basisDigest ? { 依据SHA256: basisDigest } : {}), 来源: evidence, 可送: false };
+  if (!adoption) return stop('待核交接', '画布与请求一致，未核冻结稿。', proof);
+  if (adoption.状态) return { ...adoption, ...proof };
   return { 状态: 'checked', 结论: '保存读回相符', 采用交接: adoption, ...proof };
 }

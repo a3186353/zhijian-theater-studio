@@ -1,8 +1,27 @@
-/** JPEG/WebP有界头解析：给出EXIF显示尺寸，不解码像素或证明压缩载荷可播放。 */
+/** 按块读取图片结构和显示尺寸，不解码像素。 */
 
 const 错 = m => new Error(m);
 const SOF = new Set([0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf]);
 const 显示 = (d, 方向 = 1) => 方向 >= 5 ? { 宽: d.高, 高: d.宽 } : d;
+
+export function 读取PNG尺寸(读, 大小) {
+  if (大小 < 33) throw 错('PNG 文件头截断。');
+  const header = 读(25, 8);
+  if (header.readUInt32BE() !== 13 || header.toString('ascii', 4, 8) !== 'IHDR') throw 错('PNG 缺少完整 IHDR。');
+  const 宽 = header.readUInt32BE(8), 高 = header.readUInt32BE(12);
+  let p = 33, 有图像数据 = false;
+  while (p + 12 <= 大小) {
+    const chunk = 读(8, p), length = chunk.readUInt32BE(), type = chunk.toString('ascii', 4, 8);
+    p += 12 + length; // 跳过数据和 CRC，避免为整张图分配内存。
+    if (p > 大小) throw 错('PNG ' + type + ' 块截断。');
+    if (type === 'IDAT' && length > 0) 有图像数据 = true;
+    if (type === 'IEND') {
+      if (length !== 0 || !有图像数据) throw 错('PNG 缺少图像数据或结束块无效。');
+      return { 宽, 高 };
+    }
+  }
+  throw 错('PNG 截断，未读到完整的图像数据和结束块。');
+}
 
 function EXIF方向(读, 开始, 长度) {
   const 前缀 = 长度 >= 6 && 读(6, 开始).equals(Buffer.from('Exif\0\0')) ? 6 : 0;

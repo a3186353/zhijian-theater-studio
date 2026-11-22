@@ -5,7 +5,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-test('显式项目从 TXT 和参考附件到采用版本、提示词和双包', () => {
+test('显式项目从 TXT 和参考附件到采用版本、提示词和双包', async t => {
   const root = fileURLToPath(new URL('../../', import.meta.url));
   const base = path.join(root, '工作室', '测试');
   const temp = fs.mkdtempSync(path.join(base, '.制作链-'));
@@ -51,7 +51,7 @@ test('显式项目从 TXT 和参考附件到采用版本、提示词和双包', 
     const media = register('MEDIA', '钟面参考'), shot = register('SHOT', '镜面外的响声');
     const image = '生产过程/制作准备/钟.png';
     fs.writeFileSync(path.join(project, image), Buffer.from(
-      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl6b9sAAAAASUVORK5CYII=', 'base64'));
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGPY8h8AAmoBtHh2bkwAAAAASUVORK5CYII=', 'base64'));
     const save = (asset, type, data, refs, files = [], version = '1.0.0') => request('接入 保存版本', {
       资产编号: asset, 版本号: version, 文件: files, 资产正文对象: {
         project_id: id, asset_id: asset, type, version, data, refs }
@@ -100,13 +100,53 @@ test('显式项目从 TXT 和参考附件到采用版本、提示词和双包', 
     const pair = request('编译 双编译', { ...plan, 镜头: grouped });
     for (const filename of ['画布压缩包.zip', '接口任务包.zip'])
       assert.ok(fs.readFileSync(path.join(project, pair.相对目录, filename)).includes(Buffer.from('"归属": {')));
-    for (const mark of ['{{ref 1}}', '@图片9', '@[node:foo]', '@[node:未完成']) {
+    for (const mark of ['{{ref 9}}', '@图片9', '@[node:foo]', '@[node:未完成']) {
       const asset = group('SHOT', '图签错例' + mark);
       save(asset, 'SHOT', { 提示词: '参考 ' + mark + '。' }, []);
       adopt(asset);
       const bad = request('编译 交付预演', { ...plan, 镜头: [{ 资产编号: asset, 版本号: '1.0.0' }] }, true);
       for (const token of [asset, mark, '无对应槽']) assert.ok(bad.includes(token));
+      const folder = request('编译 Toonflow文件夹', { 镜头: [select, { 资产编号: asset, 版本号: '1.0.0' }] }, true);
+      for (const token of [asset, mark, '第 1 行']) assert.ok(folder.includes(token), folder);
     }
+    const folderShot = (text, refs) => {
+      const asset = group('SHOT', text);
+      save(asset, 'SHOT', { 提示词: text }, refs);
+      adopt(asset);
+      return { 资产编号: asset, 版本号: '1.0.0' };
+    };
+    const ref = { asset_id: media, version: '1.0.0', role: '钟面', file: '钟.png' };
+    await t.test('文件夹接受零参考稿、绑定的交付标签和当前槽序可解析的原生图签', () => {
+      const text = '钟声响起。\n看{{ref 1}}。';
+      const native = folderShot(text, [ref]);
+      const folder = request('编译 Toonflow文件夹', { 镜头: [grouped[0], select, native] });
+      assert.equal(fs.readFileSync(path.join(project, folder.相对目录, '镜头/03-' + native.资产编号 + '.md'), 'utf8'), text);
+      const exported = path.join(project, folder.相对目录, '参考', media, '1.0.0', '钟.png');
+      assert.deepEqual(fs.readFileSync(exported), fs.readFileSync(path.join(project, image)));
+    });
+    await t.test('有附件时仍拦下越界原生图签和旧画布标签，错误定位到镜头和行', () => {
+      for (const mark of ['{{ref 2}}', '@[node:old]']) {
+        const shot = folderShot('钟声响起。\n看' + mark + '。', [ref]);
+        const error = request('编译 Toonflow文件夹', { 镜头: [shot] }, true);
+        for (const token of [shot.资产编号, '第 2 行', mark]) assert.ok(error.includes(token), error);
+      }
+    });
+    await t.test('截断 PNG 在整批发布前报出文件名，显式与自动标签都受检', () => {
+      const brokenFile = '来源/待接入/截断.png';
+      fs.writeFileSync(path.join(project, brokenFile), fs.readFileSync(path.join(project, image)).subarray(0, 33));
+      const media = group('MEDIA', '只有 IHDR 的图片');
+      save(media, 'MEDIA', {}, [], [{ 相对路径: '截断.png', 来源相对路径: brokenFile }]);
+      adopt(media);
+      const output = path.join(project, '交付/Toonflow'), before = fs.readdirSync(output);
+      for (const label of [undefined, '@图片A']) {
+        const shot = folderShot('看' + (label ?? '@图片1') + '的钟面。', [
+          { asset_id: media, version: '1.0.0', role: '钟面', file: '截断.png', 输入标签: label }
+        ]);
+        const error = request('编译 Toonflow文件夹', { 镜头: [select, shot] }, true);
+        assert.match(error, /截断\.png.*PNG 截断/u);
+        assert.deepEqual(fs.readdirSync(output), before);
+      }
+    });
     save(media, 'MEDIA', {}, [], images, '1.0.1');
     adopt(media, '1.0.1');
     assert.match(request('编译 交付预演', plan, true), /当前采用/u);
