@@ -99,7 +99,8 @@ function 核采用交接(ctx, basis, version, expected, prompt, config) {
     if (labels.has(label)) return pending('当前采用的 SHOT 有重复交付标签。', { 图签: label });
     labels.set(label, slot.图签);
   }
-  if (shot.正文.trim().replace(图签表达式, mark => labels.get(mark) ?? mark) !== prompt.trim())
+  const norm = s => s.replaceAll('\r\n', '\n').trim();
+  if (norm(shot.正文).replace(图签表达式, mark => labels.get(mark) ?? mark) !== norm(prompt))
     return differs('节点正文与采用 SHOT 的同版正文不符。');
   const 参数差异 = [], 缺项 = [];
   for (const [字段, key] of [['目标时长秒', 'duration'], ['画幅比例', 'ratio']]) {
@@ -162,6 +163,7 @@ export function 核对Toonflow读回(ctx, { 交接: plan, 读回: readback }) {
   if (!Array.isArray(readback.节点批次) || !readback.节点批次.length)
     return pending('未显式读回 ports、data 和 outputs。');
   const nodes = new Map();
+  let targetDataKeys;
   for (const pages of readback.节点批次) {
     const batch = 收齐页(pages, 'nodes', connection, q => !q.path && !q.valueOffset && !q.textOffset
       && Array.isArray(q.fields) && fields.every(f => q.fields.includes(f)) && Array.isArray(q.nodeIds));
@@ -172,14 +174,15 @@ export function 核对Toonflow读回(ctx, { 交接: plan, 读回: readback }) {
     for (const node of batch.rows) {
       if (nodes.has(node.id)) return pending('节点读回重复，需在同次读取中合并。');
       nodes.set(node.id, node);
+      if (node.id === nodeId) targetDataKeys = batch.query.dataKeys;
     }
   }
 
   const target = nodes.get(nodeId);
   if (!target || edges.rows.some(e => !nodes.has(e.source))) return pending('目标或上游节点未读完。');
-  const targetKeys = [...configKeys, 'prompt', 'promptModel', ...(expected.length ? ['referenceOrder'] : [])];
+  const targetKeys = [...configKeys, 'prompt', 'promptModel'];
   if (targetKeys.some(k => !Object.hasOwn(target.data, k))
-      || (expected.length && !Array.isArray(target.data.referenceOrder?.in)))
+      || (expected.length && Array.isArray(targetDataKeys) && !targetDataKeys.includes('referenceOrder')))
     return pending('目标正文、引用顺序或参数字段未读齐。');
   const snapshot = 读取画布(workspace, canvas);
   if (!snapshot) return pending('找不到可核的 Toonflow 保存文件。');
@@ -193,7 +196,11 @@ export function 核对Toonflow读回(ctx, { 交接: plan, 读回: readback }) {
         || !same(n.outputs, byId.get(n.id)?.data?.outputs ?? {})
         || Object.entries(n.data).some(([k, v]) => !same(v, byId.get(n.id)?.data?.[k]))))
     return pending('读取与保存文件不一致，需重新保存并完整读回。');
-  if (byId.get(nodeId)?.type !== 'remote-videoGenerationNode')
+  const savedTarget = byId.get(nodeId);
+  if (expected.length && Object.hasOwn(savedTarget?.data ?? {}, 'referenceOrder')
+      && (!Object.hasOwn(target.data, 'referenceOrder') || !Array.isArray(target.data.referenceOrder?.in)))
+    return pending('目标正文、引用顺序或参数字段未读齐。');
+  if (savedTarget?.type !== 'remote-videoGenerationNode')
     return pending('此节点类型的实用正文与标签解析尚未核定。');
   if (!same(plan.参数, Object.fromEntries(configKeys.map(k => [k, target.data[k]]))))
     return differs('保存的模型、模式或参数与同版交接不符。');
@@ -210,7 +217,11 @@ export function 核对Toonflow读回(ctx, { 交接: plan, 读回: readback }) {
       return differs('实际连线端口或类型与交接不符。', { 图签: ref.图签 });
   }
   if (edges.rows.length !== expected.length) return differs('目标有交接之外的入边。');
-  if (!same(slotKeys, target.data.referenceOrder?.in ?? [])) return differs('实际引用次序与同版交接不符。');
+  const savedInKeys = savedEdges.filter(e => e.targetHandle === 'in').map(edgeKey);
+  const savedInSet = new Set(savedInKeys);
+  const rawOrder = Array.isArray(target.data.referenceOrder?.in) ? target.data.referenceOrder.in : [];
+  const actualOrder = [...new Set([...rawOrder.filter(k => savedInSet.has(k)), ...savedInKeys])];
+  if (!same(slotKeys, actualOrder)) return differs('实际引用次序与同版交接不符。');
   const compiled = 节点正文(target.data, slotKeys);
   if (compiled === null) return pending('富文本含尚未核定的块或图签结构，需补实际正文证据。');
   const { 正文: prompt, 图签问题 } = compiled;

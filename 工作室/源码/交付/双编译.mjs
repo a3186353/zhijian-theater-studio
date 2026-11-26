@@ -7,12 +7,15 @@ const 映射 = JSON.parse(readFileSync(new URL('./画布映射.json', import.met
 const 摘要 = s => createHash('sha256').update(s).digest('hex');
 const JSON条目 = (路径, 值) => ({ 路径, 内容: Buffer.from(JSON.stringify(值, null, 2) + '\n') });
 const 标签表达式 = /@(?:图片|视频|音频)[a-zA-Z0-9_-]+/gu;
-const 其他入口图签 = /\{\{ref\b[^}\r\n]*(?:\}\}|(?=\r?\n|$))|@\[node:[^\]\r\n]*(?:\]|(?=\r?\n|$))/gu;
+const 其他入口图签 = /\{\{ref\b[^}\r\n]*\}{0,2}|@\[node:[^\]\r\n]*\]?/gu;
 
 function 画布参数(镜, 绑定) {
   const p = 镜.参数;
   if (p.提交状态 !== '已核未提交') return { 原因: '本镜版本没有已核未提交的记录' };
   if (!['模型', '输入模式', '画幅比例'].every(k => p[k] === 映射[k])) return { 原因: '该模型、模式或画幅没有站点原生字段映射' };
+  if (p.清晰度 !== 映射.清晰度) return { 原因: p.清晰度 == null
+    ? '本镜未注明清晰度，无法核对站点原生字段映射'
+    : '清晰度 ' + p.清晰度 + ' 没有经回导核对的站点原生字段映射' };
   if (!Number.isInteger(p.目标时长秒) || p.目标时长秒 <= 0 || p.目标时长秒 > 30) return { 原因: '目标时长超出本地配置范围' };
   if (绑定.length > 9 || 绑定.some(r => !r.节点ID)) return { 原因: '该站点配置节点仅接收最多九张 PNG、JPEG 或静态 WebP 图' };
   const 标签 = new Map(绑定.map(r => [r.输入标签, r.节点ID]));

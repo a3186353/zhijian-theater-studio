@@ -1,0 +1,5 @@
+interface:
+  display_name: "分镜导演与视频提示词"
+  short_description: "设计场面调度与声画分镜，或沿用定稿镜头编写视频提示词"
+policy:
+  allow_implicit_invocation: true

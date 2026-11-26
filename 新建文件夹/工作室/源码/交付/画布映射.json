@@ -1,0 +1,16 @@
+{
+  "格式": "infinite-canvas/v3",
+  "核对依据": "指定站点 2026-11-01 回导的 projects.json，仅提取 config 节点的平台字段",
+  "原样本SHA256": "46639ded9263f981de5122321b36d0de1fafe93ccabaaef4d77e20e46c4af39b",
+  "模型": "seedance-2.5",
+  "输入模式": "普通参考",
+  "画幅比例": "16:9",
+  "清晰度": "1080p",
+  "原生字段": {
+    "generationMode": "video",
+    "videoMode": "reference",
+    "model": "AO7yL_JzRfdJsdfcNmrYT::seedance2.5-930-1080p",
+    "size": "1920x1080",
+    "vquality": "1080"
+  }
+}

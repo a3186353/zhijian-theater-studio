@@ -246,6 +246,45 @@ test('只读 Toonflow 校验区分完整证据、错绑、未读齐和待素材'
       d.promptModel = [[{ type: 'Write', text: inline }]];
     }, undefined, wrongOrder);
     assert.match(adoptedOrder.原因, /顺序/u);
+    await t.test('支持未生成 referenceOrder、新增入边未写入 referenceOrder.in 及 CRLF 冻结正文', () => {
+      const noOrder = check(b => { delete b.nodes.at(-1).data.referenceOrder; });
+      assert.equal(noOrder.保存内容, '与请求声明相符');
+      const swappedEdgesNoOrder = check(b => {
+        delete b.nodes.at(-1).data.referenceOrder;
+        b.edges.reverse();
+      });
+      assert.match(swappedEdgesNoOrder.原因, /次序/u);
+      const missingDataKey = check(
+        b => { delete b.nodes.at(-1).data.referenceOrder; },
+        r => { r.节点批次[0][0].args.dataKeys = ['model', 'mode', 'duration', 'ratio', 'resolution', 'generateAudio', 'other', 'prompt', 'promptModel']; }
+      );
+      assert.equal(missingDataKey.结论, '待读回');
+
+      const partialOrderOk = check(b => { b.nodes.at(-1).data.referenceOrder.in.pop(); });
+      assert.equal(partialOrderOk.保存内容, '与请求声明相符');
+      const partialOrderMismatch = check(b => {
+        const d = b.nodes.at(-1).data;
+        d.referenceOrder.in = [d.referenceOrder.in[0]];
+        b.edges = [b.edges[0], b.edges[2], b.edges[1]];
+      });
+      assert.match(partialOrderMismatch.原因, /次序/u);
+
+      const crlfShot = register('SHOT', 'CRLF分行镜头');
+      const crlfBasis = save(crlfShot, 'SHOT', { 提示词: '先看@图片A，\r\n门钩转到@图片B的位置才切。', 参数: { 目标时长秒: 6, 画幅比例: '16:9' } }, shotRefs);
+      adopt(crlfShot);
+      const crlfHandoff = { ...adopted,
+        交接文件: crlfBasis.相对路径,
+        依据SHA256: hash(fs.readFileSync(path.join(project, crlfBasis.相对路径))),
+        实用正文: '先看{{ref 1}}，\n门钩转到{{ref 2}}的位置才切。' };
+      const crlfMatched = check(saved => {
+        mediaOnly(saved);
+        saved.nodes.at(-1).data.promptModel = [
+          [{ type: 'Write', text: '先看' }, imageTag(saved.nodes.at(-1).data.referenceOrder.in[0], '{{ref 1}}'), { type: 'Write', text: '，' }],
+          [{ type: 'Write', text: '门钩转到' }, imageTag(saved.nodes.at(-1).data.referenceOrder.in[1], '{{ref 2}}'), { type: 'Write', text: '的位置才切。' }]
+        ];
+      }, undefined, crlfHandoff);
+      assert.equal(crlfMatched.结论, '保存读回相符');
+    });
     fs.writeFileSync(path.join(workspace, 'a.png'), 像素图([30, 70, 100]));
     const changed = check();
     assert.match(changed.原因, /先前结论失效/u);

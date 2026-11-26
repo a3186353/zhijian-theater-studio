@@ -5,6 +5,7 @@
   "模型": "seedance-2.5",
   "输入模式": "普通参考",
   "画幅比例": "16:9",
+  "清晰度": "1080p",
   "原生字段": {
     "generationMode": "video",
     "videoMode": "reference",

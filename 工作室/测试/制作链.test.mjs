@@ -100,7 +100,7 @@ test('显式项目从 TXT 和参考附件到采用版本、提示词和双包', 
     const pair = request('编译 双编译', { ...plan, 镜头: grouped });
     for (const filename of ['画布压缩包.zip', '接口任务包.zip'])
       assert.ok(fs.readFileSync(path.join(project, pair.相对目录, filename)).includes(Buffer.from('"归属": {')));
-    for (const mark of ['{{ref 9}}', '@图片9', '@[node:foo]', '@[node:未完成']) {
+    for (const mark of ['{{ref 9}}', '{{ref 1}', '@图片9', '@[node:foo]', '@[node:未完成']) {
       const asset = group('SHOT', '图签错例' + mark);
       save(asset, 'SHOT', { 提示词: '参考 ' + mark + '。' }, []);
       adopt(asset);
