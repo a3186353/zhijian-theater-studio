@@ -39,4 +39,4 @@ node 工作室/入口/工作室.mjs --帮助
 [命令与请求样例](工作室/入口/使用.md)包含原文导入、版本采用和逐镜提示词的用法。交给 Toonflow 时，使用[工作区文件夹](工作室/入口/使用.md#交给-toonflow-工作区)取得正文、参数和实际选用的附件。其他站点需要离线双包时仍可使用原命令。每部作品的数据与输出留在所属项目。
 
 - 上下文与测试回归：`node --test "工作室/测试/*.test.mjs"`（含 [上下文审计](工作室/源码/上下文审计.mjs) 与分段预算测试）。
-- 第 2–5 集跨端只读终检：`node 工作室/源码/verify_all_final.js`（旧脚本见[校验脚本退役说明](工作室/资料来源/已退役/校验脚本退役说明.md)）。
+- 四端同步与手点前门禁：`node 工作室/入口/工作室.mjs sync --check --项目 <编号>`（即 `studio sync --check`，由 [同步检查.mjs](工作室/源码/同步检查.mjs) 调用 `工作室/源码/` 同名重构的参数化新版 [verify_all_sync.mjs](工作室/源码/verify_all_sync.mjs) `26,110 B` 与 [verify_newapivideo_preflight.mjs](工作室/源码/verify_newapivideo_preflight.mjs) `14,464 B`）；IP004 `58` 份实送净稿与 Rich HUD 检查仍保留 `node 工作室/源码/verify_all_final.js`（[verify_all_final.js](工作室/源码/verify_all_final.js) `9,413 B`）；`brain` `scratch` 早期一次性草稿（`19,442 B` / `10,397 B`）退役口径见[校验脚本退役说明](工作室/资料来源/已退役/校验脚本退役说明.md)。

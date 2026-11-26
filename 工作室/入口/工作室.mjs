@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import fs from 'node:fs';
+import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { 本地路径, SHA, 读JSON, 文字 } from '../源码/存储.mjs';
@@ -7,6 +9,7 @@ import { 采用版本, 项目状态, 登记, 保存, 精确版本 } from '../源
 import { 导入, 核验原文, 选章, 校验章节 } from '../源码/原文.mjs';
 import { 提示词, Toonflow文件夹, 双编译 } from '../源码/镜头.mjs';
 import { 核对Toonflow读回 } from '../源码/Toonflow读回.mjs';
+import { 同步检查 } from '../源码/同步检查.mjs';
 
 import { 分场试写输入 } from '../源码/分场试写.mjs';
 
@@ -27,15 +30,36 @@ const actions = {
   '编译 交付预演': [false, '镜头 构建时间UTC', (c,r) => 双编译(c,r,true)],
   '编译 双编译': [true, '镜头 构建时间UTC', (c,r) => 双编译(c,r,false)]
 };
-function command() {
-  const strings = ['项目','请求','名称','幂等键','资产','版本'];
-  const flags = ['帮助','help','json'];
+function resolveProjectForSync(explicitId) {
+  if (explicitId) return 文字(explicitId, '--项目');
+  const projectsDir = path.join(root, '项目');
+  if (!fs.existsSync(projectsDir)) throw Error('找不到项目目录，请通过 --项目 指定编号。');
+  const candidates = fs.readdirSync(projectsDir, { withFileTypes: true })
+    .filter(d => d.isDirectory() && fs.existsSync(path.join(projectsDir, d.name, '项目数据库.sqlite')))
+    .map(d => d.name);
+  if (candidates.length === 1) return candidates[0];
+  throw Error('请通过 --项目 <编号> 显式指定要核对的项目。');
+}
+async function command() {
+  const strings = ['项目','请求','名称','幂等键','资产','版本','工作区','OiiOii目录'];
+  const flags = ['帮助','help','json','check','offline'];
   const { values, positionals } = parseArgs({ allowPositionals: true, options: Object.fromEntries([
     ...strings.map(k => [k, { type: 'string' }]), ...flags.map(k => [k, { type: 'boolean' }])
   ]) });
   if (values.帮助 || values.help || !positionals.length) return { 使用: 'node 工作室/入口/工作室.mjs <命令> <动作> --项目 <编号>',
-    命令: ['接入 初始化','接入 状态','接入 读取版本','质检 章节正文',...Object.keys(actions)], 请求说明: '工作室/入口/使用.md' };
+    命令: ['接入 初始化','接入 状态','接入 读取版本','质检 章节正文','sync --check',...Object.keys(actions)], 请求说明: '工作室/入口/使用.md' };
   const action = positionals.join(' ');
+  if (action === 'sync') {
+    for (const k of Object.keys(values)) if (!['项目','json','check','offline','工作区','OiiOii目录'].includes(k)) throw Error('sync 不接受 --' + k);
+    if (!values.check) throw Error('手点前校验请显式使用：studio sync --check [--项目 <编号>]');
+    const id = resolveProjectForSync(values.项目);
+    const result = await 运行项目(root, id, false, c => 同步检查(c, {
+      offline: values.offline,
+      工作区: values.工作区,
+      OiiOii目录: values.OiiOii目录,
+    }));
+    return result;
+  }
   const id = 文字(values.项目, '--项目');
   const applicable = action === '接入 初始化' ? ['名称','幂等键'] : action === '接入 状态' ? ['资产']
     : ['质检 章节正文','接入 读取版本'].includes(action) ? ['资产','版本'] : ['请求'];
@@ -74,7 +98,7 @@ function command() {
   });
 }
 try {
-  const result = command();
+  const result = await command();
   const ok = result.状态 !== 'blocked';
   process.stdout.write(JSON.stringify({ 成功: ok, 结果: result }, null, process.argv.includes('--json') ? 0 : 2) + '\n');
   if (!ok) process.exitCode = 1;

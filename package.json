@@ -4,8 +4,12 @@
   "private": true,
   "type": "module",
   "engines": { "node": ">=24" },
+  "bin": {
+    "studio": "./工作室/入口/工作室.mjs"
+  },
   "scripts": {
     "start": "node 工作室/入口/工作室.mjs",
+    "studio": "node 工作室/入口/工作室.mjs",
     "test": "node --test \"工作室/测试/*.test.mjs\""
   }
 }

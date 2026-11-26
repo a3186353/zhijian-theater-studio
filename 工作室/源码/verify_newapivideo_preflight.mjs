@@ -1,0 +1,333 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { parseArgs } from 'node:util';
+import { wavDurationSeconds } from './verify_all_sync.mjs';
+
+const DEFAULT_CANVASES = [
+  '41 制作｜正剧第1集(1.2.2)分镜与回片.json',
+  '42 制作｜正剧第2集(2.0.0)_丢掉果肉的人.json',
+  '43 制作｜正剧第3集(2.0.0)_仓库有粮他挨冻.json',
+  '44 制作｜正剧第4集(2.0.0)_黄果与旧洞.json',
+  '45 制作｜正剧第5集(2.0.0)_代价与八十万倍.json',
+];
+
+const MIME_BY_EXT = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.wav': 'audio/wav',
+  '.mp3': 'audio/mpeg',
+  '.m4a': 'audio/mp4',
+};
+
+export function mimeFromPath(p) {
+  return MIME_BY_EXT[path.extname(p).toLowerCase()] || 'application/octet-stream';
+}
+
+/**
+ * Built-in offline fallback provider replicating Toonflow `newApiVideo` multipart preflight rules
+ * when external Toonflow app installation is not present (e.g., CI or unit tests).
+ */
+export function createOfflineMockProvider() {
+  const models = [
+    { id: 'seedance2.5-301010-face', name: 'Seedance 2.5 Face' },
+    { id: 'seedance2.5-301010-full', name: 'Seedance 2.5 Full' },
+    { id: 'seedance2.5-720p-promo', name: 'Seedance 2.5 Promo' },
+  ];
+  return {
+    models,
+    async generateVideo(input) {
+      if (input.generateAudio) {
+        throw new Error('此渠道未声明首尾帧或可选生成音轨');
+      }
+      const imgs = input.images || [];
+      const auds = input.audios || [];
+      const order = input.referenceOrder || [
+        ...imgs.map((_, index) => ({ type: 'image', index })),
+        ...auds.map((_, index) => ({ type: 'audio', index })),
+      ];
+      const compiledPrompt = String(input.prompt || '').replace(/\{\{\s*ref\s+(\d+)\s*\}\}/g, (_, n) => {
+        const slot = order[Number(n) - 1];
+        if (!slot) throw new Error(`Unresolved template ref {{ref ${n}}}`);
+        if (slot.type === 'image') return `@图片${slot.index + 1}`;
+        if (slot.type === 'audio') return `@音频${slot.index + 1}`;
+        if (slot.type === 'video') return `@视频${slot.index + 1}`;
+        return `@参考${n}`;
+      });
+      const form = new FormData();
+      form.append('model', String(input.model || ''));
+      form.append('seconds', String(input.duration ?? ''));
+      form.append('ratio', String(input.ratio || '16:9'));
+      form.append('resolution', String(input.resolution || '720p'));
+      form.append('prompt', compiledPrompt);
+      imgs.forEach((img, idx) => form.append('images', new Blob([img.data], { type: img.mimeType }), `image_${idx + 1}.png`));
+      auds.forEach((aud, idx) => form.append('audio', new Blob([aud.data], { type: aud.mimeType }), `audio_${idx + 1}.wav`));
+      await this.tool.fetch('https://offline.preflight.local/v1/videos', { method: 'POST', body: form });
+    },
+  };
+}
+
+/** Load external provider if explicitly specified/present; otherwise return null. */
+export async function loadProviderFromFile(providerPath) {
+  if (!providerPath || !fs.existsSync(providerPath)) return null;
+  const mod = await import(pathToFileURL(providerPath).href);
+  return mod.default;
+}
+
+/**
+ * Run offline zero-network preflight against Toonflow `remote-videoGenerationNode` entries.
+ * Intercepts global/tool fetch so no external HTTP request is ever sent.
+ */
+export async function runNewApiVideoPreflight({
+  workspaceDir,
+  canvases = null,
+  provider = null,
+  providerPath = null,
+  maxAudioSeconds = 15.0,
+  runNegativeCheck = true,
+} = {}) {
+  if (!workspaceDir) throw new Error('runNewApiVideoPreflight requires workspaceDir');
+  const activeProvider = provider
+    || (providerPath ? await loadProviderFromFile(providerPath) : null)
+    || createOfflineMockProvider();
+
+  const targetCanvases = canvases || DEFAULT_CANVASES.filter(name => fs.existsSync(path.join(workspaceDir, name)));
+  const origGlobalFetch = globalThis.fetch;
+  let currentCapturer = null;
+  globalThis.fetch = async (url, init) => {
+    if (!currentCapturer) throw new Error(`Unexpected global fetch: ${url}`);
+    return currentCapturer(url, init);
+  };
+
+  const results = [];
+  let totalNodes = 0;
+
+  try {
+    for (const canvasName of targetCanvases) {
+      const canvasPath = path.join(workspaceDir, canvasName);
+      if (!fs.existsSync(canvasPath)) continue;
+      const canvas = JSON.parse(fs.readFileSync(canvasPath, 'utf8'));
+      const nodeMap = new Map((canvas.nodes || []).map(n => [n.id, n]));
+      const vgNodes = (canvas.nodes || []).filter(n => n.type === 'remote-videoGenerationNode');
+
+      for (const vg of vgNodes) {
+        totalNodes++;
+        const incomingEdges = (canvas.edges || []).filter(e => e.target === vg.id && (!e.targetHandle || e.targetHandle === 'in'));
+        const images = [];
+        const audios = [];
+        const videos = [];
+        const refOrder = [];
+
+        for (const edge of incomingEdges) {
+          const src = nodeMap.get(edge.source);
+          if (!src) throw new Error(`Broken edge ${edge.id} -> missing source ${edge.source} in ${canvasName}`);
+          if (edge.sourceHandle === 'audio') {
+            const rel = src.data?.outputs?.audio?.value?.url || src.data?.audio?.url;
+            if (!rel) throw new Error(`Audio node ${src.id} (${src.data?.label || ''}) has no audio path`);
+            const abs = path.isAbsolute(rel) ? rel : path.join(workspaceDir, rel);
+            const bytes = new Uint8Array(fs.readFileSync(abs));
+            const dur = wavDurationSeconds(abs);
+            const idx = audios.length;
+            audios.push({
+              type: 'binary',
+              data: bytes,
+              mimeType: src.data?.outputs?.audio?.value?.mimeType || mimeFromPath(abs),
+              duration: dur,
+            });
+            refOrder.push({ type: 'audio', index: idx });
+          } else if (edge.sourceHandle === 'image') {
+            const rel = src.data?.outputs?.image?.value?.url || src.data?.image?.url;
+            if (!rel) throw new Error(`Image node ${src.id} (${src.data?.label || ''}) has no image path`);
+            const abs = path.isAbsolute(rel) ? rel : path.join(workspaceDir, rel);
+            const bytes = new Uint8Array(fs.readFileSync(abs));
+            const idx = images.length;
+            images.push({
+              type: 'binary',
+              data: bytes,
+              mimeType: src.data?.outputs?.image?.value?.mimeType || mimeFromPath(abs),
+            });
+            refOrder.push({ type: 'image', index: idx });
+          } else {
+            throw new Error(`Unexpected handle ${edge.sourceHandle} on ${vg.data?.label || vg.id}`);
+          }
+        }
+
+        const modelTuple = typeof vg.data?.model === 'string' ? JSON.parse(vg.data.model) : vg.data?.model;
+        const modelId = Array.isArray(modelTuple) ? modelTuple[1] : modelTuple;
+        const short = (vg.data?.label || vg.label || '').split('｜')[0];
+        const audDurSum = audios.reduce((s, a) => s + a.duration, 0);
+        if (audDurSum > maxAudioSeconds) {
+          throw new Error(`${short} audio duration sum ${audDurSum.toFixed(3)}s > ${maxAudioSeconds}s`);
+        }
+
+        let captured = null;
+        const mockFetch = async (url, init) => {
+          const u = String(url);
+          if (u.endsWith('/v1/models/catalog/toonflow-video')) {
+            return new Response(JSON.stringify({ data: activeProvider.models }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+          }
+          if (u.endsWith('/api/status')) {
+            return new Response(JSON.stringify({ data: { version: 'v1.0.0-rc.51+video.13' } }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+          }
+          if (u.endsWith('/v1/videos') && (!init?.method || init.method === 'POST')) {
+            const fd = init?.body;
+            const summary = { bodyType: fd?.constructor?.name || typeof fd, fields: {}, files: {} };
+            let form = null;
+            if (fd && typeof fd.entries === 'function') form = fd;
+            else if (fd instanceof Blob) form = await new Response(fd, { headers: init.headers }).formData();
+            if (form) {
+              for (const [k, v] of form.entries()) {
+                if (typeof v === 'string') {
+                  summary.fields[k] = k === 'prompt' ? `[len=${v.length}]` : v;
+                  if (k === 'prompt') summary.promptFull = v;
+                } else {
+                  summary.files[k] = summary.files[k] || [];
+                  summary.files[k].push({ name: v.name, type: v.type, size: v.size });
+                }
+              }
+            }
+            captured = summary;
+            return new Response(JSON.stringify({ code: 'offline_preflight_intercepted' }), {
+              status: 400,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          throw new Error(`Blocked unexpected network URL in offline preflight: ${u}`);
+        };
+        currentCapturer = mockFetch;
+
+        const ctx = {
+          models: activeProvider.models,
+          config: { apiKey: 'REDACTED-OFFLINE-PREFLIGHT-DUMMY' },
+          saveTaskData: async () => {},
+          tool: { fetch: mockFetch },
+        };
+
+        let realErr = null;
+        try {
+          await activeProvider.generateVideo.call(ctx, {
+            model: modelId,
+            prompt: vg.data.prompt || '',
+            ratio: vg.data.ratio || '16:9',
+            duration: vg.data.duration,
+            resolution: vg.data.resolution || '720p',
+            images,
+            audios,
+            videos,
+            generateAudio: Boolean(vg.data.generateAudio),
+            other: {},
+            referenceOrder: refOrder,
+          });
+        } catch (err) {
+          realErr = err;
+        }
+        if (!captured) {
+          throw new Error(`PREFLIGHT FAILED BEFORE SUBMIT on ${canvasName} :: ${short} (${vg.id}): ${realErr?.message}`);
+        }
+
+        const unresolvedRef = (captured.promptFull || '').match(/\{\{\s*ref\s+\d+\s*\}\}/g);
+        if (unresolvedRef) {
+          throw new Error(`${short} has unresolved template refs: ${unresolvedRef.join(', ')}`);
+        }
+        const atImg = (captured.promptFull || '').match(/@图片\d+/gu) || [];
+        const atAud = (captured.promptFull || '').match(/@音频\d+/gu) || [];
+        const fileAuds = (captured.files?.audio || captured.files?.audios || []).length;
+        const fileImgs = (captured.files?.image || captured.files?.images || captured.files?.input_reference || []).length;
+        if (fileAuds !== audios.length || fileImgs !== images.length) {
+          throw new Error(`${short} multipart count mismatch: files=${JSON.stringify(Object.fromEntries(Object.entries(captured.files).map(([k, a]) => [k, a.length])))} != inputs(${images.length}img/${audios.length}aud)`);
+        }
+        if (audios.length > 0 && atAud.length === 0) {
+          throw new Error(`${short} has ${audios.length} audio files but 0 @音频N tags in compiled prompt!`);
+        }
+
+        results.push({
+          canvas: canvasName.slice(0, 2),
+          short,
+          id: vg.id,
+          duration: vg.data.duration,
+          genAudio: Boolean(vg.data.generateAudio),
+          mode: vg.data.mode,
+          imgs: fileImgs,
+          auds: fileAuds,
+          audDurSum: Number(audDurSum.toFixed(3)),
+          atImgCount: atImg.length,
+          atAudCount: atAud.length,
+          submittedModel: captured.fields.model,
+          submittedSeconds: captured.fields.seconds,
+          status: 'PASS',
+        });
+      }
+    }
+
+    let negativeCheckResult = null;
+    if (runNegativeCheck) {
+      const sampleCtx = {
+        models: activeProvider.models,
+        config: { apiKey: 'REDACTED-OFFLINE-PREFLIGHT-DUMMY' },
+        saveTaskData: async () => {},
+        tool: { fetch: async () => { throw new Error('Should reject before fetch'); } },
+      };
+      let rejectedGenAudio = null;
+      try {
+        await activeProvider.generateVideo.call(sampleCtx, {
+          model: 'seedance2.5-301010-face',
+          prompt: 'test',
+          ratio: '16:9',
+          duration: 5,
+          resolution: '720p',
+          images: [{ type: 'binary', data: new Uint8Array([0xff, 0xd8, 0xff]), mimeType: 'image/jpeg' }],
+          audios: [],
+          videos: [],
+          generateAudio: true,
+          other: {},
+        });
+      } catch (e) {
+        rejectedGenAudio = e.message;
+      }
+      if (!rejectedGenAudio || !rejectedGenAudio.includes('可选生成音轨')) {
+        throw new Error(`Expected newApiVideo to reject generateAudio:true, got: ${rejectedGenAudio}`);
+      }
+      negativeCheckResult = { passed: true, message: rejectedGenAudio };
+    }
+
+    return { ok: true, totalNodes, results, negativeCheck: negativeCheckResult };
+  } finally {
+    globalThis.fetch = origGlobalFetch;
+  }
+}
+
+const isMain = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+if (isMain) {
+  const { values } = parseArgs({
+    args: process.argv.slice(2),
+    options: {
+      'workspace-dir': { type: 'string' },
+      'provider-path': { type: 'string' },
+      json: { type: 'boolean', default: false },
+      help: { type: 'boolean', short: 'h', default: false },
+    },
+  });
+  if (values.help || !values['workspace-dir']) {
+    console.log('Usage: node 工作室/源码/verify_newapivideo_preflight.mjs --workspace-dir <dir> [--provider-path <file>] [--json]');
+    process.exit(values.help ? 0 : 1);
+  }
+  const defaultLocalProvider = 'D:/stable/data/providers/newApiVideo.ts';
+  const providerPath = values['provider-path'] || (fs.existsSync(defaultLocalProvider) ? defaultLocalProvider : null);
+  const out = await runNewApiVideoPreflight({
+    workspaceDir: path.resolve(values['workspace-dir']),
+    providerPath,
+  });
+  if (values.json) {
+    console.log(JSON.stringify(out, null, 2));
+  } else {
+    console.log(`=== OFFLINE PREFLIGHT (${out.results.length}/${out.totalNodes} PASS, $0 / 0 NETWORK) ===`);
+    for (const r of out.results) {
+      console.log(`${r.canvas} | ${r.short.padEnd(10)} | ${String(r.duration).padStart(2)}s | img=${r.imgs} (@图片=${r.atImgCount}) | aud=${r.auds} (@音频=${r.atAudCount}, ${r.audDurSum}s<=15s) | genAudio=${r.genAudio} | model=${r.submittedModel} | ${r.status}`);
+    }
+    if (out.negativeCheck) {
+      console.log(`=== NEGATIVE CHECK PASS: "${out.negativeCheck.message}" ===`);
+    }
+  }
+}

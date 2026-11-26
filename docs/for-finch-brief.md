@@ -189,7 +189,7 @@
 3. **第 6 集之后的全季规划口径未对齐**：旧版 48 集规划与现行 1 分钟短剧节奏差异较大，第 7 集以后的拆集边界、全季预计总集数与单集成本上限**待确认**。
 
 ### 技术栈层面
-1. **校验脚本与上下文治理收编进展**：第 2–5 集最终跨端门禁已淘汰过时的 `verify_all_sync.mjs` 与 `verify_newapivideo_preflight.mjs`（见[退役说明](../工作室/资料来源/已退役/校验脚本退役说明.md)），统一以 `工作室/源码/verify_all_final.js` 为唯一生产口径，并在 `工作室/源码/` 与 `npm test` 新增 `上下文审计.mjs` 与提示词分段预算校验。当前仍待工程化的 `build_oiioii_workspace.mjs` 等建台辅助脚本后续继续归并。
+1. **校验脚本与上下文治理收编进展**：已退役的仅为保存于 `brain` `scratch` 目录中的早期一次性草稿（`verify_all_sync.mjs` `19,442 B`、`verify_newapivideo_preflight.mjs` `10,397 B`，硬编码旧画布与临时路径，详见[退役说明](../工作室/资料来源/已退役/校验脚本退役说明.md)）；现役已收编为 `工作室/源码/` 内同名重构的参数化新版（[verify_all_sync.mjs](../工作室/源码/verify_all_sync.mjs) `26,110 B` 与 [verify_newapivideo_preflight.mjs](../工作室/源码/verify_newapivideo_preflight.mjs) `14,464 B`，同批收编 [build_oiioii_workspace.mjs](../工作室/源码/build_oiioii_workspace.mjs)），统一由 `studio sync --check`（[同步检查.mjs](../工作室/源码/同步检查.mjs)）调用承担四端同步与预检门禁，并连同 `上下文审计.mjs`、提示词分段预算与 [同步与预检.test.mjs](../工作室/测试/同步与预检.test.mjs) 全部纳入 `npm test`；原有 [verify_all_final.js](../工作室/源码/verify_all_final.js)（`9,413 B`）继续保留，专职 IP004 `58` 份实送净稿与 Rich HUD 检查。
 2. **外部工具与环境依赖缺少一键自检**：仓库未声明 `openfilm`、`ffmpeg`、Toonflow、`oiioii` CLI 的版本约束与环境探针脚本（当前 Shell 默认 `PATH` 未见 `openfilm` 命令），新机器或外部助手接手时的环境初始化路径**待确认**。
 3. **视频/OiiOii 通道缺统一断线与重试管控**：生图已建设 `工作室/工具/Toonflow/断线续查/`，但 OiiOii 上传/建台此前遇到过 `ECONNRESET` 断连，目前尚无通用的断点续传、任务队列状态面板与防重复扣费全局锁（仍高度依赖人工核对）。
 4. **720p → 1K 超分技术方案未成文**：超分使用的具体模型/工具、码率参数、超分后对字幕/半透 HUD 锐度及噪点的验收标准**待确认**。
