@@ -1,6 +1,6 @@
 # 纸间剧场 Studio 执行规则
 
-[项目入口](README.md)按交付物列出工作流、命令和专业 Skill。本页是工作区公共规则的生效位置。
+[项目入口](README.md)按交付物列出工作流、命令和专业 Skill；Skill 路由与仲裁见 [SKILL-INDEX](.agents/skills/SKILL-INDEX.md)。本页是工作区公共规则的生效位置。
 
 ## 成果优先原则
 

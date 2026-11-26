@@ -1,0 +1,6 @@
+interface:
+  display_name: "[已退役 DO-NOT-LOAD] 剪映专业版后期交付"
+  short_description: "已退役，禁止自动加载；剪辑改用 openfilm，取用表改用 comic-audio"
+
+policy:
+  allow_implicit_invocation: false

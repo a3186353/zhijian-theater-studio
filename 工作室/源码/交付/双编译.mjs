@@ -2,6 +2,10 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { 识别媒体文件 } from './媒体头.mjs';
 import { 压缩包 } from './ZIP.mjs';
+import { 统计提示词分段预算, 格式化分段超限明细 } from '../镜头正文.mjs';
+
+let 默认策略 = { 目标长度上限: 3600, 本地长度上限: 4000 };
+try { 默认策略 = JSON.parse(readFileSync(new URL('../../../配置/提示词策略.json', import.meta.url), 'utf8')); } catch {}
 
 const 映射 = JSON.parse(readFileSync(new URL('./画布映射.json', import.meta.url), 'utf8'));
 const 摘要 = s => createHash('sha256').update(s).digest('hex');
@@ -20,7 +24,8 @@ function 画布参数(镜, 绑定) {
   if (绑定.length > 9 || 绑定.some(r => !r.节点ID)) return { 原因: '该站点配置节点仅接收最多九张 PNG、JPEG 或静态 WebP 图' };
   const 标签 = new Map(绑定.map(r => [r.输入标签, r.节点ID]));
   const composerContent = 镜.正文.replace(标签表达式, k => `@[node:${标签.get(k)}]`);
-  if (JSON.stringify(composerContent).length > 4000) return { 原因: '绑定后的正文超过该站点配置字段的本地长度限制' };
+  const budget = 统计提示词分段预算(composerContent, 默认策略);
+  if (budget.状态 !== 'ready') return { 原因: 格式化分段超限明细(budget, 镜.资产编号 + ' 绑定后的正文') };
   return { 原生: { ...映射.原生字段, composerContent, seconds: String(p.目标时长秒), count: 1, videoCount: '1' } };
 }
 

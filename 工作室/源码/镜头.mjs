@@ -5,7 +5,7 @@ import { 当前引用 } from './资产.mjs';
 import { 编译双包 } from './交付/双编译.mjs';
 import { 识别媒体文件 } from './交付/媒体头.mjs';
 import { 核正文图签 } from './交付/正文图签.mjs';
-import { 整理镜头正文 } from './镜头正文.mjs';
+import { 整理镜头正文, 统计提示词分段预算, 格式化分段超限明细 } from './镜头正文.mjs';
 
 const policy = JSON.parse(readFileSync(new URL('../../配置/提示词策略.json', import.meta.url), 'utf8'));
 export function 镜头输入(ctx, r, seen = new Map()) {
@@ -44,16 +44,14 @@ export function 镜头输入(ctx, r, seen = new Map()) {
   return { 资产编号: r.资产编号, 版本号: r.版本号, 冻结正文路径: 本地路径(shot.dir, 'asset.json'), 清单SHA256: shot.清单SHA256, 正文: body, 参数: parameters, 参考: references, 来源依据: sources };
 }
 function 校验正文(shot) {
-  const text = shot.正文;
-  const length = { 正文UTF16: text.length, JSON字段UTF16: JSON.stringify(text).length, 上限: policy.本地长度上限 };
-  const ok = Math.max(length.正文UTF16, length.JSON字段UTF16) <= length.上限;
-  return { 状态: ok ? 'ready' : 'blocked', 完整提示词: text, 长度: length };
+  const report = 统计提示词分段预算(shot.正文, policy);
+  return { 完整提示词: shot.正文, ...report };
 }
 export function 提示词(ctx, r, 预演) {
   const shot = 镜头输入(ctx, r);
   const result = 校验正文(shot);
   if (预演) return result;
-  if (result.状态 !== 'ready') throw Error('正文超出本地交付长度，完整内容可用「编译 预演」查看。');
+  if (result.状态 !== 'ready') throw Error(格式化分段超限明细(result, '正文') + '\n可用「编译 预演」查看完整内容与逐段预算。');
   const dir = '生产过程/提示词/' + shot.资产编号 + '/' + shot.版本号;
   发布文件组(ctx.dir, dir, [{ 名称: '提示词.txt', 内容: Buffer.from(shot.正文) }], { 本次新目录: ctx.本次新目录 });
   return { ...result, 相对路径: dir + '/提示词.txt', 来源清单SHA256: shot.清单SHA256 };
@@ -82,10 +80,18 @@ export function Toonflow文件夹(ctx, r) {
   const entries = [];
   const media = new Map();
   const guide = ['# ' + ctx.id + ' 镜头交接', '', '镜头文档保存导演定稿正文。以下参数和参考顺序供画布接线时取用。'];
+  const checks = shots.map(shot => ({ shot, report: 校验正文(shot) }));
+  const blocked = checks.filter(item => item.report.状态 !== 'ready');
+  if (blocked.length) {
+    const batchSummary = shots.length > 1
+      ? ['整批分镜逐镜长度汇总：', ...checks.map(({ shot, report }) =>
+          `- ${shot.资产编号}：${report.长度.正文UTF16} 字（目标 ≤ ${report.长度.目标上限}，${report.超出上限 > 0 ? '超本地上限 +' + report.超出上限 + ' 字' : report.超出目标 > 0 ? '超目标 +' + report.超出目标 + ' 字' : '合规'}）`)].join('\n') + '\n\n'
+      : '';
+    throw Error(batchSummary + blocked.map(({ shot, report }) => 格式化分段超限明细(report, shot.资产编号 + ' 的正文')).join('\n\n'));
+  }
   for (const [index, shot] of shots.entries()) {
     const order = String(index + 1).padStart(2, '0');
     const promptPath = '镜头/' + order + '-' + shot.资产编号 + '.md';
-    if (校验正文(shot).状态 !== 'ready') throw Error(shot.资产编号 + ' 的正文超过本地交付长度，请从单镜预演读取完整内容。');
     entries.push({ 名称: promptPath, 内容: Buffer.from(shot.正文) });
     guide.push('', '## ' + order + ' · ' + shot.资产编号 + ' @ ' + shot.版本号, '', '[导演定稿正文](' + promptPath + ')');
     if (shot.归属 !== undefined) guide.push('', shot.归属
