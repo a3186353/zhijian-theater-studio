@@ -1,7 +1,7 @@
 ---
 name: openfilm
 version: "1.1.0"
-description: Make videos as web pages with OpenFilm. Use when the user asks for a video, motion graphics, an animation, a launch film, an explainer, a music video, to edit, cut, check or render a film (film.html and pages with window.film), or to open OpenFilm or its Studio.
+description: 使用 OpenFilm 编辑 `film.html` 时间线与 `window.film` 透明叠层页，执行拼片剪辑、字幕叠加、`720p` 导出、`-14 LUFS` 混音与 `look --full` 验收。
 ---
 
 # OpenFilm
@@ -12,14 +12,14 @@ description: Make videos as web pages with OpenFilm. Use when the user asks for 
 
 ## 剪辑与 `film.html` 规则
 
-- **非破坏编辑**：编辑 `film.html` 前先重读现件，保住用户 `locked` 轨道与 `overrides`，仅删改委托范围；删 `assets/` 内文件前必先移除 `film.html` 引用。
+- **非破坏编辑**：编辑 `film.html` 前先重读现件并复制带时间戳备份（改坏即还原备份并重跑 `look`），保住用户 `locked` 轨道与 `overrides`，仅删改委托范围；删 `assets/` 内文件前必先移除 `film.html` 引用；**禁止加载已退役 `DO-NOT-LOAD`**。
 - **时间线结构**：`<section>` 自上而下叠层（前景压后景）；媒体用 `<video>`、`<img>`、`<audio>` 与 `<iframe>`（`window.film` 透明叠加页），配 `src="...#t=in,out"`、`at`、`speed`（免重编码调速）、`volume` 与 `style` 动画，禁止硬裁源片多份。
 - **先核声画再渲染**：对齐干声、音乐、音效入出点与 L/J-Cut；混音实听人声清楚、无无意静音或词尾截断，不凭波形或数值代听审。
 
 ## `720p` 导出、`-14 LUFS` 与 `look --full` 验收
 
-1. **导出 `720p`**：按项目 `1280×720` 执行 `openfilm render --loudness=-14 --fps <帧率>` 生成纯净无字幕母版；硬字幕发布版另烧或随附 `.vtt` 分置保存。
-2. **响度校验**：导出后跑 `ffmpeg -af ebur128` 实测综合响度近 **`-14 LUFS`**、真峰值 `< -1 dBTP` 且零削波；若压字或失真回原轨调混。
+1. **导出 `720p`**：按项目 `1280×720` 执行 `openfilm render --loudness=-14 --fps 24`（正剧默认 `24`，预告 `30`，与原工程一致）生成纯净无字幕母版；硬字幕发布版另烧或随附 `.vtt` 分置保存。
+2. **响度校验**：导出后跑 `ffmpeg -af ebur128` 核对内部目标 **`-14 LUFS`**（常规容差 `-14 ±1.5 LUFS`、真峰值 `≤ -1.0 dBTP` 且零削波）；超出容差或实听偏轻、压字、失真时回原轨调混。
 3. **强制 `look --full`**：先跑 `openfilm look`（核随机双序抽帧与音轨激活），再跑 `openfilm look --full` 全帧扫描零白闪、跳帧、异常静帧与非计划黑帧，并抽帧实看切点与安全区。
 
 ## `99 总台` 与 `缓存清理` 收尾
