@@ -73,6 +73,16 @@ test('上下文审计阻断未登记 Skill、超限文件、断链、重复规�
     assert.equal(r3.ok, false);
     assert.ok(r3.issues.some(x => x.includes('目标文件不存在')));
     assert.ok(r3.issues.some(x => x.includes('跨文件重复规则')));
+    fs.writeFileSync(prodSkill, origProd);
+    fs.writeFileSync(rightsSkill, origRights);
+
+    // 4. SKILL-INDEX.md 版本号与 SKILL.md 本体不一致必须拦截
+    const mismatched = origProd.replace(/version:\s*["']?[^"'\r\n]+["']?/, 'version: "9.9.9"');
+    fs.writeFileSync(prodSkill, mismatched);
+    let r4 = auditContextGovernance(tmp);
+    assert.equal(r4.ok, false);
+    assert.ok(r4.issues.some(x => x.includes('comic-production') && x.includes('版本号与本体不一致')));
+    fs.writeFileSync(prodSkill, origProd);
   } finally {
     if (path.dirname(tmp) === base && path.basename(tmp).startsWith('.审计测试-')) {
       fs.rmSync(tmp, { recursive: true, force: true });

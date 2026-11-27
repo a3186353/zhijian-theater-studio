@@ -11,6 +11,7 @@ const REQUIRED_SKILLS = [
   'comic-media-review',
   'comic-rights-release',
   'openfilm',
+  'blender-mcp',
 ];
 
 const STUB_REL_PATHS = new Set([
@@ -140,6 +141,9 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
       const cells = regRow.split('|').map(s => s.trim()).filter(Boolean);
       if (cells.length < 5 || !cells[3] || !cells[4]) {
         issues.push(`SKILL-INDEX.md 中 ${dir} 的触发词或排除项不完整`);
+      }
+      if (fm.version && cells[1] && cells[1] !== fm.version) {
+        issues.push(`SKILL-INDEX.md 版本号与本体不一致: ${dir} (INDEX=${cells[1]} vs SKILL.md=${fm.version})`);
       }
     }
   }
