@@ -1,6 +1,6 @@
 ---
 name: skill-index
-version: "1.1.0"
+version: "1.2.0"
 description: 工作室 9 个现役制作 Skill 的唯一路由索引、触发/排除规则、统筹仲裁与上下文治理入口。
 ---
 
