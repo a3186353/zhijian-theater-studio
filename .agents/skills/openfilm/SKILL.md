@@ -1,6 +1,6 @@
 ---
 name: openfilm
-version: "1.1.0"
+version: "1.2.0"
 description: 使用 OpenFilm 编辑 `film.html` 时间线与 `window.film` 透明叠层页，执行拼片剪辑、字幕叠加、`720p` 导出、`-14 LUFS` 混音与 `look --full` 验收。
 ---
 
@@ -8,13 +8,14 @@ description: 使用 OpenFilm 编辑 `film.html` 时间线与 `window.film` 透�
 
 <a id="openfilm"></a>
 
-首次或核对参数时，在工程目录运行 `npx -y openfilm@latest`（或 `openfilm skill film`、`openfilm skill media`）读取完整说明。Windows 下若 PowerShell 策略拦截 `npx.ps1`，改用 `cmd /c npx` 或直调本机缓存 `openfilm.mjs`；若报缺 `ffmpeg`/`ffprobe`，将 `D:\openfilm\resources\runtime\ffmpeg` 临时加入 `PATH`。
+在工程目录通过 **`cmd /c npx -y openfilm@latest`** 调用 CLI（Windows 下避开 PowerShell `npx.ps1` 拦截；**禁止直调 `D:\openfilm\resources\app.asar.unpacked\...\openfilm.mjs`** 防缺 `@mediapipe/tasks-vision` 报错，亦不写死本机一次性 `_npx` 哈希路径）；若报缺 `ffmpeg`/`ffprobe`，将 `D:\openfilm\resources\runtime\ffmpeg` 临时加入 `PATH`。
 
-## 剪辑与 `film.html` 规则
+## 剪辑、`film.html` 与内库素材取用
 
 - **非破坏编辑**：编辑 `film.html` 前先重读现件并复制带时间戳备份（改坏即还原备份并重跑 `look`），保住用户 `locked` 轨道与 `overrides`，仅删改委托范围；删 `assets/` 内文件前必先移除 `film.html` 引用；**禁止加载已退役 `DO-NOT-LOAD`**。
 - **时间线结构**：`<section>` 自上而下叠层（前景压后景）；媒体用 `<video>`、`<img>`、`<audio>` 与 `<iframe>`（`window.film` 透明叠加页），配 `src="...#t=in,out"`、`at`、`speed`（免重编码调速）、`volume` 与 `style` 动画，禁止硬裁源片多份。
-- **先核声画再渲染**：对齐干声、音乐、音效入出点与 L/J-Cut；混音实听人声清楚、无无意静音或词尾截断，不凭波形或数值代听审。直播语音弹幕统一加轻度带通（`340–3400Hz`）并保持单声道居中双声道（`L==R`，严禁对单声道音频使用含 `c1` 的 `pan` 滤镜），混音前用 `astats` 核验声道平衡。
+- **四级找素材顺位（免费离线优先，禁跳过内库用 `ffmpeg` 硬凑）**：① `get my-media` 查本机自有库；② `get music-search` / `get sfx-search`（约 5,400 条 CC0 音效）/ `get sticker` 搜 3–5 条候选实听后 `--take <id>` 入 `assets/`；③ 已连 Pixabay 的 `get image-search` / `get video-search`（英文词 ≤100 字，仅作 HUD/大屏底衬纹理或构图参考，禁把实拍视频直剪作漫剧正片）；④ 前三级均缺且经用户明确确认才付费生成。
+- **先核声画与声道再渲染**：对齐干声、音乐、音效入出点与 L/J-Cut；混音区分「有意留白」与「偷懒漏配」，严禁用单条白噪或单一 `thud` 糊弄全集，不凭波形数值代实听。直播语音弹幕加轻带通（`340–3400Hz`）并保单声道居中双声道（`L==R`，禁对单声道用含 `c1` 的 `pan` 滤镜），混音前用 `astats` 核验声道平衡。
 
 ## `720p` 导出、`-14 LUFS` 与 `look --full` 验收
 
