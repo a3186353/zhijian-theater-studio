@@ -1,6 +1,0 @@
-interface:
-  display_name: "制片排期、成本与复盘"
-  short_description: "安排漫剧制作依赖与排期，核算实际尝试和费用，按需复盘制作或发行结果"
-
-policy:
-  allow_implicit_invocation: true
