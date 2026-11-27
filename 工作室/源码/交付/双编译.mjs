@@ -4,7 +4,7 @@ import { 识别媒体文件 } from './媒体头.mjs';
 import { 压缩包 } from './ZIP.mjs';
 import { 统计提示词分段预算, 格式化分段超限明细 } from '../镜头正文.mjs';
 
-let 默认策略 = { 目标长度上限: 3600, 本地长度上限: 4000 };
+let 默认策略 = { 目标长度上限: 4500, 本地长度上限: 5000 };
 try { 默认策略 = JSON.parse(readFileSync(new URL('../../../配置/提示词策略.json', import.meta.url), 'utf8')); } catch {}
 
 const 映射 = JSON.parse(readFileSync(new URL('./画布映射.json', import.meta.url), 'utf8'));

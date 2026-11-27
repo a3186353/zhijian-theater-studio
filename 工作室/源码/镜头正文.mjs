@@ -117,10 +117,10 @@ function 拆分提示词分段(text) {
   return segments.length ? segments : [{ 标题: '整段', 内容: '' }];
 }
 
-/** 统计整段与各细分段落的长度、目标(3600)及硬限(4000)超限明细。 */
+/** 统计整段与各细分段落的长度、目标(4500)及硬限(5000)超限明细。 */
 export function 统计提示词分段预算(text, policy = {}) {
-  const 目标上限 = policy.目标长度上限 ?? 3600;
-  const 硬上限 = policy.本地长度上限 ?? 4000;
+  const 目标上限 = policy.目标长度上限 ?? 4500;
+  const 硬上限 = policy.本地长度上限 ?? 5000;
   const 正文UTF16 = text.length;
   const JSON字段UTF16 = JSON.stringify(text).length;
   const 计入总长 = Math.max(正文UTF16, JSON字段UTF16);

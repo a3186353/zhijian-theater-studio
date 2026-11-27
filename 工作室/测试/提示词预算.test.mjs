@@ -17,7 +17,7 @@ function makeSlotPrompt(slotCount, charsPerSlot) {
   return slots.join('\n');
 }
 
-test('13-16 槽位提示词超 4000 字时报错列出每段长度及超限，重写压至 3600 以内后通过', async () => {
+test('13-16 槽位提示词超 5000 字时报错列出每段长度及超限，重写压至 4500 以内后通过', async () => {
   const root = fileURLToPath(new URL('../../', import.meta.url));
   const base = path.join(root, '工作室', '测试');
   const temp = fs.mkdtempSync(path.join(base, '.预算测试-'));
@@ -56,10 +56,10 @@ test('13-16 槽位提示词超 4000 字时报错列出每段长度及超限，�
     req('质检 采用', { 资产编号: mediaId, 版本号: '1.0.0', 依据: '测试' });
 
     const validParams = { 模型: 'seedance-2.5', 输入模式: '普通参考', 画幅比例: '16:9', 清晰度: '1080p', 目标时长秒: 30, 提交状态: '已核未提交', 提交依据: '测试' };
-    // 构造一个原本 15 槽位会超 4000 字的提示词（约 15 * 290 ≈ 4364 字）
-    const overPrompt = makeSlotPrompt(15, 290);
-    assert.ok(overPrompt.length > 4000);
-    const directReport = 统计提示词分段预算(overPrompt, { 目标长度上限: 3600, 本地长度上限: 4000 });
+    // 构造一个原本 15 槽位会超 5000 字的提示词（约 15 * 355 ≈ 5339 字）
+    const overPrompt = makeSlotPrompt(15, 355);
+    assert.ok(overPrompt.length > 5000);
+    const directReport = 统计提示词分段预算(overPrompt, { 目标长度上限: 4500, 本地长度上限: 5000 });
     assert.equal(directReport.状态, 'blocked');
     assert.equal(directReport.分段数, 15);
     const formatted = 格式化分段超限明细(directReport, '测试正文');
@@ -85,8 +85,8 @@ test('13-16 槽位提示词超 4000 字时报错列出每段长度及超限，�
     const errFolder = req('编译 Toonflow文件夹', { 镜头: [{ 资产编号: shotOver, 版本号: '1.0.0' }] }, true);
     assert.ok(errFolder.includes('共 15 段') && errFolder.includes('[15]') && errFolder.includes('超目标 +'), errFolder);
 
-    // 验证双编译展开节点标签后若超 4000 字，原因字段同样报出每段明细而非只报总数
-    const nearLimitPrompt = makeSlotPrompt(15, 252);
+    // 验证双编译展开节点标签后若超 5000 字，原因字段同样报出每段明细而非只报总数
+    const nearLimitPrompt = makeSlotPrompt(15, 318);
     const shotExpandedOver = req('接入 登记资产', { 幂等键: 's_exp', 类型: 'SHOT', 标题: '节点展开超限段' }).资产编号;
     req('接入 保存版本', {
       资产编号: shotExpandedOver, 版本号: '1.0.0',
@@ -111,9 +111,9 @@ test('13-16 槽位提示词超 4000 字时报错列出每段长度及超限，�
     const zipText = Buffer.concat([...dualBlocked.文件[1].内容]).toString('utf8');
     assert.ok(zipText.includes('共 15 段') && zipText.includes('[15]') && zipText.includes('超目标 +'), '双编译超限原因缺少分段明细');
 
-    // 重写压缩到 15 槽位 ≤ 3600 字（约 15 * 210 ≈ 3164 字，展开 @[node:...] 后仍 < 3600）后应通过全部编译
-    const slimPrompt = makeSlotPrompt(15, 210);
-    assert.ok(slimPrompt.length <= 3600);
+    // 重写压缩到 15 槽位 ≤ 4500 字（约 15 * 260 ≈ 3914 字，展开 @[node:...] 后仍 < 4500）后应通过全部编译
+    const slimPrompt = makeSlotPrompt(15, 260);
+    assert.ok(slimPrompt.length <= 4500);
     req('接入 保存版本', {
       资产编号: shotOver, 版本号: '1.0.1',
       资产正文对象: {
@@ -122,11 +122,11 @@ test('13-16 槽位提示词超 4000 字时报错列出每段长度及超限，�
         refs: [{ asset_id: mediaId, version: '1.0.0', role: '主角服装', file: '角.png', 输入标签: '@图片1' }],
       },
     });
-    req('质检 采用', { 资产编号: shotOver, 版本号: '1.0.1', 依据: '压至3600以内' });
+    req('质检 采用', { 资产编号: shotOver, 版本号: '1.0.1', 依据: '压至4500以内' });
     const compiled = req('编译 提示词', { 资产编号: shotOver, 版本号: '1.0.1' });
     assert.equal(compiled.状态, 'ready');
     assert.equal(compiled.达标, true);
-    assert.ok(compiled.长度.正文UTF16 <= 3600);
+    assert.ok(compiled.长度.正文UTF16 <= 4500);
     assert.equal(compiled.分段数, 15);
     req('编译 Toonflow文件夹', { 镜头: [{ 资产编号: shotOver, 版本号: '1.0.1' }] });
     req('编译 双编译', { 镜头: [{ 资产编号: shotOver, 版本号: '1.0.1' }], 构建时间UTC: '2026-11-26T00:00:00Z' });

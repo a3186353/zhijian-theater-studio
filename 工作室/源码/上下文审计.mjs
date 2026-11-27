@@ -168,7 +168,7 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
     issues.push('缺少 配置/提示词策略.json');
   } else {
     const policy = JSON.parse(readFileSync(policyPath, 'utf8'));
-    if (policy.目标长度上限 !== 3600 || policy.本地长度上限 !== 4000) {
+    if (policy.目标长度上限 !== 4500 || policy.本地长度上限 !== 5000) {
       issues.push(`提示词策略.json 限额不符预期: ${JSON.stringify(policy)}`);
     }
   }
