@@ -26,7 +26,7 @@
 | OpenFilm 剪辑、时间线、字幕和成片交接 | [OpenFilm 官方 Skill](.agents/skills/openfilm/SKILL.md) |
 | 查某项素材的使用范围或发布条件 | [comic-rights-release](.agents/skills/comic-rights-release/SKILL.md) |
 
-以上为工作区文件入口。专业参考与模板从相应 Skill 按需打开。维护或分发改编资料时可查[创作方法出处](工作室/资料来源/创作方法出处.md)。
+以上为工作区文件入口。专业参考与模板从相应 Skill 按需打开。写后续新剧集分场或改分镜时，按需先查外置[漫剧通用知识库总索引（38 卡）](工作室/资料来源/知识库/00_index.md)。维护或分发改编资料时可查[创作方法出处](工作室/资料来源/创作方法出处.md)。
 
 ## 本地命令
 

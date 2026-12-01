@@ -245,6 +245,12 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
       .filter(e => e.isFile() && e.name.endsWith('.md'))
       .map(e => join(sourceDocsDir, e.name))
     : [];
+  const knowledgeDir = join(sourceDocsDir, '知识库');
+  const knowledgeDocs = existsSync(knowledgeDir)
+    ? readdirSync(knowledgeDir, { withFileTypes: true })
+      .filter(e => e.isFile() && e.name.endsWith('.md'))
+      .map(e => join(knowledgeDir, e.name))
+    : [];
   const docsDir = join(rootDir, 'docs');
   const docsFiles = existsSync(docsDir)
     ? readdirSync(docsDir, { withFileTypes: true })
@@ -260,6 +266,7 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
     join(rootDir, '工作室', '制作工作流.md'),
     join(rootDir, '工作室', '入口', '使用.md'),
     ...sourceDocs,
+    ...knowledgeDocs,
     ...docsFiles,
     ...(existsSync(ip004Readme) ? [ip004Readme] : []),
     join(retiredRoot, 'DO-NOT-LOAD', 'SKILL.md'),
