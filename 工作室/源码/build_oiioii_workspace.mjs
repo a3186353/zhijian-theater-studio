@@ -274,18 +274,12 @@ export function isNodeNonEmptyOrSubmitted(remoteAsset) {
   return { nonEmpty: false, reason: 'empty' };
 }
 
-/** Merge references preserving every existing reference in order and appending new ones without duplicates. */
-export function mergeNodeReferences(existingRefs = [], desiredRefs = []) {
+/** Merge references preserving existing order, or replacing in full when `replace=true`. */
+export function mergeNodeReferences(existingRefs = [], desiredRefs = [], { replace = false } = {}) {
+  const sourceList = replace ? (desiredRefs || []) : [...(existingRefs || []), ...(desiredRefs || [])];
   const merged = [];
   const seen = new Set();
-  for (const ref of existingRefs || []) {
-    const key = referenceKey(ref);
-    if (!seen.has(key)) {
-      seen.add(key);
-      merged.push(ref);
-    }
-  }
-  for (const ref of desiredRefs || []) {
+  for (const ref of sourceList) {
     const key = referenceKey(ref);
     if (!seen.has(key)) {
       seen.add(key);
@@ -298,12 +292,12 @@ export function mergeNodeReferences(existingRefs = [], desiredRefs = []) {
   return merged;
 }
 
-/** Merge generation_config preserving existing non-empty settings and only filling missing fields. */
-export function mergeGenerationConfig(existingConfig = {}, desiredConfig = {}) {
-  const merged = { ...(existingConfig || {}) };
+/** Merge generation_config preserving existing non-empty settings unless `replace=true`. */
+export function mergeGenerationConfig(existingConfig = {}, desiredConfig = {}, { replace = false } = {}) {
+  const merged = replace ? {} : { ...(existingConfig || {}) };
   for (const [k, v] of Object.entries(desiredConfig || {})) {
     if (v === undefined || v === null || v === '') continue;
-    if (merged[k] === undefined || merged[k] === null || merged[k] === '') {
+    if (replace || merged[k] === undefined || merged[k] === null || merged[k] === '') {
       merged[k] = v;
     }
   }
@@ -343,8 +337,8 @@ function shallowEqualConfig(a = {}, b = {}) {
   return true;
 }
 
-/** Build a safe in-place node update payload that preserves existing media bindings, config, and prompt unless empty. */
-export function buildSafeNodeUpdate(existingNode, plannedNode, { syncPrompt = false } = {}) {
+/** Build a safe in-place node update payload that preserves existing media bindings, config, and prompt unless empty (or `replaceEmpty=true`). */
+export function buildSafeNodeUpdate(existingNode, plannedNode, { syncPrompt = false, replaceEmpty = false } = {}) {
   const assetId = existingNode?.assetId || existingNode?.asset_id || plannedNode?.existingAssetId;
   if (!assetId) {
     return { action: 'skip_unmapped', reason: 'missing_existing_asset_id', client_id: plannedNode?.client_id };
@@ -365,10 +359,10 @@ export function buildSafeNodeUpdate(existingNode, plannedNode, { syncPrompt = fa
     : {};
   const existingPrompt = typeof existingNode?.prompt === 'string' ? existingNode.prompt : '';
 
-  const mergedReferences = mergeNodeReferences(existingRefs, plannedNode.references);
-  const mergedConfig = mergeGenerationConfig(existingConfig, plannedNode.generation_config);
+  const mergedReferences = mergeNodeReferences(existingRefs, plannedNode.references, { replace: replaceEmpty });
+  const mergedConfig = mergeGenerationConfig(existingConfig, plannedNode.generation_config, { replace: replaceEmpty });
 
-  const shouldSetPrompt = (!existingPrompt.trim() || syncPrompt) && typeof plannedNode.rawPrompt === 'string';
+  const shouldSetPrompt = (!existingPrompt.trim() || syncPrompt || replaceEmpty) && typeof plannedNode.rawPrompt === 'string';
   const nextPrompt = shouldSetPrompt
     ? resolvePromptAgainstMergedReferences(plannedNode.rawPrompt, plannedNode.slotMappings, mergedReferences, plannedNode.title)
     : existingPrompt;
@@ -389,17 +383,16 @@ export function buildSafeNodeUpdate(existingNode, plannedNode, { syncPrompt = fa
   const cliArgs = ['workspace', 'canvas', 'node', 'update', assetId];
   if (payload.prompt !== undefined) cliArgs.push('--prompt', payload.prompt);
   if (configChanged) {
-    if (!existingConfig.mcp_method_name && mergedConfig.model_version) {
+    if ((replaceEmpty || !existingConfig.mcp_method_name) && mergedConfig.model_version) {
       cliArgs.push('--model', mergedConfig.model_version);
     }
-    if (!existingConfig.ratio && mergedConfig.ratio) cliArgs.push('--ratio', String(mergedConfig.ratio));
-    if (!existingConfig.duration && mergedConfig.duration !== undefined) {
+    if ((replaceEmpty || !existingConfig.ratio) && mergedConfig.ratio) cliArgs.push('--ratio', String(mergedConfig.ratio));
+    if ((replaceEmpty || !existingConfig.resolution) && mergedConfig.resolution) cliArgs.push('--resolution', String(mergedConfig.resolution));
+    if ((replaceEmpty || existingConfig.duration === undefined || existingConfig.duration === null || existingConfig.duration === '')
+      && mergedConfig.duration !== undefined) {
       cliArgs.push('--duration', String(mergedConfig.duration));
     }
-    if (!existingConfig.resolution && mergedConfig.resolution) {
-      cliArgs.push('--resolution', String(mergedConfig.resolution));
-    }
-    if (!existingConfig.quality && mergedConfig.quality) cliArgs.push('--quality', String(mergedConfig.quality));
+    if ((replaceEmpty || !existingConfig.quality) && mergedConfig.quality) cliArgs.push('--quality', String(mergedConfig.quality));
   }
   if (payload.references && payload.references.length > 0) {
     cliArgs.push('--reference', ...payload.references.map(r => (r.kind === 'media' ? r.uri : r.asset_id)));
@@ -709,6 +702,7 @@ export function runBuildPipeline({
   dryRun = false,
   updateExisting = false,
   syncPrompt = false,
+  replaceEmpty = false,
   oiioii = runOiioii,
 } = {}) {
   if (!toonsDir) throw new Error('runBuildPipeline requires toonsDir');
@@ -727,7 +721,7 @@ export function runBuildPipeline({
       : null;
     const assetLookup = buildExistingAssetLookup(existingAssets, existingResult);
     const updatePreview = updateExisting
-      ? plan.nodes.map(node => buildSafeNodeUpdate(matchExistingAsset(node, assetLookup), node, { syncPrompt }))
+      ? plan.nodes.map(node => buildSafeNodeUpdate(matchExistingAsset(node, assetLookup), node, { syncPrompt, replaceEmpty }))
       : null;
 
     return {
@@ -807,7 +801,7 @@ export function runBuildPipeline({
     for (let i = 0; i < plan.nodes.length; i++) {
       const node = plan.nodes[i];
       const existing = matchExistingAsset(node, assetLookup);
-      const decision = buildSafeNodeUpdate(existing, node, { syncPrompt });
+      const decision = buildSafeNodeUpdate(existing, node, { syncPrompt, replaceEmpty });
       if (decision.action === 'update') {
         const res = oiioii([...decision.cliArgs, '--workspace-id', workspaceId]);
         if (!res.ok) {
@@ -894,6 +888,7 @@ if (isMain) {
       'dry-run': { type: 'boolean', default: false },
       'update-existing': { type: 'boolean', default: false },
       'sync-prompt': { type: 'boolean', default: false },
+      'replace-empty': { type: 'boolean', default: false },
       'workspace-id': { type: 'string' },
       'target-ws-name': { type: 'string' },
       'idempotency-key': { type: 'string' },
@@ -919,6 +914,7 @@ if (isMain) {
       dryRun: values['dry-run'],
       updateExisting: values['update-existing'],
       syncPrompt: values['sync-prompt'],
+      replaceEmpty: values['replace-empty'],
       stripToonflowVg: values['keep-toonflow-vg'] ? false : (values['strip-toonflow-vg'] ? true : null),
       maxDurationSeconds: values['max-duration'] ? Number(values['max-duration']) : 19,
       workspaceId: values['workspace-id'] || null,

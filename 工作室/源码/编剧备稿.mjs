@@ -101,21 +101,45 @@ function 提取世界观阶段(worldText, maxCh) {
     const sentences = rawPara.split('。');
     const kept = [];
     let strippedCount = 0;
-    let triggeredInPara = false;
     for (const s of sentences) {
       if (!s) continue;
       if (句子包含未解锁章(s)) {
-        triggeredInPara = true;
         const clauses = s.split('；');
         const keptClauses = [];
         for (const c of clauses) {
           if (!c) continue;
-          if (句子包含未解锁章(c)) strippedCount++;
-          else keptClauses.push(c);
+          if (句子包含未解锁章(c)) {
+            const subParts = c.split(/(\s*或\s*|、)/u);
+            const keptSubs = [];
+            let subStripped = false;
+            let skipNextSep = false;
+            for (const part of subParts) {
+              if (!part) continue;
+              if (/^(?:\s*或\s*|、)$/u.test(part)) {
+                if (!skipNextSep && keptSubs.length > 0) keptSubs.push(part);
+                skipNextSep = false;
+                continue;
+              }
+              if (句子包含未解锁章(part)) {
+                strippedCount++;
+                subStripped = true;
+                if (keptSubs.length && /^(?:\s*或\s*|、)$/u.test(keptSubs[keptSubs.length - 1])) {
+                  keptSubs.pop();
+                } else {
+                  skipNextSep = true;
+                }
+              } else {
+                keptSubs.push(part);
+                skipNextSep = false;
+              }
+            }
+            if (!subStripped) strippedCount++;
+            else if (keptSubs.length) keptClauses.push(keptSubs.join('').trim());
+          } else {
+            keptClauses.push(c);
+          }
         }
         if (keptClauses.length) kept.push(keptClauses.join('；'));
-      } else if (triggeredInPara && !hasChapterRef(s)) {
-        strippedCount++;
       } else {
         kept.push(s);
       }
@@ -129,7 +153,7 @@ function 提取世界观阶段(worldText, maxCh) {
     const trimmed = line.trim();
     if (trimmed.startsWith('|')) {
       const cells = trimmed.split('|').slice(1, -1).map(s => s.trim());
-      if (cells.length >= 2 && /^(时点|起始章|章节)/u.test(cells[0])) {
+      if (cells.length >= 2 && /^(时点|起始章|章节|原著节点|节点)/u.test(cells[0])) {
         inStageTable = true;
         tableHeaderSeen = false;
         out.push(line);
@@ -142,11 +166,14 @@ function 提取世界观阶段(worldText, maxCh) {
       }
       if (inStageTable) {
         const first = cells[0] ?? '';
-        const cm = first.match(/^第\s*(\d+)(?:\s*[—\-–~至]\s*(\d+))?\s*章/u) ?? first.match(/^(\d+)(?:\s*-\s*(\d+))?$/u);
+        const cleanFirst = first.replace(/\*\*/gu, '').trim();
+        const cm = cleanFirst.match(/^第\s*0*(\d+)(?:\s*[—\-–~至]\s*(\d+))?\s*章/u)
+          ?? cleanFirst.match(/^Ch\s*0*(\d+)(?:\s*[—\-–~+至-]\s*(\d+))?/iu)
+          ?? cleanFirst.match(/^0*(\d+)(?:\s*[-–~]\s*(\d+))?$/u);
         if (cm) {
           const startCh = Number(cm[1]);
           if (startCh > maxCh) {
-            blocked.push(first);
+            blocked.push(cleanFirst);
             continue;
           }
         }

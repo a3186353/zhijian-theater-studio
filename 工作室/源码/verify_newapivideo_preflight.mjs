@@ -2,14 +2,20 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { wavDurationSeconds } from './verify_all_sync.mjs';
+import { fileURLToPath } from 'node:url';
+import { orderIncomingEdges } from './build_oiioii_workspace.mjs';
+import { validateModelResolution, wavDurationSeconds } from './verify_all_sync.mjs';
 
 function discoverActiveEpisodeCanvases(workspaceDir) {
   if (!workspaceDir || !fs.existsSync(workspaceDir)) return [];
   return fs.readdirSync(workspaceDir)
-    .filter(name => /^4[1-9] .*\.json$/u.test(name))
+    .filter(name => /^(?:4[1-9]|[5-8]\d) .*\.json$/u.test(name))
     .sort();
 }
+
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_AUDIO_BYTES = 50 * 1024 * 1024;
+const MAX_VIDEO_BYTES = 90 * 1024 * 1024;
 
 const MIME_BY_EXT = {
   '.png': 'image/png',
@@ -129,21 +135,26 @@ export async function runNewApiVideoPreflight({
 
       for (const vg of vgNodes) {
         totalNodes++;
-        const incomingEdges = (canvas.edges || []).filter(e => e.target === vg.id && (!e.targetHandle || e.targetHandle === 'in'));
+        const incomingEdges = orderIncomingEdges(vg, canvas.edges || []);
         const images = [];
         const audios = [];
         const videos = [];
         const refOrder = [];
+        let textCount = 0;
 
         for (const edge of incomingEdges) {
           const src = nodeMap.get(edge.source);
           if (!src) throw new Error(`Broken edge ${edge.id} -> missing source ${edge.source} in ${canvasName}`);
-          if (edge.sourceHandle === 'audio') {
+          const handle = edge.sourceHandle || (src.type?.includes('audio') ? 'audio' : src.type?.includes('video') ? 'video' : src.type?.includes('text') ? 'text' : 'image');
+          if (handle === 'audio') {
             const rel = src.data?.outputs?.audio?.value?.url || src.data?.audio?.url;
             if (!rel) throw new Error(`Audio node ${src.id} (${src.data?.label || ''}) has no audio path`);
             const abs = path.isAbsolute(rel) ? rel : path.join(workspaceDir, rel);
             const bytes = new Uint8Array(fs.readFileSync(abs));
-            const dur = wavDurationSeconds(abs);
+            if (bytes.byteLength > MAX_AUDIO_BYTES) {
+              throw new Error(`PREFLIGHT BLOCKED on ${canvasName} :: ${vg.data?.label || vg.id}: audio ${rel} exceeds 50 MiB (${bytes.byteLength} bytes).`);
+            }
+            const dur = path.extname(abs).toLowerCase() === '.wav' ? wavDurationSeconds(abs) : 0;
             const idx = audios.length;
             audios.push({
               type: 'binary',
@@ -152,11 +163,17 @@ export async function runNewApiVideoPreflight({
               duration: dur,
             });
             refOrder.push({ type: 'audio', index: idx });
-          } else if (edge.sourceHandle === 'image') {
+          } else if (handle === 'image') {
             const rel = src.data?.outputs?.image?.value?.url || src.data?.image?.url;
             if (!rel) throw new Error(`Image node ${src.id} (${src.data?.label || ''}) has no image path`);
             const abs = path.isAbsolute(rel) ? rel : path.join(workspaceDir, rel);
+            if (/\.webp$/i.test(abs)) {
+              throw new Error(`PREFLIGHT BLOCKED on ${canvasName} :: ${vg.data?.label || vg.id}: .webp image forbidden (${rel}). Convert to PNG/JPG first.`);
+            }
             const bytes = new Uint8Array(fs.readFileSync(abs));
+            if (bytes.byteLength > MAX_IMAGE_BYTES) {
+              throw new Error(`PREFLIGHT BLOCKED on ${canvasName} :: ${vg.data?.label || vg.id}: image ${rel} exceeds 10 MiB (${bytes.byteLength} bytes).`);
+            }
             const idx = images.length;
             images.push({
               type: 'binary',
@@ -164,6 +181,24 @@ export async function runNewApiVideoPreflight({
               mimeType: src.data?.outputs?.image?.value?.mimeType || mimeFromPath(abs),
             });
             refOrder.push({ type: 'image', index: idx });
+          } else if (handle === 'video') {
+            const rel = src.data?.outputs?.video?.value?.url || src.data?.video?.url;
+            if (!rel) throw new Error(`Video node ${src.id} (${src.data?.label || ''}) has no video path`);
+            const abs = path.isAbsolute(rel) ? rel : path.join(workspaceDir, rel);
+            const bytes = new Uint8Array(fs.readFileSync(abs));
+            if (bytes.byteLength > MAX_VIDEO_BYTES) {
+              throw new Error(`PREFLIGHT BLOCKED on ${canvasName} :: ${vg.data?.label || vg.id}: video ${rel} exceeds 90 MiB (${bytes.byteLength} bytes).`);
+            }
+            const idx = videos.length;
+            videos.push({
+              type: 'binary',
+              data: bytes,
+              mimeType: src.data?.outputs?.video?.value?.mimeType || mimeFromPath(abs),
+            });
+            refOrder.push({ type: 'video', index: idx });
+          } else if (handle === 'text') {
+            const idx = textCount++;
+            refOrder.push({ type: 'text', index: idx });
           } else {
             throw new Error(`Unexpected handle ${edge.sourceHandle} on ${vg.data?.label || vg.id}`);
           }
@@ -175,15 +210,14 @@ export async function runNewApiVideoPreflight({
         const dur = Number(vg.data?.duration);
         const hasGenerated = Boolean(vg.data?.outputs?.video?.value?.url || vg.data?.mediaTask?.state === 'succeeded');
         const rawResolution = String(vg.data?.resolution || '').trim();
-        if (!hasGenerated && /^480p$/i.test(rawResolution)) {
-          throw new Error(
-            `PREFLIGHT BLOCKED on ${canvasName} :: ${short} (${vg.id}): resolution=${rawResolution} is forbidden (480p draft renders banned).`,
-          );
-        }
-        if (!hasGenerated && (!Number.isFinite(dur) || dur < 20)) {
-          throw new Error(
-            `PREFLIGHT BLOCKED on ${canvasName} :: ${short} (${vg.id}): duration=${vg.data?.duration}s < 20s (<20s short clips must be routed to OiiOii or designated platform, not Toonflow newApiVideo).`,
-          );
+        if (!hasGenerated) {
+          const resErr = validateModelResolution(`${canvasName} :: ${short} (${vg.id})`, modelId, rawResolution);
+          if (resErr) throw new Error(`PREFLIGHT BLOCKED on ${resErr}`);
+          if (!Number.isFinite(dur) || dur < 4 || dur > 30) {
+            throw new Error(
+              `PREFLIGHT BLOCKED on ${canvasName} :: ${short} (${vg.id}): duration=${vg.data?.duration}s out of supported range [4, 30]s.`,
+            );
+          }
         }
         if (siblingOiioiiNodeIds.has(vg.id) || (short && siblingOiioiiSegs.has(short))) {
           throw new Error(
@@ -264,15 +298,15 @@ export async function runNewApiVideoPreflight({
         if (unresolvedRef) {
           throw new Error(`${short} has unresolved template refs: ${unresolvedRef.join(', ')}`);
         }
-        const atImg = (captured.promptFull || '').match(/@图片\d+/gu) || [];
-        const atAud = (captured.promptFull || '').match(/@音频\d+/gu) || [];
+        const atImg = (captured.promptFull || '').match(/@(?:图片|image)\d+/giu) || [];
+        const atAud = (captured.promptFull || '').match(/@(?:音频|audio)\d+/giu) || [];
         const fileAuds = (captured.files?.audio || captured.files?.audios || []).length;
         const fileImgs = (captured.files?.image || captured.files?.images || captured.files?.input_reference || []).length;
         if (fileAuds !== audios.length || fileImgs !== images.length) {
           throw new Error(`${short} multipart count mismatch: files=${JSON.stringify(Object.fromEntries(Object.entries(captured.files).map(([k, a]) => [k, a.length])))} != inputs(${images.length}img/${audios.length}aud)`);
         }
         if (audios.length > 0 && atAud.length === 0) {
-          throw new Error(`${short} has ${audios.length} audio files but 0 @音频N tags in compiled prompt!`);
+          throw new Error(`${short} has ${audios.length} audio files but 0 @音频N/@audioN tags in compiled prompt!`);
         }
 
         results.push({

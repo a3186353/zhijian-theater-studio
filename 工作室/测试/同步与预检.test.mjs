@@ -27,7 +27,7 @@ import {
   wavDurationSeconds,
 } from '../源码/verify_all_sync.mjs';
 import { runNewApiVideoPreflight } from '../源码/verify_newapivideo_preflight.mjs';
-import { canonicalCanvasHash, checkToonflowWriteGuard } from '../源码/Toonflow写前校验.mjs';
+import { canonicalCanvasHash, checkToonflowWriteGuard, guardToonflowMcpWrite } from '../源码/Toonflow写前校验.mjs';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const BASE = path.join(ROOT, '工作室', '测试');
@@ -529,14 +529,40 @@ test('双端互斥去重与时长分级门禁（>=20s 归 Toonflow / <20s 归 Oi
     fs.writeFileSync(drPath, JSON.stringify(dr, null, 2));
     fs.writeFileSync(compPath, JSON.stringify(comp, null, 2));
 
-    // 3. Pending <20s VG node left in Toonflow 42.json must fail sync check
+    // 3. Model-aware resolution gates in Toonflow: <20s Seedance 720p is allowed; Magi-2 720p is blocked; Magi-2 1080p passes
     const c42Path = path.join(toonsDir, '42 制作｜第2集.json');
     const c42 = JSON.parse(fs.readFileSync(c42Path, 'utf8'));
-    c42.nodes.find(n => n.id === 'vg-long').data.duration = 12;
+    const mixNode = {
+      id: 'vg-mix',
+      type: 'remote-videoGenerationNode',
+      position: { x: 400, y: 400 },
+      data: {
+        label: 'EP2-MIX｜穿插短片',
+        duration: 12,
+        resolution: '720p',
+        model: '["newApiVideo","seedance2.5-720-max"]',
+        prompt: '雪林推进',
+        outputs: {},
+      },
+    };
+    c42.nodes.push(mixNode);
     fs.writeFileSync(c42Path, JSON.stringify(c42, null, 2));
-    const shortInToonFail = verifyAllSync({ toonsDir, offline: true });
-    assert.equal(shortInToonFail.允许手点, false);
-    assert.match(shortInToonFail.错误.join('\n'), /< 20s in Toonflow/);
+    const shortSeedanceOk = verifyAllSync({ toonsDir, offline: true });
+    assert.equal(shortSeedanceOk.允许手点, true, shortSeedanceOk.错误.join('\n'));
+
+    mixNode.data.model = '["newApiVideo","magi-2"]';
+    mixNode.data.resolution = '720p';
+    fs.writeFileSync(c42Path, JSON.stringify(c42, null, 2));
+    const magi720Fail = verifyAllSync({ toonsDir, offline: true });
+    assert.equal(magi720Fail.允许手点, false);
+    assert.match(magi720Fail.错误.join('\n'), /Magi-2 must use 1080p/);
+
+    mixNode.data.resolution = '1080p';
+    fs.writeFileSync(c42Path, JSON.stringify(c42, null, 2));
+    const magi1080Ok = verifyAllSync({ toonsDir, offline: true });
+    assert.equal(magi1080Ok.允许手点, true, magi1080Ok.错误.join('\n'));
+
+    c42.nodes = c42.nodes.filter(n => n.id !== 'vg-mix');
 
     // 4. collectCompositionPlan defaults to <20s (<=19s) for OiiOii and excludes >=20s Toonflow nodes
     c42.nodes.find(n => n.id === 'vg-long').data.duration = 25;
@@ -592,17 +618,54 @@ test('双端互斥去重与时长分级门禁（>=20s 归 Toonflow / <20s 归 Oi
     assert.match(siblingFail.错误.join('\n'), /OiiOii_extra\/EP7-LONG:.*>= 20s/);
     fs.rmSync(siblingDir, { recursive: true, force: true });
 
-    // 7. Standalone runNewApiVideoPreflight also rejects <20s ungenerated Toonflow node and OiiOii duplicates
+    // 7. Standalone runNewApiVideoPreflight allows valid 9s Seedance 720p, blocks out-of-range duration (<4s), Magi-2 720p, .webp refs, and OiiOii duplicates
     const dummyProviderPath = path.join(temp, 'dummy_provider.mjs');
-    fs.writeFileSync(dummyProviderPath, 'export default { models: [{ id: "seedance2.5-720-max", name: "seedance2.5-720-max" }], async generateVideo() {} };');
     fs.writeFileSync(
-      path.join(toonsDir, '48_short_preflight.json'),
-      JSON.stringify({ nodes: [{ id: 'vg-s9', type: 'remote-videoGenerationNode', data: { label: 'EP7-S01｜短片', duration: 9, prompt: 'test', model: '["newApiVideo","seedance2.5-720-max"]' } }], edges: [] }),
+      dummyProviderPath,
+      'export default { models: [{ id: "seedance2.5-720-max", name: "seedance2.5-720-max" }, { id: "magi-2", name: "magi-2" }], async generateVideo(req) { const fd = new FormData(); fd.append("prompt", req.prompt || ""); await this.tool.fetch("https://api.example.com/v1/videos", { method: "POST", body: fd }); } };',
+    );
+    const c48Path = path.join(toonsDir, '48_short_preflight.json');
+    fs.writeFileSync(
+      c48Path,
+      JSON.stringify({ nodes: [{ id: 'vg-s9', type: 'remote-videoGenerationNode', data: { label: 'EP7-S01｜短片', duration: 9, resolution: '720p', prompt: 'test', model: '["newApiVideo","seedance2.5-720-max"]' } }], edges: [] }),
+    );
+    const shortPreflightOk = await runNewApiVideoPreflight({ workspaceDir: toonsDir, canvases: ['48_short_preflight.json'], providerPath: dummyProviderPath, runNegativeCheck: false });
+    assert.equal(shortPreflightOk.ok, true);
+
+    fs.writeFileSync(
+      c48Path,
+      JSON.stringify({ nodes: [{ id: 'vg-s3', type: 'remote-videoGenerationNode', data: { label: 'EP7-S01｜过短', duration: 3, resolution: '720p', prompt: 'test', model: '["newApiVideo","seedance2.5-720-max"]' } }], edges: [] }),
     );
     await assert.rejects(
       () => runNewApiVideoPreflight({ workspaceDir: toonsDir, canvases: ['48_short_preflight.json'], providerPath: dummyProviderPath, runNegativeCheck: false }),
-      /PREFLIGHT BLOCKED.*duration=9s < 20s/,
+      /PREFLIGHT BLOCKED.*duration=3s out of supported range \[4, 30\]s/,
     );
+
+    fs.writeFileSync(
+      c48Path,
+      JSON.stringify({ nodes: [{ id: 'vg-magi720', type: 'remote-videoGenerationNode', data: { label: 'EP7-S01｜Magi禁720', duration: 12, resolution: '720p', prompt: 'test', model: '["newApiVideo","magi-2"]' } }], edges: [] }),
+    );
+    await assert.rejects(
+      () => runNewApiVideoPreflight({ workspaceDir: toonsDir, canvases: ['48_short_preflight.json'], providerPath: dummyProviderPath, runNegativeCheck: false }),
+      /PREFLIGHT BLOCKED.*Magi-2 must use 1080p/,
+    );
+
+    fs.writeFileSync(path.join(toonsDir, 'refs', 'bad.webp'), Buffer.from('RIFFstubWEBP'));
+    fs.writeFileSync(
+      c48Path,
+      JSON.stringify({
+        nodes: [
+          { id: 'img-webp', type: 'remote-imageNode', data: { label: 'webp', outputs: { image: { value: { url: 'refs/bad.webp' } } } } },
+          { id: 'vg-webp', type: 'remote-videoGenerationNode', data: { label: 'EP7-S01｜禁webp', duration: 10, resolution: '1080p', prompt: '{{ref 1}}', model: '["newApiVideo","magi-2"]' } },
+        ],
+        edges: [{ id: 'e-webp', source: 'img-webp', sourceHandle: 'image', target: 'vg-webp', targetHandle: 'in' }],
+      }),
+    );
+    await assert.rejects(
+      () => runNewApiVideoPreflight({ workspaceDir: toonsDir, canvases: ['48_short_preflight.json'], providerPath: dummyProviderPath, runNegativeCheck: false }),
+      /PREFLIGHT BLOCKED.*\.webp image forbidden/,
+    );
+
     fs.writeFileSync(
       path.join(toonsDir, '49_dup_preflight.json'),
       JSON.stringify({ nodes: [{ id: 'vg-dup22', type: 'remote-videoGenerationNode', data: { label: 'EP2-SEG05｜重复', duration: 22, prompt: 'test', model: '["newApiVideo","seedance2.5-720-max"]' } }], edges: [] }),
@@ -706,6 +769,188 @@ test('双端互斥去重与时长分级门禁（>=20s 归 Toonflow / <20s 归 Oi
     const tf480Sync = verifyAllSync({ toonsDir, offline: true });
     assert.equal(tf480Sync.允许手点, false);
     assert.match(tf480Sync.错误.join('\n'), /49 bad480\.json EP9-BAD: resolution=480p is forbidden/);
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+test('EP10+ 画布命名覆盖、cancelled_empty 状态、replaceEmpty 更新与 SSOT 磁盘哈希漂移拦截', () => {
+  const { temp, projectId, projectDir, toonsDir, entryDir, imgUri, audUri } = buildTempFixtureProject('.ep10-ssot-');
+  try {
+    // 1. Canvas 50 (EP10) must be scanned by isEpCanvas (41..89 )
+    fs.writeFileSync(
+      path.join(toonsDir, '50 制作｜第10集.json'),
+      JSON.stringify({
+        toonflowCanvas: true,
+        nodes: [{ id: 'ep10-bad', type: 'remote-videoGenerationNode', data: { label: 'EP10-S01｜禁用480p', duration: 10, resolution: '480p', prompt: '雪原风声', outputs: {} } }],
+        edges: [],
+      }),
+    );
+    const ep10Fail = verifyAllSync({ toonsDir, offline: true });
+    assert.equal(ep10Fail.允许手点, false);
+    assert.match(ep10Fail.错误.join('\n'), /50 制作｜第10集\.json EP10-S01: resolution=480p is forbidden/);
+    fs.rmSync(path.join(toonsDir, '50 制作｜第10集.json'));
+
+    // 2. cancelled_empty in oiioii_drafts_result skips remote/audio checks cleanly
+    const manifestPath = path.join(entryDir, 'oiioii_drafts_result.json');
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    manifest.mapping.push({
+      seg: 'EP5-OLD-CANCELLED',
+      client_id: 'ep5_old_cancelled',
+      oiioiiAssetId: 'cancelled-asset-id',
+      status: 'cancelled_empty',
+      duration: 9,
+      refUris: [imgUri],
+    });
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+    const cancelledOk = verifyAllSync({ toonsDir, oiioiiDir: entryDir, offline: true });
+    assert.equal(cancelledOk.允许手点, true, cancelledOk.错误.join('\n'));
+
+    // 2b. Non-empty OiiOii segment matched flag must be per-segment (prior segment error must not taint later valid segment)
+    const perSegReport = checkOiioiiManifestAndRemote({
+      toonsDir,
+      draftsResult: {
+        mapping: [
+          { seg: 'SEG-MISSING', client_id: 'c_miss', oiioiiAssetId: 'id-missing', status: 'generated_adopted', duration: 8, refUris: [imgUri] },
+          { seg: 'SEG-VALID', client_id: 'c_ok', oiioiiAssetId: 'id-valid', status: 'generated_adopted', duration: 8, refUris: [imgUri], remoteVideoUri: 'hogi://video/ok.mp4' },
+        ],
+      },
+      composition: {
+        nodes: [
+          { client_id: 'c_miss', prompt: '缺节点 @图片1。', generation_config: { duration: 8, resolution: '1080p' }, references: [{ uri: imgUri }] },
+          { client_id: 'c_ok', prompt: '正常节点 @图片1。', generation_config: { duration: 8, resolution: '1080p' }, references: [{ uri: imgUri }] },
+        ],
+      },
+      liveAssets: [
+        { assetId: 'id-valid', status: 'generated', uri: 'hogi://video/ok.mp4', metadata: {} },
+      ],
+    });
+    assert.equal(perSegReport.ok, false);
+    assert.equal(perSegReport.segDetails.find(s => s.seg === 'SEG-MISSING').matched, false);
+    assert.equal(perSegReport.segDetails.find(s => s.seg === 'SEG-VALID').matched, true);
+
+    // 3. buildSafeNodeUpdate with replaceEmpty:true replaces empty-shell config/refs/prompt while protecting non-empty nodes
+    const plannedNode = {
+      client_id: 'slot_1',
+      title: 'EP2-SLOT01',
+      rawPrompt: '测试提示词 {{ref 1}}',
+      slotMappings: [{ ref: '{{ref 1}}', mediaType: 'image', uri: imgUri, label: '场景图' }],
+      references: [{ kind: 'media', media_type: 'image', uri: imgUri }],
+      generation_config: { model_version: 'seedance2.5', ratio: '16:9', resolution: '1080p', duration: 10, quality: 'high' },
+    };
+    const emptyExisting = {
+      assetId: 'empty-1',
+      status: 'empty',
+      prompt: '旧草稿',
+      references: [{ kind: 'media', media_type: 'audio', uri: audUri }],
+      generation_config: { ratio: '9:16', duration: 5 },
+    };
+    const replaced = buildSafeNodeUpdate(emptyExisting, plannedNode, { replaceEmpty: true });
+    assert.equal(replaced.action, 'update');
+    assert.deepEqual(replaced.payload.references, [{ kind: 'media', media_type: 'image', uri: imgUri }]);
+    assert.equal(replaced.payload.generation_config.duration, 10);
+    assert.match(replaced.payload.prompt, /@图片1/);
+
+    const nonEmptyExisting = {
+      assetId: 'done-1',
+      status: 'generated',
+      prompt: '已出片',
+      references: [],
+      generation_config: {},
+    };
+    const protectedSkip = buildSafeNodeUpdate(nonEmptyExisting, plannedNode, { replaceEmpty: true });
+    assert.equal(protectedSkip.action, 'skip_non_empty');
+
+    // 4. SSOT disk SHA-256 drift blocks CLI studio sync --check
+    const worldRel = '制作资料/剧情与设定/WORLD-001_规则.md';
+    const worldAbs = path.join(projectDir, worldRel);
+    fs.mkdirSync(path.dirname(worldAbs), { recursive: true });
+    fs.writeFileSync(worldAbs, '# 世界规则\n初始正文\n', 'utf8');
+    const reqPath = path.join(projectDir, '文档/操作请求/sync_world.json');
+    fs.writeFileSync(
+      reqPath,
+      JSON.stringify({
+        幂等键: 'sync-world-drift-test',
+        条目: [{ 类型: 'WORLD', 标题: '世界规则', 版本号: '1.0.0', 文件: worldRel, 采用: true, 依据: '测试' }],
+      }),
+    );
+    const syncSetting = spawnSync(
+      process.execPath,
+      [path.join(temp, '工作室/入口/工作室.mjs'), '接入', '同步设定', '--项目', projectId, '--请求', '文档/操作请求/sync_world.json', '--json'],
+      { cwd: temp, encoding: 'utf8', windowsHide: true },
+    );
+    assert.equal(syncSetting.status, 0, syncSetting.stderr || syncSetting.stdout);
+
+    // Mutate file on disk without re-syncing SSOT -> must block
+    fs.writeFileSync(worldAbs, '# 世界规则\n磁盘私自篡改\n', 'utf8');
+    const driftRes = spawnSync(
+      process.execPath,
+      [path.join(temp, '工作室/入口/工作室.mjs'), 'sync', '--check', '--offline', '--项目', projectId, '--json'],
+      { cwd: temp, encoding: 'utf8', windowsHide: true },
+    );
+    assert.equal(driftRes.status, 1);
+    const driftJson = JSON.parse(driftRes.stdout);
+    assert.equal(driftJson.结果.允许手点, false);
+    assert.match(driftJson.结果.错误.join('\n'), /已采用设定磁盘与 SQLite 主源漂移/);
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+test('guardToonflowMcpWrite 忽略顶层 VueFlow 瞬态字段并按 20 节点分批与无 limit 读边校验', async () => {
+  const { temp, toonsDir } = buildTempFixtureProject('.mcp-guard-');
+  try {
+    const diskPath = path.join(toonsDir, '51 制作｜批量测试.json');
+    const nodes = Array.from({ length: 21 }, (_, idx) => ({
+      id: `n-${idx + 1}`,
+      type: 'remote-textNode',
+      position: { x: idx * 50, y: 0 },
+      data: { label: `节点${idx + 1}`, prompt: `文本${idx + 1}`, handles: [], outputs: {} },
+    }));
+    const edges = [{ id: 'e-1', source: 'n-1', target: 'n-2' }];
+    fs.writeFileSync(diskPath, JSON.stringify({ nodes, edges }, null, 2));
+
+    const calls = [];
+    const ok = await guardToonflowMcpWrite({
+      diskPath,
+      target: { file: '51 制作｜批量测试.json' },
+      mcpCall: async (_method, { name, arguments: arg }) => {
+        calls.push({ name, args: arg.args });
+        if (name === 'findCanvasNodes') {
+          if (!arg.args.cursor) {
+            return { content: [{ type: 'text', text: JSON.stringify({ nodes: nodes.slice(0, 15).map(n => ({ id: n.id })), hasMore: true, nextCursor: 'p2' }) }] };
+          }
+          return { content: [{ type: 'text', text: JSON.stringify({ nodes: nodes.slice(15).map(n => ({ id: n.id })), hasMore: false }) }] };
+        }
+        if (name === 'getCanvasNodes') {
+          assert.ok(arg.args.nodeIds.length <= 20);
+          assert.deepEqual(arg.args.fields, ['type', 'position', 'ports', 'data', 'outputs']);
+          assert.equal(arg.args.textLimit, 20000);
+          const subset = nodes
+            .filter(n => arg.args.nodeIds.includes(n.id))
+            .map(n => ({ ...n, selected: true, dragging: false, measured: { width: 200, height: 100 }, zIndex: 99 }));
+          return { content: [{ type: 'text', text: JSON.stringify({ nodes: subset }) }] };
+        }
+        if (name === 'getCanvasEdges') {
+          assert.equal(arg.args.limit, undefined);
+          return { content: [{ type: 'text', text: JSON.stringify({ edges, hasMore: false }) }] };
+        }
+        throw new Error(`Unexpected tool ${name}`);
+      },
+    });
+    assert.equal(ok.允许写入, true, ok.结论);
+    assert.equal(calls.filter(c => c.name === 'findCanvasNodes').length, 2);
+    assert.equal(calls.filter(c => c.name === 'getCanvasNodes').length, 2);
+    assert.equal(calls.filter(c => c.name === 'getCanvasEdges').length, 1);
+
+    await assert.rejects(
+      () => guardToonflowMcpWrite({
+        diskPath,
+        target: { file: '51 制作｜批量测试.json' },
+        mcpCall: async () => ({ isError: true, content: [{ type: 'text', text: 'MCP server busy' }] }),
+      }),
+      /Toonflow MCP findCanvasNodes 报错: MCP server busy/,
+    );
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
   }

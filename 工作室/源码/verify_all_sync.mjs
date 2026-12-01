@@ -5,7 +5,22 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { orderIncomingEdges, resolveSourceOutput, runOiioii } from './build_oiioii_workspace.mjs';
 
-export const DEFAULT_LEAKED_META_RE = /后期|剪辑|安全区|叠放|胶囊|角标|气泡|弹幕|刷屏|付费语音|蓝星观众|直播观众|画外观众|直播画外|校正|旧标题|旧版|样音|复读|不生字幕|观众字幕|仅取音色|仅借|左栏面特|正侧背定体态|确保字迹|严禁|绝不|切勿|免得|以免|防污染|干净底图|蜡像|眼部自发光|实心白块|黑条边栏|直播蓝框/u;
+export const DEFAULT_LEAKED_META_RE = /后期|剪辑|安全区|叠放|胶囊|角标|气泡|2D\s*飘字|观众字幕|刷屏|付费语音|蓝星观众|直播观众|画外观众|直播画外|校正|旧标题|旧版|样音|复读|不生字幕|仅取音色|仅借|左栏面特|正侧背定体态|确保字迹|严禁|绝不|切勿|免得|以免|防污染|干净底图|实心白块|黑条边栏|直播蓝框/u;
+
+export function stripDialogueQuotes(text) {
+  return String(text ?? '').replace(/“[^”]*”|"[^"]*"|「[^」]*」/gu, '');
+}
+
+export function validateModelResolution(label, modelId, rawResolution) {
+  const res = String(rawResolution || '').trim();
+  if (/^480p$/i.test(res)) {
+    return `${label}: resolution=${res} is forbidden (480p draft renders are banned; use 1080p or approved 720p).`;
+  }
+  if (/magi[-_]?2/i.test(String(modelId || '')) && res && !/^1080p$/i.test(res)) {
+    return `${label}: Magi-2 must use 1080p (got resolution=${res}).`;
+  }
+  return null;
+}
 
 export const DEFAULT_CLEAR_4VIEW_PATTERNS = [
   '田啸_征召冬装_对脸返修四视图',
@@ -135,7 +150,7 @@ export function checkToonflowCanvases({
     const absCanvas = path.join(toonsDir, jf);
     const cv = JSON.parse(fs.readFileSync(absCanvas, 'utf8'));
     const nodeMap = new Map((cv.nodes || []).map(n => [n.id, n]));
-    const isEpCanvas = /^4[1-9] /.test(jf);
+    const isEpCanvas = /^(?:4[1-9]|[5-8]\d)\s/u.test(jf) && !/^(?:99|00)\s/u.test(jf);
     const skipMediaCheck = ignoreMissingMediaFiles.has(jf);
 
     for (const n of cv.nodes || []) {
@@ -210,7 +225,7 @@ export function checkToonflowCanvases({
             errors.push(`${jf} ${seg} promptModel out of sync with prompt`);
           }
         }
-        const promptNoDlg = prompt.replace(/“[^”]*”/gu, '');
+        const promptNoDlg = stripDialogueQuotes(prompt);
         if (leakedMetaRegex && leakedMetaRegex.test(promptNoDlg)) {
           const hits = promptNoDlg.match(new RegExp(leakedMetaRegex.source, 'gu')) || [];
           errors.push(`${jf} ${seg} leaked meta/negative terms: ${hits.join(',')}`);
@@ -232,8 +247,14 @@ export function checkToonflowCanvases({
         }
         const rawResolution = String(n.data?.resolution || '').trim();
         const hasGenerated = Boolean(n.data?.outputs?.video?.value?.url || n.data?.mediaTask?.state === 'succeeded');
-        if (!hasGenerated && /^480p$/i.test(rawResolution)) {
-          errors.push(`${jf} ${seg}: resolution=${rawResolution} is forbidden (480p draft renders are banned; use 1080p or approved 720p).`);
+        let modelTuple = n.data?.model;
+        if (typeof modelTuple === 'string') {
+          try { modelTuple = JSON.parse(modelTuple); } catch { /* keep string */ }
+        }
+        const modelId = Array.isArray(modelTuple) ? (modelTuple[1] || modelTuple[0]) : modelTuple;
+        if (!hasGenerated) {
+          const resErr = validateModelResolution(`${jf} ${seg}`, modelId, rawResolution);
+          if (resErr) errors.push(resErr);
         }
         vgDetails.push({
           canvas: jf,
@@ -336,18 +357,37 @@ export function checkOiioiiManifestAndRemote({
     const compNode = compByClient.get(entry.client_id);
     const live = liveById ? liveById.get(entry.oiioiiAssetId) : null;
 
+    if (entry.status === 'cancelled_empty' || entry.status === 'superseded_empty') {
+      if (liveById && live && (live.status !== 'empty' || live.uri)) {
+        errors.push(`Retired empty node ${entry.seg} (${entry.oiioiiAssetId}) unexpectedly changed: status=${live.status}`);
+      }
+      segDetails.push({
+        seg: entry.seg,
+        assetId: entry.oiioiiAssetId,
+        status: entry.status,
+        duration: entry.duration,
+        refUrisCount: (entry.refUris || []).length,
+        matched: !liveById || !live || (live.status === 'empty' && !live.uri),
+      });
+      continue;
+    }
+
     if (!compNode) {
       errors.push(`oiioii_composition.json missing node for ${entry.seg} (${entry.client_id})`);
       continue;
     }
 
     if (entry.status !== 'empty') {
+      let segMatched = true;
       if (liveById && !live) {
         errors.push(`Remote OiiOii missing protected node ${entry.seg} (${entry.oiioiiAssetId})`);
+        segMatched = false;
       } else if (liveById && live && (live.status === 'empty' || !live.uri)) {
         errors.push(`Protected node ${entry.seg} unexpectedly reset to status=${live.status}`);
+        segMatched = false;
       } else if (liveById && live && entry.remoteVideoUri && live.uri !== entry.remoteVideoUri) {
         errors.push(`Protected node ${entry.seg} remote URI changed: ${live.uri} != ${entry.remoteVideoUri}`);
+        segMatched = false;
       }
       segDetails.push({
         seg: entry.seg,
@@ -356,7 +396,7 @@ export function checkOiioiiManifestAndRemote({
         duration: entry.duration,
         promptHash: sha256Text(compileOiiOiiPromptTags(compNode.prompt, entry.refUris || [])),
         refUrisCount: (entry.refUris || []).length,
-        matched: errors.length === 0,
+        matched: segMatched,
       });
       continue;
     }
@@ -364,9 +404,9 @@ export function checkOiioiiManifestAndRemote({
     pendingChecked++;
     const compDur = Number(compNode.generation_config?.duration);
     const compRes = String(compNode.generation_config?.resolution || entry.resolution || '').trim();
-    if (/^480p$/i.test(compRes)) {
-      errors.push(`${entry.seg}: resolution=${compRes} is forbidden (480p draft renders are banned; Magi-2 / OiiOii short clips must target 1080p).`);
-    }
+    const compModel = compNode.generation_config?.model_version || compNode.generation_config?.mcp_method_name || entry.model || '';
+    const resErr = validateModelResolution(entry.seg, compModel, compRes);
+    if (resErr) errors.push(resErr);
     const entryDur = Number(entry.duration);
     if (!Number.isFinite(entryDur) || entryDur >= 20) {
       errors.push(`${entry.seg}: OiiOii pending node duration=${entryDur}s >= 20s (>=20s long clips must be routed to Toonflow, not OiiOii)`);
@@ -432,7 +472,7 @@ export function checkOiioiiManifestAndRemote({
     const canonicalPrompt = compileOiiOiiPromptTags(compNode.prompt, expectedRefs);
     const expectedPromptHash = sha256Text(canonicalPrompt);
 
-    const promptNoDlg = canonicalPrompt.replace(/“[^”]*”/gu, '');
+    const promptNoDlg = stripDialogueQuotes(canonicalPrompt);
     if (leakedMetaRegex && leakedMetaRegex.test(promptNoDlg)) {
       const hits = promptNoDlg.match(new RegExp(leakedMetaRegex.source, 'gu')) || [];
       errors.push(`${entry.seg}: leaked meta/negative terms in prompt: ${hits.join(',')}`);
@@ -499,6 +539,18 @@ export function checkOiioiiManifestAndRemote({
       audioSumSeconds: Number(audSum.toFixed(3)),
       matched: remoteMatched,
     });
+  }
+
+  if (liveById) {
+    const knownIds = new Set(draftsResult.mapping.map(m => m.oiioiiAssetId).filter(Boolean));
+    for (const [remoteId, remoteAsset] of liveById.entries()) {
+      if (knownIds.has(remoteId)) continue;
+      const rStatus = String(remoteAsset.status || '').toLowerCase();
+      const rPrompt = String(remoteAsset.metadata?.['agentGen.prompt'] || '').trim();
+      if (rStatus === 'empty' && rPrompt.length > 0) {
+        errors.push(`Unmanaged remote OiiOii empty node with non-empty prompt: ${remoteId}`);
+      }
+    }
   }
 
   if (errors.length === 0) {
@@ -605,16 +657,16 @@ export function verifyAllSync({
     } catch { /* ignore unreadable siblings; primary draftsPath checked below */ }
   }
 
-  // >=20s -> Toonflow; <20s -> OiiOii or designated external platform; zero duplicate generation nodes across both.
+  // Zero duplicate generation nodes across Toonflow and OiiOii/external manifests; enforce 4..30s bounds.
   for (const vg of canvasCheck.vgDetails) {
     if (allExternalSegs.has(vg.seg) || allExternalNodeIds.has(vg.nodeId)) {
       duplicateErrors.push(
         `Duplicate video generation node for ${vg.seg}: exists in both Toonflow (${vg.canvas} node ${vg.nodeId}) and OiiOii manifest. Remove Toonflow remote-videoGenerationNode and keep only 回片槽位 / remote-videoNode.`,
       );
     }
-    if (!vg.hasGenerated && (!Number.isFinite(vg.duration) || vg.duration < 20)) {
+    if (!vg.hasGenerated && (!Number.isFinite(vg.duration) || vg.duration < 4 || vg.duration > 30)) {
       duplicateErrors.push(
-        `${vg.canvas} ${vg.seg}: duration=${vg.duration}s < 20s in Toonflow remote-videoGenerationNode (<20s short clips must be routed to Magi-2 1080p / OiiOii or another specified platform, keeping only 回片槽位 in Toonflow).`,
+        `${vg.canvas} ${vg.seg}: duration=${vg.duration}s out of supported range [4, 30]s.`,
       );
     }
   }

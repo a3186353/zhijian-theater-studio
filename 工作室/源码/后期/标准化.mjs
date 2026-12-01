@@ -1,0 +1,364 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { 文件摘要, 读JSON, SHA } from '../存储.mjs';
+import {
+  getDefaultGpuLockPath,
+  measureLoudnessAsync,
+  probeMedia,
+  resolveMediaBinaries,
+  resolveTargetDir,
+  runExec,
+  withGpuSerialLock,
+} from './环境与锁.mjs';
+
+function loadManifest(manifestPath) {
+  if (!fs.existsSync(manifestPath)) return { schemaVersion: '1.0', entries: {} };
+  try {
+    return 读JSON(manifestPath);
+  } catch {
+    return { schemaVersion: '1.0', entries: {} };
+  }
+}
+
+function saveManifest(manifestPath, manifest) {
+  fs.mkdirSync(path.dirname(manifestPath), { recursive: true });
+  fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+}
+
+function hasUsableCache(projDir, entry) {
+  if (!entry?.outputRel || !entry?.outputSha256) return false;
+  const abs = path.join(projDir, entry.outputRel);
+  if (!fs.existsSync(abs) || fs.statSync(abs).size === 0) return false;
+  return 文件摘要(abs).sha256 === entry.outputSha256;
+}
+
+function buildVideoScaleFilter({ width, height, targetFps, srcFps, muted, retime }) {
+  const filters = [];
+  if (muted && retime === 'smooth' && srcFps > 0 && Math.abs(srcFps - targetFps) > 0.05) {
+    const ratio = (srcFps / targetFps).toFixed(6);
+    filters.push(`setpts=PTS*${ratio}`);
+  }
+  filters.push(`fps=${targetFps}`);
+  filters.push(`scale=${width}:${height}:flags=lanczos:force_original_aspect_ratio=decrease`);
+  filters.push(`pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black`);
+  filters.push('setsar=1');
+  filters.push('format=yuv420p');
+  return filters.join(',');
+}
+
+async function normalizeSingleVideo({
+  projDir,
+  cacheDir,
+  manifest,
+  shot,
+  timeline,
+  tier,
+  bins,
+  gpuLockPath,
+}) {
+  const v = shot.video;
+  if (!v?.src) return { skipped: false, processed: false, missing: true };
+  const srcAbs = path.resolve(projDir, v.src);
+  if (!fs.existsSync(srcAbs) || fs.statSync(srcAbs).size === 0) {
+    return { skipped: false, processed: false, missing: true, srcAbs };
+  }
+
+  const srcMeta = 文件摘要(srcAbs);
+  const probe = probeMedia(bins.ffprobe, srcAbs, bins.env);
+  if (!probe.hasVideo || probe.duration <= 0) {
+    return { skipped: false, processed: false, missing: true, srcAbs, invalidReason: '无有效视频流' };
+  }
+
+  const targetW = Number(timeline.width || 1920);
+  const targetH = Number(timeline.height || 1080);
+  const targetFps = Number(timeline.fps || 24);
+  const inSec = Math.max(0, Number(v.in ?? 0));
+  const outSec = Math.min(probe.duration, Number(v.out ?? probe.duration));
+  const needWindowTrim = probe.duration - (outSec - inSec) > 4.0 && outSec > inSec;
+  const trimStart = needWindowTrim ? Math.max(0, Number((inSec - 0.5).toFixed(3))) : 0;
+  const trimEnd = needWindowTrim ? Math.min(probe.duration, Number((outSec + 0.5).toFixed(3))) : probe.duration;
+  const isLowRes = probe.width < targetW || probe.height < targetH;
+  const effectiveTier = isLowRes ? tier : 'passthrough_norm';
+  const isSmoothRetime = Boolean(v.muted) && v.retime === 'smooth' && probe.fps > 0 && Math.abs(probe.fps - targetFps) > 0.05;
+  const timeScale = isSmoothRetime ? Number((probe.fps / targetFps).toFixed(6)) : 1;
+
+  const keyPayload = {
+    kind: 'video_v1',
+    srcSha256: srcMeta.sha256,
+    trimStart,
+    trimEnd,
+    targetW,
+    targetH,
+    targetFps,
+    muted: Boolean(v.muted),
+    retime: v.retime || 'preserve_sync',
+    tier: effectiveTier,
+  };
+  const cacheKey = SHA(JSON.stringify(keyPayload)).slice(0, 24);
+  const existing = manifest.entries[cacheKey];
+  if (hasUsableCache(projDir, existing)) {
+    return { skipped: true, processed: false, cacheKey, entry: existing };
+  }
+
+  const outRel = `.pipeline-cache/media/v_${cacheKey}.mp4`;
+  const outAbs = path.join(projDir, outRel);
+  fs.mkdirSync(path.dirname(outAbs), { recursive: true });
+
+  let sourceForNorm = srcAbs;
+  let tempUpscaledMov = null;
+  let trimAppliedBeforeTopaz = false;
+
+  if (isLowRes && tier === 'master') {
+    if (!bins.topazFfmpeg || !fs.existsSync(bins.topazFfmpeg)) {
+      throw new Error(`--档位 master 需要本机 Topaz Video AI ffmpeg.exe，但未找到: ${bins.topazFfmpeg || 'null'}`);
+    }
+    tempUpscaledMov = path.join(cacheDir, `tmp_tvai_${cacheKey}.mov`);
+    await withGpuSerialLock(gpuLockPath, `topaz:${shot.id}`, async () => {
+      const topazArgs = ['-y', '-hide_banner'];
+      if (needWindowTrim) {
+        topazArgs.push('-ss', String(trimStart), '-to', String(trimEnd));
+        trimAppliedBeforeTopaz = true;
+      }
+      topazArgs.push(
+        '-i', srcAbs,
+        '-vf', `tvai_up=model=prob-4:scale=2:device=0:vram=0.9:download=0:estimate=0,scale=${targetW}:${targetH}:flags=lanczos`,
+        '-c:v', 'prores_ks', '-profile:v', '3', '-pix_fmt', 'yuv422p10le',
+        '-an',
+        tempUpscaledMov,
+      );
+      await runExec(bins.topazFfmpeg, topazArgs, { env: bins.env });
+    });
+    sourceForNorm = tempUpscaledMov;
+  }
+
+  try {
+    const ffArgs = ['-y', '-hide_banner'];
+    if (needWindowTrim && !trimAppliedBeforeTopaz) {
+      ffArgs.push('-ss', String(trimStart), '-to', String(trimEnd));
+    }
+    ffArgs.push('-i', sourceForNorm);
+
+    const vf = buildVideoScaleFilter({
+      width: targetW,
+      height: targetH,
+      targetFps,
+      srcFps: probe.fps,
+      muted: Boolean(v.muted),
+      retime: v.retime || 'preserve_sync',
+    });
+    ffArgs.push(
+      '-vf', vf,
+      '-c:v', 'libx264', '-profile:v', 'high', '-crf', '14', '-preset', 'fast',
+      '-g', String(targetFps), '-keyint_min', String(targetFps),
+      '-pix_fmt', 'yuv420p',
+      '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709',
+    );
+
+    if (v.muted || !probe.hasAudio || tempUpscaledMov) {
+      ffArgs.push('-an');
+    } else {
+      ffArgs.push('-ar', '48000', '-ac', '2', '-c:a', 'aac', '-b:a', '192k');
+    }
+    ffArgs.push(outAbs);
+
+    await runExec(bins.ffmpeg, ffArgs, { env: bins.env });
+  } finally {
+    if (tempUpscaledMov && fs.existsSync(tempUpscaledMov)) {
+      fs.rmSync(tempUpscaledMov, { force: true });
+    }
+  }
+
+  const outProbe = probeMedia(bins.ffprobe, outAbs, bins.env);
+  const outSha = 文件摘要(outAbs).sha256;
+  const entry = {
+    kind: 'video',
+    shotId: shot.id,
+    cacheKey,
+    outputRel: outRel,
+    outputSha256: outSha,
+    sourceOffset: trimStart,
+    timeScale,
+    duration: outProbe.duration,
+    width: outProbe.width,
+    height: outProbe.height,
+    fps: outProbe.fps,
+    tier: effectiveTier,
+    upscaledFrom: isLowRes ? `${probe.width}x${probe.height}` : null,
+  };
+  manifest.entries[cacheKey] = entry;
+  return { skipped: false, processed: true, cacheKey, entry };
+}
+
+async function normalizeSingleAudio({ projDir, manifest, item, role, bins }) {
+  if (!item?.src) return { skipped: false, processed: false, missing: true };
+  const srcAbs = path.resolve(projDir, item.src);
+  if (!fs.existsSync(srcAbs) || fs.statSync(srcAbs).size === 0) {
+    return { skipped: false, processed: false, missing: true, srcAbs };
+  }
+
+  const srcMeta = 文件摘要(srcAbs);
+  const probe = probeMedia(bins.ffprobe, srcAbs, bins.env);
+  if (!probe.hasAudio || probe.duration <= 0) {
+    return { skipped: false, processed: false, missing: true, srcAbs };
+  }
+
+  const inSec = Math.max(0, Number(item.in ?? 0));
+  const outSec = Math.min(probe.duration, Number(item.out ?? probe.duration));
+  const speed = Number(item.speed ?? 1) || 1;
+  const autoLevel = Boolean(item.autoLevel);
+
+  const keyPayload = {
+    kind: 'audio_v1',
+    srcSha256: srcMeta.sha256,
+    inSec,
+    outSec,
+    speed,
+    autoLevel,
+    role,
+  };
+  const cacheKey = SHA(JSON.stringify(keyPayload)).slice(0, 24);
+  const existing = manifest.entries[cacheKey];
+  if (hasUsableCache(projDir, existing)) {
+    return { skipped: true, processed: false, cacheKey, entry: existing };
+  }
+
+  const outRel = `.pipeline-cache/media/a_${cacheKey}.wav`;
+  const outAbs = path.join(projDir, outRel);
+  fs.mkdirSync(path.dirname(outAbs), { recursive: true });
+
+  const afParts = [];
+  if (Math.abs(speed - 1) > 0.001) {
+    afParts.push(`atempo=${Math.max(0.5, Math.min(2.0, speed)).toFixed(4)}`);
+  }
+
+  const rawArgs = [
+    '-y', '-hide_banner',
+    '-ss', String(inSec),
+    ...(outSec > inSec ? ['-to', String(outSec)] : []),
+    '-i', srcAbs,
+    ...(afParts.length ? ['-af', afParts.join(',')] : []),
+    '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s24le',
+    outAbs,
+  ];
+  await runExec(bins.ffmpeg, rawArgs, { env: bins.env });
+
+  let loud = await measureLoudnessAsync(bins.ffmpeg, outAbs, bins.env);
+  if (autoLevel && loud.integratedLufs !== null && Number.isFinite(loud.integratedLufs) && loud.integratedLufs > -50) {
+    const gainDb = Math.max(-18, Math.min(18, -16.0 - loud.integratedLufs));
+    if (Math.abs(gainDb) > 0.4) {
+      const tmpLeveled = outAbs + '.lvl.wav';
+      await runExec(bins.ffmpeg, [
+        '-y', '-hide_banner',
+        '-i', outAbs,
+        '-af', `volume=${gainDb.toFixed(2)}dB,alimiter=limit=0.891:level=disabled`,
+        '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s24le',
+        tmpLeveled,
+      ], { env: bins.env });
+      fs.renameSync(tmpLeveled, outAbs);
+      loud = await measureLoudnessAsync(bins.ffmpeg, outAbs, bins.env);
+    }
+  }
+
+  const outProbe = probeMedia(bins.ffprobe, outAbs, bins.env);
+  const outSha = 文件摘要(outAbs).sha256;
+  const entry = {
+    kind: 'audio',
+    id: item.id || path.basename(item.src),
+    role,
+    cacheKey,
+    outputRel: outRel,
+    outputSha256: outSha,
+    duration: outProbe.duration,
+    sampleRate: outProbe.sampleRate,
+    channels: outProbe.channels,
+    integratedLufs: loud.integratedLufs,
+    truePeakDb: loud.truePeakDb,
+  };
+  manifest.entries[cacheKey] = entry;
+  return { skipped: false, processed: true, cacheKey, entry };
+}
+
+/**
+ * Normalize all video and audio assets referenced by `timeline.json` with SHA-256 skip cache and serial GPU lock.
+ */
+export async function 标准化媒体(ctx, req = {}) {
+  const bins = resolveMediaBinaries(req._bins);
+  const projDir = resolveTargetDir(ctx, req.工程, path.join('交付', 'OpenFilm工程', '新建后期工程'));
+  const timelinePath = path.join(projDir, 'timeline.json');
+  if (!fs.existsSync(timelinePath)) throw new Error(`找不到 timeline.json: ${timelinePath}`);
+
+  const tier = req.档位 === 'master' ? 'master' : 'preview';
+  const timeline = 读JSON(timelinePath);
+  const cacheDir = path.join(projDir, '.pipeline-cache');
+  const manifestPath = path.join(cacheDir, 'manifest.json');
+  const manifest = loadManifest(manifestPath);
+  const gpuLockPath = getDefaultGpuLockPath();
+
+  const stats = {
+    视频处理数: 0,
+    视频跳过数: 0,
+    音频处理数: 0,
+    音频跳过数: 0,
+    缺失文件数: 0,
+    超分片段数: 0,
+  };
+  const resolvedRefs = { videos: {}, audios: {} };
+
+  for (const shot of timeline.shots || []) {
+    if (shot.mode !== 'defect' && shot.status !== 'defect' && shot.video?.src) {
+      const res = await normalizeSingleVideo({
+        projDir, cacheDir, manifest, shot, timeline, tier, bins, gpuLockPath,
+      });
+      if (res.missing) stats.缺失文件数++;
+      else {
+        if (res.skipped) stats.视频跳过数++;
+        if (res.processed) {
+          stats.视频处理数++;
+          if (res.entry?.upscaledFrom) stats.超分片段数++;
+        }
+        resolvedRefs.videos[shot.id] = res.entry;
+      }
+    }
+
+    if (shot.voice?.src) {
+      const res = await normalizeSingleAudio({
+        projDir, manifest, item: shot.voice, role: shot.voice.track || 'vo_main', bins,
+      });
+      if (res.missing) stats.缺失文件数++;
+      else {
+        if (res.skipped) stats.音频跳过数++;
+        if (res.processed) stats.音频处理数++;
+        resolvedRefs.audios[shot.voice.id || `${shot.id}_voice`] = res.entry;
+      }
+    }
+  }
+
+  for (const [bucket, items] of Object.entries(timeline.audioTracks || {})) {
+    for (const item of items || []) {
+      if (!item?.src) continue;
+      const res = await normalizeSingleAudio({
+        projDir, manifest, item, role: item.track || bucket, bins,
+      });
+      if (res.missing) stats.缺失文件数++;
+      else {
+        if (res.skipped) stats.音频跳过数++;
+        if (res.processed) stats.音频处理数++;
+        resolvedRefs.audios[item.id || `${bucket}_${item.src}`] = res.entry;
+      }
+    }
+  }
+
+  manifest.lastTier = tier;
+  manifest.lastTimelineSha256 = 文件摘要(timelinePath).sha256;
+  manifest.resolvedRefs = resolvedRefs;
+  saveManifest(manifestPath, manifest);
+
+  return {
+    状态: 'passed',
+    项目编号: ctx.id,
+    工程目录: projDir,
+    档位: tier,
+    统计: stats,
+    缓存清单: manifestPath,
+  };
+}

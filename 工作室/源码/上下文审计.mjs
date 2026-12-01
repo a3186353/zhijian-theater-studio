@@ -258,6 +258,19 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
       .map(e => join(docsDir, e.name))
     : [];
   const ip004Readme = join(rootDir, '项目', 'IP004', 'README.md');
+  const ip004ActiveDirs = [
+    join(rootDir, '项目', 'IP004', '制作资料', '剧情与设定'),
+    join(rootDir, '项目', 'IP004', '制作资料', '剧情与设定', '角色'),
+    join(rootDir, '项目', 'IP004', '制作资料', '视觉底座'),
+    join(rootDir, '项目', 'IP004', '制作资料', '声音'),
+  ];
+  const ip004ActiveDocs = ip004ActiveDirs.flatMap(dir => (
+    existsSync(dir)
+      ? readdirSync(dir, { withFileTypes: true })
+        .filter(e => e.isFile() && e.name.endsWith('.md'))
+        .map(e => join(dir, e.name))
+      : []
+  ));
 
   const docCandidates = [
     ...allSkillFiles.filter(p => p.endsWith('.md')),
@@ -268,7 +281,9 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
     ...sourceDocs,
     ...knowledgeDocs,
     ...docsFiles,
+    ...activeRecords,
     ...(existsSync(ip004Readme) ? [ip004Readme] : []),
+    ...ip004ActiveDocs,
     join(retiredRoot, 'DO-NOT-LOAD', 'SKILL.md'),
     join(retiredRoot, 'DO-NOT-LOAD', 'assets', '取用表.md'),
     join(retiredRoot, '校验脚本退役说明.md'),
@@ -283,24 +298,47 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
   };
 
   for (const absDoc of docCandidates) {
-    const docText = readFileSync(absDoc, 'utf8');
+    const rawDocText = readFileSync(absDoc, 'utf8');
+    const docText = rawDocText.replace(/```[\s\S]*?```/gu, '');
     const relDoc = relative(rootDir, absDoc).replace(/\\/g, '/');
     const isRetired = relDoc.includes('已退役/');
-    for (const m of docText.matchAll(/\[[^\]]+\]\(<([^>]+)>\)|\[[^\]]+\]\(([^)]+)\)/g)) {
+    const isLegacyNovRecord = /^任务记录\/2026-11-/u.test(relDoc);
+    for (const m of docText.matchAll(/\[[^\]]+\]\(<([^>]+)>\)|\[[^\]]+\]\(((?:[^()\s]|\([^()]*\))+)\)/gu)) {
       const target = (m[1] ?? m[2]).trim();
-      if (/^(https?:|mailto:|conversation:)/i.test(target)) continue;
-      if (!isRetired && /(输入方式与成稿\.md|母版与视角\.md|GPT-6\.2可视化剧本\.md)/.test(target)) {
+      if (/^(https?:|mailto:|conversation:|codex:)/i.test(target)) continue;
+      if (!isRetired && !isLegacyNovRecord && /(输入方式与成稿\.md|母版与视角\.md|GPT-6\.2可视化剧本\.md)/.test(target)) {
         brokenLinks.push(`现役文档仍指向已清理/未拆分旧名 (${relDoc} -> ${target})`);
       }
-      if (!isRetired && /comic-capcut-post/.test(target)) {
+      if (!isRetired && !isLegacyNovRecord && /comic-capcut-post/.test(target)) {
         brokenLinks.push(`现役文档仍链接已退役目录 (${relDoc} -> ${target})`);
       }
-      const [filePart, anchorPart] = target.split('#');
-      const targetFile = filePart ? resolve(dirname(absDoc), filePart) : resolve(absDoc);
+      const hashIdx = target.indexOf('#');
+      const filePartRaw = hashIdx >= 0 ? target.slice(0, hashIdx) : target;
+      const anchorPart = hashIdx >= 0 ? target.slice(hashIdx + 1) : '';
+      if (isLegacyNovRecord && /(?:^|\/)dot收件\/|(?:输入方式与成稿|母版与视角|GPT-6\.2可视化剧本)\.md$|\/交付\/双编译\.mjs$/u.test(filePartRaw)) {
+        continue;
+      }
+      let targetFile;
+      if (!filePartRaw) {
+        targetFile = resolve(absDoc);
+      } else if (/^file:\/\//i.test(filePartRaw)) {
+        try {
+          targetFile = fileURLToPath(filePartRaw);
+        } catch {
+          brokenLinks.push(`无效 file:// 链接 (${relDoc} -> ${target})`);
+          continue;
+        }
+      } else {
+        let decoded = filePartRaw;
+        try { decoded = decodeURIComponent(filePartRaw); } catch { /* keep raw */ }
+        targetFile = resolve(dirname(absDoc), decoded);
+      }
       if (!existsSync(targetFile)) {
         brokenLinks.push(`目标文件不存在 (${relDoc} -> ${target})`);
       } else if (anchorPart && targetFile.endsWith('.md')) {
-        const want = decodeURIComponent(anchorPart).toLowerCase();
+        if (/^L\d+(?:-L?\d+)?$/u.test(anchorPart)) continue;
+        let want = anchorPart.toLowerCase();
+        try { want = decodeURIComponent(anchorPart).toLowerCase(); } catch { /* keep raw */ }
         if (!getAnchors(targetFile).has(want)) {
           brokenLinks.push(`目标锚点失效 (${relDoc} -> ${target})`);
         }

@@ -35,8 +35,8 @@ test('上下文审计阻断未登记 Skill、超限文件、断链、重复规�
       fs.mkdirSync(path.join(tmp, dir), { recursive: true });
     }
     for (const doc of [
-      '任务记录/2026-11-20_公共底座首轮建设.md',
-      '任务记录/2026-11-20_第二轮专业创作升级.md',
+      '任务记录/历史归档/2026-11-20_公共底座首轮建设.md',
+      '任务记录/历史归档/2026-11-20_第二轮专业创作升级.md',
       '任务记录/2026-11-20_第三轮通用制作链.md',
       '任务记录/2026-11-20_IP004可视化剧本对照试写.md',
       '任务记录/2026-11-25_第147项_规则知识与制作经验迁移评估.md',
@@ -47,7 +47,7 @@ test('上下文审计阻断未登记 Skill、超限文件、断链、重复规�
       path.join(tmp, '项目/IP004/任务记录/2026-11-25_第111项_IP004文档版本归并.md'),
       '# stub\n\n## C2-02 历史缺件与可读证据\n',
     );
-    for (const rel of ['AGENTS.md', 'README.md', '工作室/制作工作流.md', '工作室/入口/使用.md']) {
+    for (const rel of ['AGENTS.md', 'README.md', '工作室/制作工作流.md', '工作室/避坑池.md', '工作室/入口/使用.md']) {
       fs.copyFileSync(path.join(ROOT, rel), path.join(tmp, rel));
     }
     const stubNovelDir = path.join(tmp, '项目/IP004/来源/小说接入/NOVEL-ae5260e684eb815283f55aee5b520dbc0742be05be8c8a3d3af9969027a01b70/原稿');
@@ -128,6 +128,32 @@ test('上下文审计阻断未登记 Skill、超限文件、断链、重复规�
     assert.equal(r7.ok, false);
     assert.ok(r7.issues.some(x => x.includes('任务记录超限') && x.includes('2026-12-01_超限记录测试.md')));
     fs.rmSync(bigRecord);
+
+    // 7. 代码块内伪链接放行，活动任务记录断链拦截，file:/// 与 %20 编码正常解析
+    const activeRecord = path.join(tmp, '任务记录', '2026-12-01_链接解析验证.md');
+    const targetDoc = path.join(tmp, 'docs', '带空格 文档.md');
+    fs.mkdirSync(path.dirname(targetDoc), { recursive: true });
+    fs.writeFileSync(targetDoc, '# 标题\n## 目标小节\n内容。\n', 'utf8');
+    const fileUrl = `file:///${tmp.replace(/\\/g, '/')}/docs/%E5%B8%A6%E7%A9%BA%E6%A0%BC%20%E6%96%87%E6%A1%A3.md#L1-L3`;
+    fs.writeFileSync(
+      activeRecord,
+      [
+        '# 链接解析验证',
+        `[有效带空格链接](${fileUrl})`,
+        '```markdown',
+        '[代码块伪链接](不存在的路径/fake.md)',
+        '```',
+      ].join('\n'),
+      'utf8',
+    );
+    let r8 = auditContextGovernance(tmp);
+    assert.equal(r8.ok, true, r8.issues.join('\n'));
+
+    fs.writeFileSync(activeRecord, '# 链接解析验证\n[坏链接](docs/不存在的记录引用.md)\n', 'utf8');
+    let r9 = auditContextGovernance(tmp);
+    assert.equal(r9.ok, false);
+    assert.ok(r9.issues.some(x => x.includes('目标文件不存在') && x.includes('不存在的记录引用.md')));
+    fs.rmSync(activeRecord);
   } finally {
     if (path.dirname(tmp) === base && path.basename(tmp).startsWith('.审计测试-')) {
       fs.rmSync(tmp, { recursive: true, force: true });

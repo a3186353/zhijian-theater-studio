@@ -25,6 +25,7 @@ function 开库(目录, 只读, 新建 = false) {
   if (!新建 && !fs.existsSync(file)) throw Error('项目数据库不存在，请核对项目编号。');
   const db = new DatabaseSync(file, { readOnly: 只读 });
   db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY; PRAGMA trusted_schema = OFF');
+  if (!只读) db.exec('PRAGMA journal_mode = WAL;');
   return db;
 }
 function 项目目录(root, id) {

@@ -16,18 +16,20 @@ function sortDeep(value) {
 }
 
 function normalizeNode(node) {
-  const rawData = { ...(node?.data || {}) };
+  const rawNode = { ...(node || {}) };
+  for (const k of TRANSIENT_DATA_KEYS) delete rawNode[k];
+  const rawData = { ...(rawNode.data || {}) };
   for (const k of TRANSIENT_DATA_KEYS) delete rawData[k];
-  if (node?.ports !== undefined && rawData.handles === undefined) {
-    rawData.handles = node.ports;
+  if (rawNode.ports !== undefined && rawData.handles === undefined) {
+    rawData.handles = rawNode.ports;
   }
-  if (node?.outputs !== undefined && rawData.outputs === undefined) {
-    rawData.outputs = node.outputs;
+  if (rawNode.outputs !== undefined && rawData.outputs === undefined) {
+    rawData.outputs = rawNode.outputs;
   }
   return sortDeep({
-    id: node?.id ?? '',
-    type: node?.type ?? null,
-    position: node?.position ? { x: node.position.x, y: node.position.y } : undefined,
+    id: rawNode.id ?? '',
+    type: rawNode.type ?? null,
+    position: rawNode.position ? { x: rawNode.position.x, y: rawNode.position.y } : undefined,
     data: rawData,
   });
 }
@@ -165,27 +167,63 @@ export function checkToonflowWriteGuard({ diskPath, memoryCanvas, expectedDiskSh
  * Live MCP helper: fetches paginated nodes & edges from Toonflow MCP, reads disk JSON,
  * and runs `checkToonflowWriteGuard` before returning permission to mutate canvas.
  */
+function parseMcpToolResponse(res, toolName) {
+  const rawText = typeof res?.content?.[0]?.text === 'string' ? res.content[0].text : null;
+  if (res?.isError) {
+    throw new Error(`Toonflow MCP ${toolName} 报错: ${rawText || JSON.stringify(res)}`);
+  }
+  if (rawText !== null) {
+    try {
+      return JSON.parse(rawText);
+    } catch (err) {
+      throw new Error(`Toonflow MCP ${toolName} 返回非 JSON 文本: ${rawText.slice(0, 120)}`);
+    }
+  }
+  return res || {};
+}
+
+/**
+ * Live MCP helper: fetches paginated node IDs (`findCanvasNodes`), batches `<= 20` IDs to `getCanvasNodes`
+ * with `type/position/ports/data/outputs`, fetches `getCanvasEdges`, reads disk JSON,
+ * and runs `checkToonflowWriteGuard` before returning permission to mutate canvas.
+ */
 export async function guardToonflowMcpWrite({ diskPath, mcpCall, target, expectedDiskSha256 = null }) {
-  const nodes = [];
-  let nodeCursor = null;
+  const nodeIds = [];
+  let findCursor = null;
   do {
     const res = await mcpCall('tools/call', {
-      name: 'getCanvasNodes',
-      arguments: { target, args: { fields: ['ports', 'data', 'outputs'], limit: 100, ...(nodeCursor ? { cursor: nodeCursor } : {}) } },
+      name: 'findCanvasNodes',
+      arguments: { target, args: { ...(findCursor ? { cursor: findCursor } : {}) } },
     });
-    const parsed = typeof res?.content?.[0]?.text === 'string' ? JSON.parse(res.content[0].text) : res;
+    const parsed = parseMcpToolResponse(res, 'findCanvasNodes');
+    for (const item of (parsed.nodes || [])) {
+      if (item?.id) nodeIds.push(item.id);
+    }
+    findCursor = parsed.hasMore ? parsed.nextCursor : null;
+  } while (findCursor);
+
+  const nodes = [];
+  for (let i = 0; i < nodeIds.length; i += 20) {
+    const chunk = nodeIds.slice(i, i + 20);
+    const res = await mcpCall('tools/call', {
+      name: 'getCanvasNodes',
+      arguments: {
+        target,
+        args: { nodeIds: chunk, fields: ['type', 'position', 'ports', 'data', 'outputs'], textLimit: 20000 },
+      },
+    });
+    const parsed = parseMcpToolResponse(res, 'getCanvasNodes');
     nodes.push(...(parsed.nodes || []));
-    nodeCursor = parsed.hasMore ? parsed.nextCursor : null;
-  } while (nodeCursor);
+  }
 
   const edges = [];
   let edgeCursor = null;
   do {
     const res = await mcpCall('tools/call', {
       name: 'getCanvasEdges',
-      arguments: { target, args: { limit: 200, ...(edgeCursor ? { cursor: edgeCursor } : {}) } },
+      arguments: { target, args: { ...(edgeCursor ? { cursor: edgeCursor } : {}) } },
     });
-    const parsed = typeof res?.content?.[0]?.text === 'string' ? JSON.parse(res.content[0].text) : res;
+    const parsed = parseMcpToolResponse(res, 'getCanvasEdges');
     edges.push(...(parsed.edges || []));
     edgeCursor = parsed.hasMore ? parsed.nextCursor : null;
   } while (edgeCursor);

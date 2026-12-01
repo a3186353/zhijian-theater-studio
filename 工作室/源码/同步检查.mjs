@@ -1,9 +1,80 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { 本地路径 } from './存储.mjs';
+import { fileURLToPath } from 'node:url';
+import { 文件摘要, 本地路径 } from './存储.mjs';
 import { 精确版本 } from './资产.mjs';
-import { verifyAllSync } from './verify_all_sync.mjs';
+import { DEFAULT_CLEAR_4VIEW_PATTERNS, validateModelResolution, verifyAllSync } from './verify_all_sync.mjs';
 import { runNewApiVideoPreflight } from './verify_newapivideo_preflight.mjs';
+
+function walkHandoffMarkdowns(dir) {
+  if (!fs.existsSync(dir)) return [];
+  const out = [];
+  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    const abs = path.join(dir, ent.name);
+    if (ent.isDirectory()) {
+      if (ent.name.includes('归档')) continue;
+      out.push(...walkHandoffMarkdowns(abs));
+    } else if (ent.isFile() && ent.name.endsWith('.md') && ent.name.includes('手点交接单')) {
+      out.push(abs);
+    }
+  }
+  return out.sort();
+}
+
+function checkHandoffSheets(ctx, errors, passes) {
+  const scriptDir = path.join(ctx.dir, '制作资料', '剧本');
+  const sheets = walkHandoffMarkdowns(scriptDir);
+  if (!sheets.length) return;
+  let refsChecked = 0;
+  for (const sheetAbs of sheets) {
+    const relSheet = path.relative(ctx.dir, sheetAbs).replace(/\\/g, '/');
+    const text = fs.readFileSync(sheetAbs, 'utf8').replace(/```[\s\S]*?```/gu, '');
+    for (const m of text.matchAll(/\[[^\]]+\]\(<([^>]+)>\)|\[[^\]]+\]\(([^)]+)\)/gu)) {
+      const target = (m[1] ?? m[2]).trim().split('#')[0];
+      if (!target || /^(https?:|mailto:|conversation:)/i.test(target)) continue;
+      if (!/\.(txt|png|jpe?g|webp|wav|mp3|m4a)$/iu.test(target)) continue;
+      let absTarget;
+      if (/^file:\/\//i.test(target)) {
+        try {
+          absTarget = fileURLToPath(target);
+        } catch {
+          errors.push(`手点交接单链接无效 (${relSheet} -> ${target})`);
+          continue;
+        }
+      } else {
+        let decoded = target;
+        try { decoded = decodeURIComponent(target); } catch { /* keep raw */ }
+        absTarget = path.resolve(path.dirname(sheetAbs), decoded);
+      }
+      refsChecked++;
+      if (!fs.existsSync(absTarget) || fs.statSync(absTarget).size === 0) {
+        errors.push(`手点交接单引用缺失或为空 (${relSheet} -> ${target})`);
+        continue;
+      }
+      const ext = path.extname(absTarget).toLowerCase();
+      if (ext === '.webp') {
+        errors.push(`手点交接单禁用 .webp 参考图 (${relSheet} -> ${target})`);
+      } else if (['.png', '.jpg', '.jpeg'].includes(ext)) {
+        if (DEFAULT_CLEAR_4VIEW_PATTERNS.some(p => absTarget.includes(p))) {
+          errors.push(`手点交接单严禁使用清晰四视图原版直出 (${relSheet} -> ${target})`);
+        }
+      } else if (ext === '.txt') {
+        const firstLine = (fs.readFileSync(absTarget, 'utf8').split(/\r?\n/u)[0] || '').trim();
+        const isMagi2 = /magi[-_]?2/i.test(absTarget) || /magi[-_]?2/i.test(firstLine);
+        const resMatch = firstLine.match(/\b(480p|720p|1080p|2k|4k)\b/i);
+        const resErr = validateModelResolution(
+          `${relSheet} -> ${path.basename(absTarget)}`,
+          isMagi2 ? 'magi-2' : '',
+          resMatch ? resMatch[1] : '',
+        );
+        if (resErr) errors.push(resErr);
+      }
+    }
+  }
+  if (refsChecked > 0) {
+    passes.push(`独立手点交接单预检通过：核对 ${sheets.length} 份交接单 / ${refsChecked} 条净稿与参考附件。`);
+  }
+}
 
 function discoverToonflowWorkspace(projectDir, explicitWorkspace) {
   if (explicitWorkspace) {
@@ -28,18 +99,36 @@ export async function 同步检查(ctx, options = {}) {
   const errors = [];
   const ssotPasses = [];
 
-  // 1. SSOT integrity: every adopted asset version must verify cleanly against 冻结快照/.
+  // 1. SSOT integrity: every adopted asset version must verify cleanly against 冻结快照/ and disk source_file hash.
   const adopted = ctx.db.prepare('SELECT 资产编号, 版本号, 依据 FROM 采用 ORDER BY 资产编号').all();
+  let sourceDriftChecked = 0;
   for (const row of adopted) {
     try {
-      精确版本(ctx, row.资产编号, row.版本号);
+      const snap = 精确版本(ctx, row.资产编号, row.版本号);
+      const srcRel = snap.body?.data?.source_file;
+      const srcSha = snap.body?.data?.sha256;
+      if (srcRel && srcSha) {
+        sourceDriftChecked++;
+        const diskAbs = 本地路径(ctx.dir, srcRel);
+        if (!fs.existsSync(diskAbs)) {
+          errors.push(`已采用设定磁盘文件缺失 (${row.资产编号}@${row.版本号}): ${srcRel}`);
+        } else {
+          const curSha = 文件摘要(diskAbs).sha256;
+          if (curSha !== srcSha) {
+            errors.push(`已采用设定磁盘与 SQLite 主源漂移 (${row.资产编号}@${row.版本号}): ${srcRel} (${curSha.slice(0, 12)} != ${srcSha.slice(0, 12)})，请先运行 接入 同步设定`);
+          }
+        }
+      }
     } catch (err) {
       errors.push(`主源冻结快照损坏或缺失 (${row.资产编号}@${row.版本号}): ${err.message}`);
     }
   }
   if (errors.length === 0) {
-    ssotPasses.push(`SSOT 主源核验通过：${adopted.length} 条采用版本与冻结快照 SHA-256 清单一致。`);
+    ssotPasses.push(`SSOT 主源核验通过：${adopted.length} 条采用版本与冻结快照一致（含 ${sourceDriftChecked} 份设定磁盘哈希一致）。`);
   }
+
+  // 1b. Independent handoff checklists & standalone Magi-2 clean prompts
+  checkHandoffSheets(ctx, errors, ssotPasses);
 
   // 2. Discover Toonflow + OiiOii compilation workspace
   const toonsDir = discoverToonflowWorkspace(ctx.dir, options.工作区);

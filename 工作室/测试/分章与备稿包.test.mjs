@@ -238,6 +238,42 @@ test('分章导出、批量建章、编剧备稿包防剧透切片与设定同�
     });
     assert.equal(trialDeep.模型, 'gemini-4-carbon');
     assert.match(trialDeep.编剧指令, /遮蔽上帝视角核知情/);
+
+    // 8. 编剧 备稿包：原著节点阶段表、T3保留与“主持”触发角色卡
+    fs.writeFileSync(
+      path.join(settingDir, 'WORLD-001_规则.md'),
+      [
+        '# 世界规则',
+        '',
+        '| 原著节点 | 生效规则与限制 |',
+        '| --- | --- |',
+        '| Ch001–Ch004 | 保留 T3 规则条款，禁用 480p 渲染。 |',
+        '| Ch005–Ch006 | 第五章后期禁止泄漏条目。 |',
+        '',
+        '- 同句分叉限制：T3规则已生效但 Ch006 的远期机密不能剧透，其余照旧。',
+      ].join('\n'),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(roleDir, '05_高菁菁.md'),
+      '---\nname: 高菁菁\naliases: ["主持", "女主持"]\n---\n# 高菁菁\n\n- 声线：冷静专业播音腔\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(project, '来源/待接入/测试小说_ep4.txt'),
+      `${fullNovel}\n第4章 遇险补段\n直播间里的主持紧急播报现场。\n`,
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(project, '制作资料/原著分章/正文/Ch004.md'),
+      '# Ch004 第4章 遇险\n\n<!-- ORIGINAL_BODY_START -->\n第4章 遇险\n直播间里的主持紧急播报现场。\n',
+      'utf8',
+    );
+    const packCh4 = cli('编剧 备稿包', ['--章', '4', '--上集', 'EP03']);
+    assert.ok(packCh4.命中角色.includes('高菁菁'), `expected 高菁菁 in ${JSON.stringify(packCh4.命中角色)}`);
+    assert.match(packCh4.备稿正文, /T3 规则条款|T3规则已生效/);
+    assert.doesNotMatch(packCh4.备稿正文, /第五章后期禁止泄漏条目/);
+    assert.doesNotMatch(packCh4.备稿正文, /Ch006 的远期机密不能剧透/);
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
   }
