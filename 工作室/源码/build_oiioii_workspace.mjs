@@ -10,9 +10,9 @@ const MAX_REFERENCES = 50;
 
 export const DEFAULT_EPISODE_FILES = [
   { ep: 'ep1', title: '第1集(1.2.2)｜≤15s OiiOii 短段 (3段·29s)', file: '已完结画布/41 制作｜正剧第1集(1.2.2)分镜与回片.json' },
-  { ep: 'ep2', title: '第2集(2.0.0)｜≤15s OiiOii 短段 (5段·51s)', file: '42 制作｜正剧第2集(2.0.0)_丢掉果肉的人.json' },
-  { ep: 'ep3', title: '第3集(2.0.0)｜≤15s OiiOii 短段 (5段·45s)', file: '43 制作｜正剧第3集(2.0.0)_仓库有粮他挨冻.json' },
-  { ep: 'ep4', title: '第4集(2.0.0)｜≤15s OiiOii 短段 (5段·56s)', file: '44 制作｜正剧第4集(2.0.0)_黄果与旧洞.json' },
+  { ep: 'ep2', title: '第2集(2.0.0)｜≤15s OiiOii 短段 (5段·51s)', file: '已完结画布/42 制作｜正剧第2集(2.0.0)_丢掉果肉的人.json' },
+  { ep: 'ep3', title: '第3集(2.0.0)｜≤15s OiiOii 短段 (5段·45s)', file: '已完结画布/43 制作｜正剧第3集(2.0.0)_仓库有粮他挨冻.json' },
+  { ep: 'ep4', title: '第4集(2.0.0)｜≤15s OiiOii 短段 (5段·56s)', file: '已完结画布/44 制作｜正剧第4集(2.0.0)_黄果与旧洞.json' },
   { ep: 'ep5', title: '第5集(2.0.0)｜≤15s OiiOii 短段 (2段·22s)', file: '45 制作｜正剧第5集(2.0.0)_代价与八十万倍.json' },
 ];
 
@@ -475,7 +475,7 @@ export function collectCompositionPlan({
   files = DEFAULT_EPISODE_FILES,
   cache = {},
   dryRun = false,
-  maxDurationSeconds = 15,
+  maxDurationSeconds = 19,
 } = {}) {
   if (!toonsDir) throw new Error('collectCompositionPlan requires toonsDir');
   const uniqueMedia = new Map();
@@ -486,9 +486,15 @@ export function collectCompositionPlan({
     if (!fs.existsSync(canvasPath)) continue;
     const canvas = JSON.parse(fs.readFileSync(canvasPath, 'utf8'));
     const nodeById = new Map((canvas.nodes || []).map(n => [n.id, n]));
-    const vgs = (canvas.nodes || []).filter(
-      n => n.type === 'remote-videoGenerationNode' && Number(n.data?.duration) <= maxDurationSeconds,
-    );
+    const vgs = (canvas.nodes || []).filter(n => {
+      if (n.type !== 'remote-videoGenerationNode') return false;
+      const dur = Number(n.data?.duration);
+      const targetChannel = n.data?.targetChannel;
+      if (targetChannel && targetChannel !== 'oiioii') return false;
+      if (!(dur > 0 && dur <= maxDurationSeconds)) return false;
+      if (n.data?.mediaTask?.state === 'succeeded' || n.data?.outputs?.video?.value?.url) return false;
+      return true;
+    });
     const epNodes = [];
     vgs.forEach((n, idx) => {
       const cid = `${epInfo.ep}_n${idx + 1}`;
@@ -520,6 +526,10 @@ export function collectCompositionPlan({
       const slotMappings = buildSlotMappings(resolvedSlots);
       const rawPrompt = String(n.data?.prompt || '');
       const oiioiiPrompt = convertPromptTags(rawPrompt, slotMappings, safeTitle);
+      const rawResolution = String(n.data?.resolution || '1080p').trim();
+      if (/^480p$/i.test(rawResolution)) {
+        throw new Error(`Forbidden 480p resolution on ${epInfo.file} node ${n.id} (${safeTitle}): 480p draft previews are banned.`);
+      }
       epNodes.push({
         client_id: cid,
         ep: epInfo.ep.toUpperCase(),
@@ -528,7 +538,9 @@ export function collectCompositionPlan({
         title: safeTitle,
         duration: Number(n.data?.duration),
         ratio: String(n.data?.ratio || '16:9'),
-        resolution: String(n.data?.resolution || '720p'),
+        resolution: rawResolution,
+        mcpMethodName: String(n.data?.mcpMethodName || 'generate_video_seedance25'),
+        modelVersion: String(n.data?.modelVersion || 'seedance2.5'),
         rawPrompt,
         oiioiiPrompt,
         slotMappings,
@@ -580,8 +592,8 @@ export function collectCompositionPlan({
         slotMappings: slotMappingsWithUri,
         toonflowNodeId: node.toonflowNodeId,
         generation_config: {
-          mcp_method_name: 'generate_video_seedance25',
-          model_version: 'seedance2.5',
+          mcp_method_name: node.mcpMethodName || 'generate_video_seedance25',
+          model_version: node.modelVersion || 'seedance2.5',
           ratio: node.ratio,
           duration: node.duration,
           resolution: node.resolution,
@@ -617,6 +629,70 @@ export function collectCompositionPlan({
   return { mediaList, pendingUploads, nodes, groups, mapping };
 }
 
+/** Remove OiiOii-routed `remote-videoGenerationNode` duplicates from Toonflow canvases and keep `回片槽位` slots. */
+export function stripMigratedVgNodes({ toonsDir, mapping = [] } = {}) {
+  const byCanvas = new Map();
+  for (const entry of mapping) {
+    if (!entry?.toonflowCanvas) continue;
+    if (!byCanvas.has(entry.toonflowCanvas)) byCanvas.set(entry.toonflowCanvas, []);
+    byCanvas.get(entry.toonflowCanvas).push(entry);
+  }
+  let strippedCount = 0;
+  const canvasesTouched = [];
+  for (const [relCanvas, entries] of byCanvas) {
+    const absCanvas = path.join(toonsDir, relCanvas);
+    if (!fs.existsSync(absCanvas)) continue;
+    const cv = JSON.parse(fs.readFileSync(absCanvas, 'utf8'));
+    const targetIds = new Set(entries.map(e => e.toonflowNodeId).filter(Boolean));
+    const targetSegs = new Set(entries.map(e => String(e.seg || e.title || '').split('｜')[0].trim()).filter(Boolean));
+    const removedIds = new Set();
+    const nextNodes = [];
+    const slotAdditions = [];
+    const existingLabels = new Set((cv.nodes || []).map(n => String(n.data?.label || '')));
+
+    for (const n of cv.nodes || []) {
+      const seg = String(n.data?.label || '').split('｜')[0].trim();
+      const hasGenerated = Boolean(n.data?.outputs?.video?.value?.url || n.data?.mediaTask?.state === 'succeeded');
+      if (n.type === 'remote-videoGenerationNode' && !hasGenerated && (targetIds.has(n.id) || targetSegs.has(seg))) {
+        removedIds.add(n.id);
+        strippedCount++;
+        const matched = entries.find(e => e.toonflowNodeId === n.id) || entries.find(e => String(e.seg || e.title || '').split('｜')[0].trim() === seg);
+        const slotPrefix = `回片槽位｜${seg}`;
+        if (![...existingLabels].some(l => l.startsWith(slotPrefix))) {
+          const aidTag = matched?.oiioiiAssetId ? `（OiiOii ${matched.oiioiiAssetId.slice(0, 8)}）` : '';
+          const slotLabel = `${slotPrefix}${slotPrefix.includes(aidTag) ? '' : aidTag}`;
+          existingLabels.add(slotLabel);
+          slotAdditions.push({
+            id: `slot-${n.id.slice(0, 8)}`,
+            type: 'remote-textNode',
+            initialized: false,
+            position: n.position || { x: 1120, y: 0 },
+            data: {
+              label: slotLabel,
+              handles: [
+                { id: 'in', type: 'target', dataType: ['VIDEO', 'IMAGE', 'STRING', 'FILE'], label: '视频、图片、文本、文件输入' },
+                { id: 'text', type: 'source', dataType: 'STRING', label: '文本输出' },
+              ],
+              outputs: {},
+              model: '["Toonflow","deepseek-v4.1-flash"]',
+            },
+          });
+        }
+        continue;
+      }
+      nextNodes.push(n);
+    }
+
+    if (removedIds.size > 0) {
+      cv.nodes = [...nextNodes, ...slotAdditions];
+      cv.edges = (cv.edges || []).filter(e => !removedIds.has(e.target) && !removedIds.has(e.source));
+      fs.writeFileSync(absCanvas, JSON.stringify(cv, null, 2) + '\n', 'utf8');
+      canvasesTouched.push(relCanvas);
+    }
+  }
+  return { strippedCount, canvasesTouched };
+}
+
 /** Run the full dry-run, guarded create, or safe in-place update pipeline. */
 export function runBuildPipeline({
   toonsDir,
@@ -627,6 +703,9 @@ export function runBuildPipeline({
   existingAssetsFile = null,
   workspaceId: explicitWorkspaceId = null,
   targetWsName = DEFAULT_TARGET_WS_NAME,
+  idempotencyKey = 'ip004-ep1-5-short-drafts-v2-audio',
+  maxDurationSeconds = 19,
+  stripToonflowVg = null,
   dryRun = false,
   updateExisting = false,
   syncPrompt = false,
@@ -642,7 +721,7 @@ export function runBuildPipeline({
   const existingResult = loadDraftsResult(actualResultPath);
 
   if (dryRun) {
-    const plan = collectCompositionPlan({ toonsDir, files, cache, dryRun: true });
+    const plan = collectCompositionPlan({ toonsDir, files, cache, dryRun: true, maxDurationSeconds });
     const existingAssets = existingAssetsFile
       ? JSON.parse(fs.readFileSync(existingAssetsFile, 'utf8'))
       : null;
@@ -699,10 +778,10 @@ export function runBuildPipeline({
     throw new Error('Cannot run --update-existing: no existing workspace ID found via --workspace-id, drafts result, or remote search.');
   }
 
-  const preScan = collectCompositionPlan({ toonsDir, files, cache, dryRun: true });
+  const preScan = collectCompositionPlan({ toonsDir, files, cache, dryRun: true, maxDurationSeconds });
   if (preScan.nodes.length === 0 && hasExistingWorkspace) {
     throw new Error(
-      `Deduplication lock: 0 local <=15s VG nodes found while OiiOii workspace ${workspaceId} already exists. `
+      `Deduplication lock: 0 local <=${maxDurationSeconds}s VG nodes found while OiiOii workspace ${workspaceId} already exists. `
       + 'Refusing to rebuild or overwrite OiiOii drafts from empty Toonflow scan.',
     );
   }
@@ -719,12 +798,14 @@ export function runBuildPipeline({
     sleepMs(350);
   }
 
-  const plan = collectCompositionPlan({ toonsDir, files, cache, dryRun: false });
+  const plan = collectCompositionPlan({ toonsDir, files, cache, dryRun: false, maxDurationSeconds });
+  const shouldStripToonflowVg = stripToonflowVg === null ? !dryRun : Boolean(stripToonflowVg);
 
   if (updateExisting) {
     const assetLookup = buildExistingAssetLookup(remoteAssets, existingResult);
     const updateResults = [];
-    for (const node of plan.nodes) {
+    for (let i = 0; i < plan.nodes.length; i++) {
+      const node = plan.nodes[i];
       const existing = matchExistingAsset(node, assetLookup);
       const decision = buildSafeNodeUpdate(existing, node, { syncPrompt });
       if (decision.action === 'update') {
@@ -733,8 +814,14 @@ export function runBuildPipeline({
           throw new Error(`Node update failed for ${decision.assetId} (${node.client_id}): ${JSON.stringify(res)}`);
         }
       }
+      if (plan.mapping[i]) {
+        plan.mapping[i].oiioiiAssetId = existing?.assetId || existing?.asset_id || decision.assetId || null;
+      }
       updateResults.push(decision);
     }
+    const stripReport = shouldStripToonflowVg
+      ? stripMigratedVgNodes({ toonsDir, mapping: plan.mapping })
+      : { strippedCount: 0, canvasesTouched: [] };
     const ptsAfter = oiioii(['points', 'balance', '--json']);
     return {
       dryRun: false,
@@ -743,6 +830,7 @@ export function runBuildPipeline({
       pointsBefore: ptsBefore.data.points,
       pointsAfter: ptsAfter.data.points,
       pointsSpent: ptsBefore.data.points - ptsAfter.data.points,
+      strippedFromToonflow: stripReport,
       updateResults,
     };
   }
@@ -760,7 +848,7 @@ export function runBuildPipeline({
   const compRes = oiioii([
     'workspace', 'canvas', 'create', workspaceId,
     '--input', actualCompositionPath,
-    '--idempotency-key', 'ip004-ep1-5-short-drafts-v2-audio',
+    '--idempotency-key', idempotencyKey,
     '--json',
   ]);
   if (!compRes.ok) throw new Error(`Canvas create failed: ${JSON.stringify(compRes)}`);
@@ -778,6 +866,8 @@ export function runBuildPipeline({
     m.oiioiiAssetUri = m.oiioiiAssetId ? `hogi://asset/${m.oiioiiAssetId}` : null;
   }
 
+  const stripReport = shouldStripToonflowVg ? stripMigratedVgNodes({ toonsDir, mapping: plan.mapping }) : { strippedCount: 0, canvasesTouched: [] };
+
   const finalResult = {
     workspaceId,
     workspaceName: targetWsName,
@@ -788,6 +878,7 @@ export function runBuildPipeline({
     groupsCreated: compRes.data?.groups || [],
     nodesCreatedCount: compRes.data?.nodes?.length || 0,
     workspaceAssetsCount: assetsRes.data?.count || 0,
+    strippedFromToonflow: stripReport,
     mapping: plan.mapping,
   };
   fs.mkdirSync(path.dirname(actualResultPath), { recursive: true });
@@ -804,6 +895,11 @@ if (isMain) {
       'update-existing': { type: 'boolean', default: false },
       'sync-prompt': { type: 'boolean', default: false },
       'workspace-id': { type: 'string' },
+      'target-ws-name': { type: 'string' },
+      'idempotency-key': { type: 'string' },
+      'max-duration': { type: 'string' },
+      'strip-toonflow-vg': { type: 'boolean', default: false },
+      'keep-toonflow-vg': { type: 'boolean', default: false },
       'toons-dir': { type: 'string' },
       cache: { type: 'string' },
       result: { type: 'string' },
@@ -814,7 +910,7 @@ if (isMain) {
   });
   if (values.help || !values['toons-dir']) {
     console.log(
-      'Usage: node 工作室/源码/build_oiioii_workspace.mjs --toons-dir <dir> [--dry-run] [--update-existing] [--sync-prompt] [--workspace-id <id>] [--cache <file>] [--result <file>] [--composition <file>] [--existing-assets-file <file>]',
+      'Usage: node 工作室/源码/build_oiioii_workspace.mjs --toons-dir <dir> [--dry-run] [--update-existing] [--sync-prompt] [--strip-toonflow-vg] [--keep-toonflow-vg] [--max-duration <sec>] [--workspace-id <id>] [--target-ws-name <name>] [--idempotency-key <key>] [--cache <file>] [--result <file>] [--composition <file>] [--existing-assets-file <file>]',
     );
     process.exit(values.help ? 0 : 1);
   }
@@ -823,7 +919,11 @@ if (isMain) {
       dryRun: values['dry-run'],
       updateExisting: values['update-existing'],
       syncPrompt: values['sync-prompt'],
+      stripToonflowVg: values['keep-toonflow-vg'] ? false : (values['strip-toonflow-vg'] ? true : null),
+      maxDurationSeconds: values['max-duration'] ? Number(values['max-duration']) : 19,
       workspaceId: values['workspace-id'] || null,
+      targetWsName: values['target-ws-name'] || DEFAULT_TARGET_WS_NAME,
+      idempotencyKey: values['idempotency-key'] || 'ip004-ep1-5-short-drafts-v2-audio',
       toonsDir: path.resolve(values['toons-dir']),
       cachePath: values.cache,
       resultPath: values.result,

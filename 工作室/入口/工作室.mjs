@@ -6,20 +6,23 @@ import { fileURLToPath } from 'node:url';
 import { 本地路径, SHA, 读JSON, 文字 } from '../源码/存储.mjs';
 import { 初始化, 运行项目 } from '../源码/项目.mjs';
 import { 采用版本, 项目状态, 登记, 保存, 精确版本 } from '../源码/资产.mjs';
-import { 导入, 核验原文, 选章, 校验章节 } from '../源码/原文.mjs';
+import { 导入, 核验原文, 选章, 校验章节, 导出分章 } from '../源码/原文.mjs';
 import { 提示词, Toonflow文件夹, 双编译 } from '../源码/镜头.mjs';
 import { 核对Toonflow读回 } from '../源码/Toonflow读回.mjs';
 import { 同步检查 } from '../源码/同步检查.mjs';
-
 import { 分场试写输入 } from '../源码/分场试写.mjs';
+import { 生成备稿包, 同步设定入库 } from '../源码/编剧备稿.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const actions = {
   '编剧 试写输入': [false, '模型 选段 专属约束', 分场试写输入],
+  '编剧 备稿包': [false, '章 上集 角色 输出', 生成备稿包],
   '接入 原文预演': [false, '来源相对路径 原文SHA256 编码 模式 章节起始行', (c,r) => 导入(c,r,true)],
   '接入 导入原文': [true, '来源相对路径 原文SHA256 编码 模式 章节起始行', (c,r) => 导入(c,r,false)],
   '接入 核验原文': [false, '导入编号', 核验原文],
-  '接入 建立章节': [true, '导入编号 片段序号', 选章],
+  '接入 建立章节': [true, '导入编号 片段序号 章节范围 自动采用 采用依据', 选章],
+  '接入 导出分章': [false, '导入编号 输出目录', 导出分章],
+  '接入 同步设定': [true, '条目', 同步设定入库],
   '接入 登记资产': [true, '类型 标题 原因', 登记],
   '接入 保存版本': [true, '资产编号 版本号 原因 资产正文对象 来源资产JSON路径 文件', 保存],
   '质检 采用': [true, '资产编号 版本号 依据', 采用版本],
@@ -41,7 +44,7 @@ function resolveProjectForSync(explicitId) {
   throw Error('请通过 --项目 <编号> 显式指定要核对的项目。');
 }
 async function command() {
-  const strings = ['项目','请求','名称','幂等键','资产','版本','工作区','OiiOii目录'];
+  const strings = ['项目','请求','名称','幂等键','资产','版本','工作区','OiiOii目录','导入','输出','章','上集','角色'];
   const flags = ['帮助','help','json','check','offline'];
   const { values, positionals } = parseArgs({ allowPositionals: true, options: Object.fromEntries([
     ...strings.map(k => [k, { type: 'string' }]), ...flags.map(k => [k, { type: 'boolean' }])
@@ -61,8 +64,13 @@ async function command() {
     return result;
   }
   const id = 文字(values.项目, '--项目');
+  const directArgs = {
+    '接入 导出分章': ['请求','导入','输出'],
+    '编剧 备稿包': ['请求','章','上集','角色','输出'],
+  };
   const applicable = action === '接入 初始化' ? ['名称','幂等键'] : action === '接入 状态' ? ['资产']
-    : ['质检 章节正文','接入 读取版本'].includes(action) ? ['资产','版本'] : ['请求'];
+    : ['质检 章节正文','接入 读取版本'].includes(action) ? ['资产','版本']
+    : directArgs[action] ?? ['请求'];
   for (const k of Object.keys(values)) if (!['项目','json',...applicable].includes(k)) throw Error('该动作不接受 --' + k);
   if (action === '接入 初始化') return 初始化(root, values);
   if (action === '接入 状态') return 运行项目(root,id,false,c => 项目状态(c,values.资产));
@@ -74,7 +82,21 @@ async function command() {
   if (!Object.hasOwn(actions, action)) throw Error('未知命令：' + action);
   const [write, fields, handler] = actions[action];
   return 运行项目(root,id,write,c => {
-    const request = 读JSON(本地路径(c.dir, values.请求));
+    let request;
+    if (values.请求) {
+      request = 读JSON(本地路径(c.dir, values.请求));
+    } else if (action === '接入 导出分章') {
+      request = {};
+      if (values.导入 !== undefined) request.导入编号 = values.导入;
+      if (values.输出 !== undefined) request.输出目录 = values.输出;
+    } else if (action === '编剧 备稿包') {
+      request = { 章: values.章 };
+      if (values.上集 !== undefined) request.上集 = values.上集;
+      if (values.角色 !== undefined) request.角色 = values.角色;
+      if (values.输出 !== undefined) request.输出 = values.输出;
+    } else {
+      request = 读JSON(本地路径(c.dir, values.请求));
+    }
     if (!request || typeof request !== 'object' || Array.isArray(request)) throw Error('请求须为 JSON 对象。');
     const allowed = new Set([...fields.split(' '),'幂等键']);
     for (const k of Object.keys(request)) if (!allowed.has(k)) throw Error('该动作不接受请求字段：' + k);

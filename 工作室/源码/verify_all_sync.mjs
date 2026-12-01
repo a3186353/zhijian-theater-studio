@@ -5,15 +5,22 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { orderIncomingEdges, resolveSourceOutput, runOiioii } from './build_oiioii_workspace.mjs';
 
-export const DEFAULT_LEAKED_META_RE = /后期|剪辑|安全区|叠放|胶囊|角标|气泡|弹幕|校正|旧标题|旧版|样音|复读|不生字幕|观众字幕|仅取音色|仅借|左栏面特|正侧背定体态|确保字迹|严禁|绝不|切勿|免得|以免|防污染|干净底图|蜡像|眼部自发光|实心白块|黑条边栏|直播蓝框/u;
+export const DEFAULT_LEAKED_META_RE = /后期|剪辑|安全区|叠放|胶囊|角标|气泡|弹幕|刷屏|付费语音|蓝星观众|直播观众|画外观众|直播画外|校正|旧标题|旧版|样音|复读|不生字幕|观众字幕|仅取音色|仅借|左栏面特|正侧背定体态|确保字迹|严禁|绝不|切勿|免得|以免|防污染|干净底图|蜡像|眼部自发光|实心白块|黑条边栏|直播蓝框/u;
 
 export const DEFAULT_CLEAR_4VIEW_PATTERNS = [
   '田啸_征召冬装_对脸返修四视图',
+  '田啸_征召冬装_无针织拉严版_清晰四视图',
   '田小悦_搬前_清晰四视图',
   '田小悦_搬后_猫咪睡衣_清晰四视图',
   '田啸_搬前居家_清晰四视图',
   'imagee2b204a275834c91b99d4419113e2ed30',
   '094_田母搬后家居服_1.0.1',
+  '孔敏_战术装备_清晰四视图',
+  '曹云飞_砂卡其短马甲_裹布条版_清晰四视图',
+  '刘部长_战略部指挥服_清晰四视图',
+  '韩专家_战略部指挥服_清晰四视图',
+  '胡帆_战略部指挥服_清晰四视图',
+  '高菁菁_播报正装A_清晰四视图',
 ];
 
 export const DEFAULT_BANNED_HUD_BASENAMES = [
@@ -223,11 +230,19 @@ export function checkToonflowCanvases({
             }
           }
         }
+        const rawResolution = String(n.data?.resolution || '').trim();
+        const hasGenerated = Boolean(n.data?.outputs?.video?.value?.url || n.data?.mediaTask?.state === 'succeeded');
+        if (!hasGenerated && /^480p$/i.test(rawResolution)) {
+          errors.push(`${jf} ${seg}: resolution=${rawResolution} is forbidden (480p draft renders are banned; use 1080p or approved 720p).`);
+        }
         vgDetails.push({
           canvas: jf,
           nodeId: n.id,
           seg,
           duration: dur,
+          resolution: rawResolution || null,
+          targetChannel: n.data?.targetChannel || null,
+          hasGenerated,
           promptHash,
           refCount: refFiles.length,
           audioSumSeconds: Number(audSum.toFixed(3)),
@@ -348,7 +363,14 @@ export function checkOiioiiManifestAndRemote({
 
     pendingChecked++;
     const compDur = Number(compNode.generation_config?.duration);
+    const compRes = String(compNode.generation_config?.resolution || entry.resolution || '').trim();
+    if (/^480p$/i.test(compRes)) {
+      errors.push(`${entry.seg}: resolution=${compRes} is forbidden (480p draft renders are banned; Magi-2 / OiiOii short clips must target 1080p).`);
+    }
     const entryDur = Number(entry.duration);
+    if (!Number.isFinite(entryDur) || entryDur >= 20) {
+      errors.push(`${entry.seg}: OiiOii pending node duration=${entryDur}s >= 20s (>=20s long clips must be routed to Toonflow, not OiiOii)`);
+    }
     if (compDur !== entryDur) {
       errors.push(`${entry.seg}: drafts_result duration=${entryDur} != composition duration=${compDur}`);
     }
@@ -548,6 +570,55 @@ export function verifyAllSync({
 
   const canvasCheck = checkToonflowCanvases({ toonsDir, expectedVgSpecs, durationReader });
 
+  // Collect OiiOii/external-platform segment registries from all OiiOii* folders under toonsDir + active oiioiiDir.
+  const allExternalSegs = new Set();
+  const allExternalNodeIds = new Set();
+  const scanManifestDirs = new Set([actualOiioiiDir]);
+  if (toonsDir && fs.existsSync(toonsDir)) {
+    for (const ent of fs.readdirSync(toonsDir, { withFileTypes: true })) {
+      if (ent.isDirectory() && /^(?:OiiOii|Magi)/iu.test(ent.name)) {
+        scanManifestDirs.add(path.join(toonsDir, ent.name));
+      }
+    }
+  }
+  const duplicateErrors = [];
+  const resolvedActiveOiioii = path.resolve(actualOiioiiDir);
+  for (const dir of scanManifestDirs) {
+    const p = path.join(dir, 'oiioii_drafts_result.json');
+    if (!fs.existsSync(p)) continue;
+    try {
+      const dr = JSON.parse(fs.readFileSync(p, 'utf8'));
+      const isSiblingDir = path.resolve(dir) !== resolvedActiveOiioii;
+      for (const m of dr?.mapping || []) {
+        const s = String(m.seg || '').trim();
+        if (s) allExternalSegs.add(s);
+        if (m.toonflowNodeId) allExternalNodeIds.add(m.toonflowNodeId);
+        if (isSiblingDir && m.status === 'empty') {
+          const d = Number(m.duration);
+          if (!Number.isFinite(d) || d >= 20) {
+            duplicateErrors.push(
+              `${path.basename(dir)}/${s || m.client_id}: OiiOii pending node duration=${m.duration}s >= 20s (>=20s long clips must be routed to Toonflow, not OiiOii)`,
+            );
+          }
+        }
+      }
+    } catch { /* ignore unreadable siblings; primary draftsPath checked below */ }
+  }
+
+  // >=20s -> Toonflow; <20s -> OiiOii or designated external platform; zero duplicate generation nodes across both.
+  for (const vg of canvasCheck.vgDetails) {
+    if (allExternalSegs.has(vg.seg) || allExternalNodeIds.has(vg.nodeId)) {
+      duplicateErrors.push(
+        `Duplicate video generation node for ${vg.seg}: exists in both Toonflow (${vg.canvas} node ${vg.nodeId}) and OiiOii manifest. Remove Toonflow remote-videoGenerationNode and keep only 回片槽位 / remote-videoNode.`,
+      );
+    }
+    if (!vg.hasGenerated && (!Number.isFinite(vg.duration) || vg.duration < 20)) {
+      duplicateErrors.push(
+        `${vg.canvas} ${vg.seg}: duration=${vg.duration}s < 20s in Toonflow remote-videoGenerationNode (<20s short clips must be routed to Magi-2 1080p / OiiOii or another specified platform, keeping only 回片槽位 in Toonflow).`,
+      );
+    }
+  }
+
   let liveAssets = null;
   let balancePoints = null;
   const remoteErrors = [];
@@ -573,7 +644,7 @@ export function verifyAllSync({
     durationReader,
   });
 
-  const errors = [...canvasCheck.errors, ...remoteErrors, ...oiioiiCheck.errors];
+  const errors = [...canvasCheck.errors, ...duplicateErrors, ...remoteErrors, ...oiioiiCheck.errors];
   const passes = [...canvasCheck.passes, ...oiioiiCheck.passes];
   const ok = errors.length === 0;
 

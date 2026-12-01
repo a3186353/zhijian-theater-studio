@@ -14,10 +14,11 @@ const REQUIRED_SKILLS = [
   'blender-mcp',
 ];
 
-const STUB_REL_PATHS = new Set([
+const RETIRED_SKILL_FILES = [
   'jimeng-video-prompts/references/输入方式与成稿.md',
   'comic-image-assets/references/母版与视角.md',
-]);
+  'comic-studio/references/GPT-6.2可视化剧本.md',
+];
 
 function walkFiles(dir) {
   if (!existsSync(dir)) return [];
@@ -75,6 +76,7 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
     skillMaxBytes: opts.skillMaxBytes ?? 9000,
     refMaxBytes: opts.refMaxBytes ?? 6000,
     totalMaxBytes: opts.totalMaxBytes ?? 80000,
+    recordMaxBytes: opts.recordMaxBytes ?? 10240,
     dupMinLen: opts.dupMinLen ?? 26,
   };
   const issues = [];
@@ -83,7 +85,16 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
     return { ok: false, totalBytes: 0, fileSizes: [], issues: ['缺少 .agents/skills/ 目录'], brokenLinks: [], duplicates: [] };
   }
 
-  // 1. 体积检查
+  // 1. 体积与退役空壳防回流检查
+  for (const retiredRel of RETIRED_SKILL_FILES) {
+    if (existsSync(join(skillsRoot, retiredRel))) {
+      issues.push(`已清理的过时/空壳 Skill 文件回流: .agents/skills/${retiredRel}`);
+    }
+  }
+  if (existsSync(join(rootDir, 'skills-backup-20261126'))) {
+    issues.push('根目录仍残留未归档的历史备份目录: skills-backup-20261126');
+  }
+
   const allSkillFiles = walkFiles(skillsRoot);
   const fileSizes = [];
   let totalBytes = 0;
@@ -103,7 +114,7 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
     issues.push(`.agents/skills/ 整树总量超限 (${totalBytes} B > ${limits.totalMaxBytes} B)`);
   }
 
-  // 2. 路由表、新 Skill 先登记与仲裁规则
+  // 2. 路由表、新 Skill 先登记、外部隔离与仲裁规则
   const indexPath = join(skillsRoot, 'SKILL-INDEX.md');
   let indexText = '';
   if (!existsSync(indexPath)) {
@@ -115,6 +126,9 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
       issues.push('SKILL-INDEX.md 缺少大文件禁全文加载规则');
     }
     if (!indexText.includes('加载清单')) issues.push('SKILL-INDEX.md 缺少任务开头输出加载清单规则');
+    if (!indexText.includes('dreamina-canvas-cli') || !indexText.includes('xyq')) {
+      issues.push('SKILL-INDEX.md 缺少外部全局多媒体 Skill（dreamina-canvas-cli / xyq-*）隔离规则');
+    }
   }
 
   const skillDirs = readdirSync(skillsRoot, { withFileTypes: true })
@@ -152,7 +166,7 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
   const openfilmMd = join(skillsRoot, 'openfilm', 'SKILL.md');
   if (existsSync(openfilmMd)) {
     const oText = readFileSync(openfilmMd, 'utf8');
-    for (const kw of ['720p', 'look --full', '-14 LUFS', 'film.html', '99 总台', '缓存清理']) {
+    for (const kw of ['1080p', '720p', 'look --full', '-14 LUFS', 'film.html', '99 总台', '缓存清理']) {
       if (!oText.includes(kw)) issues.push(`openfilm/SKILL.md 缺少必需关键词: ${kw}`);
     }
     const oYaml = join(skillsRoot, 'openfilm', 'agents', 'openai.yaml');
@@ -190,28 +204,64 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
     issues.push('DO-NOT-LOAD/assets/取用表.md 必须替换为指向 comic-audio 剪辑取用表的一句话指针');
   }
 
-  // 5. Canonical verifier & retired verify scripts
-  if (!existsSync(join(rootDir, '工作室', '源码', 'verify_all_final.js'))) {
-    issues.push('缺少唯一规范终检脚本 工作室/源码/verify_all_final.js');
+  // 5. 现役参数化同步门禁与退役脚本核查
+  for (const activeVerifier of ['同步检查.mjs', 'verify_all_sync.mjs', 'verify_newapivideo_preflight.mjs']) {
+    if (!existsSync(join(rootDir, '工作室', '源码', activeVerifier))) {
+      issues.push(`缺少现役四端同步门禁脚本: 工作室/源码/${activeVerifier}`);
+    }
+  }
+  if (existsSync(join(rootDir, '工作室', '源码', 'verify_all_final.js'))) {
+    issues.push('已退役快照脚本 verify_all_final.js 仍留在 工作室/源码/ 中');
   }
   const retireNote = join(retiredRoot, '校验脚本退役说明.md');
   if (!existsSync(retireNote)) {
     issues.push('缺少 工作室/资料来源/已退役/校验脚本退役说明.md');
   } else {
     const rText = readFileSync(retireNote, 'utf8');
-    if (!rText.includes('verify_all_sync.mjs') || !rText.includes('verify_newapivideo_preflight.mjs')) {
-      issues.push('校验脚本退役说明.md 未列出两条已退役脚本');
+    if (!rText.includes('verify_all_final') || !rText.includes('verify_all_sync.mjs') || !rText.includes('verify_newapivideo_preflight.mjs')) {
+      issues.push('校验脚本退役说明.md 未完整登记已退役脚本清单');
     }
   }
 
-  // 6. 零断链 & 锚点完整性检查
+  const recordsDir = join(rootDir, '任务记录');
+  const activeRecords = existsSync(recordsDir)
+    ? readdirSync(recordsDir, { withFileTypes: true })
+      .filter(e => e.isFile() && e.name.endsWith('.md'))
+      .map(e => join(recordsDir, e.name))
+    : [];
+  for (const recAbs of activeRecords) {
+    const recBytes = statSync(recAbs).size;
+    if (recBytes > limits.recordMaxBytes) {
+      const relRec = relative(rootDir, recAbs).replace(/\\/g, '/');
+      issues.push(`任务记录超限 (${recBytes} B > ${limits.recordMaxBytes} B，须拆索引归档): ${relRec}`);
+    }
+  }
+
+  // 6. 零断链 & 锚点完整性检查（含现役资料来源、docs、任务记录与 IP004/README.md）
   const brokenLinks = [];
+  const sourceDocsDir = join(rootDir, '工作室', '资料来源');
+  const sourceDocs = existsSync(sourceDocsDir)
+    ? readdirSync(sourceDocsDir, { withFileTypes: true })
+      .filter(e => e.isFile() && e.name.endsWith('.md'))
+      .map(e => join(sourceDocsDir, e.name))
+    : [];
+  const docsDir = join(rootDir, 'docs');
+  const docsFiles = existsSync(docsDir)
+    ? readdirSync(docsDir, { withFileTypes: true })
+      .filter(e => e.isFile() && e.name.endsWith('.md'))
+      .map(e => join(docsDir, e.name))
+    : [];
+  const ip004Readme = join(rootDir, '项目', 'IP004', 'README.md');
+
   const docCandidates = [
     ...allSkillFiles.filter(p => p.endsWith('.md')),
     join(rootDir, 'AGENTS.md'),
     join(rootDir, 'README.md'),
     join(rootDir, '工作室', '制作工作流.md'),
     join(rootDir, '工作室', '入口', '使用.md'),
+    ...sourceDocs,
+    ...docsFiles,
+    ...(existsSync(ip004Readme) ? [ip004Readme] : []),
     join(retiredRoot, 'DO-NOT-LOAD', 'SKILL.md'),
     join(retiredRoot, 'DO-NOT-LOAD', 'assets', '取用表.md'),
     join(retiredRoot, '校验脚本退役说明.md'),
@@ -228,13 +278,12 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
   for (const absDoc of docCandidates) {
     const docText = readFileSync(absDoc, 'utf8');
     const relDoc = relative(rootDir, absDoc).replace(/\\/g, '/');
-    const isStub = STUB_REL_PATHS.has(relative(skillsRoot, absDoc).replace(/\\/g, '/'));
     const isRetired = relDoc.includes('已退役/');
-    for (const m of docText.matchAll(/\[[^\]]+\]\(([^)]+)\)/g)) {
-      const target = m[1].trim().replace(/^<|>$/g, '');
+    for (const m of docText.matchAll(/\[[^\]]+\]\(<([^>]+)>\)|\[[^\]]+\]\(([^)]+)\)/g)) {
+      const target = (m[1] ?? m[2]).trim();
       if (/^(https?:|mailto:|conversation:)/i.test(target)) continue;
-      if (!isStub && !isRetired && /(输入方式与成稿\.md|母版与视角\.md)/.test(target)) {
-        brokenLinks.push(`现役文档仍指向未拆分旧名 (${relDoc} -> ${target})`);
+      if (!isRetired && /(输入方式与成稿\.md|母版与视角\.md|GPT-6\.2可视化剧本\.md)/.test(target)) {
+        brokenLinks.push(`现役文档仍指向已清理/未拆分旧名 (${relDoc} -> ${target})`);
       }
       if (!isRetired && /comic-capcut-post/.test(target)) {
         brokenLinks.push(`现役文档仍链接已退役目录 (${relDoc} -> ${target})`);
@@ -253,23 +302,6 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
   }
   for (const bl of brokenLinks) issues.push(bl);
 
-  // 若存在备份，检查所有原始锚点均无丢失
-  const backupDir = join(rootDir, 'skills-backup-20261126');
-  if (existsSync(backupDir)) {
-    for (const origAbs of walkFiles(backupDir).filter(p => p.endsWith('.md'))) {
-      const rel = relative(backupDir, origAbs).replace(/\\/g, '/');
-      const curAbs = join(skillsRoot, rel);
-      if (!existsSync(curAbs)) {
-        issues.push(`备份文件对应目标失踪: .agents/skills/${rel}`);
-        continue;
-      }
-      const curAnchors = getAnchors(curAbs);
-      for (const a of extractMarkdownAnchors(readFileSync(origAbs, 'utf8'))) {
-        if (!curAnchors.has(a)) issues.push(`原有锚点丢失: .agents/skills/${rel}#${a}`);
-      }
-    }
-  }
-
   // 7. 跨文件重复规则检测
   const seenSentences = new Map();
   const duplicates = [];
@@ -277,7 +309,7 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
     ...allSkillFiles.filter(p => {
       if (!p.endsWith('.md')) return false;
       const rel = relative(skillsRoot, p).replace(/\\/g, '/');
-      return rel !== 'SKILL-INDEX.md' && !STUB_REL_PATHS.has(rel);
+      return rel !== 'SKILL-INDEX.md';
     }),
     join(retiredRoot, 'DO-NOT-LOAD', 'SKILL.md'),
     join(retiredRoot, 'DO-NOT-LOAD', 'assets', '取用表.md'),

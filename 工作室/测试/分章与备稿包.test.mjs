@@ -1,0 +1,244 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const sha256 = buf => crypto.createHash('sha256').update(buf).digest('hex');
+
+test('分章导出、批量建章、编剧备稿包防剧透切片与设定同步入库', () => {
+  const root = fileURLToPath(new URL('../../', import.meta.url));
+  const base = path.join(root, '工作室', '测试');
+  const temp = fs.mkdtempSync(path.join(base, '.分章备稿-'));
+  const id = 'PACK01';
+  const project = path.join(temp, '项目', id);
+
+  try {
+    fs.cpSync(path.join(root, '工作室/源码'), path.join(temp, '工作室/源码'), { recursive: true });
+    fs.cpSync(path.join(root, '.agents/skills/comic-studio'), path.join(temp, '.agents/skills/comic-studio'), { recursive: true });
+    for (const file of ['工作室/入口/工作室.mjs', '配置/提示词策略.json']) {
+      fs.mkdirSync(path.dirname(path.join(temp, file)), { recursive: true });
+      fs.copyFileSync(path.join(root, file), path.join(temp, file));
+    }
+
+    const cli = (cmd, args = []) => {
+      const result = spawnSync(
+        process.execPath,
+        [path.join(temp, '工作室/入口/工作室.mjs'), ...cmd.split(' '), '--项目', id, '--json', ...args],
+        { cwd: base, encoding: 'utf8' },
+      );
+      assert.equal(result.status, 0, result.stderr || result.stdout);
+      return JSON.parse(result.stdout).结果;
+    };
+
+    const request = (cmd, data) => {
+      const req = '文档/操作请求/本次.json';
+      fs.writeFileSync(path.join(project, req), JSON.stringify(data));
+      return cli(cmd, ['--请求', req]);
+    };
+
+    cli('接入 初始化', ['--名称', '分章备稿测试']);
+
+    const ch1Raw = '第1章 起步\n林野拿着旧铁勺站在风雪里。\n';
+    const ch2Raw = '第2章 入洞\n林野与阿青在山洞里生起火堆。\n';
+    const ch3Raw = '第3章 远行\n远方大妖在第十章才会登场。\n';
+    const ch4Raw = '第4章 遇险\n遇险伏笔。\n';
+    const ch5Raw = '第5章 破局\n破局伏笔。\n';
+    const ch6Raw = '第6章 远期巨兽\n第六章的绝密巨兽。\n';
+    const fullNovel = `序言\n${ch1Raw}${ch2Raw}${ch3Raw}${ch4Raw}${ch5Raw}${ch6Raw}`;
+    fs.writeFileSync(path.join(project, '来源/待接入/测试小说.txt'), fullNovel, 'utf8');
+
+    const { 导入编号 } = request('接入 导入原文', {
+      来源相对路径: '来源/待接入/测试小说.txt',
+      模式: '自动',
+      幂等键: 'novel-1',
+    });
+
+    // 1. 批量按章节范围建立 CH 并自动采用，且重复执行幂等
+    const batch1 = request('接入 建立章节', {
+      导入编号,
+      章节范围: '1-6',
+      自动采用: true,
+      幂等键: 'batch-1-6',
+    });
+    assert.equal(batch1.章节.length, 6);
+    assert.ok(batch1.章节.every(c => c.已采用 === true));
+    const batchRetry = request('接入 建立章节', {
+      导入编号,
+      章节范围: '1-6',
+      自动采用: true,
+      幂等键: 'batch-1-6',
+    });
+    assert.equal(batchRetry.幂等复用, true);
+
+    // 2. 导出分章并验证每章正文与原稿字节 SHA-256 100% 匹配
+    const exported = cli('接入 导出分章');
+    assert.equal(exported.章节数, 6);
+    assert.equal(exported.已建CH数, 6);
+    assert.ok(fs.existsSync(path.join(project, exported.目录文件)));
+
+    const expectedBodies = [ch1Raw, ch2Raw, ch3Raw, ch4Raw, ch5Raw, ch6Raw];
+    for (let i = 0; i < expectedBodies.length; i++) {
+      const chFile = path.join(project, `制作资料/原著分章/正文/Ch00${i + 1}.md`);
+      const text = fs.readFileSync(chFile, 'utf8');
+      const marker = '<!-- ORIGINAL_BODY_START -->\n';
+      const bodyPart = text.slice(text.indexOf(marker) + marker.length);
+      assert.equal(sha256(Buffer.from(bodyPart, 'utf8')), sha256(Buffer.from(expectedBodies[i], 'utf8')));
+    }
+
+    // 3. 准备索引卡、WORLD、PROP、STATE、PLOT 及角色静态卡
+    const settingDir = path.join(project, '制作资料/剧情与设定');
+    const roleDir = path.join(settingDir, '角色');
+    fs.mkdirSync(roleDir, { recursive: true });
+
+    fs.writeFileSync(
+      path.join(project, '制作资料/原著分章/索引卡/卷01_Ch001-006.md'),
+      [
+        '# 卷01',
+        '',
+        '### 第1章 起步（L2–L3）',
+        '- 核心事件：林野起步。',
+        '### 第2章 入洞（L4–L5）',
+        '- 核心事件：林野与阿青生火。',
+        '### 第3章 远行（L6–L7）',
+        '- 核心事件：伏笔过渡。',
+        '### 第4章 遇险（L8–L9）',
+        '- 核心事件：前瞻遇险。',
+        '### 第5章 破局（L10–L11）',
+        '- 核心事件：前瞻破局。',
+        '### 第6章 远期巨兽（L12–L13）',
+        '- 核心事件：不可剧透的远期巨兽绝密内容。',
+      ].join('\n'),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(settingDir, 'WORLD-001_规则.md'),
+      '# 世界规则\n\n| 时点 | 生效规则与限制 |\n| --- | --- |\n| 第1—5章 | 零点上传 |\n| 第6章 | 解锁全天直播 |\n| 第40章 | 外星文明降临 |\n\n能力：基础识别第1章取得。超凡一击第48章取得。\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(settingDir, 'PROP_道具台账.md'),
+      '# 道具\n\n| 编号 | 名称 | 首次出现章 | 说明 |\n| --- | --- | :---: | --- |\n| P1 | 旧铁勺 | 第1章 | 初始道具 |\n| P2 | 后期合金枪 | 第40章 | 后期武器 |\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(settingDir, 'STATE-001_状态.md'),
+      '# 状态\n\n| 集 | 入 | 出 | 集末外观与道具结余 |\n| --- | --- | --- | --- |\n| **第 1 集** | 开篇 | 入林 | 旧铁勺在手 |\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(settingDir, 'PLOT-001_主线.md'),
+      '# 主线\n\n| 编号 | 原著章节与高潮 | 已有资产 | 待定调 |\n| --- | --- | --- | --- |\n| **1** | **第 2 章《山洞生火》** | 无 | 写实还是爽燃 |\n',
+      'utf8',
+    );
+
+    fs.writeFileSync(path.join(roleDir, '01_林野.md'), '---\nname: "林野"\n---\n# 林野｜静态卡\n> 统一归口 [STATE-001](../STATE-001.md)\n\n男主。', 'utf8');
+    fs.writeFileSync(path.join(roleDir, '02_阿青.md'), '# 阿青｜静态卡\n女二。', 'utf8');
+    fs.writeFileSync(path.join(roleDir, '03_反派大妖.md'), '# 反派大妖｜静态卡\n第10章出场。', 'utf8');
+
+    // 4. 运行 编剧 备稿包：目标第2章（同时验证 --输出 时 stdout 不回传全文）
+    const pack = cli('编剧 备稿包', ['--章', '2', '--上集', 'EP01', '--输出', '生产过程/制作准备/EP2备稿.md']);
+    assert.deepEqual(pack.目标章节, [2]);
+    assert.equal(pack.备稿正文, undefined);
+    assert.deepEqual(pack.命中角色, ['林野', '阿青']);
+    assert.ok(pack.已屏蔽后期规则章.includes('第6章'));
+    assert.ok(pack.已屏蔽后期规则章.includes('第40章'));
+    assert.ok(pack.命中高潮预警.some(w => w.includes('第 2 章')));
+
+    const packMd = fs.readFileSync(path.join(project, '生产过程/制作准备/EP2备稿.md'), 'utf8');
+    assert.match(packMd, /零点上传/);
+    assert.match(packMd, /基础识别第1章取得/);
+    assert.doesNotMatch(packMd, /超凡一击第48章取得/);
+    assert.doesNotMatch(packMd, /解锁全天直播/);
+    assert.doesNotMatch(packMd, /外星文明降临/);
+    assert.match(packMd, /旧铁勺/);
+    assert.doesNotMatch(packMd, /后期合金枪/);
+    assert.doesNotMatch(packMd, /反派大妖｜静态卡/);
+    // 卷卡窗口裁剪（maxCh=2 => 仅保留至第5章，第6章应被折叠）
+    assert.match(packMd, /### 第5章 破局/);
+    assert.doesNotMatch(packMd, /不可剧透的远期巨兽绝密内容/);
+    assert.match(packMd, /已自动折叠远期章节索引（>第 5 章）：共 1 章/);
+    // 目标章正文带真实原著行号，角色卡无 frontmatter/双层加粗破损
+    assert.match(packMd, /\[L4\] 第2章 入洞/);
+    assert.match(packMd, /\[L5\] 林野与阿青在山洞里生起火堆。/);
+    assert.doesNotMatch(packMd, /\*\*\[\*\*1\*\*/);
+    assert.doesNotMatch(packMd, /STATE-001\)\r?\n/);
+
+    // 5. 验证 PLOT-001 多版本去重、第 3 列章节高潮识别，以及 WORLD-001 表格/样例 [第N章] 防剧透
+    fs.writeFileSync(
+      path.join(settingDir, 'WORLD-001_规则.md'),
+      [
+        '# 世界规则',
+        '',
+        '| 时点 | 生效规则与限制 |',
+        '| --- | --- |',
+        '| 第1—5章 | 零点上传 |',
+        '| 第6章 | 解锁全天直播 |',
+        '| 第40章 | 外星文明降临 |',
+        '',
+        '| 账本项 | 明细 |',
+        '| --- | --- |',
+        '| 前期账本 | 第1章初始 0 分；第12章大后期 9999 分 |',
+        '',
+        '- 样例（风翼鹰 [第12章]）：高危目标 310kg 绝密数值。',
+        '能力：基础识别第1章取得。超凡一击第48章取得。',
+      ].join('\n'),
+      'utf8',
+    );
+    fs.rmSync(path.join(settingDir, 'PLOT-001_主线.md'));
+    fs.writeFileSync(
+      path.join(settingDir, 'PLOT-001_剧情主线_1.0.0.md'),
+      '# 主线 v1\n\n| 编号 | 原著章节与高潮 | 已有资产 | 待定调 |\n| --- | --- | --- | --- |\n| **OLD** | **第 2 章《旧版山洞》** | 旧asset | 旧定调 |\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(settingDir, 'PLOT-001_剧情主线_2.0.0.md'),
+      '# 主线 v2\n\n| 编号 | 对应集数锚点 | 原著章节与高潮 / 大场面 | 已有资产基础 | 须主动提请主人定调的问题 |\n| --- | --- | --- | --- | --- |\n| **NEW2** | **EP02** | **第 2 章《新版五列山洞高潮》** | 无 | 五列识别验证 |\n',
+      'utf8',
+    );
+    const packV2 = cli('编剧 备稿包', ['--章', '2', '--上集', 'EP01', '--输出', '生产过程/制作准备/EP2备稿V2.md']);
+    assert.ok(packV2.命中高潮预警.some(w => w.includes('新版五列山洞高潮') && w.includes('EP02')));
+    assert.ok(!packV2.命中高潮预警.some(w => w.includes('旧版山洞')));
+    const packV2Md = fs.readFileSync(path.join(project, '生产过程/制作准备/EP2备稿V2.md'), 'utf8');
+    assert.doesNotMatch(packV2Md, /高危目标 310kg/);
+    assert.doesNotMatch(packV2Md, /第12章大后期 9999 分/);
+    assert.match(packV2Md, /第1章初始 0 分/);
+
+    // 6. 测试 接入 同步设定 批量登记/保存/采用 + 幂等跳过
+    const syncReq = {
+      幂等键: 'sync-settings-1',
+      条目: [
+        { 类型: 'WORLD', 标题: '世界规则', 版本号: '1.0.0', 文件: '制作资料/剧情与设定/WORLD-001_规则.md', 采用: true, 依据: '测试采用' },
+        { 类型: 'PROP', 标题: '道具台账', 版本号: '1.0.0', 文件: '制作资料/剧情与设定/PROP_道具台账.md', 采用: true, 依据: '测试采用' },
+      ],
+    };
+    const syncRes1 = request('接入 同步设定', syncReq);
+    assert.equal(syncRes1.处理条数, 2);
+    assert.equal(syncRes1.明细[0].采用状态, '已采用');
+    // 换新幂等键再跑同一文件内容，应触发版本内容级幂等跳过
+    const syncRes2 = request('接入 同步设定', { ...syncReq, 幂等键: 'sync-settings-2' });
+    assert.equal(syncRes2.明细[0].保存状态, '幂等跳过');
+    assert.equal(syncRes2.明细[0].采用状态, '已采用(幂等)');
+
+    // 7. 测试模型无关的 编剧 试写输入（默认与 专属约束: true）
+    const trialDefault = request('编剧 试写输入', {
+      模型: 'gemini-4-carbon',
+      选段: '制作资料/原著分章/正文/Ch001.md',
+    });
+    assert.equal(trialDefault.模型, 'gemini-4-carbon');
+    assert.match(trialDefault.编剧指令, /S1–S3/);
+    assert.doesNotMatch(trialDefault.编剧指令, /遮蔽上帝视角核知情/);
+
+    const trialDeep = request('编剧 试写输入', {
+      模型: 'gemini-4-carbon',
+      选段: '制作资料/原著分章/正文/Ch001.md',
+      专属约束: true,
+    });
+    assert.equal(trialDeep.模型, 'gemini-4-carbon');
+    assert.match(trialDeep.编剧指令, /遮蔽上帝视角核知情/);
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});

@@ -4,13 +4,12 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { wavDurationSeconds } from './verify_all_sync.mjs';
 
-const DEFAULT_CANVASES = [
-  '41 制作｜正剧第1集(1.2.2)分镜与回片.json',
-  '42 制作｜正剧第2集(2.0.0)_丢掉果肉的人.json',
-  '43 制作｜正剧第3集(2.0.0)_仓库有粮他挨冻.json',
-  '44 制作｜正剧第4集(2.0.0)_黄果与旧洞.json',
-  '45 制作｜正剧第5集(2.0.0)_代价与八十万倍.json',
-];
+function discoverActiveEpisodeCanvases(workspaceDir) {
+  if (!workspaceDir || !fs.existsSync(workspaceDir)) return [];
+  return fs.readdirSync(workspaceDir)
+    .filter(name => /^4[1-9] .*\.json$/u.test(name))
+    .sort();
+}
 
 const MIME_BY_EXT = {
   '.png': 'image/png',
@@ -93,7 +92,7 @@ export async function runNewApiVideoPreflight({
     || (providerPath ? await loadProviderFromFile(providerPath) : null)
     || createOfflineMockProvider();
 
-  const targetCanvases = canvases || DEFAULT_CANVASES.filter(name => fs.existsSync(path.join(workspaceDir, name)));
+  const targetCanvases = canvases || discoverActiveEpisodeCanvases(workspaceDir);
   const origGlobalFetch = globalThis.fetch;
   let currentCapturer = null;
   globalThis.fetch = async (url, init) => {
@@ -103,6 +102,22 @@ export async function runNewApiVideoPreflight({
 
   const results = [];
   let totalNodes = 0;
+
+  const siblingOiioiiSegs = new Set();
+  const siblingOiioiiNodeIds = new Set();
+  for (const ent of fs.readdirSync(workspaceDir, { withFileTypes: true })) {
+    if (!ent.isDirectory() || !/^OiiOii/u.test(ent.name)) continue;
+    const drPath = path.join(workspaceDir, ent.name, 'oiioii_drafts_result.json');
+    if (!fs.existsSync(drPath)) continue;
+    try {
+      const dr = JSON.parse(fs.readFileSync(drPath, 'utf8'));
+      for (const m of dr.mapping || []) {
+        if (m.toonflowNodeId) siblingOiioiiNodeIds.add(m.toonflowNodeId);
+        const mSeg = String(m.seg || m.title || '').split('｜')[0].trim();
+        if (mSeg) siblingOiioiiSegs.add(mSeg);
+      }
+    } catch { /* skip unreadable manifest */ }
+  }
 
   try {
     for (const canvasName of targetCanvases) {
@@ -157,6 +172,24 @@ export async function runNewApiVideoPreflight({
         const modelTuple = typeof vg.data?.model === 'string' ? JSON.parse(vg.data.model) : vg.data?.model;
         const modelId = Array.isArray(modelTuple) ? modelTuple[1] : modelTuple;
         const short = (vg.data?.label || vg.label || '').split('｜')[0];
+        const dur = Number(vg.data?.duration);
+        const hasGenerated = Boolean(vg.data?.outputs?.video?.value?.url || vg.data?.mediaTask?.state === 'succeeded');
+        const rawResolution = String(vg.data?.resolution || '').trim();
+        if (!hasGenerated && /^480p$/i.test(rawResolution)) {
+          throw new Error(
+            `PREFLIGHT BLOCKED on ${canvasName} :: ${short} (${vg.id}): resolution=${rawResolution} is forbidden (480p draft renders banned).`,
+          );
+        }
+        if (!hasGenerated && (!Number.isFinite(dur) || dur < 20)) {
+          throw new Error(
+            `PREFLIGHT BLOCKED on ${canvasName} :: ${short} (${vg.id}): duration=${vg.data?.duration}s < 20s (<20s short clips must be routed to OiiOii or designated platform, not Toonflow newApiVideo).`,
+          );
+        }
+        if (siblingOiioiiNodeIds.has(vg.id) || (short && siblingOiioiiSegs.has(short))) {
+          throw new Error(
+            `PREFLIGHT BLOCKED on ${canvasName} :: ${short} (${vg.id}): duplicate video generation node also exists in OiiOii manifest.`,
+          );
+        }
         const audDurSum = audios.reduce((s, a) => s + a.duration, 0);
         if (audDurSum > maxAudioSeconds) {
           throw new Error(`${short} audio duration sum ${audDurSum.toFixed(3)}s > ${maxAudioSeconds}s`);

@@ -1,5 +1,6 @@
 interface:
   display_name: "漫剧图片资产"
-  short_description: "设计漫剧服装、场景道具、剧内界面与节目包装，补视角、局部修图或写提示词"
+  short_description: "设计服化道、场景道具、通用四层UI/HUD与节目包装，补视角、送模四视图、局部修图或静态提示词"
+
 policy:
   allow_implicit_invocation: true

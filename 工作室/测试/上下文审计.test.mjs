@@ -24,19 +24,40 @@ test('上下文审计阻断未登记 Skill、超限文件、断链、重复规�
     fs.cpSync(path.join(ROOT, '工作室', '资料来源'), path.join(tmp, '工作室', '资料来源'), { recursive: true });
     fs.cpSync(path.join(ROOT, '工作室', '示例'), path.join(tmp, '工作室', '示例'), { recursive: true });
     fs.cpSync(path.join(ROOT, '工作室', '源码'), path.join(tmp, '工作室', '源码'), { recursive: true });
+    fs.cpSync(path.join(ROOT, '工作室', '模板'), path.join(tmp, '工作室', '模板'), { recursive: true });
+    if (fs.existsSync(path.join(ROOT, 'docs'))) {
+      fs.cpSync(path.join(ROOT, 'docs'), path.join(tmp, 'docs'), { recursive: true });
+    }
     fs.mkdirSync(path.join(tmp, '工作室', '入口'), { recursive: true });
     fs.mkdirSync(path.join(tmp, '工作室', '测试'), { recursive: true });
     fs.writeFileSync(path.join(tmp, '工作室', '测试', '提示词预算.test.mjs'), '// stub\n');
-    for (const dir of ['任务记录/历史归档', 'dot收件']) fs.mkdirSync(path.join(tmp, dir), { recursive: true });
+    for (const dir of ['任务记录/历史归档', 'dot收件', '项目/IP004/任务记录', '项目/IP004/制作资料/界面与特效']) {
+      fs.mkdirSync(path.join(tmp, dir), { recursive: true });
+    }
     for (const doc of [
       '任务记录/2026-11-20_公共底座首轮建设.md',
       '任务记录/2026-11-20_第二轮专业创作升级.md',
       '任务记录/2026-11-20_第三轮通用制作链.md',
       '任务记录/2026-11-20_IP004可视化剧本对照试写.md',
+      '任务记录/2026-11-25_第147项_规则知识与制作经验迁移评估.md',
+      'dot收件/2026-11-19_原云端任务_通用交付摘录.md',
+      '项目/IP004/制作资料/界面与特效/IP004_UI与HUD统一总库清单_v3.md',
     ]) fs.writeFileSync(path.join(tmp, doc), '# stub\n');
+    fs.writeFileSync(
+      path.join(tmp, '项目/IP004/任务记录/2026-11-25_第111项_IP004文档版本归并.md'),
+      '# stub\n\n## C2-02 历史缺件与可读证据\n',
+    );
     for (const rel of ['AGENTS.md', 'README.md', '工作室/制作工作流.md', '工作室/入口/使用.md']) {
       fs.copyFileSync(path.join(ROOT, rel), path.join(tmp, rel));
     }
+    const stubNovelDir = path.join(tmp, '项目/IP004/来源/小说接入/NOVEL-ae5260e684eb815283f55aee5b520dbc0742be05be8c8a3d3af9969027a01b70/原稿');
+    fs.mkdirSync(stubNovelDir, { recursive: true });
+    fs.writeFileSync(path.join(stubNovelDir, '国运求生：唯有我能识别异界万物 - 罾阿牛.txt'), 'stub\n');
+    const stubPlotDir = path.join(tmp, '项目/IP004/制作资料/剧情与设定');
+    fs.mkdirSync(stubPlotDir, { recursive: true });
+    fs.writeFileSync(path.join(stubPlotDir, 'PLOT-001_首季四篇剧情主线_1.0.0.md'), '# stub\n');
+    fs.writeFileSync(path.join(stubPlotDir, 'PLOT-001_首季四篇剧情主线_2.0.0.md'), '# stub\n');
+    fs.writeFileSync(path.join(tmp, '项目/IP004/README.md'), '# stub\n\n## 正剧单集时长与片头\n');
 
     const baseCheck = auditContextGovernance(tmp);
     assert.equal(baseCheck.ok, true, baseCheck.issues.join('\n'));
@@ -83,6 +104,30 @@ test('上下文审计阻断未登记 Skill、超限文件、断链、重复规�
     assert.equal(r4.ok, false);
     assert.ok(r4.issues.some(x => x.includes('comic-production') && x.includes('版本号与本体不一致')));
     fs.writeFileSync(prodSkill, origProd);
+
+    // 5. 已清理过时空壳回流与外部全局 Skill 隔离缺失必须拦截
+    const retiredStub = path.join(tmp, '.agents', 'skills', 'comic-studio', 'references', 'GPT-6.2可视化剧本.md');
+    fs.writeFileSync(retiredStub, '# stale\n');
+    let r5 = auditContextGovernance(tmp);
+    assert.equal(r5.ok, false);
+    assert.ok(r5.issues.some(x => x.includes('GPT-6.2可视化剧本.md') && x.includes('回流')));
+    fs.rmSync(retiredStub);
+
+    const idxPath = path.join(tmp, '.agents', 'skills', 'SKILL-INDEX.md');
+    const origIdx = fs.readFileSync(idxPath, 'utf8');
+    fs.writeFileSync(idxPath, origIdx.replace(/dreamina-canvas-cli/g, 'removed'));
+    let r6 = auditContextGovernance(tmp);
+    assert.equal(r6.ok, false);
+    assert.ok(r6.issues.some(x => x.includes('外部全局多媒体 Skill')));
+    fs.writeFileSync(idxPath, origIdx);
+
+    // 6. 任务记录 > 10240 B 必须拦截
+    const bigRecord = path.join(tmp, '任务记录', '2026-12-01_超限记录测试.md');
+    fs.writeFileSync(bigRecord, '# 超限测试\n' + '过程日志。'.repeat(1500));
+    let r7 = auditContextGovernance(tmp);
+    assert.equal(r7.ok, false);
+    assert.ok(r7.issues.some(x => x.includes('任务记录超限') && x.includes('2026-12-01_超限记录测试.md')));
+    fs.rmSync(bigRecord);
   } finally {
     if (path.dirname(tmp) === base && path.basename(tmp).startsWith('.审计测试-')) {
       fs.rmSync(tmp, { recursive: true, force: true });

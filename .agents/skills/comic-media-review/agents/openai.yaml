@@ -1,6 +1,6 @@
 interface:
   display_name: "媒体质检与返修交接"
-  short_description: "审看已有漫剧画面与声音，定位问题、给出修法或复查已改部位"
+  short_description: "盲看盲听审看漫剧图文音视成片，执行B轨高光与2次抽崩降维止损，定修法或复查具体部位"
 
 policy:
   allow_implicit_invocation: true

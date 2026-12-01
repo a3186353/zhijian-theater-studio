@@ -1,5 +1,6 @@
 interface:
   display_name: "小说改编与编剧"
-  short_description: "分析原文、规划分集并撰写可表演的漫剧分场稿和人物对白"
+  short_description: "原著优先分集与纯戏剧分场改编，落实单集落袋闭环、S1-S3压水、L1-L3防降智、三方认知差与系统/群像去套路对白"
+
 policy:
   allow_implicit_invocation: true

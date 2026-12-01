@@ -16,6 +16,7 @@ import {
   orderIncomingEdges,
   parseReferenceOrderKey,
   runBuildPipeline,
+  stripMigratedVgNodes,
 } from '../源码/build_oiioii_workspace.mjs';
 import {
   checkOiioiiManifestAndRemote,
@@ -369,6 +370,31 @@ test('verify_all_sync 拦截时长、提示词哈希、图音 ID 漂移及净词
     });
     assert.equal(badOiioiiMeta.ok, false);
     assert.match(badOiioiiMeta.errors.join('\n'), /leaked meta\/negative/);
+
+    const badDanmakuVoice = checkOiioiiManifestAndRemote({
+      toonsDir,
+      draftsResult: {
+        mapping: [{ seg: 'X2', client_id: 'c2', oiioiiAssetId: 'id2', status: 'empty', duration: 8, refUris: [imgUri] }],
+      },
+      composition: {
+        nodes: [{ client_id: 'c2', prompt: '雪林中景，蓝星观众画外急喊：“别碰！”并刷屏付费语音。', generation_config: { duration: 8 }, references: [{ uri: imgUri }] }],
+      },
+      uploadCache: { 'refs/scene.png': imgUri },
+    });
+    assert.equal(badDanmakuVoice.ok, false);
+    assert.match(badDanmakuVoice.errors.join('\n'), /leaked meta\/negative/);
+
+    const okLiveCrowd = checkOiioiiManifestAndRemote({
+      toonsDir,
+      draftsResult: {
+        mapping: [{ seg: 'X3', client_id: 'c3', oiioiiAssetId: 'id3', status: 'empty', duration: 8, refUris: [imgUri] }],
+      },
+      composition: {
+        nodes: [{ client_id: 'c3', prompt: '寒夜城市广场，广场市民仰望巨幕齐声欢呼。', generation_config: { duration: 8 }, references: [{ uri: imgUri }] }],
+      },
+      uploadCache: { 'refs/scene.png': imgUri },
+    });
+    assert.equal(okLiveCrowd.ok, true, JSON.stringify(okLiveCrowd.errors));
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
   }
@@ -469,6 +495,217 @@ test('studio sync --check CLI 端到端核验主源并阻断清单漂移', () =>
     assert.equal(failJson.成功, false);
     assert.equal(failJson.结果.允许手点, false);
     assert.match(failJson.结果.错误.join('\n'), /duration=9s != 12s/);
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+test('双端互斥去重与时长分级门禁（>=20s 归 Toonflow / <20s 归 OiiOii 并自动清理重复节点）', async () => {
+  const { temp, toonsDir, entryDir, imgUri, audUri } = buildTempFixtureProject('.dedup-tier-');
+  try {
+    // 1. Overlapping seg between Toonflow 42.json and OiiOii drafts_result must fail sync check
+    const drPath = path.join(entryDir, 'oiioii_drafts_result.json');
+    const dr = JSON.parse(fs.readFileSync(drPath, 'utf8'));
+    dr.mapping[0].seg = 'EP2-SEG04';
+    fs.writeFileSync(drPath, JSON.stringify(dr, null, 2));
+    const dupFail = verifyAllSync({ toonsDir, offline: true });
+    assert.equal(dupFail.允许手点, false);
+    assert.match(dupFail.错误.join('\n'), /Duplicate video generation node for EP2-SEG04/);
+    dr.mapping[0].seg = 'EP2-SEG05';
+    fs.writeFileSync(drPath, JSON.stringify(dr, null, 2));
+
+    // 2. Pending >=20s node placed into OiiOii must fail sync check
+    dr.mapping[0].duration = 25;
+    const compPath = path.join(entryDir, 'oiioii_composition.json');
+    const comp = JSON.parse(fs.readFileSync(compPath, 'utf8'));
+    comp.nodes[0].generation_config.duration = 25;
+    fs.writeFileSync(drPath, JSON.stringify(dr, null, 2));
+    fs.writeFileSync(compPath, JSON.stringify(comp, null, 2));
+    const longInOiioiiFail = verifyAllSync({ toonsDir, offline: true });
+    assert.equal(longInOiioiiFail.允许手点, false);
+    assert.match(longInOiioiiFail.错误.join('\n'), />= 20s/);
+    dr.mapping[0].duration = 12;
+    comp.nodes[0].generation_config.duration = 12;
+    fs.writeFileSync(drPath, JSON.stringify(dr, null, 2));
+    fs.writeFileSync(compPath, JSON.stringify(comp, null, 2));
+
+    // 3. Pending <20s VG node left in Toonflow 42.json must fail sync check
+    const c42Path = path.join(toonsDir, '42 制作｜第2集.json');
+    const c42 = JSON.parse(fs.readFileSync(c42Path, 'utf8'));
+    c42.nodes.find(n => n.id === 'vg-long').data.duration = 12;
+    fs.writeFileSync(c42Path, JSON.stringify(c42, null, 2));
+    const shortInToonFail = verifyAllSync({ toonsDir, offline: true });
+    assert.equal(shortInToonFail.允许手点, false);
+    assert.match(shortInToonFail.错误.join('\n'), /< 20s in Toonflow/);
+
+    // 4. collectCompositionPlan defaults to <20s (<=19s) for OiiOii and excludes >=20s Toonflow nodes
+    c42.nodes.find(n => n.id === 'vg-long').data.duration = 25;
+    fs.writeFileSync(c42Path, JSON.stringify(c42, null, 2));
+    const skipLongPlan = collectCompositionPlan({
+      toonsDir,
+      files: [
+        { ep: 'ep2_long', title: 'EP2L', file: '42 制作｜第2集.json' },
+        { ep: 'ep2_short', title: 'EP2S', file: 'short_source.json' },
+      ],
+      cache: { 'refs/scene.png': imgUri, 'refs/voice.wav': audUri },
+      dryRun: true,
+    });
+    assert.equal(skipLongPlan.nodes.length, 1);
+    assert.equal(skipLongPlan.nodes[0].generation_config.duration, 12);
+
+    // 5. stripMigratedVgNodes removes migrated OiiOii VG node and leaves 回片槽位
+    const stripRes = stripMigratedVgNodes({
+      toonsDir,
+      mapping: [{ toonflowCanvas: 'short_source.json', toonflowNodeId: 'vg-short', seg: 'EP2-SEG05', oiioiiAssetId: 'asset-ep2-seg05' }],
+    });
+    assert.equal(stripRes.strippedCount, 1);
+    const shortAfter = JSON.parse(fs.readFileSync(path.join(toonsDir, 'short_source.json'), 'utf8'));
+    assert.equal(shortAfter.nodes.filter(n => n.type === 'remote-videoGenerationNode').length, 0);
+    assert.equal(shortAfter.edges.length, 0);
+    assert.ok(shortAfter.nodes.some(n => n.type === 'remote-textNode' && n.data.label.includes('回片槽位｜EP2-SEG05')));
+
+    // 6. Strict targetChannel guards: >=20s never allowed into OiiOii even with targetChannel:'oiioii'; <20s with external targetChannel excluded from OiiOii; sibling OiiOii* folder >=20s blocked
+    const tcCanvas = JSON.parse(fs.readFileSync(c42Path, 'utf8'));
+    tcCanvas.nodes.push({
+      id: 'vg-short-other',
+      type: 'remote-videoGenerationNode',
+      data: { label: 'EP2-SEG99｜外部他端短段', duration: 9, targetChannel: 'dreamina', prompt: '{{ref 1}}', model: '["newApiVideo","seedance2.5-720-max"]' },
+    });
+    tcCanvas.nodes[0].data.targetChannel = 'oiioii';
+    fs.writeFileSync(path.join(toonsDir, '47_route_test.json'), JSON.stringify(tcCanvas, null, 2));
+    const tcPlan = collectCompositionPlan({
+      toonsDir,
+      files: [{ ep: 'ep7', title: 'EP7', file: '47_route_test.json' }],
+      cache: { 'refs/scene.png': imgUri, 'refs/voice.wav': audUri },
+      dryRun: true,
+    });
+    assert.equal(tcPlan.nodes.length, 0);
+
+    const siblingDir = path.join(toonsDir, 'OiiOii_extra');
+    fs.mkdirSync(siblingDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(siblingDir, 'oiioii_drafts_result.json'),
+      JSON.stringify({ mapping: [{ seg: 'EP7-LONG', client_id: 'c7', duration: 22, status: 'empty', targetChannel: 'oiioii' }] }),
+    );
+    const siblingFail = verifyAllSync({ toonsDir, offline: true });
+    assert.equal(siblingFail.允许手点, false);
+    assert.match(siblingFail.错误.join('\n'), /OiiOii_extra\/EP7-LONG:.*>= 20s/);
+    fs.rmSync(siblingDir, { recursive: true, force: true });
+
+    // 7. Standalone runNewApiVideoPreflight also rejects <20s ungenerated Toonflow node and OiiOii duplicates
+    const dummyProviderPath = path.join(temp, 'dummy_provider.mjs');
+    fs.writeFileSync(dummyProviderPath, 'export default { models: [{ id: "seedance2.5-720-max", name: "seedance2.5-720-max" }], async generateVideo() {} };');
+    fs.writeFileSync(
+      path.join(toonsDir, '48_short_preflight.json'),
+      JSON.stringify({ nodes: [{ id: 'vg-s9', type: 'remote-videoGenerationNode', data: { label: 'EP7-S01｜短片', duration: 9, prompt: 'test', model: '["newApiVideo","seedance2.5-720-max"]' } }], edges: [] }),
+    );
+    await assert.rejects(
+      () => runNewApiVideoPreflight({ workspaceDir: toonsDir, canvases: ['48_short_preflight.json'], providerPath: dummyProviderPath, runNegativeCheck: false }),
+      /PREFLIGHT BLOCKED.*duration=9s < 20s/,
+    );
+    fs.writeFileSync(
+      path.join(toonsDir, '49_dup_preflight.json'),
+      JSON.stringify({ nodes: [{ id: 'vg-dup22', type: 'remote-videoGenerationNode', data: { label: 'EP2-SEG05｜重复', duration: 22, prompt: 'test', model: '["newApiVideo","seedance2.5-720-max"]' } }], edges: [] }),
+    );
+    await assert.rejects(
+      () => runNewApiVideoPreflight({ workspaceDir: toonsDir, canvases: ['49_dup_preflight.json'], providerPath: dummyProviderPath, runNegativeCheck: false }),
+      /PREFLIGHT BLOCKED.*duplicate video generation node/,
+    );
+
+    // 8. runBuildPipeline with updateExisting:true auto-strips <20s VG node into 回片槽位 when stripToonflowVg is omitted
+    fs.writeFileSync(
+      path.join(toonsDir, 'short_update.json'),
+      JSON.stringify({
+        nodes: [
+          { id: 'upd-img', type: 'remote-imageNode', data: { label: '图', outputs: { image: { value: { url: 'refs/scene.png' } } } } },
+          { id: 'upd-vg', type: 'remote-videoGenerationNode', data: { label: 'EP2-SEG05｜短片', duration: 12, prompt: '{{ref 1}}', model: '["newApiVideo","seedance2.5-720-max"]' } },
+        ],
+        edges: [{ id: 'e-upd', source: 'upd-img', sourceHandle: 'image', target: 'upd-vg', targetHandle: 'in' }],
+      }),
+    );
+    const updOut = runBuildPipeline({
+      toonsDir,
+      files: [{ ep: 'ep2', title: 'EP2', file: 'short_update.json' }],
+      updateExisting: true,
+      workspaceId: 'ws-test',
+      oiioii: args => {
+        if (args[0] === 'points') return { ok: true, data: { points: 1000 } };
+        if (args[0] === 'workspace' && args[1] === 'assets') {
+          return { ok: true, data: { assets: [{ assetId: 'asset-ep2-seg05', status: 'empty', title: 'EP2-SEG05｜短片' }] } };
+        }
+        return { ok: true, data: {} };
+      },
+    });
+    assert.equal(updOut.strippedFromToonflow.strippedCount, 1);
+    const updAfter = JSON.parse(fs.readFileSync(path.join(toonsDir, 'short_update.json'), 'utf8'));
+    assert.equal(updAfter.nodes.filter(n => n.type === 'remote-videoGenerationNode').length, 0);
+    assert.ok(updAfter.nodes.some(n => n.type === 'remote-textNode' && n.data.label.includes('回片槽位｜EP2-SEG05')));
+
+    // 9. Strict 480p ban across build_oiioii_workspace, verifyAllSync (Toonflow + OiiOii), and runNewApiVideoPreflight; default fallback resolution is 1080p
+    fs.writeFileSync(
+      path.join(toonsDir, 'short_no_res.json'),
+      JSON.stringify({
+        nodes: [
+          { id: 'nr-img', type: 'remote-imageNode', data: { label: '图', outputs: { image: { value: { url: 'refs/scene.png' } } } } },
+          { id: 'nr-vg', type: 'remote-videoGenerationNode', data: { label: 'EP8-S01｜默认分辨率', duration: 10, prompt: '{{ref 1}}' } },
+        ],
+        edges: [{ id: 'e-nr', source: 'nr-img', sourceHandle: 'image', target: 'nr-vg', targetHandle: 'in' }],
+      }),
+    );
+    const defaultPlan = collectCompositionPlan({
+      toonsDir,
+      files: [{ ep: 'ep8', title: 'EP8', file: 'short_no_res.json' }],
+      cache: { 'refs/scene.png': imgUri },
+      dryRun: true,
+    });
+    assert.equal(defaultPlan.nodes[0].generation_config.resolution, '1080p');
+
+    fs.writeFileSync(
+      path.join(toonsDir, 'short_480p.json'),
+      JSON.stringify({
+        nodes: [
+          { id: 'r480-img', type: 'remote-imageNode', data: { label: '图', outputs: { image: { value: { url: 'refs/scene.png' } } } } },
+          { id: 'r480-vg', type: 'remote-videoGenerationNode', data: { label: 'EP8-480｜禁用', duration: 10, resolution: '480p', prompt: '{{ref 1}}' } },
+        ],
+        edges: [{ id: 'e-480', source: 'r480-img', sourceHandle: 'image', target: 'r480-vg', targetHandle: 'in' }],
+      }),
+    );
+    assert.throws(
+      () => collectCompositionPlan({ toonsDir, files: [{ ep: 'ep8', title: 'EP8', file: 'short_480p.json' }], cache: { 'refs/scene.png': imgUri }, dryRun: true }),
+      /Forbidden 480p resolution/,
+    );
+    await assert.rejects(
+      () => runNewApiVideoPreflight({
+        workspaceDir: toonsDir,
+        canvases: ['short_480p.json'],
+        providerPath: dummyProviderPath,
+        runNegativeCheck: false,
+      }),
+      /PREFLIGHT BLOCKED.*resolution=480p is forbidden/,
+    );
+    const bad480Sync = checkOiioiiManifestAndRemote({
+      toonsDir,
+      draftsResult: {
+        mapping: [{ seg: 'X480', client_id: 'c480', oiioiiAssetId: 'id480', status: 'empty', duration: 8, refUris: [imgUri] }],
+      },
+      composition: {
+        nodes: [{ client_id: 'c480', prompt: '雪夜独行 @图片1。', generation_config: { duration: 8, resolution: '480p' }, references: [{ uri: imgUri }] }],
+      },
+    });
+    assert.equal(bad480Sync.ok, false);
+    assert.match(bad480Sync.errors.join('\n'), /resolution=480p is forbidden/);
+
+    fs.writeFileSync(
+      path.join(toonsDir, '49 bad480.json'),
+      JSON.stringify({
+        toonflowCanvas: true,
+        nodes: [{ id: 'tf-480', type: 'remote-videoGenerationNode', data: { label: 'EP9-BAD｜禁480', duration: 22, resolution: '480p', prompt: '雪林推进', outputs: {} } }],
+        edges: [],
+      }),
+    );
+    const tf480Sync = verifyAllSync({ toonsDir, offline: true });
+    assert.equal(tf480Sync.允许手点, false);
+    assert.match(tf480Sync.错误.join('\n'), /49 bad480\.json EP9-BAD: resolution=480p is forbidden/);
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
   }
