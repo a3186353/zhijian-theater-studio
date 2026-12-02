@@ -1,6 +1,6 @@
 ---
 name: openfilm
-version: "1.5.0"
+version: "1.5.1"
 description: 使用 OpenFilm 编辑 `film.html` 时间线与 `window.film` 透明叠层页，执行拼片剪辑、字幕叠加、`1080p`/`720p` 导出、`-14 LUFS` 混音与 `look --full` 验收。
 ---
 
@@ -13,7 +13,8 @@ description: 使用 OpenFilm 编辑 `film.html` 时间线与 `window.film` 透�
 ## 自动化后期管线（`timeline.json` SSOT）
 
 - **起稿与标准化**：用 `node 工作室/入口/工作室.mjs 后期 起稿` 扫描新集音频/底片或反编译旧 `film.html` 生成 `timeline.json`；`后期 标准化` 按实剪区间与 SHA-256 增量缓存统一底片为 `1920×1080 @ 24fps bt709`（预告 `30fps`）与 `48kHz` 音频（`--档位 preview` 走 Lanczos 秒出，`--档位 master` 串行加 `.gpu-render.lock` 调 Topaz `prob-4` 超分 `720p` 片段）。
-- **三级分流与自动合流**：`85%+` 常规镜走 `direct` 纯底片直出跳过 Chromium 渲染；仅 `live_hud` / `sys_bar` / `loc_badge` / `parallax_25d` 活跃窗调 `openfilm render --alpha` 缓存复用并自动绑定 UI 触发音效；`defect`（缺片或 `speed < 0.80`）自动垫占位卡并导出 `exports/defect_pack/`（清单、切片、FCP7 XML 与 EDL）交人工兜底，运行 `后期 一键出片` 串行出双版成片；局部穿帮备料（`exports/flow_pack/<镜号>/`）依[最小代价顺位](../../../AGENTS.md#交付与返修)生成。
+- **三级分流与双通道合流**：`85%+` 常规镜走 `direct` 纯底片直出跳过 Chromium 渲染；仅 `live_hud` / `sys_bar` / `loc_badge` / `parallax_25d` 活跃窗调 `openfilm render --alpha`（含 `HUD_DUAL_PASS_V2` 页同步渲染 `glow` 辉光层并在 FFmpeg 窗口内按蒙版合流毛玻璃与 Screen 辉光）缓存复用并绑定 UI 音效；`defect`（缺片或 `speed < 0.80`）垫占位卡并导出 `exports/defect_pack/`（清单、切片、FCP7 XML 与 EDL）交人工兜底，运行 `后期 一键出片` 出双版成片；局部穿帮备料（`exports/flow_pack/<镜号>/`）依[最小代价顺位](../../../AGENTS.md#交付与返修)生成。
+- **参数化 HUD 字段速查**：`overlays[]` 支持 `theme`（`cyan`|`gold`|`amber`|`crimson` 或色板对象）、`sys_bar` 的 `warnTheme`、局部 `tuning`（覆盖 `backdropBlurPx`、`glowIntensity`、`tiltYDeg`、`particleDensity` 等光学常量）；`parallax_25d` 支持 `bgSrc`、`fgSrc`、`scaleFrom`/`scaleTo`、`panX`/`panY` 与 `particles`。
 
 ## 剪辑、`film.html` 与内库素材取用
 
@@ -26,7 +27,7 @@ description: 使用 OpenFilm 编辑 `film.html` 时间线与 `window.film` 透�
 <a id="720p-导出-14-lufs-与-look---full-验收"></a>
 ## `1080p`/`720p` 导出、`-14 LUFS` 与 `look --full` 验收
 
-1. **导出与合流**：禁出 `480p`；`Magi-2` 与超分定版用 `1080p`（`1920×1080`，见 `docs/1080p-upscale-spec.md`），历史底片 `720p`；手动渲染按 `openfilm render --loudness=-14 --fps 24`（预告 `30`）导 ProRes `.mov` 转 `libx264 -crf 15 yuv420p +faststart`（常规直走 `后期 一键出片` 合成），码率 `≥ 4.5 Mbps` 并以静态 `Noto Sans SC` Bold 烧录字幕。
+1. **导出与合流**：禁出 `480p`；`Magi-2` 与超分定版用 `1080p`（`1920×1080`，见 `docs/1080p-upscale-spec.md`），历史底片 `720p`；手动渲染按 `openfilm render --loudness=-14 --fps 24`（预告 `30`）导 ProRes `.mov` 转 `libx264 -crf 15 yuv420p +faststart`（常规直走 `后期 一键出片` 合成），码率 `1080p ≥ 5 Mbps`（`720p` 历史片 `≥ 4.5 Mbps`）并以静态 `Noto Sans SC` Bold 烧录字幕。
 2. **响度校验**：`ffmpeg -af ebur128` 核 **`-14 LUFS`**（容差 `±1.5 LU`、真峰 `≤ -1.0 dBTP`、零削波）。
 3. **强制 `look --full`**：先跑 `openfilm look`，再跑 `openfilm look --full <目标mp4>` 扫全帧零白闪、跳帧、异常静帧与非计划黑帧并抽帧查安全区。
 
