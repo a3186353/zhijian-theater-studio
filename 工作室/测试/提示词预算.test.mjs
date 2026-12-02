@@ -34,3 +34,30 @@ test('13-16 槽位提示词超 5000 字时报错列出每段长度及超限，�
   assert.equal(okReport.分段数, 15);
   assert.ok(okReport.长度.正文UTF16 <= 4500);
 });
+
+test('标准 8 段结构按权重配额评估超限（不误伤正常长动作段）', () => {
+  const make8Sec = (timelinePad, tailPad = 0) => [
+    '【参考资产】\n{{ref 1}} 主角角色身份参考。',
+    '【场景与起始状态】\n夜雪木屋门口，主角面向镜头左侧立定。',
+    `【时间线与动作】\n${'主角缓步前移推开木门，目光扫过窗台暗影并伸手探查。'.repeat(timelinePad)}`,
+    '【摄影机】\n中近景 35mm 固定稳拍，尾拍微摇至门框。',
+    '【光线与风格】\n冷青夜雪侧逆光，衣领留微弱暖火反光。',
+    `【声音】\n0.2–6.0s @音频1 台词，无配乐，仅雪声。${'细节'.repeat(tailPad)}`,
+    '【终止状态】\n主角半转身扶门框定格。',
+    '【画面边界】\n画净无字，物理连贯。',
+  ].join('\n');
+
+  const ok8 = make8Sec(30, 0);
+  const okReport = 统计提示词分段预算(ok8, { 目标长度上限: 4500, 本地长度上限: 5000 });
+  assert.equal(okReport.状态, 'ready');
+  assert.equal(okReport.分配模式, 'weighted_8');
+  const tlOk = okReport.分段明细.find(s => s.标题 === '【时间线与动作】');
+  assert.ok(tlOk.建议上限 > 2000 && tlOk.超出建议 <= 0, '标准 8 段正常动作段不应被误报超目标');
+
+  const bad8 = make8Sec(180, 600);
+  const badReport = 统计提示词分段预算(bad8, { 目标长度上限: 4500, 本地长度上限: 5000 });
+  assert.equal(badReport.状态, 'blocked');
+  const formatted = 格式化分段超限明细(badReport, '8段正文');
+  assert.match(formatted, /按 8 段权重配额分配/);
+  assert.match(formatted, /超加权线 \+/);
+});

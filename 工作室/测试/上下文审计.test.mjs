@@ -47,7 +47,7 @@ test('上下文审计阻断未登记 Skill、超限文件、断链、重复规�
       path.join(tmp, '项目/IP004/任务记录/2026-11-25_第111项_IP004文档版本归并.md'),
       '# stub\n\n## C2-02 历史缺件与可读证据\n',
     );
-    for (const rel of ['AGENTS.md', 'README.md', '工作室/制作工作流.md', '工作室/避坑池.md', '工作室/入口/使用.md']) {
+    for (const rel of ['AGENTS.md', 'README.md', 'SCOPE.md', '工作室/制作工作流.md', '工作室/避坑池.md', '工作室/入口/使用.md']) {
       fs.copyFileSync(path.join(ROOT, rel), path.join(tmp, rel));
     }
     const stubNovelDir = path.join(tmp, '项目/IP004/来源/小说接入/NOVEL-ae5260e684eb815283f55aee5b520dbc0742be05be8c8a3d3af9969027a01b70/原稿');
@@ -62,11 +62,10 @@ test('上下文审计阻断未登记 Skill、超限文件、断链、重复规�
     const baseCheck = auditContextGovernance(tmp);
     assert.equal(baseCheck.ok, true, baseCheck.issues.join('\n'));
 
-    // 1. 未在 SKILL-INDEX.md 登记的新 Skill 必须拦截
+    // 1. 未在 SKILL-INDEX.md 登记的新 Skill 必须拦截（无需 openai.yaml）
     const rogueDir = path.join(tmp, '.agents', 'skills', 'unregistered-skill');
-    fs.mkdirSync(path.join(rogueDir, 'agents'), { recursive: true });
+    fs.mkdirSync(rogueDir, { recursive: true });
     fs.writeFileSync(path.join(rogueDir, 'SKILL.md'), '---\nname: rogue\nversion: "1.0.0"\ndescription: test\n---\n# rogue\n');
-    fs.writeFileSync(path.join(rogueDir, 'agents', 'openai.yaml'), 'policy:\n  allow_implicit_invocation: false\n');
     let r1 = auditContextGovernance(tmp);
     assert.equal(r1.ok, false);
     assert.ok(r1.issues.some(x => x.includes('unregistered-skill') && x.includes('未出现在 SKILL-INDEX.md')));
@@ -187,7 +186,32 @@ test('上下文审计阻断未登记 Skill、超限文件、断链、重复规�
     assert.ok(r11.issues.some(x => x.includes('配置/_test_route.md') && x.includes('不存在的桥接脚本.mjs')));
     fs.rmSync(cfgTestPath, { force: true });
 
-    // 10. P0-5: 干净检出态（删除未跟踪目录 任务记录/ 项目/ dot收件/ 素材库/）应豁免未跟踪目录断链
+    // 10. 关键规则自洽守卫与漏扫文档（避坑池/多项目目录）断链拦截
+    const routingPath = path.join(tmp, '配置', '模型路由策略.md');
+    const origRouting = fs.readFileSync(routingPath, 'utf8');
+    fs.writeFileSync(routingPath, origRouting.replace('Gemini 4 Neon / Carbon', 'Gemini 4 Neon / Carbon / Hydrogen'), 'utf8');
+    let rConflict = auditContextGovernance(tmp);
+    assert.equal(rConflict.ok, false);
+    assert.ok(rConflict.issues.some(x => x.includes('模型路由策略.md 规则自相矛盾')));
+    fs.writeFileSync(routingPath, origRouting, 'utf8');
+
+    const pitfallPath = path.join(tmp, '工作室', '避坑池.md');
+    const origPitfall = fs.readFileSync(pitfallPath, 'utf8');
+    fs.writeFileSync(pitfallPath, origPitfall + '\n[断链测试](不存在的避坑文件.md)\n', 'utf8');
+    let rPitfall = auditContextGovernance(tmp);
+    assert.equal(rPitfall.ok, false);
+    assert.ok(rPitfall.issues.some(x => x.includes('工作室/避坑池.md -> 不存在的避坑文件.md')));
+    fs.writeFileSync(pitfallPath, origPitfall, 'utf8');
+
+    const pj2Dir = path.join(tmp, '项目', 'PJ002');
+    fs.mkdirSync(pj2Dir, { recursive: true });
+    fs.writeFileSync(path.join(pj2Dir, 'README.md'), '# PJ002\n[缺件](不存在的设定.md)\n', 'utf8');
+    let rPj2 = auditContextGovernance(tmp);
+    assert.equal(rPj2.ok, false);
+    assert.ok(rPj2.issues.some(x => x.includes('项目/PJ002/README.md -> 不存在的设定.md')));
+    fs.rmSync(pj2Dir, { recursive: true, force: true });
+
+    // 11. P0-5: 干净检出态（删除未跟踪目录 任务记录/ 项目/ dot收件/ 素材库/）应豁免未跟踪目录断链
     for (const ignoredDir of ['任务记录', '项目', 'dot收件', '素材库']) {
       fs.rmSync(path.join(tmp, ignoredDir), { recursive: true, force: true });
     }

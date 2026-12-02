@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { auditOpenFilmProjectDir } from '../源码/OpenFilm体检.mjs';
+import { auditOpenFilmProjectDir, 检查OpenFilm工程 } from '../源码/OpenFilm体检.mjs';
 import { resolveMediaBinaries } from '../源码/后期/环境与锁.mjs';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
@@ -146,6 +146,25 @@ test('OpenFilm体检对未静音带音轨视频与弹幕叠音发出预警并在
     );
     const okRep = auditOpenFilmProjectDir(temp);
     assert.equal(okRep.警告.length, 0);
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+test('检查OpenFilm工程 自动发现 EP05_正式工程 与 *3.1.0* 目录并跳过模板和试剪废稿', () => {
+  const temp = fs.mkdtempSync(path.join(BASE, '.openfilm-scan-'));
+  try {
+    const baseOf = path.join(temp, '交付', 'OpenFilm工程');
+    for (const dirName of ['EP05_正式工程', 'EP02_3.1.0', 'UI模板', 'EP05_试剪废稿']) {
+      const dir = path.join(baseOf, dirName);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'film.html'), '<film></film>', 'utf8');
+    }
+    const rep = 检查OpenFilm工程({ id: 'PJ_SCAN', dir: temp }, {});
+    assert.equal(rep.状态, 'passed', JSON.stringify(rep));
+    assert.equal(rep.体检工程数, 2);
+    const scanned = rep.明细.map(m => m.工程);
+    assert.deepEqual(scanned, ['交付/OpenFilm工程/EP02_3.1.0', '交付/OpenFilm工程/EP05_正式工程']);
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
   }

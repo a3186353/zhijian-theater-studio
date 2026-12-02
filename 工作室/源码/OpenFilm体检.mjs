@@ -275,9 +275,12 @@ export function auditOpenFilmProjectDir(projDir, { slowVideoThreshold = 0.80, vo
   };
 }
 
+const NON_ACTIVE_PROJECT_DIR_RE = /(?:模板|试剪|测试|备份|废弃|废稿|旧版|归档|\.bak$)/u;
+
 /**
  * Studio CLI handler for `质检 OpenFilm工程`.
- * Audits either `--工程` or all active finalized OpenFilm projects (`*定稿工程*`, `*3.1.0*`) under the project.
+ * Audits either `--工程` or all active OpenFilm project directories under `交付/OpenFilm工程/`
+ * (excluding template/scratch/backup/archived folders).
  */
 export function 检查OpenFilm工程(ctx, r = {}) {
   const targets = [];
@@ -290,7 +293,7 @@ export function 检查OpenFilm工程(ctx, r = {}) {
     }
     for (const ent of fs.readdirSync(baseDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
       if (!ent.isDirectory()) continue;
-      if (!/(?:定稿工程|1080p工程|最小补镜正式版|审看混音版)$/u.test(ent.name)) continue;
+      if (NON_ACTIVE_PROJECT_DIR_RE.test(ent.name)) continue;
       const abs = path.join(baseDir, ent.name);
       if (fs.existsSync(path.join(abs, 'film.html'))) targets.push(abs);
     }

@@ -13,6 +13,7 @@ const BG_DIST_THRESHOLD = 45;
 export function resolveMediaTools() {
   const candidates = [
     process.env.FFMPEG_PATH,
+    process.env.OPENFILM_FFMPEG_DIR && path.join(process.env.OPENFILM_FFMPEG_DIR, 'ffmpeg.exe'),
     'D:/openfilm/resources/runtime/ffmpeg/ffmpeg.exe',
     'D:/stable/data/ffmpeg/ffmpeg.exe',
     'ffmpeg',

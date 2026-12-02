@@ -38,6 +38,42 @@ function 拆分提示词分段(text) {
   return segments.length ? segments : [{ 标题: '整段', 内容: '' }];
 }
 
+const EIGHT_SECTION_WEIGHTS = Object.freeze({
+  '【参考资产】': 0.075,
+  '【场景与起始状态】': 0.075,
+  '【时间线与动作】': 0.55,
+  '【摄影机】': 0.06,
+  '【光线与风格】': 0.06,
+  '【声音】': 0.06,
+  '【终止状态】': 0.06,
+  '【画面边界】': 0.06,
+});
+
+function resolveSectionLimits(parts, 目标上限, 硬上限) {
+  const matchedStandard = parts.filter(p => Object.hasOwn(EIGHT_SECTION_WEIGHTS, p.标题)).length;
+  if (matchedStandard >= 4) {
+    const rawWeights = parts.map(p => EIGHT_SECTION_WEIGHTS[p.标题] ?? 0.05);
+    const sumW = rawWeights.reduce((a, b) => a + b, 0) || 1;
+    return {
+      mode: 'weighted_8',
+      limits: rawWeights.map(w => ({
+        建议上限: Math.max(1, Math.round((目标上限 * w) / sumW)),
+        均分上限: Math.max(1, Math.round((硬上限 * w) / sumW)),
+      })),
+    };
+  }
+  const 段数 = parts.length;
+  const 均分目标 = Math.max(1, Math.floor(目标上限 / 段数));
+  const 均分硬限 = Math.max(1, Math.floor(硬上限 / 段数));
+  return {
+    mode: 'equal',
+    limits: parts.map(() => ({
+      建议上限: 段数 === 1 ? 目标上限 : 均分目标,
+      均分上限: 段数 === 1 ? 硬上限 : 均分硬限,
+    })),
+  };
+}
+
 /** 统计整段与各细分段落的长度、目标(4500)及硬限(5000)超限明细。 */
 export function 统计提示词分段预算(text, policy = {}) {
   const 目标上限 = policy.目标长度上限 ?? 4500;
@@ -47,13 +83,12 @@ export function 统计提示词分段预算(text, policy = {}) {
   const 计入总长 = Math.max(正文UTF16, JSON字段UTF16);
   const parts = 拆分提示词分段(text);
   const 段数 = parts.length;
-  const 均分目标 = Math.max(1, Math.floor(目标上限 / 段数));
-  const 均分硬限 = Math.max(1, Math.floor(硬上限 / 段数));
+  const { mode, limits } = resolveSectionLimits(parts, 目标上限, 硬上限);
   const 分段明细 = parts.map((p, idx) => {
     const 字数 = p.内容.length;
     const JSON增量 = JSON.stringify(p.内容).length - 2;
-    const 建议上限 = 段数 === 1 ? 目标上限 : 均分目标;
-    const 均分上限 = 段数 === 1 ? 硬上限 : 均分硬限;
+    const 建议上限 = limits[idx].建议上限;
+    const 均分上限 = limits[idx].均分上限;
     return {
       序号: idx + 1,
       标题: p.标题,
@@ -70,6 +105,7 @@ export function 统计提示词分段预算(text, policy = {}) {
   return {
     状态: ok ? 'ready' : 'blocked',
     达标,
+    分配模式: mode,
     长度: { 正文UTF16, JSON字段UTF16, 目标上限, 上限: 硬上限 },
     超出目标: Math.max(0, 计入总长 - 目标上限),
     超出上限: Math.max(0, 计入总长 - 硬上限),
@@ -79,15 +115,20 @@ export function 统计提示词分段预算(text, policy = {}) {
 }
 
 export function 格式化分段超限明细(report, 前缀 = '正文') {
-  const { 长度, 超出上限, 分段数, 分段明细 } = report;
+  const { 长度, 超出上限, 分段数, 分段明细, 分配模式 } = report;
+  const modeDesc = 分配模式 === 'weighted_8'
+    ? '按 8 段权重配额分配（头2段 15% / 时间线与动作 55% / 尾5段 30%）'
+    : `单段均分目标 ≤ ${分段明细[0]?.建议上限 ?? 长度.目标上限} 字 / 均分硬线 ≤ ${分段明细[0]?.均分上限 ?? 长度.上限} 字`;
   const lines = [
     `${前缀}超出本地上限 ${长度.上限} 字（正文 ${长度.正文UTF16} 字 / JSON字段 ${长度.JSON字段UTF16} 字，共超 ${超出上限} 字；整段展开目标 ≤ ${长度.目标上限} 字（创作硬顶 ≤ 4000 字））。`,
-    `逐段明细（共 ${分段数} 段，单段均分目标 ≤ ${分段明细[0]?.建议上限 ?? 长度.目标上限} 字 / 均分硬线 ≤ ${分段明细[0]?.均分上限 ?? 长度.上限} 字）：`,
+    `逐段明细（共 ${分段数} 段，${modeDesc}）：`,
   ];
+  const hardLabel = 分配模式 === 'weighted_8' ? '加权硬线' : '均分硬线';
+  const overHardPrefix = 分配模式 === 'weighted_8' ? '超加权线' : '超均分线';
   for (const s of 分段明细) {
     const targetDelta = s.超出建议 > 0 ? `超目标 +${s.超出建议} 字` : `余 ${-s.超出建议} 字`;
-    const hardDelta = s.超出均分硬限 > 0 ? `超均分线 +${s.超出均分硬限} 字` : `未超均分线`;
-    lines.push(`- [${s.序号}] ${s.标题}：${s.字数} 字（目标 ${s.建议上限} 字，${targetDelta}；均分硬线 ${s.均分上限} 字，${hardDelta}）`);
+    const hardDelta = s.超出均分硬限 > 0 ? `${overHardPrefix} +${s.超出均分硬限} 字` : `未超${hardLabel}`;
+    lines.push(`- [${s.序号}] ${s.标题}：${s.字数} 字（目标 ${s.建议上限} 字，${targetDelta}；${hardLabel} ${s.均分上限} 字，${hardDelta}）`);
   }
   return lines.join('\n');
 }

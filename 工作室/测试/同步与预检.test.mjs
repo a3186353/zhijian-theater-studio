@@ -500,7 +500,7 @@ test('studio sync --check CLI 端到端核验主源并阻断清单漂移', () =>
   }
 });
 
-test('双端互斥去重与时长分级门禁（>=20s 归 Toonflow / <20s 归 OiiOii 并自动清理重复节点）', async () => {
+test('双端互斥去重与分端时长/分辨率门禁（OiiOii 仅限 <20s、Toonflow 穿插按模校验并自动清理重复节点）', async () => {
   const { temp, toonsDir, entryDir, imgUri, audUri } = buildTempFixtureProject('.dedup-tier-');
   try {
     // 1. Overlapping seg between Toonflow 42.json and OiiOii drafts_result must fail sync check
@@ -988,6 +988,48 @@ test('[R7] verify_all_sync 提示词长度门禁：超 4000 字记入 warnings�
     assert.match(errText, /超出本地上限 5000 字/);
     assert.match(errText, /整段展开目标 ≤ 4500 字（创作硬顶 ≤ 4000 字）/);
     assert.match(errText, /逐段明细（共 2 段/);
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+test('多项目同步规则隔离：通用清晰四视图自动拦截，剧目专属规则通过 配置/同步规则.json 生效', () => {
+  const { temp, projectId, toonsDir } = buildTempFixtureProject('.multi-proj-sync-');
+  try {
+    const projDir = path.join(temp, '项目', projectId);
+    const refsDir = path.join(toonsDir, 'refs');
+    fs.mkdirSync(path.join(projDir, '配置'), { recursive: true });
+    fs.mkdirSync(refsDir, { recursive: true });
+
+    const clearImgRel = 'refs/主角甲_清晰四视图.png';
+    fs.writeFileSync(path.join(toonsDir, clearImgRel), PNG_1X1);
+    fs.writeFileSync(path.join(projDir, '配置', '同步规则.json'), JSON.stringify({
+      extraLeakedMetaPatterns: ['剧目专属违禁元词'],
+    }, null, 2));
+
+    const c42Path = path.join(toonsDir, '42 制作｜第2集.json');
+    const c42 = JSON.parse(fs.readFileSync(c42Path, 'utf8'));
+    c42.nodes.push({
+      id: 'img-clear',
+      type: 'remote-imageNode',
+      data: { label: '清晰四视图测试', outputs: { image: { dataType: 'IMAGE', value: { url: clearImgRel } } } },
+    });
+    const vg = c42.nodes.find(n => n.id === 'vg-long');
+    vg.data.prompt += '\n含剧目专属违禁元词。';
+    vg.data.promptModel = vg.data.prompt.split('\n').map(line => [{ text: line }]);
+    fs.writeFileSync(c42Path, JSON.stringify(c42, null, 2));
+
+    const runRes = spawnSync(
+      process.execPath,
+      [path.join(temp, '工作室/入口/工作室.mjs'), 'sync', '--check', '--offline', '--项目', projectId, '--json'],
+      { cwd: temp, encoding: 'utf8', windowsHide: true },
+    );
+    assert.equal(runRes.status, 1, runRes.stderr || runRes.stdout);
+    const out = JSON.parse(runRes.stdout);
+    assert.equal(out.成功, false);
+    const errStr = out.结果.错误.join('\n');
+    assert.match(errStr, /still uses clear 4-view: refs\/主角甲_清晰四视图\.png/);
+    assert.match(errStr, /leaked meta\/negative terms: 剧目专属违禁元词/);
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
   }

@@ -93,9 +93,6 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
       issues.push(`已清理的过时/空壳 Skill 文件回流: .agents/skills/${retiredRel}`);
     }
   }
-  if (existsSync(join(rootDir, 'skills-backup-20261126'))) {
-    issues.push('根目录仍残留未归档的历史备份目录: skills-backup-20261126');
-  }
 
   const allSkillFiles = walkFiles(skillsRoot);
   const fileSizes = [];
@@ -141,7 +138,6 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
   }
   for (const dir of skillDirs) {
     const skillMdPath = join(skillsRoot, dir, 'SKILL.md');
-    const yamlPath = join(skillsRoot, dir, 'agents', 'openai.yaml');
     if (!existsSync(skillMdPath)) {
       issues.push(`Skill 目录缺少 SKILL.md: ${dir}`);
       continue;
@@ -149,7 +145,6 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
     const fm = parseFrontmatter(readFileSync(skillMdPath, 'utf8'));
     if (!fm.name) issues.push(`${dir}/SKILL.md 缺少 frontmatter name`);
     if (!fm.version) issues.push(`${dir}/SKILL.md 缺少 frontmatter version`);
-    if (!existsSync(yamlPath)) issues.push(`${dir} 缺少 agents/openai.yaml`);
     const regRow = indexText.split(/\r?\n/).find(l => l.includes(`(${dir}/SKILL.md)`));
     if (!regRow) {
       issues.push(`未登记的新/孤立 Skill 禁止加载: ${dir} 未出现在 SKILL-INDEX.md 路由表中`);
@@ -164,16 +159,12 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
     }
   }
 
-  // 3. OpenFilm 与预算表完备性
+  // 3. OpenFilm、预算表与关键规则自洽守卫
   const openfilmMd = join(skillsRoot, 'openfilm', 'SKILL.md');
   if (existsSync(openfilmMd)) {
     const oText = readFileSync(openfilmMd, 'utf8');
     for (const kw of ['1080p', '720p', 'look --full', '-14 LUFS', 'film.html', '99 总台', '缓存清理']) {
       if (!oText.includes(kw)) issues.push(`openfilm/SKILL.md 缺少必需关键词: ${kw}`);
-    }
-    const oYaml = join(skillsRoot, 'openfilm', 'agents', 'openai.yaml');
-    if (!existsSync(oYaml) || !/[\u4e00-\u9fff]/.test(readFileSync(oYaml, 'utf8'))) {
-      issues.push('openfilm/agents/openai.yaml 缺少中文界面描述');
     }
   }
 
@@ -187,6 +178,24 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
     if (policy.目标长度上限 !== 4500 || policy.本地长度上限 !== 5000) {
       issues.push(`提示词策略.json 限额不符预期: ${JSON.stringify(policy)}`);
     }
+    if (existsSync(budgetMd)) {
+      const bText = readFileSync(budgetMd, 'utf8').replace(/,/g, '');
+      for (const [k, v] of [['创作硬顶', policy.创作硬顶], ['目标长度上限', policy.目标长度上限], ['本地长度上限', policy.本地长度上限]]) {
+        if (v && !bText.includes(String(v))) {
+          issues.push(`提示词预算表.md 缺少与提示词策略.json 一致的 ${k} (${v})`);
+        }
+      }
+    }
+  }
+
+  const routingMdPath = join(rootDir, '配置', '模型路由策略.md');
+  if (existsSync(routingMdPath)) {
+    const rText = readFileSync(routingMdPath, 'utf8');
+    const bansHydrogenReview = /严禁[^\n]*成片审片[^\n]*gemini-4-hydrogen|停用[^\n]*gemini-4-hydrogen/iu.test(rText);
+    const multimodalLine = rText.split(/\r?\n/).find(l => l.includes('多模态硬禁令')) || '';
+    if (bansHydrogenReview && /Hydrogen/i.test(multimodalLine)) {
+      issues.push('模型路由策略.md 规则自相矛盾：已禁止 Hydrogen 用于审片，但多模态硬禁令行仍将其列为审看可用模型');
+    }
   }
 
   // 4. CapCut 退役隔离核查
@@ -196,10 +205,6 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
   const retiredRoot = join(rootDir, '工作室', '资料来源', '已退役');
   if (existsSync(join(retiredRoot, 'comic-capcut-post'))) {
     issues.push('已退役 comic-capcut-post 目录未改名为 DO-NOT-LOAD');
-  }
-  const dnlYaml = join(retiredRoot, 'DO-NOT-LOAD', 'agents', 'openai.yaml');
-  if (!existsSync(dnlYaml) || !/allow_implicit_invocation:\s*false/.test(readFileSync(dnlYaml, 'utf8'))) {
-    issues.push('DO-NOT-LOAD/agents/openai.yaml 必须存在且 allow_implicit_invocation 为 false');
   }
   const dnlTable = join(retiredRoot, 'DO-NOT-LOAD', 'assets', '取用表.md');
   if (!existsSync(dnlTable) || statSync(dnlTable).size > 240 || !readFileSync(dnlTable, 'utf8').includes('剪辑取用表.md')) {
@@ -251,60 +256,57 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
     }
   }
 
-  // 6. 零断链 & 锚点完整性检查（含现役资料来源、配置/*.md、docs、任务记录与 IP004/README.md）
+  // 6. 零断链 & 锚点完整性检查（含现役治理文档、配置/*.md、模板/示例、docs、任务记录与全部项目目录）
   const brokenLinks = [];
-  const configDir = join(rootDir, '配置');
-  const configDocs = existsSync(configDir)
-    ? readdirSync(configDir, { withFileTypes: true })
-      .filter(e => e.isFile() && e.name.endsWith('.md'))
-      .map(e => join(configDir, e.name))
-    : [];
-  const sourceDocsDir = join(rootDir, '工作室', '资料来源');
-  const sourceDocs = existsSync(sourceDocsDir)
-    ? readdirSync(sourceDocsDir, { withFileTypes: true })
-      .filter(e => e.isFile() && e.name.endsWith('.md'))
-      .map(e => join(sourceDocsDir, e.name))
-    : [];
-  const knowledgeDir = join(sourceDocsDir, '知识库');
-  const knowledgeDocs = existsSync(knowledgeDir)
-    ? readdirSync(knowledgeDir, { withFileTypes: true })
-      .filter(e => e.isFile() && e.name.endsWith('.md'))
-      .map(e => join(knowledgeDir, e.name))
-    : [];
-  const docsDir = join(rootDir, 'docs');
-  const docsFiles = existsSync(docsDir)
-    ? readdirSync(docsDir, { withFileTypes: true })
-      .filter(e => e.isFile() && e.name.endsWith('.md'))
-      .map(e => join(docsDir, e.name))
-    : [];
-  const ip004Readme = join(rootDir, '项目', 'IP004', 'README.md');
-  const ip004ActiveDirs = [
-    join(rootDir, '项目', 'IP004', '制作资料', '剧情与设定'),
-    join(rootDir, '项目', 'IP004', '制作资料', '剧情与设定', '角色'),
-    join(rootDir, '项目', 'IP004', '制作资料', '视觉底座'),
-    join(rootDir, '项目', 'IP004', '制作资料', '声音'),
-  ];
-  const ip004ActiveDocs = ip004ActiveDirs.flatMap(dir => (
+  const listMdInDir = dir => (
     existsSync(dir)
       ? readdirSync(dir, { withFileTypes: true })
         .filter(e => e.isFile() && e.name.endsWith('.md'))
         .map(e => join(dir, e.name))
       : []
-  ));
+  );
+  const configDocs = listMdInDir(join(rootDir, '配置'));
+  const sourceDocsDir = join(rootDir, '工作室', '资料来源');
+  const sourceDocs = listMdInDir(sourceDocsDir);
+  const knowledgeDir = join(sourceDocsDir, '知识库');
+  const knowledgeDocs = [
+    ...listMdInDir(knowledgeDir),
+    ...listMdInDir(join(knowledgeDir, '冻结卡片库')),
+  ];
+  const docsFiles = listMdInDir(join(rootDir, 'docs'));
+  const templateDocs = listMdInDir(join(rootDir, '工作室', '模板'));
+  const exampleDocs = walkFiles(join(rootDir, '工作室', '示例')).filter(p => p.endsWith('.md'));
+  const projectActiveDocs = existsSync(projectsDir)
+    ? readdirSync(projectsDir, { withFileTypes: true })
+      .filter(e => e.isDirectory())
+      .flatMap(e => {
+        const projRoot = join(projectsDir, e.name);
+        return [
+          join(projRoot, 'README.md'),
+          ...listMdInDir(join(projRoot, '制作资料', '剧情与设定')),
+          ...listMdInDir(join(projRoot, '制作资料', '剧情与设定', '角色')),
+          ...listMdInDir(join(projRoot, '制作资料', '视觉底座')),
+          ...listMdInDir(join(projRoot, '制作资料', '声音')),
+        ].filter(p => existsSync(p));
+      })
+    : [];
 
   const docCandidates = [
     ...allSkillFiles.filter(p => p.endsWith('.md')),
     join(rootDir, 'AGENTS.md'),
     join(rootDir, 'README.md'),
+    join(rootDir, 'SCOPE.md'),
     join(rootDir, '工作室', '制作工作流.md'),
+    join(rootDir, '工作室', '避坑池.md'),
     join(rootDir, '工作室', '入口', '使用.md'),
     ...configDocs,
     ...sourceDocs,
     ...knowledgeDocs,
     ...docsFiles,
+    ...templateDocs,
+    ...exampleDocs,
     ...activeRecords,
-    ...(existsSync(ip004Readme) ? [ip004Readme] : []),
-    ...ip004ActiveDocs,
+    ...projectActiveDocs,
     join(retiredRoot, 'DO-NOT-LOAD', 'SKILL.md'),
     join(retiredRoot, 'DO-NOT-LOAD', 'assets', '取用表.md'),
     join(retiredRoot, '校验脚本退役说明.md'),

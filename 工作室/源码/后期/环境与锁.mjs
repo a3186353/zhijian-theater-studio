@@ -23,9 +23,9 @@ export function getDefaultGpuLockPath() {
   return path.join(REPO_ROOT, '工作室', '缓存', '.gpu-render.lock');
 }
 
-const DEFAULT_RUNTIME_FFMPEG_DIR = 'D:\\openfilm\\resources\\runtime\\ffmpeg';
-const DEFAULT_TOPAZ_FFMPEG = 'C:\\Program Files\\Topaz Labs LLC\\Topaz Video AI BETA\\ffmpeg.exe';
-const DEFAULT_TOPAZ_MODELS_DIR = 'C:\\ProgramData\\Topaz Labs LLC\\Topaz Video AI BETA\\models';
+const DEFAULT_RUNTIME_FFMPEG_DIR = process.env.OPENFILM_FFMPEG_DIR || 'D:\\openfilm\\resources\\runtime\\ffmpeg';
+const DEFAULT_TOPAZ_FFMPEG = process.env.TOPAZ_FFMPEG || 'C:\\Program Files\\Topaz Labs LLC\\Topaz Video AI BETA\\ffmpeg.exe';
+const DEFAULT_TOPAZ_MODELS_DIR = process.env.TOPAZ_MODELS_DIR || 'C:\\ProgramData\\Topaz Labs LLC\\Topaz Video AI BETA\\models';
 
 /**
  * Resolve local media binaries (`ffmpeg`, `ffprobe`, `topazFfmpeg`, `openfilm`) and runtime PATH.
@@ -228,13 +228,21 @@ export function snapToFrame(sec, fps = 24) {
 export function findStaticNotoBoldFont(studioRoot, projectDir) {
   const roots = [studioRoot, REPO_ROOT].filter(Boolean);
   const winFontsDir = path.join(process.env.WINDIR || 'C:\\Windows', 'Fonts');
+  const projectOpenFilmFonts = [];
+  if (projectDir) {
+    const ofBase = path.join(projectDir, '交付', 'OpenFilm工程');
+    if (fs.existsSync(ofBase)) {
+      for (const ent of fs.readdirSync(ofBase, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+        if (ent.isDirectory()) {
+          projectOpenFilmFonts.push(path.join(ofBase, ent.name, 'fonts', 'NotoSansSC-Bold.ttf'));
+        }
+      }
+    }
+  }
   const candidates = [
-    projectDir && path.join(projectDir, '交付', 'OpenFilm工程', 'IP004_正剧_公播直播后期UI模板', 'fonts', 'NotoSansSC-Bold.ttf'),
+    ...projectOpenFilmFonts,
     projectDir && path.join(projectDir, '素材', '字体', 'NotoSansSC-Bold.ttf'),
-    ...roots.flatMap(r => [
-      path.join(r, '素材库', '字体', 'NotoSansSC-Bold.ttf'),
-      path.join(r, '项目', 'IP004', '交付', 'OpenFilm工程', 'IP004_正剧_公播直播后期UI模板', 'fonts', 'NotoSansSC-Bold.ttf'),
-    ]),
+    ...roots.map(r => path.join(r, '素材库', '字体', 'NotoSansSC-Bold.ttf')),
     // Clean-clone fallback: static .ttf fonts installed on host OS (avoid variable fonts & .ttc)
     path.join(winFontsDir, 'NotoSansSC-Bold.ttf'),
     path.join(winFontsDir, 'msyhbd.ttf'),

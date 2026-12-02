@@ -3,8 +3,19 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { 文件摘要, 本地路径 } from './存储.mjs';
 import { 精确版本 } from './资产.mjs';
-import { DEFAULT_CLEAR_4VIEW_PATTERNS, validateModelResolution, validatePromptLength, verifyAllSync } from './verify_all_sync.mjs';
+import { isClear4ViewPath, validateModelResolution, validatePromptLength, verifyAllSync } from './verify_all_sync.mjs';
 import { runNewApiVideoPreflight } from './verify_newapivideo_preflight.mjs';
+
+function loadProjectSyncPolicy(projectDir) {
+  const policyPath = path.join(projectDir, '配置', '同步规则.json');
+  if (!fs.existsSync(policyPath)) return {};
+  try {
+    const parsed = JSON.parse(fs.readFileSync(policyPath, 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch (err) {
+    throw new Error(`项目同步规则 JSON 解析失败 (${policyPath}): ${err.message}`);
+  }
+}
 
 function walkHandoffMarkdowns(dir) {
   if (!fs.existsSync(dir)) return [];
@@ -21,7 +32,7 @@ function walkHandoffMarkdowns(dir) {
   return out.sort();
 }
 
-function checkHandoffSheets(ctx, errors, warnings, passes) {
+function checkHandoffSheets(ctx, errors, warnings, passes, syncPolicy = {}) {
   const scriptDir = path.join(ctx.dir, '制作资料', '剧本');
   const sheets = walkHandoffMarkdowns(scriptDir);
   if (!sheets.length) return;
@@ -55,7 +66,7 @@ function checkHandoffSheets(ctx, errors, warnings, passes) {
       if (ext === '.webp') {
         errors.push(`手点交接单禁用 .webp 参考图 (${relSheet} -> ${target})`);
       } else if (['.png', '.jpg', '.jpeg'].includes(ext)) {
-        if (DEFAULT_CLEAR_4VIEW_PATTERNS.some(p => absTarget.includes(p))) {
+        if (isClear4ViewPath(absTarget, syncPolicy.clear4ViewPatterns)) {
           errors.push(`手点交接单严禁使用清晰四视图原版直出 (${relSheet} -> ${target})`);
         }
       } else if (ext === '.txt') {
@@ -130,8 +141,10 @@ export async function 同步检查(ctx, options = {}) {
     ssotPasses.push(`SSOT 主源核验通过：${adopted.length} 条采用版本与冻结快照一致（含 ${sourceDriftChecked} 份设定磁盘哈希一致）。`);
   }
 
+  const syncPolicy = loadProjectSyncPolicy(ctx.dir);
+
   // 1b. Independent handoff checklists & standalone Magi-2 clean prompts
-  checkHandoffSheets(ctx, errors, warnings, ssotPasses);
+  checkHandoffSheets(ctx, errors, warnings, ssotPasses, syncPolicy);
 
   // 2. Discover Toonflow + OiiOii compilation workspace
   const toonsDir = discoverToonflowWorkspace(ctx.dir, options.工作区);
@@ -158,12 +171,18 @@ export async function 同步检查(ctx, options = {}) {
     cliJs: options.cliJs,
     oiioii: options.oiioii,
     durationReader: options.durationReader,
+    clear4ViewPatterns: syncPolicy.clear4ViewPatterns || [],
+    bannedHudBasenames: syncPolicy.bannedHudBasenames || [],
+    singleCardBasenames: syncPolicy.singleCardBasenames || [],
+    uiMasterBasename: syncPolicy.uiMasterBasename || '',
+    extraLeakedMetaPatterns: syncPolicy.extraLeakedMetaPatterns || [],
+    ignoreMissingMediaFiles: new Set(syncPolicy.ignoreMissingMediaFiles || []),
   });
 
   // 3. Run offline newApiVideo preflight on active Toonflow episode canvases (zero network, zero cost)
   let preflight = null;
   try {
-    const defaultLocalProvider = 'D:/stable/data/providers/newApiVideo.ts';
+    const defaultLocalProvider = process.env.TOONFLOW_NEWAPI_PROVIDER || 'D:/stable/data/providers/newApiVideo.ts';
     const providerPath = options.providerPath ?? (fs.existsSync(defaultLocalProvider) ? defaultLocalProvider : null);
     preflight = await runNewApiVideoPreflight({
       workspaceDir: toonsDir,

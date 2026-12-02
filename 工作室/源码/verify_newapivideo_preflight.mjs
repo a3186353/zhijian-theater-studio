@@ -380,7 +380,7 @@ if (isMain) {
     console.log('Usage: node 工作室/源码/verify_newapivideo_preflight.mjs --workspace-dir <dir> [--provider-path <file>] [--json]');
     process.exit(values.help ? 0 : 1);
   }
-  const defaultLocalProvider = 'D:/stable/data/providers/newApiVideo.ts';
+  const defaultLocalProvider = process.env.TOONFLOW_NEWAPI_PROVIDER || 'D:/stable/data/providers/newApiVideo.ts';
   const providerPath = values['provider-path'] || (fs.existsSync(defaultLocalProvider) ? defaultLocalProvider : null);
   const out = await runNewApiVideoPreflight({
     workspaceDir: path.resolve(values['workspace-dir']),

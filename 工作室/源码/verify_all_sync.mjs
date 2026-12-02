@@ -25,7 +25,24 @@ export function validatePromptLength(label, promptText, errors, warnings, limits
   }
 }
 
-export const DEFAULT_LEAKED_META_RE = /后期|剪辑|安全区|叠放|胶囊|角标|气泡|2D\s*飘字|观众字幕|刷屏|付费语音|蓝星观众|直播观众|画外观众|直播画外|校正|旧标题|旧版|样音|复读|不生字幕|仅取音色|仅借|左栏面特|正侧背定体态|确保字迹|严禁|绝不|切勿|免得|以免|防污染|干净底图|实心白块|黑条边栏|直播蓝框/u;
+export const DEFAULT_LEAKED_META_RE = /后期|剪辑|安全区|叠放|胶囊|角标|气泡|2D\s*飘字|观众字幕|刷屏|付费语音|直播观众|画外观众|直播画外|校正|旧标题|旧版|样音|复读|不生字幕|仅取音色|仅借|左栏面特|正侧背定体态|确保字迹|严禁|绝不|切勿|免得|以免|防污染|干净底图|实心白块|黑条边栏|直播蓝框/u;
+
+export const DEFAULT_CLEAR_4VIEW_REGEX = /清晰四视图/u;
+
+export function buildLeakedMetaRegex(baseRegex = DEFAULT_LEAKED_META_RE, extraPatterns = []) {
+  if (!baseRegex) return null;
+  const extras = (extraPatterns || []).map(s => String(s || '').trim()).filter(Boolean);
+  if (!extras.length) return baseRegex;
+  const escaped = extras.map(s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+  return new RegExp(`${baseRegex.source}|${escaped}`, baseRegex.flags.includes('u') ? baseRegex.flags : `${baseRegex.flags}u`);
+}
+
+export function isClear4ViewPath(filePath, patterns = DEFAULT_CLEAR_4VIEW_PATTERNS) {
+  const s = String(filePath || '');
+  if (!s) return false;
+  if (DEFAULT_CLEAR_4VIEW_REGEX.test(s) && !s.includes('送模四视图')) return true;
+  return (patterns || []).some(p => p && s.includes(p));
+}
 
 export function stripDialogueQuotes(text) {
   return String(text ?? '').replace(/“[^”]*”|"[^"]*"|「[^」]*」/gu, '');
@@ -42,37 +59,13 @@ export function validateModelResolution(label, modelId, rawResolution) {
   return null;
 }
 
-export const DEFAULT_CLEAR_4VIEW_PATTERNS = [
-  '田啸_征召冬装_对脸返修四视图',
-  '田啸_征召冬装_无针织拉严版_清晰四视图',
-  '田小悦_搬前_清晰四视图',
-  '田小悦_搬后_猫咪睡衣_清晰四视图',
-  '田啸_搬前居家_清晰四视图',
-  'imagee2b204a275834c91b99d4419113e2ed30',
-  '094_田母搬后家居服_1.0.1',
-  '孔敏_战术装备_清晰四视图',
-  '曹云飞_砂卡其短马甲_裹布条版_清晰四视图',
-  '刘部长_战略部指挥服_清晰四视图',
-  '韩专家_战略部指挥服_清晰四视图',
-  '胡帆_战略部指挥服_清晰四视图',
-  '高菁菁_播报正装A_清晰四视图',
-];
+export const DEFAULT_CLEAR_4VIEW_PATTERNS = [];
 
-export const DEFAULT_BANNED_HUD_BASENAMES = [
-  'UI05_直播主画面框.png',
-  'UI25_金芋藤鉴别_临时缩略图.png',
-];
+export const DEFAULT_BANNED_HUD_BASENAMES = [];
 
-export const DEFAULT_SINGLE_CARD_BASENAMES = [
-  'UI01_私人鉴别HUD.png',
-  'UI02_私人积分奖励条.png',
-  'UI26_锦炎蛇洞穴鉴别.png',
-  'UI27_强身果鉴别.png',
-  'UI28_旧巴熊洞鉴别.png',
-  'UI37_私人积分加200.png',
-];
+export const DEFAULT_SINGLE_CARD_BASENAMES = [];
 
-export const DEFAULT_UI_MASTER_BASENAME = 'UI_M01_私人提示系统_通用空台黑底母版.png';
+export const DEFAULT_UI_MASTER_BASENAME = '';
 
 /** Compute normalized SHA-256 hex digest for prompts (CRLF -> LF, trimmed). */
 export function sha256Text(text) {
@@ -145,11 +138,16 @@ export function checkToonflowCanvases({
   canvasFiles = null,
   clear4ViewPatterns = DEFAULT_CLEAR_4VIEW_PATTERNS,
   leakedMetaRegex = DEFAULT_LEAKED_META_RE,
+  extraLeakedMetaPatterns = [],
   maxAudioSeconds = 15.0,
   expectedVgSpecs = null,
-  ignoreMissingMediaFiles = new Set(['11A 审看｜曹云飞定妆与刀、孔敏弓.json']),
+  ignoreMissingMediaFiles = new Set(),
   durationReader = wavDurationSeconds,
 } = {}) {
+  const effectiveMetaRegex = buildLeakedMetaRegex(leakedMetaRegex, extraLeakedMetaPatterns);
+  const ignoredFiles = ignoreMissingMediaFiles instanceof Set
+    ? ignoreMissingMediaFiles
+    : new Set(ignoreMissingMediaFiles || []);
   const errors = [];
   const warnings = [];
   const passes = [];
@@ -172,7 +170,7 @@ export function checkToonflowCanvases({
     const cv = JSON.parse(fs.readFileSync(absCanvas, 'utf8'));
     const nodeMap = new Map((cv.nodes || []).map(n => [n.id, n]));
     const isEpCanvas = /^(?:4[1-9]|[5-8]\d)\s/u.test(jf) && !/^(?:99|00)\s/u.test(jf);
-    const skipMediaCheck = ignoreMissingMediaFiles.has(jf);
+    const skipMediaCheck = ignoredFiles.has(jf);
 
     for (const n of cv.nodes || []) {
       if (isEpCanvas && n.data?.mediaTask && ['queued', 'running', 'processing', 'pending'].includes(String(n.data.mediaTask.status || '').toLowerCase())) {
@@ -188,7 +186,7 @@ export function checkToonflowCanvases({
               brokenMedia++;
               errors.push(`${jf} node ${n.id} (${n.data?.label || ''}) missing ${k}: ${u}`);
             }
-            if (isEpCanvas && k === 'image' && clear4ViewPatterns.some(p => u.includes(p))) {
+            if (isEpCanvas && k === 'image' && isClear4ViewPath(u, clear4ViewPatterns)) {
               clear4vCount++;
               errors.push(`${jf} node ${n.id} still uses clear 4-view: ${u}`);
             }
@@ -247,8 +245,8 @@ export function checkToonflowCanvases({
           }
         }
         const promptNoDlg = stripDialogueQuotes(prompt);
-        if (leakedMetaRegex && leakedMetaRegex.test(promptNoDlg)) {
-          const hits = promptNoDlg.match(new RegExp(leakedMetaRegex.source, 'gu')) || [];
+        if (effectiveMetaRegex && effectiveMetaRegex.test(promptNoDlg)) {
+          const hits = promptNoDlg.match(new RegExp(effectiveMetaRegex.source, 'gu')) || [];
           errors.push(`${jf} ${seg} leaked meta/negative terms: ${hits.join(',')}`);
         }
         if (expectedVgSpecs?.[seg]) {
@@ -319,9 +317,14 @@ export function checkOiioiiManifestAndRemote({
   expectedBalance = null,
   maxAudioSeconds = 15.0,
   leakedMetaRegex = DEFAULT_LEAKED_META_RE,
+  extraLeakedMetaPatterns = [],
   clear4ViewPatterns = DEFAULT_CLEAR_4VIEW_PATTERNS,
+  bannedHudBasenames = DEFAULT_BANNED_HUD_BASENAMES,
+  singleCardBasenames = DEFAULT_SINGLE_CARD_BASENAMES,
+  uiMasterBasename = DEFAULT_UI_MASTER_BASENAME,
   durationReader = wavDurationSeconds,
 } = {}) {
+  const effectiveMetaRegex = buildLeakedMetaRegex(leakedMetaRegex, extraLeakedMetaPatterns);
   const errors = [];
   const warnings = [];
   const passes = [];
@@ -365,11 +368,11 @@ export function checkOiioiiManifestAndRemote({
   const singleCardUris = new Set();
   let uiMasterUri = null;
   for (const [rel, uri] of Object.entries(uploadCache || {})) {
-    if (clear4ViewPatterns.some(p => rel.includes(p))) clearUris.add(uri);
+    if (isClear4ViewPath(rel, clear4ViewPatterns)) clearUris.add(uri);
     const base = path.basename(rel);
-    if (DEFAULT_BANNED_HUD_BASENAMES.includes(base)) bannedHudUris.add(uri);
-    if (DEFAULT_SINGLE_CARD_BASENAMES.includes(base)) singleCardUris.add(uri);
-    if (base === DEFAULT_UI_MASTER_BASENAME) uiMasterUri = uri;
+    if ((bannedHudBasenames || []).includes(base)) bannedHudUris.add(uri);
+    if ((singleCardBasenames || []).includes(base)) singleCardUris.add(uri);
+    if (uiMasterBasename && base === uiMasterBasename) uiMasterUri = uri;
   }
 
   let maxAudSum = 0;
@@ -497,8 +500,8 @@ export function checkOiioiiManifestAndRemote({
     validatePromptLength(entry.seg, canonicalPrompt, errors, warnings);
 
     const promptNoDlg = stripDialogueQuotes(canonicalPrompt);
-    if (leakedMetaRegex && leakedMetaRegex.test(promptNoDlg)) {
-      const hits = promptNoDlg.match(new RegExp(leakedMetaRegex.source, 'gu')) || [];
+    if (effectiveMetaRegex && effectiveMetaRegex.test(promptNoDlg)) {
+      const hits = promptNoDlg.match(new RegExp(effectiveMetaRegex.source, 'gu')) || [];
       errors.push(`${entry.seg}: leaked meta/negative terms in prompt: ${hits.join(',')}`);
     }
 
@@ -596,6 +599,12 @@ export function verifyAllSync({
   oiioii = runOiioii,
   expectedVgSpecs: initialExpectedVgSpecs = null,
   durationReader = wavDurationSeconds,
+  clear4ViewPatterns = DEFAULT_CLEAR_4VIEW_PATTERNS,
+  bannedHudBasenames = DEFAULT_BANNED_HUD_BASENAMES,
+  singleCardBasenames = DEFAULT_SINGLE_CARD_BASENAMES,
+  uiMasterBasename = DEFAULT_UI_MASTER_BASENAME,
+  extraLeakedMetaPatterns = [],
+  ignoreMissingMediaFiles = new Set(),
 } = {}) {
   const actualOiioiiDir = oiioiiDir || path.join(toonsDir, 'OiiOii短段手点入口');
   const draftsPath = path.join(actualOiioiiDir, 'oiioii_drafts_result.json');
@@ -644,7 +653,14 @@ export function verifyAllSync({
     }
   }
 
-  const canvasCheck = checkToonflowCanvases({ toonsDir, expectedVgSpecs, durationReader });
+  const canvasCheck = checkToonflowCanvases({
+    toonsDir,
+    expectedVgSpecs,
+    durationReader,
+    clear4ViewPatterns,
+    extraLeakedMetaPatterns,
+    ignoreMissingMediaFiles,
+  });
 
   // Collect OiiOii/external-platform segment registries from all OiiOii* folders under toonsDir + active oiioiiDir.
   const allExternalSegs = new Set();
@@ -718,6 +734,11 @@ export function verifyAllSync({
     liveAssets,
     balancePoints,
     durationReader,
+    clear4ViewPatterns,
+    bannedHudBasenames,
+    singleCardBasenames,
+    uiMasterBasename,
+    extraLeakedMetaPatterns,
   });
 
   const errors = [...canvasCheck.errors, ...duplicateErrors, ...remoteErrors, ...oiioiiCheck.errors];

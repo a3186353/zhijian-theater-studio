@@ -5,7 +5,8 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 
 const DEFAULT_CLI_JS = process.env.OIIOII_CLI_JS || String.raw`F:\oiioii-cli\npm\node_modules\@oiioii\cli\dist\cli.js`;
-const DEFAULT_TARGET_WS_NAME = 'IP004｜正剧第1至5集(<20s短中段·OiiOii手点台)';
+// 注：以下默认值仅作早期首剧历史兼容回退，新剧调用须通过参数显式传入工作区名称与集数清单
+const DEFAULT_TARGET_WS_NAME = process.env.OIIOII_WORKSPACE_NAME || 'IP004｜正剧第1至5集(<20s短中段·OiiOii手点台)';
 const MAX_REFERENCES = 50;
 
 export const DEFAULT_EPISODE_FILES = [
