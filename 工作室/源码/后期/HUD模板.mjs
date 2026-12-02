@@ -1831,7 +1831,7 @@ export function renderLiveHudPage(cfg) {
           <span id="channelName" class="channel-name base-text-hide"></span>
           <span id="telMicro" class="micro-tag base-only">FEED.SYNC // 1080P</span>
         </span>
-        <span class="tick-sep base-box-hide"></span>
+        <span class="tick-sep base-box-hide" id="tempSep"></span>
         <span id="tempTxt" class="temp-txt num-tabular base-text-hide"></span>
       </span>
     </div>
@@ -1897,10 +1897,16 @@ const TIMELINE_CFG = ${safeJson(data)};
 const T = TIMELINE_CFG.tuning;
 const TH = TIMELINE_CFG.theme;
 
-document.getElementById('nationBadge').textContent = TIMELINE_CFG.nation;
+const nationBadgeEl = document.getElementById('nationBadge');
+nationBadgeEl.textContent = TIMELINE_CFG.nation;
+nationBadgeEl.style.display = TIMELINE_CFG.nation ? '' : 'none';
 document.getElementById('playerName').textContent = TIMELINE_CFG.player;
 document.getElementById('channelName').textContent = TIMELINE_CFG.channel;
-document.getElementById('tempTxt').textContent = TIMELINE_CFG.tempText;
+const tempSepEl = document.getElementById('tempSep');
+const tempInitEl = document.getElementById('tempTxt');
+tempInitEl.textContent = TIMELINE_CFG.tempText;
+tempInitEl.style.display = TIMELINE_CFG.tempText ? '' : 'none';
+tempSepEl.style.display = TIMELINE_CFG.tempText ? '' : 'none';
 document.getElementById('liveCodeTag').textContent = TIMELINE_CFG.codeTag;
 
 const liveLayer = document.getElementById('liveLayer');
@@ -2346,9 +2352,15 @@ window.film = {
         for (const item of g.list) item.el.style.opacity = '0';
         continue;
       }
-      if (g.w.tempText && tempTxtEl.textContent !== g.w.tempText) {
-        tempTxtEl.textContent = g.w.tempText;
+      const nextTempText = g.w.tempText ?? TIMELINE_CFG.tempText ?? '';
+      if (tempTxtEl.textContent !== nextTempText) {
+        tempTxtEl.textContent = nextTempText;
+        tempTxtEl.style.display = nextTempText ? '' : 'none';
+        tempSepEl.style.display = nextTempText ? '' : 'none';
         ensureFrames();
+      } else {
+        tempTxtEl.style.display = nextTempText ? '' : 'none';
+        tempSepEl.style.display = nextTempText ? '' : 'none';
       }
       const baseYi = Number(g.w.baseYi ?? 1.28);
       viewerVal.textContent = \`\${(baseYi + (t - g.w.start) * 0.004).toFixed(2)}亿\`;

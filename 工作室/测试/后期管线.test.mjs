@@ -516,6 +516,7 @@ test('HUD 模板光学精修保持确定性 frame(t)、零 rAF、双通道标记
     windows: [{ start: 0.2, end: 3.0 }],
   });
   assert.ok(liveDefaultHtml.includes(HUD_THEMES.glacial.accentHex));
+  assert.ok(liveDefaultHtml.includes('id="tempSep"') && liveDefaultHtml.includes('nationBadgeEl.style.display'));
   assert.ok(liveHtml.includes(HUD_THEMES.gold.accentHex));
   assert.ok(liveHtml.includes('"tiltYDeg": 3.5'));
   assert.ok(liveHtml.includes('likesDock'));

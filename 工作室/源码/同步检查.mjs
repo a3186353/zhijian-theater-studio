@@ -173,6 +173,7 @@ export async function 同步检查(ctx, options = {}) {
     durationReader: options.durationReader,
     clear4ViewPatterns: syncPolicy.clear4ViewPatterns || [],
     bannedHudBasenames: syncPolicy.bannedHudBasenames || [],
+    bannedHudUriPatterns: syncPolicy.bannedHudUriPatterns || [],
     singleCardBasenames: syncPolicy.singleCardBasenames || [],
     uiMasterBasename: syncPolicy.uiMasterBasename || '',
     extraLeakedMetaPatterns: syncPolicy.extraLeakedMetaPatterns || [],

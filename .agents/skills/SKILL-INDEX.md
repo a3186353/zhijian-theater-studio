@@ -1,6 +1,6 @@
 ---
 name: skill-index
-version: "2.1.5"
+version: "2.1.6"
 description: 工作室 9 个现役制作 Skill 唯一路由索引、触发排除规则、外部 Skill 隔离与统筹仲裁入口。
 ---
 
@@ -20,7 +20,7 @@ description: 工作室 9 个现役制作 Skill 唯一路由索引、触发排除
 | [comic-media-review](comic-media-review/SKILL.md) | 1.4.4 | 高清多帧先挑刺、审看图文音视、旧片优先防烧积分、B 轨 2 次抽崩止损、修法与复查 | 审片、质检、验收、回看、定妆检查、返修 | 不改时间线（→`openfilm`）；不改剧本（→`comic-studio`）；不查权（→`comic-rights-release`） | 无 |
 | [comic-rights-release](comic-rights-release/SKILL.md) | 1.1.0 | 查原著/素材/字体授权与发布清单 | 版权、授权、来源、许可、CC0、合规、发布包 | 不改稿导出；不记账（→`comic-production`） | 无 |
 | [openfilm](openfilm/SKILL.md) | 1.5.3 | `timeline.json`、`film.html`、硬切抽声、镜头平面公播 HUD 壳层、字幕、`1080p`/`720p`、`-14 LUFS`、`look --full`、`99 总台` | 剪辑、时间线、`timeline.json`、`film.html`、OpenFilm、字幕、`1080p`、`look --full` | 不造片内 3D 面板；不代分镜（→`jimeng-video-prompts`）；不代审片（→`comic-media-review`） | 无（`openfilm skill film/media`） |
-| [blender-mcp](blender-mcp/SKILL.md) | 1.0.0 | Blender 5.2 MCP、真三维离线道具与已拍空屏四点跟踪、Cycles HIP 渲染 | Blender、MCP、3D 扫描、HIP 渲染、空屏跟踪 | 片内 3D 全息交视频模型直出；镜头平面公播壳子走 `openfilm`；不改剧本（→`comic-studio`） | 无 |
+| [blender-mcp](blender-mcp/SKILL.md) | 1.0.1 | Blender 5.2 MCP、真三维离线道具与已拍空屏四点跟踪、Cycles HIP 渲染 | Blender、MCP、3D 扫描、HIP 渲染、空屏跟踪 | 片内 3D 全息交视频模型直出；镜头平面公播壳子走 `openfilm`；不改剧本（→`comic-studio`） | 无 |
 
 ## 统筹仲裁规则
 
@@ -29,7 +29,7 @@ description: 工作室 9 个现役制作 Skill 唯一路由索引、触发排除
 ## 上下文治理硬规则
 
 1. **先登记再用**：新 Skill 须先入表登记触发词与排除项，否则禁加载。
-2. **退役隔离**：退役 Skill 移出并改名 `DO-NOT-LOAD`（`allow_implicit_invocation: false`，见 [DO-NOT-LOAD](../../工作室/资料来源/已退役/DO-NOT-LOAD/SKILL.md)）。
+2. **退役隔离**：退役 Skill 移出并改名 `DO-NOT-LOAD`（见 [DO-NOT-LOAD](../../工作室/资料来源/已退役/DO-NOT-LOAD/SKILL.md)）。
 3. **体积上限**：`SKILL.md ≤ 9,000 B`、`references/*.md ≤ 6,000 B`、`.agents/skills/ ≤ 80,000 B`。
 4. **禁全文加载**：`任务记录/*`、`工作室/资料来源/创作方法出处.md` 等大文件按节读取。
 5. **外部 Skill 隔离**：未获显式点名禁调全局 `dreamina-canvas-cli` / `xyq-*` 等多媒体 Skill。

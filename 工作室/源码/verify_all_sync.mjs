@@ -320,11 +320,13 @@ export function checkOiioiiManifestAndRemote({
   extraLeakedMetaPatterns = [],
   clear4ViewPatterns = DEFAULT_CLEAR_4VIEW_PATTERNS,
   bannedHudBasenames = DEFAULT_BANNED_HUD_BASENAMES,
+  bannedHudUriPatterns = [],
   singleCardBasenames = DEFAULT_SINGLE_CARD_BASENAMES,
   uiMasterBasename = DEFAULT_UI_MASTER_BASENAME,
   durationReader = wavDurationSeconds,
 } = {}) {
   const effectiveMetaRegex = buildLeakedMetaRegex(leakedMetaRegex, extraLeakedMetaPatterns);
+  const bannedHudUriRegex = buildLeakedMetaRegex(/user_uploaded/i, bannedHudUriPatterns);
   const errors = [];
   const warnings = [];
   const passes = [];
@@ -506,11 +508,11 @@ export function checkOiioiiManifestAndRemote({
     }
 
     if (uiMasterUri && expectedRefs.includes(uiMasterUri) && expectedRefs.some(u => singleCardUris.has(u))) {
-      errors.push(`${entry.seg}: mixes UI_M01 with single-item/points card URI`);
+      errors.push(`${entry.seg}: mixes ${uiMasterBasename || 'UI master'} with single-item/points card URI`);
     }
     for (const u of expectedRefs) {
       if (clearUris.has(u)) errors.push(`${entry.seg}: uses clear 4-view URI ${u}`);
-      if (bannedHudUris.has(u) || /user_uploaded|media_1795661219913/i.test(u)) {
+      if (bannedHudUris.has(u) || (bannedHudUriRegex && bannedHudUriRegex.test(u))) {
         errors.push(`${entry.seg}: binds banned HUD URI ${u}`);
       }
     }
@@ -601,6 +603,7 @@ export function verifyAllSync({
   durationReader = wavDurationSeconds,
   clear4ViewPatterns = DEFAULT_CLEAR_4VIEW_PATTERNS,
   bannedHudBasenames = DEFAULT_BANNED_HUD_BASENAMES,
+  bannedHudUriPatterns = [],
   singleCardBasenames = DEFAULT_SINGLE_CARD_BASENAMES,
   uiMasterBasename = DEFAULT_UI_MASTER_BASENAME,
   extraLeakedMetaPatterns = [],
@@ -736,6 +739,7 @@ export function verifyAllSync({
     durationReader,
     clear4ViewPatterns,
     bannedHudBasenames,
+    bannedHudUriPatterns,
     singleCardBasenames,
     uiMasterBasename,
     extraLeakedMetaPatterns,

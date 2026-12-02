@@ -191,7 +191,7 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
   const routingMdPath = join(rootDir, '配置', '模型路由策略.md');
   if (existsSync(routingMdPath)) {
     const rText = readFileSync(routingMdPath, 'utf8');
-    const bansHydrogenReview = /严禁[^\n]*成片审片[^\n]*gemini-4-hydrogen|停用[^\n]*gemini-4-hydrogen/iu.test(rText);
+    const bansHydrogenReview = /gemini-4-hydrogen[^\n]*严禁[^\n]*成片审片|严禁[^\n]*成片审片[^\n]*gemini-4-hydrogen|停用[^\n]*gemini-4-hydrogen/iu.test(rText);
     const multimodalLine = rText.split(/\r?\n/).find(l => l.includes('多模态硬禁令')) || '';
     if (bansHydrogenReview && /Hydrogen/i.test(multimodalLine)) {
       issues.push('模型路由策略.md 规则自相矛盾：已禁止 Hydrogen 用于审片，但多模态硬禁令行仍将其列为审看可用模型');

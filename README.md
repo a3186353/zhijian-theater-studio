@@ -24,7 +24,7 @@
 | 排期、成本和有实际数据的制作复盘 | [comic-production](.agents/skills/comic-production/SKILL.md) |
 | 核看已有画面、动作、声音和返修结果 | [comic-media-review](.agents/skills/comic-media-review/SKILL.md) |
 | OpenFilm 剪辑、时间线、字幕和成片交接 | [OpenFilm 剪辑 Skill](.agents/skills/openfilm/SKILL.md) |
-| Blender 5.2 三维道具、程序化扫描线 HUD 与 Cycles HIP 渲染 | [blender-mcp](.agents/skills/blender-mcp/SKILL.md) |
+| Blender 5.2 真三维离线道具、已拍空屏四点跟踪抢救与 Cycles HIP 渲染 | [blender-mcp](.agents/skills/blender-mcp/SKILL.md) |
 | 查某项素材的使用范围或发布条件 | [comic-rights-release](.agents/skills/comic-rights-release/SKILL.md) |
 
 以上为工作区文件入口。专业参考与模板从相应 Skill 按需打开。写后续新剧集分场或改分镜时，按需先查外置[漫剧通用知识库总索引（43 卡）](工作室/资料来源/知识库/00_index.md)。维护或分发改编资料时可查[创作方法出处](工作室/资料来源/创作方法出处.md)。
