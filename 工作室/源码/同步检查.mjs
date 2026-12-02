@@ -3,7 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { 文件摘要, 本地路径 } from './存储.mjs';
 import { 精确版本 } from './资产.mjs';
-import { DEFAULT_CLEAR_4VIEW_PATTERNS, validateModelResolution, verifyAllSync } from './verify_all_sync.mjs';
+import { DEFAULT_CLEAR_4VIEW_PATTERNS, validateModelResolution, validatePromptLength, verifyAllSync } from './verify_all_sync.mjs';
 import { runNewApiVideoPreflight } from './verify_newapivideo_preflight.mjs';
 
 function walkHandoffMarkdowns(dir) {
@@ -21,7 +21,7 @@ function walkHandoffMarkdowns(dir) {
   return out.sort();
 }
 
-function checkHandoffSheets(ctx, errors, passes) {
+function checkHandoffSheets(ctx, errors, warnings, passes) {
   const scriptDir = path.join(ctx.dir, '制作资料', '剧本');
   const sheets = walkHandoffMarkdowns(scriptDir);
   if (!sheets.length) return;
@@ -59,7 +59,8 @@ function checkHandoffSheets(ctx, errors, passes) {
           errors.push(`手点交接单严禁使用清晰四视图原版直出 (${relSheet} -> ${target})`);
         }
       } else if (ext === '.txt') {
-        const firstLine = (fs.readFileSync(absTarget, 'utf8').split(/\r?\n/u)[0] || '').trim();
+        const txtContent = fs.readFileSync(absTarget, 'utf8');
+        const firstLine = (txtContent.split(/\r?\n/u)[0] || '').trim();
         const isMagi2 = /magi[-_]?2/i.test(absTarget) || /magi[-_]?2/i.test(firstLine);
         const resMatch = firstLine.match(/\b(480p|720p|1080p|2k|4k)\b/i);
         const resErr = validateModelResolution(
@@ -68,6 +69,7 @@ function checkHandoffSheets(ctx, errors, passes) {
           resMatch ? resMatch[1] : '',
         );
         if (resErr) errors.push(resErr);
+        validatePromptLength(`${relSheet} -> ${path.basename(absTarget)}`, txtContent, errors, warnings);
       }
     }
   }
@@ -97,6 +99,7 @@ function discoverToonflowWorkspace(projectDir, explicitWorkspace) {
  */
 export async function 同步检查(ctx, options = {}) {
   const errors = [];
+  const warnings = [];
   const ssotPasses = [];
 
   // 1. SSOT integrity: every adopted asset version must verify cleanly against 冻结快照/ and disk source_file hash.
@@ -128,7 +131,7 @@ export async function 同步检查(ctx, options = {}) {
   }
 
   // 1b. Independent handoff checklists & standalone Magi-2 clean prompts
-  checkHandoffSheets(ctx, errors, ssotPasses);
+  checkHandoffSheets(ctx, errors, warnings, ssotPasses);
 
   // 2. Discover Toonflow + OiiOii compilation workspace
   const toonsDir = discoverToonflowWorkspace(ctx.dir, options.工作区);
@@ -172,6 +175,7 @@ export async function 同步检查(ctx, options = {}) {
   }
 
   const allErrors = [...errors, ...syncReport.错误];
+  const allWarnings = [...warnings, ...(syncReport.warnings || syncReport.警告 || [])];
   const allPasses = [
     ...ssotPasses,
     ...syncReport.通过项,
@@ -192,9 +196,12 @@ export async function 同步检查(ctx, options = {}) {
       采用资产数: adopted.length,
       Toonflow活跃视频段数: syncReport.摘要.Toonflow活跃视频段数,
       OiiOii分段数: syncReport.摘要.OiiOii分段数,
+      警告数: allWarnings.length,
       错误数: allErrors.length,
     },
     通过项: allPasses,
+    警告: allWarnings,
+    warnings: allWarnings,
     错误: allErrors,
     Toonflow明细: syncReport.Toonflow明细,
     OiiOii明细: syncReport.OiiOii明细,

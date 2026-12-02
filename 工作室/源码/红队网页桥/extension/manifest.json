@@ -6,7 +6,6 @@
   "permissions": [
     "tabs",
     "scripting",
-    "storage",
     "alarms"
   ],
   "host_permissions": [

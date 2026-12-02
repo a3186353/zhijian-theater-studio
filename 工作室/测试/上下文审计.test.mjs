@@ -154,6 +154,47 @@ test('上下文审计阻断未登记 Skill、超限文件、断链、重复规�
     assert.equal(r9.ok, false);
     assert.ok(r9.issues.some(x => x.includes('目标文件不存在') && x.includes('不存在的记录引用.md')));
     fs.rmSync(activeRecord);
+
+    // 8. C7: 项目/*/任务记录/*.md 超限拦截，历史归档/ 子目录豁免
+    const projBigRec = path.join(tmp, '项目', 'IP004', '任务记录', '2026-12-02_项目超限测试.md');
+    const projArchDir = path.join(tmp, '项目', 'IP004', '任务记录', '历史归档');
+    fs.mkdirSync(projArchDir, { recursive: true });
+    const projArchBig = path.join(projArchDir, '2026-11-01_归档大文件.md');
+    fs.writeFileSync(projArchBig, '# 历史归档\n' + '归档文本。'.repeat(1800), 'utf8');
+    assert.equal(auditContextGovernance(tmp).ok, true, '项目历史归档目录大文件应豁免');
+    fs.writeFileSync(projBigRec, '# 项目超限\n' + '过程日志。'.repeat(1800), 'utf8');
+    let r10 = auditContextGovernance(tmp);
+    assert.equal(r10.ok, false);
+    assert.ok(r10.issues.some(x => x.includes('任务记录超限') && x.includes('项目/IP004/任务记录/2026-12-02_项目超限测试.md')));
+    fs.rmSync(projBigRec);
+    fs.rmSync(projArchBig);
+
+    // 9. P0-5: 配置/*.md 纳入链接校验（含 file:///F:/纸间剧场Studio/... 映射回当前 rootDir）
+    const cfgRoutePath = path.join(tmp, '配置', '模型路由策略.md');
+    const origCfgRoute = fs.existsSync(cfgRoutePath) ? fs.readFileSync(cfgRoutePath, 'utf8') : null;
+    fs.writeFileSync(
+      cfgRoutePath,
+      '# 路由测试\n[有效映射](file:///F:/纸间剧场Studio/工作室/源码/上下文审计.mjs)\n',
+      'utf8',
+    );
+    assert.equal(auditContextGovernance(tmp).ok, true, 'file:///F:/纸间剧场Studio/... 应映射到当前 rootDir 并通过');
+    fs.writeFileSync(
+      cfgRoutePath,
+      '# 路由测试\n[坏映射](file:///F:/纸间剧场Studio/工作室/源码/不存在的桥接脚本.mjs)\n',
+      'utf8',
+    );
+    let r11 = auditContextGovernance(tmp);
+    assert.equal(r11.ok, false);
+    assert.ok(r11.issues.some(x => x.includes('配置/模型路由策略.md') && x.includes('不存在的桥接脚本.mjs')));
+    if (origCfgRoute !== null) fs.writeFileSync(cfgRoutePath, origCfgRoute, 'utf8');
+    else fs.rmSync(cfgRoutePath, { force: true });
+
+    // 10. P0-5: 干净检出态（删除未跟踪目录 任务记录/ 项目/ dot收件/ 素材库/）应豁免未跟踪目录断链
+    for (const ignoredDir of ['任务记录', '项目', 'dot收件', '素材库']) {
+      fs.rmSync(path.join(tmp, ignoredDir), { recursive: true, force: true });
+    }
+    let r12 = auditContextGovernance(tmp);
+    assert.equal(r12.ok, true, '干净检出态应通过上下文审计:\n' + r12.issues.join('\n'));
   } finally {
     if (path.dirname(tmp) === base && path.basename(tmp).startsWith('.审计测试-')) {
       fs.rmSync(tmp, { recursive: true, force: true });

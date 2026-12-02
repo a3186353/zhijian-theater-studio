@@ -4,6 +4,26 @@ import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { orderIncomingEdges, resolveSourceOutput, runOiioii } from './build_oiioii_workspace.mjs';
+import { 统计提示词分段预算, 格式化分段超限明细 } from './镜头正文.mjs';
+
+export const PROMPT_LENGTH_LIMITS = Object.freeze({
+  创作硬顶: 4000,
+  目标长度上限: 4500,
+  本地长度上限: 5000,
+});
+
+export function validatePromptLength(label, promptText, errors, warnings, limits = PROMPT_LENGTH_LIMITS) {
+  const text = String(promptText ?? '');
+  if (!text.trim()) return;
+  const report = 统计提示词分段预算(text, limits);
+  const totalLen = Math.max(report.长度.正文UTF16, report.长度.JSON字段UTF16);
+  const creationCap = limits.创作硬顶 ?? 4000;
+  if (report.状态 === 'blocked') {
+    errors.push(格式化分段超限明细(report, label));
+  } else if (totalLen > creationCap) {
+    warnings.push(`${label} 提示词长度 ${totalLen} 字（正文 ${report.长度.正文UTF16} / JSON ${report.长度.JSON字段UTF16}）超出创作硬顶 ${creationCap} 字。`);
+  }
+}
 
 export const DEFAULT_LEAKED_META_RE = /后期|剪辑|安全区|叠放|胶囊|角标|气泡|2D\s*飘字|观众字幕|刷屏|付费语音|蓝星观众|直播观众|画外观众|直播画外|校正|旧标题|旧版|样音|复读|不生字幕|仅取音色|仅借|左栏面特|正侧背定体态|确保字迹|严禁|绝不|切勿|免得|以免|防污染|干净底图|实心白块|黑条边栏|直播蓝框/u;
 
@@ -131,12 +151,13 @@ export function checkToonflowCanvases({
   durationReader = wavDurationSeconds,
 } = {}) {
   const errors = [];
+  const warnings = [];
   const passes = [];
   const vgDetails = [];
 
   if (!toonsDir || !fs.existsSync(toonsDir)) {
     errors.push(`Missing Toonflow workspace directory: ${toonsDir}`);
-    return { ok: false, errors, passes, vgDetails };
+    return { ok: false, errors, warnings, passes, vgDetails };
   }
 
   const files = canvasFiles || fs.readdirSync(toonsDir).filter(f => f.endsWith('.json')).sort();
@@ -255,6 +276,7 @@ export function checkToonflowCanvases({
         if (!hasGenerated) {
           const resErr = validateModelResolution(`${jf} ${seg}`, modelId, rawResolution);
           if (resErr) errors.push(resErr);
+          validatePromptLength(`${jf} ${seg}`, prompt, errors, warnings);
         }
         vgDetails.push({
           canvas: jf,
@@ -282,7 +304,7 @@ export function checkToonflowCanvases({
   if (brokenMedia === 0 && brokenText === 0 && brokenEdges === 0 && activeTasks === 0 && clear4vCount === 0) {
     passes.push(`Scanned ${files.length} Toonflow canvas(es): 0 broken media, 0 broken text, 0 broken edges, 0 active tasks.`);
   }
-  return { ok: errors.length === 0, errors, passes, vgDetails };
+  return { ok: errors.length === 0, errors, warnings, passes, vgDetails };
 }
 
 /** Verify OiiOii manifests, upload cache, checklist Markdown, and remote workspace nodes (duration, prompt hash, ref IDs). */
@@ -301,16 +323,17 @@ export function checkOiioiiManifestAndRemote({
   durationReader = wavDurationSeconds,
 } = {}) {
   const errors = [];
+  const warnings = [];
   const passes = [];
   const segDetails = [];
 
   if (!draftsResult || !Array.isArray(draftsResult.mapping)) {
     errors.push('Missing oiioii_drafts_result.json mapping.');
-    return { ok: false, errors, passes, segDetails };
+    return { ok: false, errors, warnings, passes, segDetails };
   }
   if (!composition || !Array.isArray(composition.nodes)) {
     errors.push('Missing oiioii_composition.json nodes.');
-    return { ok: false, errors, passes, segDetails };
+    return { ok: false, errors, warnings, passes, segDetails };
   }
 
   if (expectedBalance !== null && balancePoints !== null && balancePoints !== expectedBalance) {
@@ -471,6 +494,7 @@ export function checkOiioiiManifestAndRemote({
 
     const canonicalPrompt = compileOiiOiiPromptTags(compNode.prompt, expectedRefs);
     const expectedPromptHash = sha256Text(canonicalPrompt);
+    validatePromptLength(entry.seg, canonicalPrompt, errors, warnings);
 
     const promptNoDlg = stripDialogueQuotes(canonicalPrompt);
     if (leakedMetaRegex && leakedMetaRegex.test(promptNoDlg)) {
@@ -560,7 +584,7 @@ export function checkOiioiiManifestAndRemote({
       + `; max audioSum=${maxAudSum.toFixed(3)}s (${maxAudSeg || 'n/a'}) <= ${maxAudioSeconds}s.`,
     );
   }
-  return { ok: errors.length === 0, errors, passes, segDetails };
+  return { ok: errors.length === 0, errors, warnings, passes, segDetails };
 }
 
 /** Run full sync verification across Toonflow canvases, OiiOii manifests/remote, and optional checklist Markdown. */
@@ -697,6 +721,7 @@ export function verifyAllSync({
   });
 
   const errors = [...canvasCheck.errors, ...duplicateErrors, ...remoteErrors, ...oiioiiCheck.errors];
+  const warnings = [...(canvasCheck.warnings || []), ...(oiioiiCheck.warnings || [])];
   const passes = [...canvasCheck.passes, ...oiioiiCheck.passes];
   const ok = errors.length === 0;
 
@@ -709,11 +734,14 @@ export function verifyAllSync({
     当前积分: balancePoints,
     摘要: {
       通过项数: passes.length,
+      警告数: warnings.length,
       错误数: errors.length,
       Toonflow活跃视频段数: canvasCheck.vgDetails.length,
       OiiOii分段数: oiioiiCheck.segDetails.length,
     },
     通过项: passes,
+    警告: warnings,
+    warnings,
     错误: errors,
     Toonflow明细: canvasCheck.vgDetails,
     OiiOii明细: oiioiiCheck.segDetails,

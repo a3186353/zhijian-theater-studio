@@ -140,7 +140,6 @@ async function command() {
       if (action === '接入 导入原文') 核验原文(c,result);
       if (action === '接入 保存版本') 精确版本(c,result.资产编号,result.版本号);
       if (action === '接入 建立章节') for (const ch of result.章节) 校验章节(c,ch.资产编号,ch.版本号);
-      if (action.startsWith('编译 ')) return { ...handler(c,request), 幂等复用: true };
       return { ...result, 幂等复用: true };
     }
     const result = handler(c,request);

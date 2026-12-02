@@ -20,6 +20,8 @@ const RETIRED_SKILL_FILES = [
   'comic-studio/references/GPT-6.2可视化剧本.md',
 ];
 
+const GITIGNORED_TOP_DIRS = new Set(['任务记录', '项目', 'dot收件', '素材库']);
+
 function walkFiles(dir) {
   if (!existsSync(dir)) return [];
   const out = [];
@@ -229,7 +231,19 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
       .filter(e => e.isFile() && e.name.endsWith('.md'))
       .map(e => join(recordsDir, e.name))
     : [];
-  for (const recAbs of activeRecords) {
+  const projectsDir = join(rootDir, '项目');
+  const projectActiveRecords = existsSync(projectsDir)
+    ? readdirSync(projectsDir, { withFileTypes: true })
+      .filter(e => e.isDirectory())
+      .flatMap(e => {
+        const projRecDir = join(projectsDir, e.name, '任务记录');
+        if (!existsSync(projRecDir)) return [];
+        return readdirSync(projRecDir, { withFileTypes: true })
+          .filter(f => f.isFile() && f.name.endsWith('.md'))
+          .map(f => join(projRecDir, f.name));
+      })
+    : [];
+  for (const recAbs of [...activeRecords, ...projectActiveRecords]) {
     const recBytes = statSync(recAbs).size;
     if (recBytes > limits.recordMaxBytes) {
       const relRec = relative(rootDir, recAbs).replace(/\\/g, '/');
@@ -237,8 +251,14 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
     }
   }
 
-  // 6. 零断链 & 锚点完整性检查（含现役资料来源、docs、任务记录与 IP004/README.md）
+  // 6. 零断链 & 锚点完整性检查（含现役资料来源、配置/*.md、docs、任务记录与 IP004/README.md）
   const brokenLinks = [];
+  const configDir = join(rootDir, '配置');
+  const configDocs = existsSync(configDir)
+    ? readdirSync(configDir, { withFileTypes: true })
+      .filter(e => e.isFile() && e.name.endsWith('.md'))
+      .map(e => join(configDir, e.name))
+    : [];
   const sourceDocsDir = join(rootDir, '工作室', '资料来源');
   const sourceDocs = existsSync(sourceDocsDir)
     ? readdirSync(sourceDocsDir, { withFileTypes: true })
@@ -278,6 +298,7 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
     join(rootDir, 'README.md'),
     join(rootDir, '工作室', '制作工作流.md'),
     join(rootDir, '工作室', '入口', '使用.md'),
+    ...configDocs,
     ...sourceDocs,
     ...knowledgeDocs,
     ...docsFiles,
@@ -328,12 +349,25 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
           brokenLinks.push(`无效 file:// 链接 (${relDoc} -> ${target})`);
           continue;
         }
+        const canonicalMatch = targetFile.match(/^[a-z]:[\\/]+纸间剧场Studio(?:[\\/](.*))?$/iu);
+        if (canonicalMatch) {
+          targetFile = canonicalMatch[1] ? resolve(rootDir, canonicalMatch[1]) : resolve(rootDir);
+        }
       } else {
         let decoded = filePartRaw;
         try { decoded = decodeURIComponent(filePartRaw); } catch { /* keep raw */ }
         targetFile = resolve(dirname(absDoc), decoded);
       }
       if (!existsSync(targetFile)) {
+        const relTarget = relative(rootDir, targetFile).replace(/\\/g, '/');
+        const relParts = relTarget.split('/').filter(Boolean);
+        const topDir = relParts[0];
+        if (!relTarget.startsWith('..') && GITIGNORED_TOP_DIRS.has(topDir)) {
+          const topAbs = join(rootDir, topDir);
+          const topAbsentOrEmpty = !existsSync(topAbs) || readdirSync(topAbs).length === 0;
+          const projAbsent = topDir === '项目' && relParts.length >= 2 && !existsSync(join(topAbs, relParts[1]));
+          if (topAbsentOrEmpty || projAbsent) continue;
+        }
         brokenLinks.push(`目标文件不存在 (${relDoc} -> ${target})`);
       } else if (anchorPart && targetFile.endsWith('.md')) {
         if (/^L\d+(?:-L?\d+)?$/u.test(anchorPart)) continue;

@@ -689,7 +689,11 @@ export async function 编译时间线(ctx, req = {}) {
         const winStart = Number(ov.start ?? ov.at ?? 0);
         const winEnd = Number(ov.end ?? totalDuration);
         if (Number.isFinite(winStart) && Number.isFinite(winEnd) && winEnd > winStart) {
-          overlayRenderSpecs.push({ start: winStart, end: winEnd });
+          const spec = { start: winStart, end: winEnd, pageId };
+          if (Number.isFinite(Number(ov.tuning?.backdropBlurPx))) {
+            spec.backdropBlurPx = Number(ov.tuning.backdropBlurPx);
+          }
+          overlayRenderSpecs.push(spec);
         }
       }
       continue;
@@ -698,17 +702,33 @@ export async function 编译时间线(ctx, req = {}) {
     let htmlStr = null;
     let windows = [];
     if (ov.type === 'live_hud') {
-      htmlStr = renderLiveHudPage({ ...ov, duration: totalDuration });
-      windows = (ov.windows || []).map(w => ({ start: Number(w.start), end: Number(w.end) }));
+      htmlStr = renderLiveHudPage({ ...ov, duration: totalDuration, fps });
+      windows = (ov.windows || []).map(w => ({
+        start: Number(w.start),
+        end: Number(w.end),
+        backdropBlurPx: w.tuning?.backdropBlurPx ?? ov.tuning?.backdropBlurPx,
+      }));
     } else if (ov.type === 'sys_bar') {
-      htmlStr = renderSysBarPage({ ...ov, duration: totalDuration });
-      windows = (ov.cues || []).map(c => ({ start: Number(c.start), end: Number(c.end) }));
+      htmlStr = renderSysBarPage({ ...ov, duration: totalDuration, fps });
+      windows = (ov.cues || []).map(c => ({
+        start: Number(c.start),
+        end: Number(c.end),
+        backdropBlurPx: c.tuning?.backdropBlurPx ?? ov.tuning?.backdropBlurPx,
+      }));
     } else if (ov.type === 'loc_badge') {
-      htmlStr = renderLocBadgePage({ ...ov, duration: totalDuration });
-      windows = (ov.cues || []).map(c => ({ start: Number(c.start), end: Number(c.end) }));
+      htmlStr = renderLocBadgePage({ ...ov, duration: totalDuration, fps });
+      windows = (ov.cues || []).map(c => ({
+        start: Number(c.start),
+        end: Number(c.end),
+        backdropBlurPx: c.tuning?.backdropBlurPx ?? ov.tuning?.backdropBlurPx,
+      }));
     } else if (ov.type === 'parallax_25d') {
-      htmlStr = renderParallax25dPage({ ...ov, duration: totalDuration });
-      windows = (ov.cues || []).map(c => ({ start: Number(c.start), end: Number(c.end) }));
+      htmlStr = renderParallax25dPage({ ...ov, duration: totalDuration, fps });
+      windows = (ov.cues || []).map(c => ({
+        start: Number(c.start),
+        end: Number(c.end),
+        backdropBlurPx: c.tuning?.backdropBlurPx ?? ov.tuning?.backdropBlurPx,
+      }));
     }
     if (!htmlStr) continue;
 
@@ -721,7 +741,11 @@ export async function 编译时间线(ctx, req = {}) {
     overlayPages.push({ id: pageId, src: pageRel, at: 0, pageHash: SHA(htmlStr) });
     for (const w of windows) {
       if (Number.isFinite(w.start) && Number.isFinite(w.end) && w.end > w.start) {
-        overlayRenderSpecs.push({ start: w.start, end: w.end });
+        const spec = { start: w.start, end: w.end, pageId };
+        if (Number.isFinite(Number(w.backdropBlurPx))) {
+          spec.backdropBlurPx = Number(w.backdropBlurPx);
+        }
+        overlayRenderSpecs.push(spec);
       }
     }
   }

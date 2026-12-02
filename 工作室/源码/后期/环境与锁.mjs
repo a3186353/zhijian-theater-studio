@@ -223,10 +223,11 @@ export function snapToFrame(sec, fps = 24) {
 }
 
 /**
- * Locate static `NotoSansSC-Bold.ttf` in workspace or project folders.
+ * Locate static `NotoSansSC-Bold.ttf` in workspace/project folders, with local static `.ttf` system fallbacks for clean git clones.
  */
 export function findStaticNotoBoldFont(studioRoot, projectDir) {
   const roots = [studioRoot, REPO_ROOT].filter(Boolean);
+  const winFontsDir = path.join(process.env.WINDIR || 'C:\\Windows', 'Fonts');
   const candidates = [
     projectDir && path.join(projectDir, '交付', 'OpenFilm工程', 'IP004_正剧_公播直播后期UI模板', 'fonts', 'NotoSansSC-Bold.ttf'),
     projectDir && path.join(projectDir, '素材', '字体', 'NotoSansSC-Bold.ttf'),
@@ -234,6 +235,15 @@ export function findStaticNotoBoldFont(studioRoot, projectDir) {
       path.join(r, '素材库', '字体', 'NotoSansSC-Bold.ttf'),
       path.join(r, '项目', 'IP004', '交付', 'OpenFilm工程', 'IP004_正剧_公播直播后期UI模板', 'fonts', 'NotoSansSC-Bold.ttf'),
     ]),
+    // Clean-clone fallback: static .ttf fonts installed on host OS (avoid variable fonts & .ttc)
+    path.join(winFontsDir, 'NotoSansSC-Bold.ttf'),
+    path.join(winFontsDir, 'msyhbd.ttf'),
+    path.join(winFontsDir, 'simhei.ttf'),
+    path.join(winFontsDir, 'simsunb.ttf'),
+    path.join(winFontsDir, 'arialbd.ttf'),
+    '/usr/share/fonts/truetype/noto/NotoSansSC-Bold.ttf',
+    '/usr/share/fonts/truetype/wqy/wqy-zenhei.ttf',
+    '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',
   ].filter(Boolean);
 
   for (const p of candidates) {

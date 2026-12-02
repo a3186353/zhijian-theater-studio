@@ -824,7 +824,7 @@ async function attachNotebookInTab(tabId, notebookName) {
 async function postTaskResult(payload) {
   await fetch(`${BRIDGE_BASE}/bridge/task-result`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'X-Studio-Bridge': '1' },
     body: JSON.stringify(payload),
   });
 }
@@ -1017,6 +1017,7 @@ async function pollLoop() {
         if (busyTicks % 33 === 0) {
           fetch(`${BRIDGE_BASE}/bridge/next-task?version=${encodeURIComponent(EXT_VERSION)}&idleOnly=1`, {
             method: 'GET',
+            headers: { 'X-Studio-Bridge': '1' },
             signal: AbortSignal.timeout(4000),
           }).then(r => r.json()).then(d => {
             if (d?.reloadExtension) chrome.runtime.reload();
@@ -1031,6 +1032,7 @@ async function pollLoop() {
       try {
         const res = await fetch(`${BRIDGE_BASE}/bridge/next-task?version=${encodeURIComponent(EXT_VERSION)}`, {
           method: 'GET',
+          headers: { 'X-Studio-Bridge': '1' },
           signal: AbortSignal.timeout(POLL_TIMEOUT_MS),
         });
         if (!res.ok) {
