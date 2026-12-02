@@ -368,8 +368,9 @@ export function createBridgeServer({
     }
 
     const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    const isExtensionOrigin = /^(?:chrome|moz)-extension:\/\//i.test(origin);
     if (origin) {
-      if (!/^(?:chrome|moz)-extension:\/\//i.test(origin)) {
+      if (!isExtensionOrigin) {
         sendJson(res, 403, { ok: false, code: 'FORBIDDEN_ORIGIN', error: '禁止网页 Origin 访问本地红队网页桥' });
         return;
       }
@@ -390,9 +391,10 @@ export function createBridgeServer({
       return;
     }
 
+    const isBridgeRoute = pathname.startsWith('/bridge/');
     const requiresBridgeHeader = pathname === '/review'
       || pathname === '/v1/chat/completions'
-      || pathname.startsWith('/bridge/');
+      || (isBridgeRoute && !isExtensionOrigin);
     if (requiresBridgeHeader && String(req.headers['x-studio-bridge'] || '').trim() !== '1') {
       sendJson(res, 403, { ok: false, code: 'MISSING_BRIDGE_HEADER', error: '缺少必需请求头 X-Studio-Bridge: 1' });
       return;

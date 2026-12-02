@@ -343,6 +343,32 @@ test('[C1] 红队网页桥安全加固：拦截非法 Host / 网页 Origin / 缺
       assert.equal(noHdr.json?.code, 'MISSING_BRIDGE_HEADER');
     }
 
+    // 4b. /bridge/* 带合法扩展 Origin（chrome-extension:// / moz-extension://）时兼容未热重载旧扩展，无 X-Studio-Bridge 也放行
+    const legacyExtPoll = await rawHttpRequest({
+      port: addr.port,
+      method: 'GET',
+      path: '/bridge/next-task?version=1.2.0&idleOnly=1',
+      headers: {
+        Host: `127.0.0.1:${addr.port}`,
+        Origin: 'chrome-extension://abcdefghijklmnop',
+      },
+    });
+    assert.equal(legacyExtPoll.status, 200, '已加载扩展带合法 chrome-extension:// Origin 访问 /bridge/* 应兼容放行');
+    assert.equal(legacyExtPoll.json?.idle, true);
+
+    const webBridgePoll = await rawHttpRequest({
+      port: addr.port,
+      method: 'GET',
+      path: '/bridge/next-task?idleOnly=1',
+      headers: {
+        Host: `127.0.0.1:${addr.port}`,
+        Origin: 'https://malicious.site',
+        'X-Studio-Bridge': '1',
+      },
+    });
+    assert.equal(webBridgePoll.status, 403, '网页 Origin 访问 /bridge/* 一律返回 403');
+    assert.equal(webBridgePoll.json?.code, 'FORBIDDEN_ORIGIN');
+
     // 5. /review 非法 targetUrl 返回 400
     const badUrlRes = await fetch(`${baseUrl}/review`, {
       method: 'POST',
