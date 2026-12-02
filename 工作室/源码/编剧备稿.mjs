@@ -355,8 +355,8 @@ function 提取上集状态(stateText, prevEp) {
   return [...header, dataRows.at(-1)].join('\n');
 }
 
-function 提取道具台账(propText, maxCh) {
-  const lines = propText.split(/\r?\n/u);
+function 提取按章过滤台账(tableText, maxCh, itemLabel = '道具/生物') {
+  const lines = tableText.split(/\r?\n/u);
   const out = [];
   const blockedChapters = [];
   let inTable = false;
@@ -395,7 +395,7 @@ function 提取道具台账(propText, maxCh) {
       if (inTable && blockedChapters.length) {
         const uniq = [...new Set(blockedChapters)];
         out.push('');
-        out.push(`> [已自动屏蔽未出场后期道具/生物（>${maxCh}章）：共 ${blockedChapters.length} 项（自${uniq.join('、')}起）]`);
+        out.push(`> [已自动屏蔽未出场后期${itemLabel}（>${maxCh}章）：共 ${blockedChapters.length} 项（自${uniq.join('、')}起）]`);
         blockedChapters.length = 0;
       }
       inTable = false;
@@ -406,9 +406,13 @@ function 提取道具台账(propText, maxCh) {
   if (inTable && blockedChapters.length) {
     const uniq = [...new Set(blockedChapters)];
     out.push('');
-    out.push(`> [已自动屏蔽未出场后期道具/生物（>${maxCh}章）：共 ${blockedChapters.length} 项（自${uniq.join('、')}起）]`);
+    out.push(`> [已自动屏蔽未出场后期${itemLabel}（>${maxCh}章）：共 ${blockedChapters.length} 项（自${uniq.join('、')}起）]`);
   }
   return out.join('\n').trim();
+}
+
+function 提取道具台账(propText, maxCh) {
+  return 提取按章过滤台账(propText, maxCh, '道具/生物');
 }
 
 function 提取高潮预警(plotText, minCh, maxCh) {
@@ -515,6 +519,9 @@ export function 生成备稿包(ctx, r) {
   const propFiles = 选取最新版本文件(匹配文件前缀(settingDirAbs, /^PROP.*\.md$/iu));
   const propSnippets = propFiles.map(pf => `### 来源：${pf.name}\n\n${提取道具台账(fs.readFileSync(pf.abs, 'utf8'), maxCh)}`);
 
+  const locFiles = 选取最新版本文件(匹配文件前缀(settingDirAbs, /^LOC_.*\.md$/iu));
+  const locSnippets = locFiles.map(lf => `### 来源：${lf.name}\n\n${提取按章过滤台账(fs.readFileSync(lf.abs, 'utf8'), maxCh, '场景/营地阶段')}`);
+
   const plotFiles = 选取最新版本文件(匹配文件前缀(settingDirAbs, /^PLOT-.*\.md$/iu));
   const warnings = [];
   for (const pf of plotFiles) {
@@ -560,7 +567,13 @@ export function 生成备稿包(ctx, r) {
   parts.push('## 四、已出场道具与关键生物台账（≤ 第 ' + maxCh + ' 章）', '');
   parts.push(propSnippets.length ? propSnippets.join('\n\n') : '> 暂缺 `PROP*.md` 文件。', '');
 
-  parts.push('## 五、卷级逐章事实与伏笔索引卡（截取至第 ' + (maxCh + 3) + ' 章）', '');
+  const hasLoc = locSnippets.length > 0;
+  if (hasLoc) {
+    parts.push('## 五、已出场场景与营地阶段台账（≤ 第 ' + maxCh + ' 章）', '');
+    parts.push(locSnippets.join('\n\n'), '');
+  }
+
+  parts.push(`## ${hasLoc ? '六' : '五'}、卷级逐章事实与伏笔索引卡（截取至第 ` + (maxCh + 3) + ' 章）', '');
   if (indexCards.length) {
     for (const ic of indexCards) {
       parts.push(`### ${ic.file}（Ch${ic.range[0]}–Ch${ic.range[1]}）`, '', ic.content, '');
@@ -569,7 +582,7 @@ export function 生成备稿包(ctx, r) {
     parts.push('> 暂缺对应卷索引卡，建议按 `工作室/模板/逐章索引卡.md` 补齐。', '');
   }
 
-  parts.push('## 六、目标章节无损原文（含原著精确行号）', '');
+  parts.push(`## ${hasLoc ? '七' : '六'}、目标章节无损原文（含原著精确行号）`, '');
   for (const ch of chEntries) {
     parts.push(`### 第 ${ch.chNo} 章｜${ch.meta.title ?? ''}（原著行号 L${ch.meta.start_line}–L${ch.meta.end_line}｜来源：\`${ch.rel}\`）`, '');
     const startLine = Number(ch.meta.start_line ?? 1);

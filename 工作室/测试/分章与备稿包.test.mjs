@@ -124,6 +124,11 @@ test('分章导出、批量建章、编剧备稿包防剧透切片与设定同�
       'utf8',
     );
     fs.writeFileSync(
+      path.join(settingDir, 'LOC_场景台账.md'),
+      '# 场景台账\n\n| 编号 | 场景 / 营地阶段 | 首次出现章 | 说明 |\n| --- | --- | :---: | --- |\n| L1 | 初始风雪林地 | 第1章 | 开局场景 |\n| L2 | 第十章后期大湖木屋 | 第10章 | 后期营地 |\n',
+      'utf8',
+    );
+    fs.writeFileSync(
       path.join(settingDir, 'STATE-001_状态.md'),
       '# 状态\n\n| 集 | 入 | 出 | 集末外观与道具结余 |\n| --- | --- | --- | --- |\n| **第 1 集** | 开篇 | 入林 | 旧铁勺在手 |\n',
       'utf8',
@@ -155,6 +160,9 @@ test('分章导出、批量建章、编剧备稿包防剧透切片与设定同�
     assert.doesNotMatch(packMd, /外星文明降临/);
     assert.match(packMd, /旧铁勺/);
     assert.doesNotMatch(packMd, /后期合金枪/);
+    assert.match(packMd, /初始风雪林地/);
+    assert.doesNotMatch(packMd, /第十章后期大湖木屋/);
+    assert.match(packMd, /已自动屏蔽未出场后期场景\/营地阶段（>2章）：共 1 项（自第10章起）/);
     assert.doesNotMatch(packMd, /反派大妖｜静态卡/);
     // 卷卡窗口裁剪（maxCh=2 => 仅保留至第5章，第6章应被折叠）
     assert.match(packMd, /### 第5章 破局/);
@@ -212,15 +220,19 @@ test('分章导出、批量建章、编剧备稿包防剧透切片与设定同�
       条目: [
         { 类型: 'WORLD', 标题: '世界规则', 版本号: '1.0.0', 文件: '制作资料/剧情与设定/WORLD-001_规则.md', 采用: true, 依据: '测试采用' },
         { 类型: 'PROP', 标题: '道具台账', 版本号: '1.0.0', 文件: '制作资料/剧情与设定/PROP_道具台账.md', 采用: true, 依据: '测试采用' },
+        { 类型: 'LOC', 标题: '场景台账', 版本号: '1.0.0', 文件: '制作资料/剧情与设定/LOC_场景台账.md', 采用: true, 依据: '测试采用' },
       ],
     };
     const syncRes1 = request('接入 同步设定', syncReq);
-    assert.equal(syncRes1.处理条数, 2);
+    assert.equal(syncRes1.处理条数, 3);
     assert.equal(syncRes1.明细[0].采用状态, '已采用');
+    assert.equal(syncRes1.明细[2].采用状态, '已采用');
     // 换新幂等键再跑同一文件内容，应触发版本内容级幂等跳过
     const syncRes2 = request('接入 同步设定', { ...syncReq, 幂等键: 'sync-settings-2' });
     assert.equal(syncRes2.明细[0].保存状态, '幂等跳过');
     assert.equal(syncRes2.明细[0].采用状态, '已采用(幂等)');
+    assert.equal(syncRes2.明细[2].保存状态, '幂等跳过');
+    assert.equal(syncRes2.明细[2].采用状态, '已采用(幂等)');
 
     // 7. 测试模型无关的 编剧 试写输入（默认与 专属约束: true）
     const trialDefault = request('编剧 试写输入', {
