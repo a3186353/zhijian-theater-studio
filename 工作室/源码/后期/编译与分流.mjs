@@ -726,12 +726,47 @@ export async function 编译时间线(ctx, req = {}) {
     }
   }
 
-  // Derive UI SFX synchronized to HUD trigger frames
+  // Derive UI SFX synchronized to HUD trigger frames (prefer curated studio WAVs > v2 crystalline synth)
+  const STUDIO_UI_SFX_NAMES = {
+    hud_open: ['sfx_hud_open.wav'],
+    sys_chime: ['sfx_data_chime_48k.wav', 'sfx_sys_chime.wav'],
+    sys_warn: ['sfx_sys_warn.wav'],
+    danmaku_ding: ['sfx_danmaku_ding.wav'],
+  };
+  const studioSfxSearchDirs = [path.join(projDir, 'raw')];
+  if (ctx?.dir && fs.existsSync(ctx.dir)) {
+    const sharedSfxDir = path.join(ctx.dir, '素材', '音效');
+    if (fs.existsSync(sharedSfxDir)) studioSfxSearchDirs.push(sharedSfxDir);
+    const openfilmRoot = path.join(ctx.dir, '交付', 'OpenFilm工程');
+    if (fs.existsSync(openfilmRoot)) {
+      const subDirs = fs.readdirSync(openfilmRoot, { withFileTypes: true })
+        .filter(d => d.isDirectory())
+        .map(d => path.join(openfilmRoot, d.name, 'assets'))
+        .filter(d => fs.existsSync(d))
+        .sort()
+        .reverse();
+      studioSfxSearchDirs.push(...subDirs);
+    }
+  }
+  const findStudioUiSfx = (kind) => {
+    const names = STUDIO_UI_SFX_NAMES[kind] || [];
+    for (const dir of studioSfxSearchDirs) {
+      for (const name of names) {
+        const cand = path.join(dir, name);
+        if (fs.existsSync(cand) && fs.statSync(cand).size > 44) return cand;
+      }
+    }
+    return null;
+  };
+
   const { cues: uiSfxCues, warnings: uiWarnings } = deriveHudUiSfx(overlaysInput);
   for (const cue of uiSfxCues) {
     let sfxSrc = cue.src ? path.resolve(projDir, cue.src) : null;
     if (!sfxSrc || !fs.existsSync(sfxSrc)) {
-      sfxSrc = ensureDefaultUiSfxWav(path.join(projDir, '.pipeline-cache', `default_${cue.kind}.wav`), cue.kind);
+      sfxSrc = findStudioUiSfx(cue.kind);
+    }
+    if (!sfxSrc || !fs.existsSync(sfxSrc)) {
+      sfxSrc = ensureDefaultUiSfxWav(path.join(projDir, '.pipeline-cache', `default_${cue.kind}_v2.wav`), cue.kind);
     }
     const rel = `assets/${cue.id}.wav`;
     const dst = path.join(projDir, rel);

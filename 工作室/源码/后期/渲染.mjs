@@ -15,7 +15,7 @@ import { 编译时间线 } from './编译与分流.mjs';
 import { HUD_OPTICAL_TUNING } from './HUD模板.mjs';
 
 const HUD_DUAL_PASS_MARKER = '<!-- HUD_DUAL_PASS_V2 -->';
-const OPTICAL_COMPOSITE_REV = 'optical_v2';
+const OPTICAL_COMPOSITE_REV = 'optical_v3';
 
 function mergeOverlayWindows(specs, gapSec = 0.5) {
   if (!specs.length) return [];
@@ -306,7 +306,15 @@ async function buildMixedAudioMaster({ projDir, plan, bins }) {
 
   let loudness = await measureLoudnessAsync(bins.ffmpeg, outAudioWav, bins.env);
   const targetLufs = Number(plan.loudnessTargetLufs ?? -14);
-  if (loudness.integratedLufs !== null && Number.isFinite(loudness.integratedLufs) && loudness.integratedLufs > -50) {
+  // Only apply whole-program -14 LUFS normalization when primary audio (VO/BGM/ambience/video) exists;
+  // prevents sparse UI-SFX-only clips from getting slammed +18dB into the limiter.
+  const hasPrimaryAudio = events.some(e => e.section !== 'track_sfx_ui');
+  if (
+    hasPrimaryAudio
+    && loudness.integratedLufs !== null
+    && Number.isFinite(loudness.integratedLufs)
+    && loudness.integratedLufs > -50
+  ) {
     const delta = targetLufs - loudness.integratedLufs;
     if (Math.abs(delta) > 0.3) {
       const leveledWav = outAudioWav + '.lufs.wav';

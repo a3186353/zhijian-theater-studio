@@ -17,6 +17,8 @@ import {
   renderSysBarPage,
   renderLocBadgePage,
   renderParallax25dPage,
+  ensureDefaultUiSfxWav,
+  deriveHudUiSfx,
 } from '../源码/后期/HUD模板.mjs';
 import { auditOpenFilmProjectDir } from '../源码/OpenFilm体检.mjs';
 
@@ -448,9 +450,13 @@ test('反编译含定制 HUD 页与音频 #t 裁切的旧工程并重编译时�
   }
 });
 
-test('HUD 模板光学精修保持确定性 frame(t)、零 rAF、双通道标记与主题/参数扩展兼容', () => {
-  assert.ok(HUD_OPTICAL_TUNING.glowIntensity > 0);
+test('HUD 模板光学精修保持确定性 frame(t)、零 rAF、双通道标记、v3 动效常量与水晶 SFX 合成', () => {
+  assert.ok(HUD_OPTICAL_TUNING.glowIntensity > 1.0);
   assert.ok(HUD_OPTICAL_TUNING.backdropBlurPx > 0);
+  assert.ok(HUD_OPTICAL_TUNING.gridOpacity > 0);
+  assert.ok(HUD_OPTICAL_TUNING.rimSweepPeriodSec > 0);
+  assert.ok(HUD_OPTICAL_TUNING.collapseDurationSec > 0);
+  assert.equal(HUD_OPTICAL_TUNING.showLikesDefault, true);
   assert.ok(HUD_THEMES.cyan && HUD_THEMES.gold && HUD_THEMES.crimson);
 
   const liveHtml = renderLiveHudPage({
@@ -485,7 +491,40 @@ test('HUD 模板光学精修保持确定性 frame(t)、零 rAF、双通道标记
     assert.ok(html.includes('data-pass'));
     assert.ok(html.includes('mix-blend-mode: screen'));
     assert.ok(html.includes('backdrop-filter:'));
+    assert.ok(html.includes('rim-sweep-core'));
+    assert.ok(html.includes('computeLifecycle'));
   }
   assert.ok(liveHtml.includes(HUD_THEMES.gold.accentHex));
   assert.ok(liveHtml.includes('"tiltYDeg": 3.5'));
+  assert.ok(liveHtml.includes('likesDock'));
+  assert.ok(sysHtml.includes('warnLockBrackets'));
+  assert.ok(locHtml.includes('reticleOuter'));
+
+  // Verify muteDefaultSfx switch
+  const mutedRes = deriveHudUiSfx([
+    { type: 'live_hud', muteDefaultSfx: true, windows: [{ start: 0.2, end: 2.0 }] },
+    { type: 'sys_bar', cues: [{ start: 0.5, end: 1.5, muteDefaultSfx: true }] },
+  ]);
+  assert.equal(mutedRes.cues.length, 0);
+
+  // Verify crystalline procedural SFX synthesis outputs valid 48kHz stereo PCM WAV with clean headroom
+  const sfxTemp = fs.mkdtempSync(path.join(TEST_BASE, '.hud-sfx-v2-'));
+  try {
+    for (const kind of ['hud_open', 'sys_chime', 'sys_warn', 'danmaku_ding']) {
+      const wavPath = path.join(sfxTemp, `${kind}.wav`);
+      ensureDefaultUiSfxWav(wavPath, kind);
+      const buf = fs.readFileSync(wavPath);
+      assert.equal(buf.toString('ascii', 0, 4), 'RIFF');
+      assert.equal(buf.readUInt32LE(24), 48000);
+      assert.equal(buf.readUInt16LE(22), 2);
+      let maxAbs = 0;
+      for (let off = 44; off < buf.length; off += 2) {
+        const v = Math.abs(buf.readInt16LE(off));
+        if (v > maxAbs) maxAbs = v;
+      }
+      assert.ok(maxAbs > 1000 && maxAbs < 20000, `${kind} peak out of clean range: ${maxAbs}`);
+    }
+  } finally {
+    fs.rmSync(sfxTemp, { recursive: true, force: true });
+  }
 });

@@ -1,5 +1,5 @@
 const BRIDGE_BASE = 'http://127.0.0.1:18765';
-const EXT_VERSION = '1.2.0';
+const EXT_VERSION = '1.2.1';
 const MAX_CONCURRENT = 2;
 const POLL_TIMEOUT_MS = 22000;
 const RETRY_IDLE_MS = 100;
@@ -136,9 +136,10 @@ function pageCheckOrOpenModelMenu(targetMode) {
   const matchMode = (text, mode) => {
     const t = String(text || '').trim();
     if (!t) return false;
-    if (mode === 'fast') return /(^|\b)(fast|flash|2\.5\s*flash|3\s*flash)(\b|$)|快速/i.test(t);
-    if (mode === 'thinking') return /(^|\b)(thinking)(\b|$)|思考/i.test(t);
-    if (mode === 'pro') return /(^|\b)(pro|2\.5\s*pro|3\s*pro|deep\s*research)(\b|$)/i.test(t);
+    if (mode === 'auto') return /^自动|根据需求调整|(^|\b)auto(\b|$)/i.test(t);
+    if (mode === 'hydrogen' || mode === 'fast') return /(^|\b)(hydrogen|fast|flash|2\.5\s*flash|3\s*flash)(\b|$)|快速|日常帮助/i.test(t);
+    if (mode === 'neon' || mode === 'thinking') return /(^|\b)(neon|thinking)(\b|$)|思考|更深入的分析/i.test(t);
+    if (mode === 'carbon' || mode === 'pro') return /(^|\b)(carbon|pro|2\.5\s*pro|3\s*pro|deep\s*research)(\b|$)|代码和复杂工作/i.test(t);
     return false;
   };
 
@@ -165,7 +166,7 @@ function pageCheckOrOpenModelMenu(targetMode) {
       const txt = ((btn.innerText || '').trim() || (btn.getAttribute('aria-label') || '').trim());
       if (!txt || txt.length > 40) continue;
       if (/upgrade|plus|订阅|升级|manage/i.test(txt)) continue;
-      if (/(fast|flash|thinking|pro|快速|思考)/i.test(txt)) {
+      if (/(hydrogen|neon|carbon|fast|flash|thinking|pro|快速|思考|自动|日常帮助|更深入的分析|复杂工作)/i.test(txt)) {
         modeBtn = btn;
         break;
       }
@@ -207,9 +208,10 @@ function pageSelectModelMenuItem(targetMode) {
   const matchMode = (text, mode) => {
     const t = String(text || '').trim();
     if (!t) return false;
-    if (mode === 'fast') return /(^|\b)(fast|flash|2\.5\s*flash|3\s*flash)(\b|$)|快速/i.test(t);
-    if (mode === 'thinking') return /(^|\b)(thinking)(\b|$)|思考/i.test(t);
-    if (mode === 'pro') return /(^|\b)(pro|2\.5\s*pro|3\s*pro|deep\s*research)(\b|$)/i.test(t);
+    if (mode === 'auto') return /^自动|根据需求调整|(^|\b)auto(\b|$)/i.test(t);
+    if (mode === 'hydrogen' || mode === 'fast') return /(^|\b)(hydrogen|fast|flash|2\.5\s*flash|3\s*flash)(\b|$)|快速|日常帮助/i.test(t);
+    if (mode === 'neon' || mode === 'thinking') return /(^|\b)(neon|thinking)(\b|$)|思考|更深入的分析/i.test(t);
+    if (mode === 'carbon' || mode === 'pro') return /(^|\b)(carbon|pro|2\.5\s*pro|3\s*pro|deep\s*research)(\b|$)|代码和复杂工作/i.test(t);
     return false;
   };
 

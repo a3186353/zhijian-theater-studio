@@ -72,9 +72,10 @@ export function normalizeModelMode(raw) {
   const val = raw.trim();
   if (!val || val.startsWith('https://') || val === 'gemini-web-bridge') return null;
   const low = val.toLowerCase();
-  if (low.includes('thinking') || val.includes('思考')) return 'thinking';
-  if (low.includes('fast') || low.includes('flash') || val.includes('快速')) return 'fast';
-  if (low === 'pro' || low === 'gemini-web-pro' || /\bpro\b/i.test(val)) return 'pro';
+  if (low === 'auto' || val.includes('自动')) return 'auto';
+  if (low.includes('carbon') || low === 'pro' || low === 'gemini-web-pro' || /\bpro\b/i.test(val) || val.includes('复杂工作')) return 'carbon';
+  if (low.includes('neon') || low.includes('thinking') || val.includes('思考') || val.includes('深入')) return 'neon';
+  if (low.includes('hydrogen') || low.includes('fast') || low.includes('flash') || val.includes('快速') || val.includes('日常')) return 'hydrogen';
   return null;
 }
 

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "纸间剧场 · 红队盲审网页桥",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "连接本地 127.0.0.1:18765 双标签页并发网页桥服务，在已登录的真实 gemini.google.com 标签页内自动切换模型/Gem/NotebookLM 笔记并安全收发（零 Cookie 读取）。",
   "permissions": [
     "tabs",
