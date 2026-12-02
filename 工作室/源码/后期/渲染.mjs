@@ -12,6 +12,10 @@ import {
 } from './环境与锁.mjs';
 import { 标准化媒体 } from './标准化.mjs';
 import { 编译时间线 } from './编译与分流.mjs';
+import { HUD_OPTICAL_TUNING } from './HUD模板.mjs';
+
+const HUD_DUAL_PASS_MARKER = '<!-- HUD_DUAL_PASS_V2 -->';
+const OPTICAL_COMPOSITE_REV = 'optical_v2';
 
 function mergeOverlayWindows(specs, gapSec = 0.5) {
   if (!specs.length) return [];
@@ -46,25 +50,43 @@ async function renderOverlayAlphaWindows({ projDir, plan, bins, gpuLockPath }) {
 
   const fontAbs = path.join(projDir, 'fonts', 'NotoSansSC-Bold.ttf');
   const fontSha = fs.existsSync(fontAbs) ? 文件摘要(fontAbs).sha256 : 'no-font';
-  const pagesKey = (plan.overlayPages || []).map(p => `${p.id}:${p.pageHash}`).join('|');
+  const pageFlags = (plan.overlayPages || []).map(p => {
+    const abs = path.join(projDir, p.src);
+    const html = fs.existsSync(abs) ? fs.readFileSync(abs, 'utf8') : '';
+    return { ...p, dualPass: html.includes(HUD_DUAL_PASS_MARKER) };
+  });
+  const hasDualPass = pageFlags.some(p => p.dualPass);
+  const pagesKey = pageFlags.map(p => `${p.id}:${p.pageHash}:${p.dualPass ? 'dp' : 'sp'}`).join('|');
   const renderedMovs = [];
   let cacheHits = 0;
   let renderedCount = 0;
 
   for (const w of windows) {
-    const winKey = SHA(JSON.stringify({ pagesKey, fontSha, start: w.start, end: w.end, fps: plan.fps })).slice(0, 20);
+    const winKey = SHA(JSON.stringify({
+      rev: OPTICAL_COMPOSITE_REV,
+      pagesKey,
+      fontSha,
+      start: w.start,
+      end: w.end,
+      fps: plan.fps,
+    })).slice(0, 20);
     const outMov = path.join(cacheAlphaDir, `hud_${winKey}.mov`);
+    const glowMov = hasDualPass ? path.join(cacheAlphaDir, `hud_${winKey}_glow.mp4`) : null;
+    const isCached = () => (
+      fs.existsSync(outMov) && fs.statSync(outMov).size > 0
+      && (!glowMov || (fs.existsSync(glowMov) && fs.statSync(glowMov).size > 0))
+    );
 
-    if (fs.existsSync(outMov) && fs.statSync(outMov).size > 0) {
+    if (isCached()) {
       cacheHits++;
-      renderedMovs.push({ ...w, movPath: outMov, cached: true });
+      renderedMovs.push({ ...w, movPath: outMov, glowMovPath: glowMov, dualPass: hasDualPass, cached: true });
       continue;
     }
 
     await withGpuSerialLock(gpuLockPath, `openfilm_alpha:${winKey}`, async () => {
-      if (fs.existsSync(outMov) && fs.statSync(outMov).size > 0) {
+      if (isCached()) {
         cacheHits++;
-        renderedMovs.push({ ...w, movPath: outMov, cached: true });
+        renderedMovs.push({ ...w, movPath: outMov, glowMovPath: glowMov, dualPass: hasDualPass, cached: true });
         return;
       }
 
@@ -74,9 +96,20 @@ async function renderOverlayAlphaWindows({ projDir, plan, bins, gpuLockPath }) {
       if (fs.existsSync(fontAbs)) {
         fs.copyFileSync(fontAbs, path.join(stageDir, 'fonts', 'NotoSansSC-Bold.ttf'));
       }
-      for (const p of plan.overlayPages) {
-        fs.copyFileSync(path.join(projDir, p.src), path.join(stageDir, p.src));
-      }
+      const writeStagedPages = (passMode) => {
+        for (const p of pageFlags) {
+          const srcAbs = path.join(projDir, p.src);
+          const dstAbs = path.join(stageDir, p.src);
+          if (p.dualPass && passMode) {
+            const rawHtml = fs.readFileSync(srcAbs, 'utf8');
+            const stamped = rawHtml.replace(/<html\b([^>]*)>/iu, `<html$1 data-pass="${passMode}">`);
+            fs.writeFileSync(dstAbs, stamped, 'utf8');
+          } else {
+            fs.copyFileSync(srcAbs, dstAbs);
+          }
+        }
+      };
+
       // Copy static image/assets referenced by parallax pages if present
       const assetsSrc = path.join(projDir, 'assets');
       if (fs.existsSync(assetsSrc)) {
@@ -89,17 +122,19 @@ async function renderOverlayAlphaWindows({ projDir, plan, bins, gpuLockPath }) {
         }
       }
 
-      const stageHtml = `<!doctype html>
+      const rangeArg = `${w.start.toFixed(3)}-${w.end.toFixed(3)}`;
+
+      // Pass 1: Alpha glass plate & crisp typography (dual-pass pages stamped with data-pass="base")
+      writeStagedPages('base');
+      const baseStageHtml = `<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=${plan.width}, height=${plan.height}"></head>
 <body>
 <section id="layer_overlays">
-${plan.overlayPages.map(p => `  <iframe id="${p.id}" src="${p.src}" at="0.000"></iframe>`).join('\n')}
+${pageFlags.map(p => `  <iframe id="${p.id}" src="${p.src}" at="0.000"></iframe>`).join('\n')}
 </section>
 </body></html>
 `;
-      fs.writeFileSync(path.join(stageDir, 'film.html'), stageHtml, 'utf8');
-
-      const rangeArg = `${w.start.toFixed(3)}-${w.end.toFixed(3)}`;
+      fs.writeFileSync(path.join(stageDir, 'film.html'), baseStageHtml, 'utf8');
       await runExec(
         bins.openfilmCmd,
         [
@@ -111,9 +146,35 @@ ${plan.overlayPages.map(p => `  <iframe id="${p.id}" src="${p.src}" at="0.000"><
         { cwd: stageDir, env: bins.env },
       );
 
+      // Pass 2: Pure #000000 black-bg additive double-layer optical bloom + deterministic particles
+      if (glowMov) {
+        writeStagedPages('glow');
+        const glowPages = pageFlags.filter(p => p.dualPass);
+        const glowStageHtml = `<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=${plan.width}, height=${plan.height}"><style>html,body{margin:0;padding:0;background:#000000;overflow:hidden;}iframe{mix-blend-mode:screen;}</style></head>
+<body>
+<section id="layer_overlays">
+${glowPages.map(p => `  <iframe id="${p.id}_glow" src="${p.src}" at="0.000"></iframe>`).join('\n')}
+</section>
+</body></html>
+`;
+        fs.rmSync(path.join(stageDir, '.openfilm'), { recursive: true, force: true });
+        fs.writeFileSync(path.join(stageDir, 'film.html'), glowStageHtml, 'utf8');
+        await runExec(
+          bins.openfilmCmd,
+          [
+            ...bins.openfilmArgsPrefix,
+            'render', rangeArg,
+            '--fps', String(plan.fps), '--workers', '1',
+            '--out', glowMov,
+          ],
+          { cwd: stageDir, env: bins.env },
+        );
+      }
+
       fs.rmSync(path.join(stageDir, '.openfilm'), { recursive: true, force: true });
       renderedCount++;
-      renderedMovs.push({ ...w, movPath: outMov, cached: false });
+      renderedMovs.push({ ...w, movPath: outMov, glowMovPath: glowMov, dualPass: hasDualPass, cached: false });
     });
   }
 
@@ -308,15 +369,24 @@ export async function 渲染时间线(ctx, req = {}) {
   const cleanMasterPath = path.join(exportsDir, `${plan.episodeId}_1080p_纯净母版.mp4`);
   const subReleasePath = path.join(exportsDir, `${plan.episodeId}_1080p_手机大字字幕版.mp4`);
 
-  // 3. Composite alpha overlays + audio into CRF 15 clean master
+  // 3. Composite overlays (real frosted-glass blur + alpha plate + RGB screen glow) + audio into CRF 15 clean master
   const compArgs = ['-y', '-hide_banner', '-i', baseVideoMp4];
+  const ovInputMap = [];
+  let nextInputIdx = 1;
   for (const ov of overlayRes.renderedMovs) {
+    const baseIdx = nextInputIdx++;
     compArgs.push('-i', ov.movPath);
+    let glowIdx = null;
+    if (ov.glowMovPath && fs.existsSync(ov.glowMovPath)) {
+      glowIdx = nextInputIdx++;
+      compArgs.push('-i', ov.glowMovPath);
+    }
+    ovInputMap.push({ ov, baseIdx, glowIdx });
   }
   compArgs.push('-i', outAudioWav);
 
-  const audioInputIdx = overlayRes.renderedMovs.length + 1;
-  if (overlayRes.renderedMovs.length === 0) {
+  const audioInputIdx = nextInputIdx;
+  if (ovInputMap.length === 0) {
     compArgs.push(
       '-map', '0:v:0', '-map', `${audioInputIdx}:a:0`,
       '-c:v', 'libx264', '-profile:v', 'high', '-crf', '15', '-preset', 'medium',
@@ -328,14 +398,57 @@ export async function 渲染时间线(ctx, req = {}) {
   } else {
     const filters = [];
     let prevLabel = '0:v';
-    overlayRes.renderedMovs.forEach((ov, idx) => {
-      const inIdx = idx + 1;
-      const prepLabel = `ovp${idx}`;
-      const outLabel = idx === overlayRes.renderedMovs.length - 1 ? 'vout' : `vx${idx}`;
-      filters.push(`[${inIdx}:v]setpts=PTS-STARTPTS+${ov.start.toFixed(3)}/TB[${prepLabel}]`);
-      filters.push(
-        `[${prevLabel}][${prepLabel}]overlay=0:0:eof_action=pass:enable='between(t,${ov.start.toFixed(3)},${ov.end.toFixed(3)})'[${outLabel}]`
-      );
+    const blurSigma = Math.max(0, Number(HUD_OPTICAL_TUNING.backdropBlurPx || 0) * 0.85);
+    ovInputMap.forEach(({ ov, baseIdx, glowIdx }, idx) => {
+      const startStr = ov.start.toFixed(3);
+      const endStr = ov.end.toFixed(3);
+      const winCond = `between(t,${startStr},${endStr})`;
+      const outLabel = idx === ovInputMap.length - 1 ? 'vout' : `vx${idx}`;
+
+      if (ov.dualPass && glowIdx !== null) {
+        const startFrames = Math.max(0, Math.round(ov.start * plan.fps));
+        const alignedStart = (startFrames / plan.fps).toFixed(6);
+        const alignedEnd = ov.end.toFixed(6);
+        const alignedCond = `between(t,${alignedStart},${alignedEnd})`;
+        const baseOv = `bov${idx}`;
+        let plateTarget = prevLabel;
+
+        if (blurSigma > 0.2) {
+          const baseMskSrc = `bms${idx}`;
+          const blurMask = `bmk${idx}`;
+          const bgClean = `bgc${idx}`;
+          const bgBlurSrc = `bgbs${idx}`;
+          const bgBlurred = `bgb${idx}`;
+          const frosted = `frst${idx}`;
+          const padMask = startFrames > 0 ? `,tpad=start=${startFrames}:start_mode=add:color=black` : '';
+          filters.push(`[${baseIdx}:v]split[${baseOv}_raw][${baseMskSrc}]`);
+          filters.push(`[${baseOv}_raw]setpts=PTS-STARTPTS+${alignedStart}/TB[${baseOv}]`);
+          filters.push(`[${baseMskSrc}]format=yuva420p,alphaextract,lut=y='clip((val-22)*2.8,0,255)',gblur=sigma=1.5${padMask},setpts=PTS-STARTPTS[${blurMask}]`);
+          filters.push(`[${prevLabel}]split[${bgClean}][${bgBlurSrc}]`);
+          filters.push(`[${bgBlurSrc}]gblur=sigma=${blurSigma.toFixed(2)}:steps=2:enable='${alignedCond}'[${bgBlurred}]`);
+          filters.push(`[${bgClean}][${bgBlurred}][${blurMask}]maskedmerge=enable='${alignedCond}'[${frosted}]`);
+          plateTarget = frosted;
+        } else {
+          filters.push(`[${baseIdx}:v]setpts=PTS-STARTPTS+${alignedStart}/TB[${baseOv}]`);
+        }
+
+        const plated = `plt${idx}`;
+        const plRgb = `plrgb${idx}`;
+        const glRgb = `glrgb${idx}`;
+        const scrRgb = `scrrgb${idx}`;
+        const padGlow = startFrames > 0 ? `tpad=start=${startFrames}:start_mode=add:color=black,` : '';
+        filters.push(`[${plateTarget}][${baseOv}]overlay=0:0:eof_action=pass:enable='${alignedCond}'[${plated}]`);
+        filters.push(`[${plated}]scale=in_color_matrix=bt709:in_range=tv,format=gbrp[${plRgb}]`);
+        filters.push(`[${glowIdx}:v]${padGlow}setpts=PTS-STARTPTS,scale=in_color_matrix=bt709:in_range=tv,format=gbrp[${glRgb}]`);
+        filters.push(`[${plRgb}][${glRgb}]blend=all_mode=screen:eof_action=pass:shortest=0:enable='${alignedCond}'[${scrRgb}]`);
+        filters.push(`[${scrRgb}]scale=out_color_matrix=bt709:out_range=tv,format=yuv420p[${outLabel}]`);
+      } else {
+        const prepLabel = `ovp${idx}`;
+        filters.push(`[${baseIdx}:v]setpts=PTS-STARTPTS+${startStr}/TB[${prepLabel}]`);
+        filters.push(
+          `[${prevLabel}][${prepLabel}]overlay=0:0:eof_action=pass:enable='${winCond}'[${outLabel}]`
+        );
+      }
       prevLabel = outLabel;
     });
     filters.push('[vout]format=yuv420p[vfinal]');

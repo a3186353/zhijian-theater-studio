@@ -10,6 +10,14 @@ import { 起稿时间线 } from '../源码/后期/起稿.mjs';
 import { 标准化媒体 } from '../源码/后期/标准化.mjs';
 import { 编译时间线 } from '../源码/后期/编译与分流.mjs';
 import { 渲染时间线 } from '../源码/后期/渲染.mjs';
+import {
+  HUD_OPTICAL_TUNING,
+  HUD_THEMES,
+  renderLiveHudPage,
+  renderSysBarPage,
+  renderLocBadgePage,
+  renderParallax25dPage,
+} from '../源码/后期/HUD模板.mjs';
 import { auditOpenFilmProjectDir } from '../源码/OpenFilm体检.mjs';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
@@ -438,4 +446,46 @@ test('反编译含定制 HUD 页与音频 #t 裁切的旧工程并重编译时�
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
   }
+});
+
+test('HUD 模板光学精修保持确定性 frame(t)、零 rAF、双通道标记与主题/参数扩展兼容', () => {
+  assert.ok(HUD_OPTICAL_TUNING.glowIntensity > 0);
+  assert.ok(HUD_OPTICAL_TUNING.backdropBlurPx > 0);
+  assert.ok(HUD_THEMES.cyan && HUD_THEMES.gold && HUD_THEMES.crimson);
+
+  const liveHtml = renderLiveHudPage({
+    duration: 5,
+    theme: 'gold',
+    tuning: { tiltYDeg: 3.5, particleDensity: 0.8 },
+    windows: [{ start: 0.2, end: 3.0, comments: [{ at: 0.5, msg: '测试', voiceVip: true }] }],
+  });
+  const sysHtml = renderSysBarPage({
+    duration: 5,
+    cues: [{ start: 0.5, end: 2.0, variant: 'warn', text: '警告', fromValue: 10, toValue: 99, unit: '%' }],
+  });
+  const locHtml = renderLocBadgePage({
+    duration: 5,
+    cues: [{ start: 0.2, end: 2.0, text: '冻林扇区' }],
+  });
+  const parHtml = renderParallax25dPage({
+    duration: 4,
+    cues: [{ start: 0, end: 4, bgSrc: '../assets/still.png' }],
+  });
+
+  for (const [name, html] of [['live', liveHtml], ['sys', sysHtml], ['loc', locHtml], ['par', parHtml]]) {
+    assert.ok(html.includes('window.film = {'), `${name} 缺少 window.film`);
+    assert.ok(html.includes('frame(t)'), `${name} 缺少 frame(t)`);
+    assert.ok(!html.includes('requestAnimationFrame'), `${name} 严禁使用 requestAnimationFrame`);
+    assert.ok(!html.includes('Math.random('), `${name} 严禁使用 Math.random`);
+    assert.ok(!html.includes('Date.now('), `${name} 严禁使用 Date.now`);
+    assert.ok(html.includes('tabular-nums'), `${name} 应启用 tabular-nums`);
+  }
+  for (const html of [liveHtml, sysHtml, locHtml]) {
+    assert.ok(html.includes('<!-- HUD_DUAL_PASS_V2 -->'));
+    assert.ok(html.includes('data-pass'));
+    assert.ok(html.includes('mix-blend-mode: screen'));
+    assert.ok(html.includes('backdrop-filter:'));
+  }
+  assert.ok(liveHtml.includes(HUD_THEMES.gold.accentHex));
+  assert.ok(liveHtml.includes('"tiltYDeg": 3.5'));
 });
