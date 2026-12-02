@@ -1,7 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { 文件摘要, 读JSON, SHA } from '../存储.mjs';
+
+const THREE_VENDOR_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'vendor');
 import { findStaticNotoBoldFont, probeMedia, resolveMediaBinaries, resolveTargetDir, runExec, snapToFrame } from './环境与锁.mjs';
 import {
   deriveHudUiSfx,
@@ -738,6 +740,16 @@ export async function 编译时间线(ctx, req = {}) {
     fs.mkdirSync(path.dirname(pageAbs), { recursive: true });
     fs.writeFileSync(pageAbs, htmlStr, 'utf8');
     keepPageRels.add(pageRel);
+    if (htmlStr.includes('vendor/three.module.js') && fs.existsSync(THREE_VENDOR_DIR)) {
+      for (const vf of ['three.module.js', 'three.core.js']) {
+        const srcV = path.join(THREE_VENDOR_DIR, vf);
+        if (fs.existsSync(srcV)) {
+          const relV = `pages/vendor/${vf}`;
+          copyIfChanged(srcV, path.join(projDir, relV));
+          keepPageRels.add(relV);
+        }
+      }
+    }
     overlayPages.push({ id: pageId, src: pageRel, at: 0, pageHash: SHA(htmlStr) });
     for (const w of windows) {
       if (Number.isFinite(w.start) && Number.isFinite(w.end) && w.end > w.start) {

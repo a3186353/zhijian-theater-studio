@@ -1,5 +1,5 @@
 const BRIDGE_BASE = 'http://127.0.0.1:18765';
-const EXT_VERSION = '1.2.1';
+const EXT_VERSION = '1.2.3';
 const MAX_CONCURRENT = 2;
 const POLL_TIMEOUT_MS = 22000;
 const RETRY_IDLE_MS = 100;
@@ -517,13 +517,26 @@ function pageWritePrompt(prompt) {
   } catch {}
 
   editor.focus();
+  // 1) 优先模拟 ClipboardEvent('paste')，Quill 剪贴板模块在最小化/后台窗口也能 100% 识别万字长文并激活发送按钮
   try {
-    document.execCommand('selectAll', false, null);
-    document.execCommand('delete', false, null);
-    document.execCommand('insertText', false, prompt);
+    const dt = new DataTransfer();
+    dt.setData('text/plain', prompt);
+    const pasteEv = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt });
+    editor.dispatchEvent(pasteEv);
   } catch {}
 
   let written = readText(editor);
+  // 2) 回退 execCommand('insertText')
+  if (written.length < Math.min(prompt.trim().length, 10)) {
+    try {
+      document.execCommand('selectAll', false, null);
+      document.execCommand('delete', false, null);
+      document.execCommand('insertText', false, prompt);
+    } catch {}
+    written = readText(editor);
+  }
+
+  // 3) 兜底构造 <p> 节点并派发完整输入事件
   if (written.length < Math.min(prompt.trim().length, 10)) {
     const nodes = prompt.split(/\r?\n/).map(line => {
       const p = document.createElement('p');
@@ -540,7 +553,13 @@ function pageWritePrompt(prompt) {
     written = readText(editor);
   }
 
-  return { ok: true, writtenLen: written.length };
+  // 无论走哪种方式写入，最后统一补发 input/change 事件确保 Angular 表单状态实时激活发送键
+  try {
+    editor.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertFromPaste', data: null }));
+    editor.dispatchEvent(new Event('change', { bubbles: true }));
+  } catch {}
+
+  return { ok: written.length >= Math.min(prompt.trim().length, 10), writtenLen: written.length };
 }
 
 function pageClickSend() {
@@ -553,10 +572,14 @@ function pageClickSend() {
   };
   const sendSelectors = [
     'button.send-button:not(.stop):not([disabled]):not([aria-disabled="true"])',
-    'button[aria-label*="Send" i]:not([aria-label*="Stop" i]):not([disabled]):not([aria-disabled="true"])',
-    'button[aria-label*="发送"]:not([aria-label*="停止"]):not([disabled]):not([aria-disabled="true"])',
     'button[data-test-id="send-button"]:not([disabled]):not([aria-disabled="true"])',
-    'button[mattooltip*="Send" i]:not([disabled]):not([aria-disabled="true"]), button[mattooltip*="发送"]:not([disabled]):not([aria-disabled="true"])',
+    'button[aria-label*="Send message" i]:not([disabled]):not([aria-disabled="true"])',
+    'button[aria-label*="发送消息"]:not([disabled]):not([aria-disabled="true"])',
+    'button[aria-label*="提交"]:not([disabled]):not([aria-disabled="true"])',
+    '.input-area-container button[aria-label*="Send" i]:not([aria-label*="Stop" i]):not([aria-label*="feedback" i]):not([disabled]):not([aria-disabled="true"])',
+    '.input-area-container button[aria-label*="发送"]:not([aria-label*="停止"]):not([aria-label*="反馈"]):not([disabled]):not([aria-disabled="true"])',
+    'button[aria-label*="Send" i]:not([aria-label*="Stop" i]):not([aria-label*="feedback" i]):not([disabled]):not([aria-disabled="true"])',
+    'button[aria-label*="发送"]:not([aria-label*="停止"]):not([aria-label*="反馈"]):not([disabled]):not([aria-disabled="true"])',
   ];
 
   let sendBtn = null;
@@ -571,6 +594,8 @@ function pageClickSend() {
   }
 
   if (!sendBtn) {
+    const rawSend = document.querySelector('button.send-button');
+    const rawInfo = rawSend ? `rawSend[cls=${rawSend.className};dis=${rawSend.disabled};ariaDis=${rawSend.getAttribute('aria-disabled')};aria=${rawSend.getAttribute('aria-label')}]` : 'rawSend=none';
     const btns = [];
     for (const btn of document.querySelectorAll('button')) {
       if (!isVisible(btn)) continue;
@@ -580,12 +605,13 @@ function pageClickSend() {
     }
     return {
       clicked: false,
-      diag: `diag[path=${location.pathname};vis=${document.visibilityState};btns=${btns.join('|')}]`,
+      diag: `diag[path=${location.pathname};vis=${document.visibilityState};${rawInfo};btns=${btns.join('|')}]`,
     };
   }
 
+  const clickedLabel = (sendBtn.getAttribute('aria-label') || sendBtn.className || '').toString().trim().slice(0, 48);
   sendBtn.click();
-  return { clicked: true };
+  return { clicked: true, clickedLabel };
 }
 
 function pageCheckSubmission(prevCount, prevUserQueries) {
@@ -633,8 +659,12 @@ function pageCheckSubmission(prevCount, prevUserQueries) {
   }
 
   return {
-    submitted: editorTextLen === 0 || blocksLen > prevCount || userQueriesLen > prevUserQueries || stopVisible,
+    submitted: blocksLen > prevCount || userQueriesLen > prevUserQueries || stopVisible,
     editorTextLen,
+    blocksLen,
+    userQueriesLen,
+    stopVisible,
+    pathname: location.pathname,
   };
 }
 
@@ -788,7 +818,7 @@ async function ensureModelModeInTab(tabId, modelMode) {
   if (!step2?.ok) {
     return step2 || { ok: false, code: 'MODEL_NOT_FOUND', error: `未找到目标模型档位 ${modelMode}` };
   }
-  await sleep(350);
+  await sleep(800);
   return { ok: true };
 }
 
@@ -919,7 +949,23 @@ async function prepareAndSubmitTask(task) {
   }
   if (!submitted) {
     await execInTab(tabId, pageRetrySubmit);
-    await sleep(400);
+    const retryDeadline = Date.now() + 2500;
+    let lastChk = null;
+    while (Date.now() < retryDeadline) {
+      await sleep(300);
+      lastChk = await execInTab(tabId, pageCheckSubmission, [prevCount, prevUserQueries]);
+      if (lastChk?.submitted) {
+        submitted = true;
+        break;
+      }
+    }
+    if (!submitted) {
+      return {
+        ok: false,
+        code: 'SEND_NOT_CONFIRMED',
+        error: `已写入(${written.writtenLen}字)并点击(${clickRes.clickedLabel || ''})但 5 秒内未见消息上屏，请确认 Edge 窗口未最小化且未卡在弹窗。diag[editorLen=${lastChk?.editorTextLen ?? -1};blocks=${lastChk?.blocksLen ?? 0};userQ=${lastChk?.userQueriesLen ?? 0};stop=${Boolean(lastChk?.stopVisible)};path=${lastChk?.pathname || ''}]`,
+      };
+    }
   }
 
   return { ok: true, tabId, prevCount };

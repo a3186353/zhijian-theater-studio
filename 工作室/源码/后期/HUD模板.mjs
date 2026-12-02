@@ -2,79 +2,115 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 /**
- * 电影级战术全息 HUD v3 顶部可调常量（默认：电影级战术全息档）
+ * 电影级战术全息 HUD v5（冰原深海高能全息 · 轻框通透悬浮字效）顶部可调常量
  * 修改本常量全局生效，也可在单条 overlay JSON 中传 `tuning: { ... }` 局部覆盖。
  */
 export const HUD_OPTICAL_TUNING = Object.freeze({
-  // 1. 光影与底板材质
-  glowIntensity: 1.45,      // 双层光学辉光强度倍率（0 = 关闭，1.45 = 电影级饱满全息光感）
+  // 1. 光影与冰原深海光学玻璃材质
+  glowIntensity: 1.62,      // 双层光学辉光强度倍率（高能科技华丽感，通透而不死白）
   backdropBlurPx: 14,       // 毛玻璃模糊半径 px（CSS 与 FFmpeg 合流 gblur 同步换算）
-  noiseOpacity: 0.042,      // 微噪点纹理透明度（推荐 0.03~0.05）
-  scanlineOpacity: 0.046,   // 细密扫描线透明度（推荐 0.03~0.05）
-  gridOpacity: 0.09,        // 面板内部 20px 科幻战术微网格透明度（消除极简卡片感）
-  plateBgAlpha: 0.54,       // 深色半透明底板不透明度（压住复杂 3D 背景同时保留折射透光）
-  edgeHairlineAlpha: 0.94,  // 极细亮边核心不透明度
+  noiseOpacity: 0.028,      // 胶片细颗粒纹理透明度
+  scanlineOpacity: 0.026,   // 极细冰青微扫描纹透明度（完全不糊字）
+  gridOpacity: 0,           // 默认彻底关闭正交方格，保留字段名兼容外部覆盖
+  plateBgAlpha: 0.44,       // 轻薄通透深青黑磨砂渐变托底不透明度
+  edgeHairlineAlpha: 0.96,  // 极细单边引导光轨核心不透明度
 
   // 2. 光学融合与空间感
   perspectivePx: 1200,      // 3D 透视景深（px）
-  tiltYDeg: 5.5,            // 左右顶栏对称内倾角（度，强化弧面全息视窗包裹感）
-  tiltXDeg: 2.0,            // 轻微俯仰倾角（度）
+  tiltYDeg: 4.5,            // 左右顶栏对称微内倾角（度，形成弧面全息视窗包裹感）
+  tiltXDeg: 1.5,            // 轻微俯仰倾角（度）
   danmakuTiltYDeg: 0.0,     // 弹幕区倾角（默认 0° 保手机端小字锐利清晰）
-  floatAmpPx: 2.0,          // 正弦呼吸悬浮幅度（px）
-  floatPeriodSec: 5.4,      // 正弦呼吸悬浮周期（秒）
-  chromaOffsetPx: 0.85,     // 核心边框与主标题红蓝光学色散偏移（0.5px~1px）
+  floatAmpPx: 2.2,          // 正弦呼吸悬浮幅度（px）
+  floatPeriodSec: 5.0,      // 正弦呼吸悬浮周期（秒）
+  chromaOffsetPx: 0.88,     // 核心光轨与主标题红蓝光学色散偏移（0.5px~1px）
 
   // 3. 排版与视觉层级
   primaryInkAlpha: 0.99,    // 主数值 / 关键结论高亮不透明度（95%~100%）
-  secondaryInkAlpha: 0.46,  // 次级参数 / 装饰编号 / 刻度压暗透明度（35%~50%）
+  secondaryInkAlpha: 0.48,  // 次级参数 / 装饰编号 / 刻度压暗透明度（35%~50%）
 
   // 4. 动效编排与确定性粒子（纯时间 t + 固定种子无状态计算）
-  entryScanFrames: 5,       // 入场扫描展开帧数（按 24fps ≈ 0.21s，零白闪安全）
-  entryGlitchAmpPx: 3.6,    // 入场前几帧克制微抖位移（px）
-  rimSweepPeriodSec: 3.2,   // 细轮廓边缘游走扫光周期（秒）
-  rimSweepIntensity: 0.92,  // 边缘游走扫光强度
+  entryScanFrames: 5,       // 入场光刃扫描展开帧数（按 24fps ≈ 0.21s，零白闪安全）
+  entryGlitchAmpPx: 3.4,    // 入场前几帧克制微抖位移（px）
+  rimSweepPeriodSec: 2.8,   // 单边光轨游走等离子扫光周期（秒）
+  rimSweepIntensity: 1.0,   // 光轨游走扫光强度
   collapseDurationSec: 0.34,// 四步同频坍缩退场总时长（秒）
-  particleDensity: 1.35,    // 粒子密度倍率（边框溢出 + 入场/退场微爆 + 上浮微光尘埃）
+  particleDensity: 1.55,    // 高能粒子密度倍率（光轨溢出 + 入场/退场微爆 + 上浮冰蓝光尘）
   particleSeed: 20261202,   // 固定随机种子（确保 frame(t) 100% 确定性）
-  parallaxMoteCount: 42,    // 2.5D 静帧补救层散景尘埃基数
-  showLikesDefault: true,   // 公播直播右下角全息水晶点赞核心默认开关（可用 showLikes 覆盖）
+  parallaxMoteCount: 48,    // 2.5D 静帧补救层冰蓝散景尘埃基数
+  showLikesDefault: true,   // 公播直播右下角高能全息晶心点赞默认开关（可用 showLikes 覆盖）
 });
 
 /**
- * 内置配色主题表（100% 兼容旧版 variant / cls / voiceVip，同时支持 cfg.theme 预设名或自定义色板）
+ * 内置配色主题表（v5 主推 glacial / cyan / crimson，100% 向后兼容 gold / amber / copper / brLive）
  */
 export const HUD_THEMES = Object.freeze({
-  cyan: Object.freeze({
-    plateTopRgb: '7, 22, 36',
-    plateMidRgb: '4, 13, 24',
-    plateDeepRgb: '2, 9, 18',
-    accentHex: '#5ce6ff',
-    accentRgb: '92, 230, 255',
-    glowCoreRgb: '158, 246, 255',
-    glowOuterRgb: '20, 174, 244',
-    secondaryRgb: '158, 212, 232',
-    highlightHex: '#ffe284',
-    highlightRgb: '255, 226, 132',
+  glacial: Object.freeze({
+    plateTopRgb: '5, 24, 38',
+    plateMidRgb: '3, 15, 26',
+    plateDeepRgb: '2, 9, 17',
+    accentHex: '#4ee6ff',
+    accentRgb: '78, 230, 255',
+    glowCoreRgb: '180, 250, 255',
+    glowOuterRgb: '14, 168, 246',
+    secondaryRgb: '158, 220, 240',
+    highlightHex: '#b8f8ff',
+    highlightRgb: '184, 248, 255',
     chromaRedRgb: '255, 72, 108',
-    chromaBlueRgb: '52, 232, 255',
-    signalRgb: '64, 245, 194',
-    particleRgb: '174, 240, 255',
+    chromaBlueRgb: '64, 238, 255',
+    signalRgb: '68, 246, 214',
+    liveCoralRgb: '255, 78, 104',
+    particleRgb: '150, 242, 255',
+  }),
+  cyan: Object.freeze({
+    plateTopRgb: '4, 26, 40',
+    plateMidRgb: '3, 16, 28',
+    plateDeepRgb: '2, 10, 19',
+    accentHex: '#5ceaff',
+    accentRgb: '92, 234, 255',
+    glowCoreRgb: '190, 252, 255',
+    glowOuterRgb: '18, 184, 250',
+    secondaryRgb: '156, 224, 242',
+    highlightHex: '#d8fcff',
+    highlightRgb: '216, 252, 255',
+    chromaRedRgb: '255, 68, 106',
+    chromaBlueRgb: '56, 238, 255',
+    signalRgb: '64, 248, 206',
+    liveCoralRgb: '92, 234, 255',
+    particleRgb: '164, 244, 255',
+  }),
+  crimson: Object.freeze({
+    plateTopRgb: '32, 8, 16',
+    plateMidRgb: '18, 6, 12',
+    plateDeepRgb: '10, 4, 8',
+    accentHex: '#ff4e64',
+    accentRgb: '255, 78, 100',
+    glowCoreRgb: '255, 168, 174',
+    glowOuterRgb: '242, 34, 58',
+    secondaryRgb: '238, 174, 182',
+    highlightHex: '#ffdea8',
+    highlightRgb: '255, 222, 168',
+    chromaRedRgb: '255, 54, 86',
+    chromaBlueRgb: '72, 228, 255',
+    signalRgb: '255, 92, 104',
+    liveCoralRgb: '255, 78, 100',
+    particleRgb: '255, 134, 144',
   }),
   gold: Object.freeze({
-    plateTopRgb: '28, 19, 7',
-    plateMidRgb: '17, 11, 4',
-    plateDeepRgb: '11, 7, 3',
+    plateTopRgb: '26, 20, 9',
+    plateMidRgb: '15, 12, 6',
+    plateDeepRgb: '9, 7, 4',
     accentHex: '#ffd978',
     accentRgb: '255, 217, 120',
-    glowCoreRgb: '255, 238, 180',
-    glowOuterRgb: '238, 158, 42',
-    secondaryRgb: '228, 204, 158',
-    highlightHex: '#fff5d4',
-    highlightRgb: '255, 245, 212',
+    glowCoreRgb: '255, 242, 192',
+    glowOuterRgb: '236, 162, 48',
+    secondaryRgb: '230, 210, 168',
+    highlightHex: '#fff6da',
+    highlightRgb: '255, 246, 218',
     chromaRedRgb: '255, 96, 80',
-    chromaBlueRgb: '92, 220, 255',
-    signalRgb: '255, 212, 102',
-    particleRgb: '255, 226, 146',
+    chromaBlueRgb: '92, 224, 255',
+    signalRgb: '255, 216, 108',
+    liveCoralRgb: '255, 138, 92',
+    particleRgb: '255, 230, 154',
   }),
   amber: Object.freeze({
     plateTopRgb: '28, 17, 8',
@@ -90,23 +126,42 @@ export const HUD_THEMES = Object.freeze({
     chromaRedRgb: '255, 76, 70',
     chromaBlueRgb: '82, 212, 255',
     signalRgb: '255, 184, 74',
+    liveCoralRgb: '255, 116, 78',
     particleRgb: '255, 206, 128',
   }),
-  crimson: Object.freeze({
-    plateTopRgb: '34, 9, 14',
-    plateMidRgb: '21, 6, 10',
-    plateDeepRgb: '14, 4, 7',
-    accentHex: '#ff645c',
-    accentRgb: '255, 100, 92',
-    glowCoreRgb: '255, 160, 146',
-    glowOuterRgb: '238, 42, 34',
-    secondaryRgb: '232, 168, 164',
-    highlightHex: '#ffd994',
-    highlightRgb: '255, 217, 148',
-    chromaRedRgb: '255, 56, 82',
-    chromaBlueRgb: '78, 212, 255',
-    signalRgb: '255, 88, 78',
-    particleRgb: '255, 164, 148',
+  copper: Object.freeze({
+    plateTopRgb: '26, 17, 11',
+    plateMidRgb: '16, 11, 8',
+    plateDeepRgb: '10, 7, 6',
+    accentHex: '#e69b54',
+    accentRgb: '230, 155, 84',
+    glowCoreRgb: '255, 206, 146',
+    glowOuterRgb: '214, 112, 40',
+    secondaryRgb: '214, 184, 152',
+    highlightHex: '#fff0cc',
+    highlightRgb: '255, 240, 204',
+    chromaRedRgb: '255, 92, 76',
+    chromaBlueRgb: '82, 214, 236',
+    signalRgb: '92, 224, 218',
+    liveCoralRgb: '255, 102, 92',
+    particleRgb: '255, 206, 148',
+  }),
+  brLive: Object.freeze({
+    plateTopRgb: '20, 17, 16',
+    plateMidRgb: '13, 11, 12',
+    plateDeepRgb: '8, 8, 10',
+    accentHex: '#e5b884',
+    accentRgb: '229, 184, 132',
+    glowCoreRgb: '255, 222, 178',
+    glowOuterRgb: '204, 126, 62',
+    secondaryRgb: '202, 188, 174',
+    highlightHex: '#ffe4a8',
+    highlightRgb: '255, 228, 168',
+    chromaRedRgb: '255, 96, 86',
+    chromaBlueRgb: '92, 218, 238',
+    signalRgb: '98, 224, 220',
+    liveCoralRgb: '255, 102, 92',
+    particleRgb: '255, 214, 164',
   }),
 });
 
@@ -163,6 +218,7 @@ function buildThemeCssVars(theme, tuning) {
   --chroma-red-rgb: ${theme.chromaRedRgb};
   --chroma-blue-rgb: ${theme.chromaBlueRgb};
   --signal-rgb: ${theme.signalRgb};
+  --live-coral-rgb: ${theme.liveCoralRgb || '255, 102, 92'};
   --hud-blur: ${tuning.backdropBlurPx}px;
   --hud-noise-op: ${tuning.noiseOpacity};
   --hud-scanline-op: ${tuning.scanlineOpacity};
@@ -237,8 +293,8 @@ html[data-pass="glow"] .base-box-hide {
   opacity: 0 !important;
 }
 
-/* Dedicated .plate-bg holds glass + scanlines + 20px tactical micro-grid + fractal noise
-   so outer .plate-frame-svg double-layer bloom is NEVER clipped! */
+/* Dedicated .plate-bg holds ultra-thin glacial smoked frosted glass + diagonal cold optical reflection + micro scanlines + film grain
+   so outer .plate-frame-svg double-layer bloom is NEVER clipped! (Zero orthogonal grid lines!) */
 .holo-plate-surface {
   position: relative;
 }
@@ -248,29 +304,25 @@ html[data-pass="glow"] .base-box-hide {
   pointer-events: none;
   z-index: 0;
   background:
-    linear-gradient(126deg, rgba(var(--glow-core-rgb), 0.11) 0%, transparent 34%, transparent 72%, rgba(var(--glow-outer-rgb), 0.10) 100%),
-    linear-gradient(142deg, var(--plate-top) 0%, var(--plate-mid) 56%, var(--plate-deep) 100%);
+    linear-gradient(118deg, transparent 12%, rgba(190, 246, 255, 0.085) 28%, rgba(210, 250, 255, 0.025) 42%, transparent 56%),
+    linear-gradient(135deg, var(--plate-top) 0%, var(--plate-mid) 58%, var(--plate-deep) 100%);
   backdrop-filter: blur(var(--hud-blur)) saturate(118%);
   -webkit-backdrop-filter: blur(var(--hud-blur)) saturate(118%);
-  clip-path: polygon(14px 0, calc(100% - 14px) 0, 100% 14px, 100% calc(100% - 14px), calc(100% - 14px) 100%, 14px 100%, 0 calc(100% - 14px), 0 14px);
-  box-shadow: inset 0 1px 0 rgba(var(--glow-core-rgb), 0.30), inset 0 -1px 0 rgba(0, 0, 0, 0.42);
+  box-shadow: inset 0 1px 0 rgba(192, 248, 255, 0.16), inset 0 -1px 0 rgba(0, 12, 24, 0.36);
 }
 .plate-bg::before {
   content: "";
   position: absolute;
   inset: 0;
   pointer-events: none;
-  background-image:
-    repeating-linear-gradient(
-      to bottom,
-      transparent 0px,
-      transparent 2px,
-      rgba(220, 246, 255, var(--hud-scanline-op)) 2px,
-      rgba(220, 246, 255, var(--hud-scanline-op)) 3px
-    ),
-    linear-gradient(to right, rgba(var(--accent-rgb), var(--hud-grid-op)) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(var(--accent-rgb), var(--hud-grid-op)) 1px, transparent 1px);
-  background-size: 100% 3px, 20px 20px, 20px 20px;
+  background-image: repeating-linear-gradient(
+    to bottom,
+    transparent 0px,
+    transparent 2px,
+    rgba(190, 246, 255, var(--hud-scanline-op)) 2px,
+    rgba(190, 246, 255, var(--hud-scanline-op)) 3px
+  );
+  background-size: 100% 3px;
 }
 .plate-bg::after {
   content: "";
@@ -291,36 +343,37 @@ html[data-pass="glow"] .base-box-hide {
 }
 .plate-frame-svg {
   position: absolute;
-  inset: -24px;
-  width: calc(100% + 48px);
-  height: calc(100% + 48px);
+  inset: -26px;
+  width: calc(100% + 52px);
+  height: calc(100% + 52px);
   pointer-events: none;
   overflow: visible;
   z-index: 4;
 }
 .scan-beam {
   position: absolute;
-  top: -10px;
-  bottom: -10px;
-  width: 34px;
+  top: 2px;
+  bottom: 2px;
+  width: 24px;
   pointer-events: none;
   opacity: 0;
   z-index: 6;
-  background: linear-gradient(90deg, transparent 0%, rgba(var(--glow-outer-rgb), 0.44) 42%, rgba(var(--glow-core-rgb), 0.88) 76%, transparent 100%);
-  filter: blur(2.6px);
+  transform: skewX(-16deg);
+  background: linear-gradient(90deg, transparent 0%, rgba(var(--glow-outer-rgb), 0.36) 38%, rgba(235, 253, 255, 0.92) 72%, transparent 100%);
+  filter: blur(2.2px);
 }
 .collapse-line {
   position: absolute;
-  left: 6%;
-  right: 6%;
+  left: 4%;
+  right: 4%;
   top: 50%;
   height: 2px;
   margin-top: -1px;
   pointer-events: none;
   opacity: 0;
   z-index: 7;
-  background: linear-gradient(90deg, transparent 0%, rgba(var(--glow-outer-rgb), 0.85) 22%, rgba(240, 252, 255, 0.96) 50%, rgba(var(--glow-outer-rgb), 0.85) 78%, transparent 100%);
-  box-shadow: 0 0 12px rgba(var(--glow-core-rgb), 0.92);
+  background: linear-gradient(90deg, transparent 0%, rgba(var(--glow-outer-rgb), 0.88) 20%, rgba(235, 253, 255, 0.98) 50%, rgba(var(--glow-outer-rgb), 0.88) 80%, transparent 100%);
+  box-shadow: 0 0 14px rgba(var(--glow-core-rgb), 0.96);
 }
 .micro-tag {
   font-size: 12px;
@@ -337,6 +390,22 @@ html[data-pass="glow"] .base-box-hide {
   height: 1080px;
   pointer-events: none;
   z-index: 18;
+}
+#threeFxCanvas {
+  position: fixed;
+  inset: 0;
+  width: 1920px;
+  height: 1080px;
+  pointer-events: none;
+  z-index: 17;
+}
+html[data-pass="combined"] #threeFxCanvas {
+  mix-blend-mode: normal;
+}
+html.three-active .fallback-2d-icon,
+html.three-active .fallback-2d-stream {
+  opacity: 0 !important;
+  visibility: hidden !important;
 }
 `;
 
@@ -485,127 +554,237 @@ function computeLifecycle(t, start, end, opts) {
   };
 }
 
-// Build pixel-exact 45-deg double-layer tactical chamfered SVG frame + animated rim sweep + corner nodes
+// Open right-anchored floating holographic rail for private system / warning bar (light-frame, airy, high-energy bloom)
 function syncChamferFrame(plateEl, svgEl, opts) {
   if (!plateEl || !svgEl) return;
-  const w = Math.max(64, Math.round(plateEl.offsetWidth));
+  const w = Math.max(80, Math.round(plateEl.offsetWidth));
   const h = Math.max(36, Math.round(plateEl.offsetHeight));
-  const pad = 24;
-  const c = opts.chamfer ?? 14;
-  const ci = Math.max(6, c - 4);
-  const ca = opts.chromaPx ?? 0.85;
-  const g = Math.max(0, opts.glowIntensity ?? 1.45);
-  const edgeOp = opts.edgeOp ?? 0.94;
-  const secOp = opts.secOp ?? 0.46;
+  const pad = 26;
+  const c = opts.chamfer ?? 12;
+  const ca = opts.chromaPx ?? 0.88;
+  const g = Math.max(0, opts.glowIntensity ?? 1.62);
+  const edgeOp = opts.edgeOp ?? 0.96;
+  const secOp = opts.secOp ?? 0.48;
   const id = opts.id || 'pf';
-  const accentRgb = opts.accentRgb || '92, 230, 255';
-  const glowCoreRgb = opts.glowCoreRgb || '158, 246, 255';
-  const glowOuterRgb = opts.glowOuterRgb || '20, 174, 244';
-  const redRgb = opts.chromaRedRgb || '255, 72, 108';
-  const blueRgb = opts.chromaBlueRgb || '52, 232, 255';
-  const secRgb = opts.secondaryRgb || '158, 212, 232';
+  const accentRgb = opts.accentRgb || '92, 234, 255';
+  const glowCoreRgb = opts.glowCoreRgb || '190, 252, 255';
+  const glowOuterRgb = opts.glowOuterRgb || '18, 184, 250';
+  const redRgb = opts.chromaRedRgb || '255, 68, 106';
+  const blueRgb = opts.chromaBlueRgb || '56, 238, 255';
+  const secRgb = opts.secondaryRgb || '156, 224, 242';
 
-  const outerPts = (dx = 0, dy = 0) => [
-    \`\${pad + c + dx},\${pad + 0.5 + dy}\`,
-    \`\${pad + w - c + dx},\${pad + 0.5 + dy}\`,
-    \`\${pad + w - 0.5 + dx},\${pad + c + dy}\`,
-    \`\${pad + w - 0.5 + dx},\${pad + h - c + dy}\`,
-    \`\${pad + w - c + dx},\${pad + h - 0.5 + dy}\`,
-    \`\${pad + c + dx},\${pad + h - 0.5 + dy}\`,
-    \`\${pad + 0.5 + dx},\${pad + h - c + dy}\`,
-    \`\${pad + 0.5 + dx},\${pad + c + dy}\`,
+  // Open right-anchored floating energy rail: bottom rail extends 96% leftward fading out, climbs 45-deg chamfer on right, short upper hook
+  const railLeftX = pad + Math.round(w * 0.04);
+  const topHookLeftX = pad + Math.round(w * 0.56);
+  const railD = (dx = 0, dy = 0) => [
+    \`M \${railLeftX + dx} \${pad + h - 0.5 + dy}\`,
+    \`L \${pad + w - c + dx} \${pad + h - 0.5 + dy}\`,
+    \`L \${pad + w - 0.5 + dx} \${pad + h - c + dy}\`,
+    \`L \${pad + w - 0.5 + dx} \${pad + c + dy}\`,
+    \`L \${pad + w - c + dx} \${pad + 0.5 + dy}\`,
+    \`L \${topHookLeftX + dx} \${pad + 0.5 + dy}\`,
   ].join(' ');
 
-  const ins = 4.5;
-  const innerPts = [
-    \`\${pad + ins + ci},\${pad + ins}\`,
-    \`\${pad + w - ins - ci},\${pad + ins}\`,
-    \`\${pad + w - ins},\${pad + ins + ci}\`,
-    \`\${pad + w - ins},\${pad + h - ins - ci}\`,
-    \`\${pad + w - ins - ci},\${pad + h - ins}\`,
-    \`\${pad + ins + ci},\${pad + h - ins}\`,
-    \`\${pad + ins},\${pad + h - ins - ci}\`,
-    \`\${pad + ins},\${pad + ins + ci}\`,
-  ].join(' ');
+  // Secondary delicate inner echo line along bottom-right
+  const echoD = \`M \${pad + Math.round(w * 0.28)} \${pad + h - 5.5} L \${pad + w - c - 2} \${pad + h - 5.5} L \${pad + w - 5.5} \${pad + h - c - 2} L \${pad + w - 5.5} \${pad + c + 6}\`;
+
+  // Precision telemetry micro-ticks along right half of bottom rail
+  let ticks = '';
+  const tickCount = Math.min(10, Math.max(5, Math.floor((w - 80) / 36)));
+  for (let i = 0; i < tickCount; i++) {
+    const tx = pad + w - c - 14 - i * 8;
+    const th = i % 3 === 0 ? 5.2 : 2.6;
+    ticks += \`<line x1="\${tx}" y1="\${pad + h - th - 1.5}" x2="\${tx}" y2="\${pad + h - 1.5}" stroke="rgba(\${secRgb},\${(secOp * 0.96).toFixed(2)})" stroke-width="1"/>\`;
+  }
 
   svgEl.setAttribute('viewBox', \`0 0 \${w + pad * 2} \${h + pad * 2}\`);
-
-  // Stepped tactical micro-calibration ruler ticks along bottom & top
-  let ticks = '';
-  const tickCount = Math.min(10, Math.max(4, Math.floor((w - 90) / 42)));
-  for (let i = 0; i < tickCount; i++) {
-    const tx = pad + 32 + i * 7;
-    const th = i % 3 === 0 ? 4.8 : 2.6;
-    ticks += \`<line x1="\${tx}" y1="\${pad + h - th - 1.2}" x2="\${tx}" y2="\${pad + h - 1.2}" stroke="rgba(\${secRgb},\${(secOp * 0.92).toFixed(2)})" stroke-width="1"/>\`;
-  }
-  const topBarLen = Math.min(72, Math.max(28, Math.round(w * 0.18)));
-  const botBarLen = Math.min(54, Math.max(22, Math.round(w * 0.13)));
-
-  // Corner specular nodes (4 corners)
-  const cornerNodes = [
-    [pad + c, pad + 0.5],
-    [pad + w - c, pad + 0.5],
-    [pad + w - c, pad + h - 0.5],
-    [pad + c, pad + h - 0.5],
-  ];
-  const nodesGlowSvg = cornerNodes.map(([cx, cy]) =>
-    \`<circle cx="\${cx}" cy="\${cy}" r="3.4" fill="rgba(\${glowCoreRgb},\${Math.min(0.95, 0.72 * g).toFixed(2)})" filter="url(#\${id}_near)"/>\`
-  ).join('');
-  const nodesBaseSvg = cornerNodes.map(([cx, cy]) =>
-    \`<circle cx="\${cx}" cy="\${cy}" r="1.7" fill="rgba(244,253,255,0.96)"/>\`
-  ).join('');
-
-  // Armored L-brackets at all 4 chamfer corners
-  const arm = 16;
-  const cornerBracketsPath = [
-    \`M \${pad + 0.5} \${pad + c + arm} L \${pad + 0.5} \${pad + c} L \${pad + c} \${pad + 0.5} L \${pad + c + arm + 4} \${pad + 0.5}\`,
-    \`M \${pad + w - c - arm - 4} \${pad + 0.5} L \${pad + w - c} \${pad + 0.5} L \${pad + w - 0.5} \${pad + c} L \${pad + w - 0.5} \${pad + c + arm}\`,
-    \`M \${pad + w - 0.5} \${pad + h - c - arm} L \${pad + w - 0.5} \${pad + h - c} L \${pad + w - c} \${pad + h - 0.5} L \${pad + w - c - arm - 4} \${pad + h - 0.5}\`,
-    \`M \${pad + c + arm + 4} \${pad + h - 0.5} L \${pad + c} \${pad + h - 0.5} L \${pad + 0.5} \${pad + h - c} L \${pad + 0.5} \${pad + h - c - arm}\`,
-  ].join(' ');
-
-  const nearOp = Math.min(0.92, 0.58 * g).toFixed(3);
-  const farOp = Math.min(0.68, 0.34 * g).toFixed(3);
+  const nearOp = Math.min(0.98, 0.66 * g).toFixed(3);
+  const farOp = Math.min(0.76, 0.40 * g).toFixed(3);
+  const v1 = [pad + w - c, pad + h - 0.5];
+  const v2 = [pad + w - 0.5, pad + c];
 
   svgEl.innerHTML = \`
     <defs>
-      <linearGradient id="\${id}_rim" x1="0%" y1="0%" x2="100%" y2="100%">
-        <stop offset="0%" stop-color="rgba(\${glowCoreRgb},\${edgeOp})"/>
-        <stop offset="26%" stop-color="rgba(\${accentRgb},\${(edgeOp * 0.62).toFixed(2)})"/>
-        <stop offset="70%" stop-color="rgba(\${accentRgb},\${(edgeOp * 0.44).toFixed(2)})"/>
-        <stop offset="100%" stop-color="rgba(\${glowCoreRgb},\${(edgeOp * 0.90).toFixed(2)})"/>
+      <linearGradient id="\${id}_rail" x1="0%" y1="0%" x2="100%" y2="0%">
+        <stop offset="0%" stop-color="rgba(\${accentRgb},0)"/>
+        <stop offset="28%" stop-color="rgba(\${accentRgb},\${(edgeOp * 0.68).toFixed(2)})"/>
+        <stop offset="82%" stop-color="rgba(\${glowCoreRgb},\${edgeOp})"/>
+        <stop offset="100%" stop-color="rgba(242,253,255,\${edgeOp})"/>
       </linearGradient>
-      <filter id="\${id}_near" x="-35%" y="-45%" width="170%" height="190%">
-        <feGaussianBlur stdDeviation="2.4"/>
-      </filter>
-      <filter id="\${id}_far" x="-45%" y="-65%" width="190%" height="230%">
-        <feGaussianBlur stdDeviation="11.0"/>
-      </filter>
+      <filter id="\${id}_near" x="-35%" y="-45%" width="170%" height="190%"><feGaussianBlur stdDeviation="2.6"/></filter>
+      <filter id="\${id}_far" x="-45%" y="-65%" width="190%" height="230%"><feGaussianBlur stdDeviation="12.0"/></filter>
     </defs>
-    <!-- Dual-layer additive optical bloom + animated rim specular sweep + corner glow nodes -->
     <g class="glow-only">
-      <polygon points="\${outerPts()}" fill="none" stroke="rgba(\${glowOuterRgb},\${farOp})" stroke-width="5.2" filter="url(#\${id}_far)"/>
-      <polygon points="\${outerPts()}" fill="none" stroke="rgba(\${glowCoreRgb},\${nearOp})" stroke-width="2.0" filter="url(#\${id}_near)"/>
-      <path d="\${cornerBracketsPath}" fill="none" stroke="rgba(\${glowCoreRgb},\${Math.min(0.95, 0.72 * g).toFixed(2)})" stroke-width="2.6" filter="url(#\${id}_near)"/>
-      <polygon points="\${outerPts(-ca, 0)}" fill="none" stroke="rgba(\${redRgb},\${Math.min(0.55, 0.34 * g).toFixed(3)})" stroke-width="1.05"/>
-      <polygon points="\${outerPts(ca, 0)}" fill="none" stroke="rgba(\${blueRgb},\${Math.min(0.62, 0.40 * g).toFixed(3)})" stroke-width="1.05"/>
-      <polygon class="rim-sweep-glow" points="\${outerPts()}" pathLength="100" fill="none" stroke="rgba(232,252,255,\${Math.min(0.96, 0.78 * g).toFixed(2)})" stroke-width="3.2" stroke-dasharray="15 85" stroke-dashoffset="0" stroke-linecap="round" filter="url(#\${id}_near)"/>
-      <line x1="\${pad + c + 12}" y1="\${pad + 0.5}" x2="\${pad + c + 12 + topBarLen}" y2="\${pad + 0.5}" stroke="rgba(\${glowCoreRgb},\${Math.min(0.98, 0.88 * g).toFixed(2)})" stroke-width="2.4" filter="url(#\${id}_near)"/>
-      \${nodesGlowSvg}
+      <path d="\${railD()}" fill="none" stroke="rgba(\${glowOuterRgb},\${farOp})" stroke-width="6.2" stroke-linecap="round" filter="url(#\${id}_far)"/>
+      <path d="\${railD()}" fill="none" stroke="rgba(\${glowCoreRgb},\${nearOp})" stroke-width="2.2" stroke-linecap="round" filter="url(#\${id}_near)"/>
+      <path d="\${railD(-ca, 0)}" fill="none" stroke="rgba(\${redRgb},\${Math.min(0.62, 0.38 * g).toFixed(3)})" stroke-width="1.05"/>
+      <path d="\${railD(ca, 0)}" fill="none" stroke="rgba(\${blueRgb},\${Math.min(0.68, 0.44 * g).toFixed(3)})" stroke-width="1.05"/>
+      <path class="rim-sweep-glow" d="\${railD()}" pathLength="100" fill="none" stroke="rgba(235,253,255,\${Math.min(1, 0.88 * g).toFixed(2)})" stroke-width="3.6" stroke-dasharray="18 82" stroke-dashoffset="0" stroke-linecap="round" filter="url(#\${id}_near)"/>
+      <circle cx="\${v1[0]}" cy="\${v1[1]}" r="4.2" fill="rgba(\${glowCoreRgb},\${Math.min(0.98, 0.82 * g).toFixed(2)})" filter="url(#\${id}_near)"/>
+      <circle cx="\${v2[0]}" cy="\${v2[1]}" r="3.6" fill="rgba(\${glowCoreRgb},\${Math.min(0.95, 0.76 * g).toFixed(2)})" filter="url(#\${id}_near)"/>
     </g>
-    <!-- Crisp double-layer tactical frame + armored brackets + micro-ticks + specular sweep core -->
     <g class="base-only">
-      <polygon points="\${outerPts(-ca * 0.85, 0)}" fill="none" stroke="rgba(\${redRgb},0.28)" stroke-width="0.85"/>
-      <polygon points="\${outerPts(ca * 0.85, 0)}" fill="none" stroke="rgba(\${blueRgb},0.32)" stroke-width="0.85"/>
-      <polygon points="\${outerPts()}" fill="none" stroke="url(#\${id}_rim)" stroke-width="1.2"/>
-      <polygon points="\${innerPts}" fill="none" stroke="rgba(\${accentRgb},0.26)" stroke-width="0.75" stroke-dasharray="18 5 6 5"/>
-      <path d="\${cornerBracketsPath}" fill="none" stroke="rgba(\${glowCoreRgb},0.96)" stroke-width="2.2" stroke-linecap="square"/>
-      <polygon class="rim-sweep-core" points="\${outerPts()}" pathLength="100" fill="none" stroke="rgba(244,253,255,0.88)" stroke-width="1.5" stroke-dasharray="14 86" stroke-dashoffset="0" stroke-linecap="round"/>
-      <!-- Stepped tactical top/bottom armor accent tabs -->
-      <path d="M \${pad + c + 16} \${pad + 0.5} L \${pad + c + 16 + topBarLen} \${pad + 0.5} L \${pad + c + 12 + topBarLen} \${pad + 3.8} L \${pad + c + 20} \${pad + 3.8} Z" fill="rgba(\${glowCoreRgb},0.48)"/>
-      <path d="M \${pad + w - c - 16 - botBarLen} \${pad + h - 0.5} L \${pad + w - c - 16} \${pad + h - 0.5} L \${pad + w - c - 20} \${pad + h - 3.6} L \${pad + w - c - 12 - botBarLen} \${pad + h - 3.6} Z" fill="rgba(\${accentRgb},0.42)"/>
+      <path d="\${railD(-ca * 0.8, 0)}" fill="none" stroke="rgba(\${redRgb},0.30)" stroke-width="0.85"/>
+      <path d="\${railD(ca * 0.8, 0)}" fill="none" stroke="rgba(\${blueRgb},0.34)" stroke-width="0.85"/>
+      <path d="\${railD()}" fill="none" stroke="url(#\${id}_rail)" stroke-width="1.45" stroke-linecap="round"/>
+      <path d="\${echoD}" fill="none" stroke="rgba(\${accentRgb},0.34)" stroke-width="0.8" stroke-dasharray="14 4 4 4"/>
+      <path class="rim-sweep-core" d="\${railD()}" pathLength="100" fill="none" stroke="rgba(246,254,255,0.96)" stroke-width="1.8" stroke-dasharray="16 84" stroke-dashoffset="0" stroke-linecap="round"/>
+      <rect x="\${v1[0] - 2.2}" y="\${v1[1] - 2.2}" width="4.4" height="4.4" transform="rotate(45 \${v1[0]} \${v1[1]})" fill="rgba(246,254,255,0.98)"/>
+      <circle cx="\${v2[0]}" cy="\${v2[1]}" r="1.9" fill="rgba(246,254,255,0.96)"/>
       \${ticks}
-      \${nodesBaseSvg}
+    </g>
+  \`;
+}
+
+// Open single-side floating broadcast light-rail (zero heavy closed box; directional feather-faded holographic rail)
+function syncBroadcastFrame(plateEl, svgEl, opts) {
+  if (!plateEl || !svgEl) return;
+  const w = Math.max(64, Math.round(plateEl.offsetWidth));
+  const h = Math.max(36, Math.round(plateEl.offsetHeight));
+  const pad = 26;
+  const c = opts.corner ?? 11;
+  const anchorLeft = opts.slantSide !== 'left';
+  const ca = opts.chromaPx ?? 0.88;
+  const g = Math.max(0, opts.glowIntensity ?? 1.62);
+  const edgeOp = opts.edgeOp ?? 0.96;
+  const secOp = opts.secOp ?? 0.48;
+  const id = opts.id || 'bf';
+  const accentRgb = opts.accentRgb || '78, 230, 255';
+  const glowCoreRgb = opts.glowCoreRgb || '180, 250, 255';
+  const glowOuterRgb = opts.glowOuterRgb || '14, 168, 246';
+  const redRgb = opts.chromaRedRgb || '255, 72, 108';
+  const blueRgb = opts.chromaBlueRgb || '64, 238, 255';
+  const sigRgb = opts.signalRgb || '68, 246, 214';
+
+  // Main open floating light-rail: vertical luminous spine on outer screen edge + 45-deg elbow + fading bottom optical rail
+  const mainRail = (dx = 0, dy = 0) => (
+    anchorLeft
+      ? \`M \${pad + 0.5 + dx} \${pad + 6 + dy} L \${pad + 0.5 + dx} \${pad + h - c + dy} L \${pad + c + dx} \${pad + h - 0.5 + dy} L \${pad + Math.round(w * 0.96) + dx} \${pad + h - 0.5 + dy}\`
+      : \`M \${pad + w - 0.5 + dx} \${pad + 6 + dy} L \${pad + w - 0.5 + dx} \${pad + h - c + dy} L \${pad + w - c + dx} \${pad + h - 0.5 + dy} L \${pad + Math.round(w * 0.04) + dx} \${pad + h - 0.5 + dy}\`
+  );
+  // Delicate short upper-edge micro guiding hairline (38% width, keeps top completely open & airy)
+  const topHair = anchorLeft
+    ? \`M \${pad + 0.5} \${pad + 6} L \${pad + 6.5} \${pad + 0.5} L \${pad + Math.round(w * 0.40)} \${pad + 0.5}\`
+    : \`M \${pad + w - 0.5} \${pad + 6} L \${pad + w - 6.5} \${pad + 0.5} L \${pad + Math.round(w * 0.60)} \${pad + 0.5}\`;
+
+  const elbowX = anchorLeft ? pad + c : pad + w - c;
+  const elbowY = pad + h - 0.5;
+  const topPipX = anchorLeft ? pad + Math.round(w * 0.40) : pad + Math.round(w * 0.60);
+
+  // Subtle precision micro-ticks near the anchored elbow
+  let ticks = '';
+  for (let i = 0; i < 6; i++) {
+    const tx = anchorLeft ? (pad + c + 14 + i * 8) : (pad + w - c - 14 - i * 8);
+    const th = i % 2 === 0 ? 4.4 : 2.2;
+    ticks += \`<line x1="\${tx}" y1="\${pad + h - th - 1.4}" x2="\${tx}" y2="\${pad + h - 1.4}" stroke="rgba(\${accentRgb},\${(secOp * 0.92).toFixed(2)})" stroke-width="1"/>\`;
+  }
+
+  svgEl.setAttribute('viewBox', \`0 0 \${w + pad * 2} \${h + pad * 2}\`);
+  const nearOp = Math.min(0.96, 0.64 * g).toFixed(3);
+  const farOp = Math.min(0.74, 0.38 * g).toFixed(3);
+
+  svgEl.innerHTML = \`
+    <defs>
+      <linearGradient id="\${id}_rim" x1="\${anchorLeft ? '0%' : '100%'}" y1="0%" x2="\${anchorLeft ? '100%' : '0%'}" y2="0%">
+        <stop offset="0%" stop-color="rgba(240,254,255,\${edgeOp})"/>
+        <stop offset="22%" stop-color="rgba(\${glowCoreRgb},\${edgeOp})"/>
+        <stop offset="68%" stop-color="rgba(\${accentRgb},\${(edgeOp * 0.58).toFixed(2)})"/>
+        <stop offset="100%" stop-color="rgba(\${accentRgb},0)"/>
+      </linearGradient>
+      <linearGradient id="\${id}_top" x1="\${anchorLeft ? '0%' : '100%'}" y1="0%" x2="\${anchorLeft ? '100%' : '0%'}" y2="0%">
+        <stop offset="0%" stop-color="rgba(\${glowCoreRgb},0.85)"/>
+        <stop offset="100%" stop-color="rgba(\${accentRgb},0)"/>
+      </linearGradient>
+      <filter id="\${id}_near" x="-35%" y="-45%" width="170%" height="190%"><feGaussianBlur stdDeviation="2.5"/></filter>
+      <filter id="\${id}_far" x="-45%" y="-65%" width="190%" height="230%"><feGaussianBlur stdDeviation="11.5"/></filter>
+    </defs>
+    <g class="glow-only">
+      <path d="\${mainRail()}" fill="none" stroke="rgba(\${glowOuterRgb},\${farOp})" stroke-width="6.0" stroke-linecap="round" filter="url(#\${id}_far)"/>
+      <path d="\${mainRail()}" fill="none" stroke="rgba(\${glowCoreRgb},\${nearOp})" stroke-width="2.1" stroke-linecap="round" filter="url(#\${id}_near)"/>
+      <path d="\${topHair}" fill="none" stroke="rgba(\${glowCoreRgb},\${(nearOp * 0.62).toFixed(3)})" stroke-width="1.6" filter="url(#\${id}_near)"/>
+      <path d="\${mainRail(-ca * 0.85, 0)}" fill="none" stroke="rgba(\${redRgb},\${Math.min(0.52, 0.34 * g).toFixed(3)})" stroke-width="0.95"/>
+      <path d="\${mainRail(ca * 0.85, 0)}" fill="none" stroke="rgba(\${blueRgb},\${Math.min(0.58, 0.38 * g).toFixed(3)})" stroke-width="0.95"/>
+      <path class="rim-sweep-glow" d="\${mainRail()}" pathLength="100" fill="none" stroke="rgba(235,253,255,\${Math.min(1, 0.86 * g).toFixed(2)})" stroke-width="3.6" stroke-dasharray="17 83" stroke-dashoffset="0" stroke-linecap="round" filter="url(#\${id}_near)"/>
+      <circle cx="\${elbowX}" cy="\${elbowY}" r="3.8" fill="rgba(\${sigRgb},\${Math.min(0.95, 0.78 * g).toFixed(2)})" filter="url(#\${id}_near)"/>
+    </g>
+    <g class="base-only">
+      <path d="\${mainRail(-ca * 0.72, 0)}" fill="none" stroke="rgba(\${redRgb},0.26)" stroke-width="0.8"/>
+      <path d="\${mainRail(ca * 0.72, 0)}" fill="none" stroke="rgba(\${blueRgb},0.30)" stroke-width="0.8"/>
+      <path d="\${mainRail()}" fill="none" stroke="url(#\${id}_rim)" stroke-width="1.45" stroke-linecap="round"/>
+      <path d="\${topHair}" fill="none" stroke="url(#\${id}_top)" stroke-width="1.1"/>
+      <path class="rim-sweep-core" d="\${mainRail()}" pathLength="100" fill="none" stroke="rgba(246,254,255,0.95)" stroke-width="1.8" stroke-dasharray="15 85" stroke-dashoffset="0" stroke-linecap="round"/>
+      <rect x="\${elbowX - 2.1}" y="\${elbowY - 2.1}" width="4.2" height="4.2" transform="rotate(45 \${elbowX} \${elbowY})" fill="rgba(244,254,255,0.98)"/>
+      <circle cx="\${topPipX}" cy="\${pad + 0.5}" r="1.4" fill="rgba(\${sigRgb},0.85)"/>
+      \${ticks}
+    </g>
+  \`;
+}
+
+// Open-ended glacial cinema floating location rail (feather-faded, zero closed box)
+function syncOpenCinemaFrame(plateEl, svgEl, opts) {
+  if (!plateEl || !svgEl) return;
+  const w = Math.max(80, Math.round(plateEl.offsetWidth));
+  const h = Math.max(36, Math.round(plateEl.offsetHeight));
+  const pad = 26;
+  const c = 10;
+  const ca = opts.chromaPx ?? 0.88;
+  const g = Math.max(0, opts.glowIntensity ?? 1.62);
+  const edgeOp = opts.edgeOp ?? 0.96;
+  const secOp = opts.secOp ?? 0.48;
+  const id = opts.id || 'ocf';
+  const accentRgb = opts.accentRgb || '78, 230, 255';
+  const glowCoreRgb = opts.glowCoreRgb || '180, 250, 255';
+  const glowOuterRgb = opts.glowOuterRgb || '14, 168, 246';
+  const redRgb = opts.chromaRedRgb || '255, 72, 108';
+  const blueRgb = opts.chromaBlueRgb || '64, 238, 255';
+  const secRgb = opts.secondaryRgb || '158, 220, 240';
+
+  const botEnd = pad + Math.round(w * 0.94);
+  const topAccentEnd = pad + Math.round(w * 0.34);
+  const railD = (dx = 0, dy = 0) => \`M \${pad + 0.5 + dx} \${pad + 8 + dy} L \${pad + 0.5 + dx} \${pad + h - c + dy} L \${pad + c + dx} \${pad + h - 0.5 + dy} L \${botEnd + dx} \${pad + h - 0.5 + dy}\`;
+
+  let ticks = '';
+  const tickCount = Math.min(8, Math.max(4, Math.floor((w - 110) / 48)));
+  for (let i = 0; i < tickCount; i++) {
+    const tx = pad + c + 16 + i * 8;
+    const th = i % 2 === 0 ? 4.4 : 2.2;
+    ticks += \`<line x1="\${tx}" y1="\${pad + h - th - 1.4}" x2="\${tx}" y2="\${pad + h - 1.4}" stroke="rgba(\${secRgb},\${(secOp * 0.95).toFixed(2)})" stroke-width="1"/>\`;
+  }
+
+  svgEl.setAttribute('viewBox', \`0 0 \${w + pad * 2} \${h + pad * 2}\`);
+  const nearOp = Math.min(0.96, 0.64 * g).toFixed(3);
+  const farOp = Math.min(0.72, 0.36 * g).toFixed(3);
+
+  svgEl.innerHTML = \`
+    <defs>
+      <linearGradient id="\${id}_rail" x1="0%" y1="0%" x2="100%" y2="0%">
+        <stop offset="0%" stop-color="rgba(242,254,255,\${edgeOp})"/>
+        <stop offset="28%" stop-color="rgba(\${glowCoreRgb},\${edgeOp})"/>
+        <stop offset="72%" stop-color="rgba(\${accentRgb},\${(edgeOp * 0.52).toFixed(2)})"/>
+        <stop offset="100%" stop-color="rgba(\${accentRgb},0)"/>
+      </linearGradient>
+      <linearGradient id="\${id}_top" x1="0%" y1="0%" x2="100%" y2="0%">
+        <stop offset="0%" stop-color="rgba(\${glowCoreRgb},0.82)"/>
+        <stop offset="100%" stop-color="rgba(\${accentRgb},0)"/>
+      </linearGradient>
+      <filter id="\${id}_near" x="-35%" y="-45%" width="170%" height="190%"><feGaussianBlur stdDeviation="2.5"/></filter>
+      <filter id="\${id}_far" x="-45%" y="-65%" width="190%" height="230%"><feGaussianBlur stdDeviation="11.5"/></filter>
+    </defs>
+    <g class="glow-only">
+      <path d="\${railD()}" fill="none" stroke="rgba(\${glowOuterRgb},\${farOp})" stroke-width="5.6" stroke-linecap="round" filter="url(#\${id}_far)"/>
+      <path d="\${railD()}" fill="none" stroke="rgba(\${glowCoreRgb},\${nearOp})" stroke-width="2.0" stroke-linecap="round" filter="url(#\${id}_near)"/>
+      <path class="rim-sweep-glow" d="\${railD()}" pathLength="100" fill="none" stroke="rgba(235,253,255,\${Math.min(1, 0.86 * g).toFixed(2)})" stroke-width="3.4" stroke-dasharray="18 82" stroke-dashoffset="0" stroke-linecap="round" filter="url(#\${id}_near)"/>
+      <circle cx="\${pad + c}" cy="\${pad + h - 0.5}" r="3.8" fill="rgba(\${glowCoreRgb},0.88)" filter="url(#\${id}_near)"/>
+    </g>
+    <g class="base-only">
+      <path d="\${railD(-ca * 0.75, 0)}" fill="none" stroke="rgba(\${redRgb},0.26)" stroke-width="0.8"/>
+      <path d="\${railD(ca * 0.75, 0)}" fill="none" stroke="rgba(\${blueRgb},0.30)" stroke-width="0.8"/>
+      <path d="\${railD()}" fill="none" stroke="url(#\${id}_rail)" stroke-width="1.4" stroke-linecap="round"/>
+      <line x1="\${pad + 0.5}" y1="\${pad + 0.5}" x2="\${topAccentEnd}" y2="\${pad + 0.5}" stroke="url(#\${id}_top)" stroke-width="1.1"/>
+      <path class="rim-sweep-core" d="\${railD()}" pathLength="100" fill="none" stroke="rgba(246,254,255,0.95)" stroke-width="1.7" stroke-dasharray="16 84" stroke-dashoffset="0" stroke-linecap="round"/>
+      <rect x="\${pad + c - 2.0}" y="\${pad + h - 2.5}" width="4.0" height="4.0" transform="rotate(45 \${pad + c} \${pad + h - 0.5})" fill="rgba(246,254,255,0.98)"/>
+      <circle cx="\${pad + 0.5}" cy="\${pad + 0.5}" r="1.5" fill="rgba(\${glowCoreRgb},0.92)"/>
+      \${ticks}
     </g>
   \`;
 }
@@ -643,21 +822,21 @@ function createHudParticleSystem({ seed, density, glowIntensity, rgb, goldRgb, z
   const rng = makeRng(seed);
   const d = Math.max(0, density);
   const g = Math.max(0, glowIntensity);
-  const ambientCount = Math.round(16 * d);
-  const edgeCount = Math.round(12 * d);
+  const ambientCount = Math.round(22 * d);
+  const edgeCount = Math.round(16 * d);
 
   const ambient = Array.from({ length: ambientCount }, () => {
     const z = zones[Math.floor(rng() * zones.length)] || { x: 40, y: 20, w: 460, h: 110 };
     return {
       zx: z.x, zy: z.y, zw: z.w, zh: z.h,
       u: rng(), v: rng(),
-      vy: 11 + rng() * 15,
-      swayAmp: 3.5 + rng() * 7.5,
-      swayFreq: 0.65 + rng() * 1.25,
+      vy: 14 + rng() * 18,
+      swayAmp: 4.0 + rng() * 9.0,
+      swayFreq: 0.70 + rng() * 1.35,
       phase: rng() * Math.PI * 2,
-      r: 1.0 + rng() * 1.5,
-      a: Math.min(0.68, (0.24 + rng() * 0.26) * g),
-      isGold: rng() < 0.20,
+      r: 1.0 + rng() * 1.85,
+      a: Math.min(0.82, (0.28 + rng() * 0.30) * g),
+      isAlt: rng() < 0.24,
     };
   });
 
@@ -668,20 +847,20 @@ function createHudParticleSystem({ seed, density, glowIntensity, rgb, goldRgb, z
       zx: z.x, zy: z.y, zw: z.w, zh: z.h,
       side,
       pos: rng(),
-      life: 1.3 + rng() * 1.5,
+      life: 1.15 + rng() * 1.45,
       phase: rng() * 3.0,
-      drift: 12 + rng() * 18,
-      r: 0.9 + rng() * 1.25,
-      a: Math.min(0.72, (0.28 + rng() * 0.28) * g),
+      drift: 16 + rng() * 24,
+      r: 0.95 + rng() * 1.4,
+      a: Math.min(0.84, (0.32 + rng() * 0.30) * g),
     };
   });
 
-  const burstTemplates = Array.from({ length: 14 }, () => ({
+  const burstTemplates = Array.from({ length: 18 }, () => ({
     angle: rng() * Math.PI * 2,
-    speed: 55 + rng() * 115,
-    r: 1.0 + rng() * 1.55,
-    a: Math.min(0.92, (0.50 + rng() * 0.36) * g),
-    life: 0.30 + rng() * 0.22,
+    speed: 65 + rng() * 135,
+    r: 1.1 + rng() * 1.75,
+    a: Math.min(0.96, (0.54 + rng() * 0.36) * g),
+    life: 0.32 + rng() * 0.24,
   }));
 
   return function paint(ctx, t, globalAlpha, bursts = []) {
@@ -692,13 +871,13 @@ function createHudParticleSystem({ seed, density, glowIntensity, rgb, goldRgb, z
 
     if (globalAlpha > 0.005) {
       for (const m of ambient) {
-        const spanH = m.zh + 72;
+        const spanH = m.zh + 88;
         const yRel = ((m.v * spanH - t * m.vy) % spanH + spanH) % spanH;
         const x = m.zx + m.u * m.zw + Math.sin(t * m.swayFreq + m.phase) * m.swayAmp;
-        const y = m.zy - 28 + yRel;
+        const y = m.zy - 34 + yRel;
         const edgeFade = Math.sin(clamp01(yRel / spanH) * Math.PI);
-        const twinkle = 0.62 + 0.38 * Math.sin(t * 2.9 + m.phase);
-        drawOpticalMote(ctx, x, y, m.r, m.isGold ? goldRgb : rgb, m.a * edgeFade * twinkle * globalAlpha);
+        const twinkle = 0.56 + 0.44 * Math.sin(t * 3.2 + m.phase);
+        drawOpticalMote(ctx, x, y, m.r, m.isAlt ? goldRgb : rgb, m.a * edgeFade * twinkle * globalAlpha);
       }
 
       for (const e of edgeBleed) {
@@ -710,33 +889,426 @@ function createHudParticleSystem({ seed, density, glowIntensity, rgb, goldRgb, z
         else if (e.side === 1) { x = e.zx + e.zw + dist; y = e.zy + e.pos * e.zh; }
         else if (e.side === 2) { x = e.zx + e.pos * e.zw; y = e.zy + e.zh + dist; }
         else { x = e.zx - dist; y = e.zy + e.pos * e.zh; }
-        const fade = Math.sin(p * Math.PI) * (1 - p * 0.42);
-        drawOpticalMote(ctx, x, y, e.r * (1 - p * 0.35), rgb, e.a * fade * globalAlpha);
+        const fade = Math.sin(p * Math.PI) * (1 - p * 0.40);
+        drawOpticalMote(ctx, x, y, e.r * (1 - p * 0.32), rgb, e.a * fade * globalAlpha);
       }
     }
 
-    const burstLimit = Math.max(5, Math.min(burstTemplates.length, Math.round(9 * d)));
+    const burstLimit = Math.max(6, Math.min(burstTemplates.length, Math.round(11 * d)));
     for (const b of bursts) {
       const dt = t - b.at;
-      if (dt < 0 || dt > 0.60) continue;
+      if (dt < 0 || dt > 0.62) continue;
       const bRgb = b.rgb || rgb;
       const bMul = b.mul ?? 1;
-      const spreadX = b.spreadX ?? 1.5;
-      const spreadY = b.spreadY ?? 0.72;
+      const spreadX = b.spreadX ?? 1.55;
+      const spreadY = b.spreadY ?? 0.78;
       const baseAlpha = b.ignoreGlobalAlpha ? 1 : Math.max(globalAlpha, 0.35);
       for (let i = 0; i < burstLimit; i++) {
         const sp = burstTemplates[i];
         if (dt > sp.life) continue;
         const p = dt / sp.life;
-        const travel = sp.speed * (1 - Math.exp(-7.0 * dt)) / 7.0;
+        const travel = sp.speed * (1 - Math.exp(-6.8 * dt)) / 6.8;
         const x = b.x + Math.cos(sp.angle + (b.seedOffset || 0)) * travel * spreadX;
-        const y = b.y + Math.sin(sp.angle + (b.seedOffset || 0)) * travel * spreadY - dt * 16;
-        const alpha = sp.a * bMul * (1 - p) * (1 - p) * Math.min(1, dt / 0.025) * baseAlpha;
-        drawOpticalMote(ctx, x, y, sp.r * (1 - p * 0.45), bRgb, alpha);
+        const y = b.y + Math.sin(sp.angle + (b.seedOffset || 0)) * travel * spreadY - dt * 18;
+        const alpha = sp.a * bMul * (1 - p) * (1 - p) * Math.min(1, dt / 0.024) * baseAlpha;
+        drawOpticalMote(ctx, x, y, sp.r * (1 - p * 0.42), bRgb, alpha);
       }
     }
 
     ctx.restore();
+  };
+}
+`;
+
+/**
+ * Deterministic Three.js WebGL 3D Hologram & GLSL Shader Engine
+ * - 100% stateless frame(t) rendering (ZERO requestAnimationFrame, ZERO Math.random)
+ * - Pixel-aligned 1920x1080 PerspectiveCamera (z=0 maps 1:1 to screen px)
+ * - Dual-pass aware: base pass renders crisp 3D structural cores/wireframes;
+ *   glow/combined pass renders HDR THREE.AdditiveBlending volumetric bloom, orbital rings & 3D GPU bokeh dust!
+ */
+const SHARED_THREE_JS = `
+async function initThreeHudEngine(canvasEl, { seed, density, glowIntensity, rgb, altRgb, zones, pass }) {
+  if (!canvasEl) return null;
+  let THREE = null;
+  try {
+    THREE = await import('./vendor/three.module.js');
+  } catch {
+    return null;
+  }
+  let renderer = null;
+  try {
+    renderer = new THREE.WebGLRenderer({
+      canvas: canvasEl,
+      alpha: true,
+      antialias: true,
+      premultipliedAlpha: true,
+      preserveDrawingBuffer: true,
+      powerPreference: 'high-performance',
+    });
+  } catch {
+    return null;
+  }
+  if (!renderer || !renderer.getContext()) return null;
+
+  renderer.setPixelRatio(1);
+  renderer.setSize(1920, 1080, false);
+  renderer.setClearColor(0x000000, 0);
+  renderer.toneMapping = THREE.NoToneMapping;
+
+  const FOV_DEG = 40;
+  const CAM_Z = 540 / Math.tan((FOV_DEG * Math.PI) / 360);
+  const camera = new THREE.PerspectiveCamera(FOV_DEG, 1920 / 1080, 10, 4500);
+  camera.position.set(0, 0, CAM_Z);
+  camera.lookAt(0, 0, 0);
+
+  const scene = new THREE.Scene();
+  const baseGroup = new THREE.Group();
+  const glowGroup = new THREE.Group();
+  scene.add(baseGroup);
+  scene.add(glowGroup);
+
+  const toWorld = (sx, sy, z = 0) => new THREE.Vector3(sx - 960, 540 - sy, z);
+  const rgbStrToVec3 = (s, fallback = [0.35, 0.92, 1.0]) => {
+    const parts = String(s || '').split(',').map(v => Number(v.trim()));
+    if (parts.length === 3 && parts.every(Number.isFinite)) {
+      return new THREE.Vector3(parts[0] / 255, parts[1] / 255, parts[2] / 255);
+    }
+    return new THREE.Vector3(fallback[0], fallback[1], fallback[2]);
+  };
+
+  // Custom GLSL 3D Fresnel Hologram Shader (supports both crisp base & HDR AdditiveBlending glow!)
+  function makeHoloFresnelMat({ colorA, colorB, rimColor, opacity = 0.85, additive = false, fresnelPow = 2.0, scanDensity = 0.42 }) {
+    return new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: { value: 0 },
+        uOpacity: { value: opacity },
+        uColorA: { value: new THREE.Color(colorA) },
+        uColorB: { value: new THREE.Color(colorB) },
+        uRimColor: { value: new THREE.Color(rimColor) },
+        uFresnelPow: { value: fresnelPow },
+        uScanDensity: { value: scanDensity },
+      },
+      vertexShader: \`
+        varying vec3 vNormalV;
+        varying vec3 vViewDir;
+        varying vec3 vLocalPos;
+        void main() {
+          vLocalPos = position;
+          vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+          vNormalV = normalize(normalMatrix * normal);
+          vViewDir = normalize(-mvPos.xyz);
+          gl_Position = projectionMatrix * mvPos;
+        }
+      \`,
+      fragmentShader: \`
+        uniform float uTime;
+        uniform float uOpacity;
+        uniform vec3 uColorA;
+        uniform vec3 uColorB;
+        uniform vec3 uRimColor;
+        uniform float uFresnelPow;
+        uniform float uScanDensity;
+        varying vec3 vNormalV;
+        varying vec3 vViewDir;
+        varying vec3 vLocalPos;
+        void main() {
+          float ndv = abs(dot(normalize(vNormalV), normalize(vViewDir)));
+          float fresnel = pow(clamp(1.0 - ndv, 0.0, 1.0), uFresnelPow);
+          float grad = clamp(vLocalPos.y * 0.032 + 0.52, 0.0, 1.0);
+          float scan = 0.86 + 0.14 * sin(vLocalPos.y * uScanDensity - uTime * 8.5);
+          vec3 col = mix(uColorB, uColorA, grad) * (0.62 + 0.38 * ndv) + uRimColor * fresnel * 1.45;
+          float alpha = uOpacity * (0.28 + 0.72 * fresnel) * scan;
+          gl_FragColor = vec4(col, clamp(alpha, 0.0, 1.0));
+        }
+      \`,
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      blending: additive ? THREE.AdditiveBlending : THREE.NormalBlending,
+    });
+  }
+
+  // Soft Volumetric Optical Halo Billboard Shader (THREE.AdditiveBlending)
+  function makeHaloBillboard(radius, colorHex, intensity = 0.75) {
+    const geo = new THREE.PlaneGeometry(radius * 2, radius * 2);
+    const mat = new THREE.ShaderMaterial({
+      uniforms: {
+        uColor: { value: new THREE.Color(colorHex) },
+        uAlpha: { value: intensity },
+      },
+      vertexShader: \`
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      \`,
+      fragmentShader: \`
+        uniform vec3 uColor;
+        uniform float uAlpha;
+        varying vec2 vUv;
+        void main() {
+          float d = length(vUv - 0.5) * 2.0;
+          float core = exp(-d * d * 5.2);
+          float halo = exp(-d * d * 1.65) * 0.45;
+          float mask = smoothstep(1.0, 0.72, d);
+          float a = (core + halo) * mask * uAlpha;
+          vec3 col = mix(uColor, vec3(0.92, 0.99, 1.0), core * 0.65);
+          gl_FragColor = vec4(col * a, a);
+        }
+      \`,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+    return new THREE.Mesh(geo, mat);
+  }
+
+  // Build beveled 3D faceted heart geometry centered cleanly at (0,0,0)
+  function createFacetedHeartGeometry(scale = 1.0) {
+    const sh = new THREE.Shape();
+    sh.moveTo(0, -14 * scale);
+    sh.lineTo(-14.5 * scale, 1.2 * scale);
+    sh.lineTo(-14.5 * scale, 8.2 * scale);
+    sh.lineTo(-8.2 * scale, 13.8 * scale);
+    sh.lineTo(-3.2 * scale, 13.8 * scale);
+    sh.lineTo(0, 9.2 * scale);
+    sh.lineTo(3.2 * scale, 13.8 * scale);
+    sh.lineTo(8.2 * scale, 13.8 * scale);
+    sh.lineTo(14.5 * scale, 8.2 * scale);
+    sh.lineTo(14.5 * scale, 1.2 * scale);
+    sh.closePath();
+    const geo = new THREE.ExtrudeGeometry(sh, {
+      depth: 6.0 * scale,
+      bevelEnabled: true,
+      bevelThickness: 4.0 * scale,
+      bevelSize: 3.2 * scale,
+      bevelSegments: 2,
+      curveSegments: 4,
+    });
+    geo.center();
+    return geo;
+  }
+
+  // Deterministic 3D GPU Volumetric Additive Bokeh Dust Field (pure vertex shader driven by uTime!)
+  const rng = makeRng(seed || 20261202);
+  const gMul = Math.max(0, glowIntensity ?? 1.5);
+  const dMul = Math.max(0, density ?? 1.2);
+  const dustCount = Math.max(24, Math.round(90 * dMul));
+  const dustPos = new Float32Array(dustCount * 3);
+  const dustZone = new Float32Array(dustCount * 4);
+  const dustMeta = new Float32Array(dustCount * 4);
+  const dustCol = new Float32Array(dustCount * 3);
+  const cMain = rgbStrToVec3(rgb, [0.58, 0.94, 1.0]);
+  const cAlt = rgbStrToVec3(altRgb, [1.0, 0.56, 0.72]);
+  const zList = (zones && zones.length) ? zones : [{ x: 0, y: 0, w: 1920, h: 1080 }];
+
+  for (let i = 0; i < dustCount; i++) {
+    const z = zList[Math.floor(rng() * zList.length)];
+    const u = rng();
+    const v = rng();
+    const depthZ = -180 + rng() * 280;
+    dustPos[i * 3 + 0] = z.x + u * z.w - 960;
+    dustPos[i * 3 + 1] = 540 - (z.y + v * z.h);
+    dustPos[i * 3 + 2] = depthZ;
+    dustZone[i * 4 + 0] = z.x - 960;
+    dustZone[i * 4 + 1] = 540 - (z.y + z.h);
+    dustZone[i * 4 + 2] = z.w;
+    dustZone[i * 4 + 3] = z.h + 90;
+    dustMeta[i * 4 + 0] = v;
+    dustMeta[i * 4 + 1] = 16 + rng() * 28; // rise speed px/s
+    dustMeta[i * 4 + 2] = rng() * Math.PI * 2; // phase
+    dustMeta[i * 4 + 3] = 5.5 + rng() * 11.5; // point size
+    const useAlt = rng() < 0.24;
+    const c = useAlt ? cAlt : cMain;
+    dustCol[i * 3 + 0] = c.x;
+    dustCol[i * 3 + 1] = c.y;
+    dustCol[i * 3 + 2] = c.z;
+  }
+
+  const dustGeo = new THREE.BufferGeometry();
+  dustGeo.setAttribute('position', new THREE.BufferAttribute(dustPos, 3));
+  dustGeo.setAttribute('aZone', new THREE.BufferAttribute(dustZone, 4));
+  dustGeo.setAttribute('aMeta', new THREE.BufferAttribute(dustMeta, 4));
+  dustGeo.setAttribute('aColor', new THREE.BufferAttribute(dustCol, 3));
+
+  const dustMat = new THREE.ShaderMaterial({
+    uniforms: {
+      uTime: { value: 0 },
+      uAlpha: { value: 0 },
+      uGlow: { value: gMul },
+    },
+    vertexShader: \`
+      attribute vec4 aZone;
+      attribute vec4 aMeta;
+      attribute vec3 aColor;
+      uniform float uTime;
+      varying vec3 vColor;
+      varying float vFade;
+      void main() {
+        float spanH = max(40.0, aZone.w);
+        float yRel = mod(aMeta.x * spanH + uTime * aMeta.y, spanH);
+        float sway = sin(uTime * 1.15 + aMeta.z) * 10.5;
+        vec3 p = vec3(position.x + sway, aZone.y - 30.0 + yRel, position.z);
+        float edge = sin(clamp(yRel / spanH, 0.0, 1.0) * 3.14159265);
+        float twinkle = 0.56 + 0.44 * sin(uTime * 3.4 + aMeta.z);
+        vFade = edge * twinkle;
+        vColor = aColor;
+        vec4 mv = modelViewMatrix * vec4(p, 1.0);
+        gl_Position = projectionMatrix * mv;
+        gl_PointSize = clamp(aMeta.w * (1480.0 / max(200.0, -mv.z)), 2.0, 26.0);
+      }
+    \`,
+    fragmentShader: \`
+      uniform float uAlpha;
+      uniform float uGlow;
+      varying vec3 vColor;
+      varying float vFade;
+      void main() {
+        vec2 uv = gl_PointCoord - 0.5;
+        float d = length(uv) * 2.0;
+        if (d > 1.0) discard;
+        float core = exp(-d * d * 8.5);
+        float bokeh = exp(-d * d * 2.4) * 0.46;
+        float crossGlint = exp(-abs(uv.x) * 18.0) * exp(-abs(uv.y) * 5.0) * 0.35
+                         + exp(-abs(uv.y) * 18.0) * exp(-abs(uv.x) * 5.0) * 0.35;
+        float a = clamp((core + bokeh + crossGlint) * vFade * uAlpha * min(1.35, 0.55 * uGlow), 0.0, 1.0);
+        vec3 col = mix(vColor, vec3(0.95, 0.99, 1.0), clamp(core * 0.85, 0.0, 1.0));
+        gl_FragColor = vec4(col * a, a);
+      }
+    \`,
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+  });
+  const dustPoints = new THREE.Points(dustGeo, dustMat);
+  glowGroup.add(dustPoints);
+
+  // Deterministic 3D Burst Pool (up to 160 additive 3D shards driven purely by t)
+  const MAX_BURST_PTS = 160;
+  const bPos = new Float32Array(MAX_BURST_PTS * 3);
+  const bCol = new Float32Array(MAX_BURST_PTS * 3);
+  const bSize = new Float32Array(MAX_BURST_PTS);
+  const bAlpha = new Float32Array(MAX_BURST_PTS);
+  const bGeo = new THREE.BufferGeometry();
+  bGeo.setAttribute('position', new THREE.BufferAttribute(bPos, 3));
+  bGeo.setAttribute('aColor', new THREE.BufferAttribute(bCol, 3));
+  bGeo.setAttribute('aSize', new THREE.BufferAttribute(bSize, 1));
+  bGeo.setAttribute('aAlpha', new THREE.BufferAttribute(bAlpha, 1));
+  const bMat = new THREE.ShaderMaterial({
+    vertexShader: \`
+      attribute vec3 aColor;
+      attribute float aSize;
+      attribute float aAlpha;
+      varying vec3 vColor;
+      varying float vAlpha;
+      void main() {
+        vColor = aColor;
+        vAlpha = aAlpha;
+        vec4 mv = modelViewMatrix * vec4(position, 1.0);
+        gl_Position = projectionMatrix * mv;
+        gl_PointSize = clamp(aSize * (1480.0 / max(200.0, -mv.z)), 1.0, 30.0);
+      }
+    \`,
+    fragmentShader: \`
+      varying vec3 vColor;
+      varying float vAlpha;
+      void main() {
+        if (vAlpha <= 0.004) discard;
+        vec2 uv = gl_PointCoord - 0.5;
+        float d = length(uv) * 2.0;
+        if (d > 1.0) discard;
+        float core = exp(-d * d * 7.2);
+        float halo = exp(-d * d * 2.1) * 0.48;
+        float a = clamp((core + halo) * vAlpha, 0.0, 1.0);
+        vec3 col = mix(vColor, vec3(1.0), core * 0.72);
+        gl_FragColor = vec4(col * a, a);
+      }
+    \`,
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+  });
+  const burstPoints = new THREE.Points(bGeo, bMat);
+  glowGroup.add(burstPoints);
+
+  const burstDirs = Array.from({ length: 24 }, () => {
+    const theta = rng() * Math.PI * 2;
+    const phi = (rng() - 0.5) * 1.1;
+    return {
+      dx: Math.cos(theta) * Math.cos(phi),
+      dy: Math.sin(theta) * Math.cos(phi),
+      dz: Math.sin(phi) * 0.85,
+      speed: 75 + rng() * 145,
+      size: 7.5 + rng() * 10.5,
+      life: 0.34 + rng() * 0.24,
+    };
+  });
+
+  function updateBursts(t, globalAlpha, bursts = []) {
+    let idx = 0;
+    for (const b of bursts) {
+      const dt = t - b.at;
+      if (dt < 0 || dt > 0.62) continue;
+      const col = rgbStrToVec3(b.rgb, [cMain.x, cMain.y, cMain.z]);
+      const mul = (b.mul ?? 1.0) * Math.min(1.4, 0.75 * gMul);
+      const sx = b.spreadX ?? 1.5;
+      const sy = b.spreadY ?? 0.9;
+      const baseA = b.ignoreGlobalAlpha ? 1 : Math.max(globalAlpha, 0.35);
+      const count = Math.min(20, burstDirs.length);
+      for (let i = 0; i < count && idx < MAX_BURST_PTS; i++) {
+        const sp = burstDirs[i];
+        if (dt > sp.life) continue;
+        const p = dt / sp.life;
+        const travel = sp.speed * (1 - Math.exp(-6.5 * dt)) / 6.5;
+        const rot = b.seedOffset || 0;
+        const rx = sp.dx * Math.cos(rot) - sp.dy * Math.sin(rot);
+        const ry = sp.dx * Math.sin(rot) + sp.dy * Math.cos(rot);
+        bPos[idx * 3 + 0] = (b.x - 960) + rx * travel * sx;
+        bPos[idx * 3 + 1] = (540 - b.y) + ry * travel * sy + dt * 22;
+        bPos[idx * 3 + 2] = 28 + sp.dz * travel * 1.1;
+        bCol[idx * 3 + 0] = col.x;
+        bCol[idx * 3 + 1] = col.y;
+        bCol[idx * 3 + 2] = col.z;
+        bSize[idx] = sp.size * (1 - p * 0.45);
+        bAlpha[idx] = Math.min(1, mul * (1 - p) * (1 - p) * Math.min(1, dt / 0.022) * baseA);
+        idx++;
+      }
+    }
+    for (let i = idx; i < MAX_BURST_PTS; i++) {
+      bAlpha[i] = 0;
+    }
+    bGeo.attributes.position.needsUpdate = true;
+    bGeo.attributes.aColor.needsUpdate = true;
+    bGeo.attributes.aSize.needsUpdate = true;
+    bGeo.attributes.aAlpha.needsUpdate = true;
+  }
+
+  function renderFrame(t, globalAlpha, bursts = []) {
+    baseGroup.visible = (pass !== 'glow');
+    glowGroup.visible = (pass !== 'base');
+    dustMat.uniforms.uTime.value = t;
+    dustMat.uniforms.uAlpha.value = Math.max(0, globalAlpha);
+    if (pass !== 'base') {
+      updateBursts(t, globalAlpha, bursts);
+    }
+    renderer.render(scene, camera);
+  }
+
+  document.documentElement.classList.add('three-active');
+  return {
+    THREE,
+    scene,
+    camera,
+    renderer,
+    baseGroup,
+    glowGroup,
+    toWorld,
+    makeHoloFresnelMat,
+    makeHaloBillboard,
+    createFacetedHeartGeometry,
+    renderFrame,
   };
 }
 `;
@@ -750,15 +1322,15 @@ function safeJson(obj) {
  */
 export function renderLiveHudPage(cfg) {
   const tuning = resolveHudTuning(cfg.tuning);
-  const theme = resolveHudTheme(cfg.theme, 'cyan');
+  const theme = resolveHudTheme(cfg.theme, 'glacial');
   const showLikes = cfg.showLikes !== undefined ? Boolean(cfg.showLikes) : tuning.showLikesDefault;
   const data = {
     duration: Number(cfg.duration || 10),
     fps: Number(cfg.fps || 24),
-    channel: cfg.channel || '蓝星联播 · 主频道',
-    nation: cfg.nation || '龙国',
-    player: cfg.player || '田啸',
-    tempText: cfg.tempText || '冻林 -18℃',
+    channel: cfg.channel ?? '直播主频道',
+    nation: cfg.nation ?? '',
+    player: cfg.player ?? '主播',
+    tempText: cfg.tempText ?? '',
     codeTag: cfg.codeTag || 'CH-01 // LIVE',
     baseLikesWan: Number(cfg.baseLikesWan ?? 842.6),
     showLikes,
@@ -767,11 +1339,25 @@ export function renderLiveHudPage(cfg) {
     theme,
   };
 
+  const gaugeTicksLeft = Array.from({ length: 19 }, (_, i) => {
+    const y = 396 + i * 16;
+    const len = i % 4 === 0 ? 13 : 6;
+    const op = i % 4 === 0 ? 0.56 : 0.30;
+    return `<line x1="20" y1="${y}" x2="${20 + len}" y2="${y}" stroke="rgba(${theme.accentRgb},${op})" stroke-width="${i % 4 === 0 ? 1.2 : 0.9}"/>`;
+  }).join('');
+  const gaugeTicksRight = Array.from({ length: 19 }, (_, i) => {
+    const y = 396 + i * 16;
+    const len = i % 4 === 0 ? 13 : 6;
+    const op = i % 4 === 0 ? 0.56 : 0.30;
+    return `<line x1="${1900 - len}" y1="${y}" x2="1900" y2="${y}" stroke="rgba(${theme.accentRgb},${op})" stroke-width="${i % 4 === 0 ? 1.2 : 0.9}"/>`;
+  }).join('');
+
   return `<!doctype html>
 <!-- HUD_DUAL_PASS_V2 -->
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
+<link rel="modulepreload" href="vendor/three.module.js">
 <style>${buildThemeCssVars(theme, tuning)}${SHARED_STYLE_HEAD}
 #liveLayer {
   position: fixed;
@@ -789,15 +1375,18 @@ export function renderLiveHudPage(cfg) {
   z-index: 6;
   pointer-events: none;
 }
-.corner-group { transform-box: fill-box; transform-origin: center; }
+.lens-gauge {
+  transform-box: fill-box;
+  transform-origin: center;
+}
 .global-scan-hairline {
   position: fixed;
   left: 96px;
   right: 96px;
   height: 2px;
   top: 50%;
-  background: linear-gradient(90deg, transparent 0%, rgba(var(--glow-outer-rgb), 0.72) 20%, rgba(236, 252, 255, 0.92) 50%, rgba(var(--glow-outer-rgb), 0.72) 80%, transparent 100%);
-  box-shadow: 0 0 14px rgba(var(--glow-core-rgb), 0.88);
+  background: linear-gradient(90deg, transparent 0%, rgba(var(--glow-outer-rgb), 0.78) 20%, rgba(235, 253, 255, 0.96) 50%, rgba(var(--glow-outer-rgb), 0.78) 80%, transparent 100%);
+  box-shadow: 0 0 16px rgba(var(--glow-core-rgb), 0.94);
   pointer-events: none;
   opacity: 0;
   z-index: 15;
@@ -808,15 +1397,15 @@ export function renderLiveHudPage(cfg) {
   perspective: var(--hud-persp);
   transform-style: preserve-3d;
 }
-.live-dock { top: 32px; left: 50px; }
-.telemetry-dock { top: 32px; right: 50px; }
-.danmaku-dock { left: 50px; bottom: 120px; width: 1120px; height: 298px; }
+.live-dock { top: 30px; left: 48px; }
+.telemetry-dock { top: 30px; right: 48px; }
+.danmaku-dock { left: 48px; bottom: 118px; width: 1140px; height: 298px; }
 .likes-dock {
   position: fixed;
-  right: 48px;
-  bottom: 44px;
-  width: 156px;
-  height: 332px;
+  right: 46px;
+  bottom: 42px;
+  width: 170px;
+  height: 360px;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -827,96 +1416,120 @@ export function renderLiveHudPage(cfg) {
   perspective: var(--hud-persp);
 }
 
+/* Light-frame floating broadcast bars: ultra-thin directional fade glacial glass */
 .holo-plate {
   position: relative;
-  height: 74px;
+  height: 70px;
   display: inline-flex;
   align-items: center;
   transform-style: preserve-3d;
   will-change: transform, clip-path;
 }
-.live-plate { gap: 16px; padding: 0 28px 0 22px; transform-origin: left center; }
-.telemetry-plate { gap: 16px; padding: 0 26px 0 22px; transform-origin: right center; }
+.live-plate { gap: 16px; padding: 0 42px 2px 20px; transform-origin: left center; }
+.telemetry-plate { gap: 16px; padding: 0 20px 2px 42px; transform-origin: right center; }
+.live-plate .plate-bg {
+  clip-path: polygon(0 0, 100% 0, 100% 100%, 11px 100%, 0 calc(100% - 11px));
+  background:
+    linear-gradient(118deg, transparent 8%, rgba(190, 246, 255, 0.09) 24%, rgba(210, 252, 255, 0.02) 40%, transparent 56%),
+    linear-gradient(90deg, rgba(${theme.plateTopRgb}, 0.62) 0%, rgba(${theme.plateMidRgb}, 0.42) 64%, rgba(${theme.plateDeepRgb}, 0.14) 88%, transparent 100%);
+  box-shadow: none;
+  mask-image: linear-gradient(90deg, #000 0%, #000 72%, transparent 100%);
+  -webkit-mask-image: linear-gradient(90deg, #000 0%, #000 72%, transparent 100%);
+}
+.telemetry-plate .plate-bg {
+  clip-path: polygon(0 0, 100% 0, 100% calc(100% - 11px), calc(100% - 11px) 100%, 0 100%);
+  background:
+    linear-gradient(242deg, transparent 8%, rgba(190, 246, 255, 0.09) 24%, rgba(210, 252, 255, 0.02) 40%, transparent 56%),
+    linear-gradient(270deg, rgba(${theme.plateTopRgb}, 0.62) 0%, rgba(${theme.plateMidRgb}, 0.42) 64%, rgba(${theme.plateDeepRgb}, 0.14) 88%, transparent 100%);
+  box-shadow: none;
+  mask-image: linear-gradient(270deg, #000 0%, #000 72%, transparent 100%);
+  -webkit-mask-image: linear-gradient(270deg, #000 0%, #000 72%, transparent 100%);
+}
 
 .plate-energy-bar {
   position: absolute;
-  left: 20px;
-  right: 20px;
+  left: 18px;
+  right: 46px;
   bottom: 5px;
   height: 2px;
-  background: rgba(var(--accent-rgb), 0.16);
+  background: rgba(var(--accent-rgb), 0.14);
   border-radius: 2px;
   overflow: hidden;
   z-index: 3;
 }
+.telemetry-plate .plate-energy-bar {
+  left: 46px;
+  right: 18px;
+}
 .plate-energy-fill {
   height: 100%;
   width: 68%;
-  background: linear-gradient(90deg, rgba(var(--glow-outer-rgb), 0.35), rgba(var(--glow-core-rgb), 0.96));
-  box-shadow: 0 0 8px rgba(var(--glow-core-rgb), 0.78);
+  background: linear-gradient(90deg, rgba(var(--glow-outer-rgb), 0.42), rgba(var(--glow-core-rgb), 0.98), #ffffff);
+  box-shadow: 0 0 10px rgba(var(--glow-core-rgb), 0.88);
 }
 
 .live-signal { display: inline-flex; align-items: center; gap: 11px; }
 .cyan-orb-wrap { position: relative; width: 18px; height: 18px; display: inline-flex; align-items: center; justify-content: center; }
 .cyan-orb-core {
   width: 9px; height: 9px; border-radius: 50%;
-  background: #e2fcff;
-  box-shadow: 0 0 7px rgba(var(--glow-core-rgb), 0.98);
+  background: #ffe8ec;
+  box-shadow: 0 0 9px rgba(var(--live-coral-rgb), 1);
 }
 .cyan-orb-glow {
-  position: absolute; width: 32px; height: 32px; border-radius: 50%;
-  background: radial-gradient(circle, rgba(var(--glow-core-rgb), 0.88) 0%, rgba(var(--glow-outer-rgb), 0.34) 48%, transparent 72%);
+  position: absolute; width: 38px; height: 38px; border-radius: 50%;
+  background: radial-gradient(circle, rgba(var(--live-coral-rgb), 0.95) 0%, rgba(var(--live-coral-rgb), 0.34) 48%, transparent 72%);
   pointer-events: none;
 }
 .cyan-orb-ring, .cyan-orb-ring2 {
   position: absolute; width: 22px; height: 22px; border-radius: 50%;
-  border: 1.5px solid rgba(var(--accent-rgb), 0.88);
+  border: 1.5px solid rgba(var(--live-coral-rgb), 0.92);
 }
 
 .live-word {
-  color: rgba(var(--accent-rgb), 0.98);
+  color: rgba(var(--live-coral-rgb), 0.99);
   font-size: 20px;
   font-weight: 900;
-  letter-spacing: 0.16em;
+  letter-spacing: 0.18em;
   text-shadow:
-    calc(var(--hud-chroma-px) * -1) 0 0 rgba(var(--chroma-red-rgb), 0.38),
-    var(--hud-chroma-px) 0 0 rgba(var(--chroma-blue-rgb), 0.46),
-    0 2px 6px rgba(0, 0, 0, 0.85);
+    calc(var(--hud-chroma-px) * -1) 0 0 rgba(var(--chroma-red-rgb), 0.42),
+    var(--hud-chroma-px) 0 0 rgba(var(--chroma-blue-rgb), 0.44),
+    0 2px 8px rgba(0, 8, 16, 0.92);
 }
 .live-word-glow {
-  position: absolute; left: 0; top: 0; color: rgba(var(--glow-core-rgb), 0.62);
-  font-size: 20px; font-weight: 900; letter-spacing: 0.16em;
-  filter: blur(5.5px); pointer-events: none;
+  position: absolute; left: 0; top: 0; color: rgba(var(--live-coral-rgb), 0.68);
+  font-size: 20px; font-weight: 900; letter-spacing: 0.18em;
+  filter: blur(6px); pointer-events: none;
 }
 .tick-sep {
   width: 1px;
-  height: 28px;
-  background: linear-gradient(to bottom, transparent, rgba(var(--accent-rgb), 0.56), transparent);
+  height: 26px;
+  background: linear-gradient(to bottom, transparent, rgba(var(--glow-core-rgb), 0.62), transparent);
 }
 .nation-badge {
-  color: rgba(var(--secondary-rgb), 0.58);
+  color: rgba(var(--glow-core-rgb), 0.72);
   font-size: 19px;
   font-weight: 700;
   letter-spacing: 0.06em;
-  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.85);
+  text-shadow: 0 1px 6px rgba(0, 10, 20, 0.90);
 }
 .player-name {
-  color: rgba(250, 254, 255, var(--hud-primary-alpha));
+  color: rgba(244, 253, 255, var(--hud-primary-alpha));
   font-size: 32px;
   font-weight: 900;
   letter-spacing: 0.06em;
   text-shadow:
-    calc(var(--hud-chroma-px) * -1) 0 0 rgba(var(--chroma-red-rgb), 0.34),
-    var(--hud-chroma-px) 0 0 rgba(var(--chroma-blue-rgb), 0.42),
-    0 2px 8px rgba(0, 0, 0, 0.94);
+    calc(var(--hud-chroma-px) * -1) 0 0 rgba(var(--chroma-red-rgb), 0.36),
+    var(--hud-chroma-px) 0 0 rgba(var(--chroma-blue-rgb), 0.46),
+    0 0 14px rgba(var(--glow-outer-rgb), 0.36),
+    0 2px 9px rgba(0, 8, 16, 0.96);
 }
 .viewer-wrap { display: inline-flex; align-items: baseline; gap: 8px; font-variant-numeric: tabular-nums; }
 .viewer-num {
-  color: rgba(248, 253, 255, 0.98);
+  color: rgba(232, 252, 255, 0.99);
   font-size: 25px;
   font-weight: 900;
   letter-spacing: 0.02em;
-  text-shadow: 0 2px 6px rgba(0, 0, 0, 0.92);
+  text-shadow: 0 0 10px rgba(var(--glow-outer-rgb), 0.34), 0 2px 7px rgba(0, 8, 16, 0.94);
 }
 .viewer-unit {
   color: rgba(var(--secondary-rgb), var(--hud-secondary-alpha));
@@ -929,226 +1542,233 @@ export function renderLiveHudPage(cfg) {
 }
 .eq-bars span {
   width: 3px; border-radius: 1.5px;
-  background: linear-gradient(to top, rgba(var(--glow-outer-rgb), 0.55), rgba(var(--glow-core-rgb), 0.98));
-  box-shadow: 0 0 6px rgba(var(--glow-core-rgb), 0.55);
+  background: linear-gradient(to top, rgba(var(--glow-outer-rgb), 0.72), rgba(226, 253, 255, 0.98));
+  box-shadow: 0 0 7px rgba(var(--glow-core-rgb), 0.68);
 }
 
 .link-dot-wrap { position: relative; width: 14px; height: 14px; display: inline-flex; align-items: center; justify-content: center; }
-.link-dot { width: 8px; height: 8px; border-radius: 50%; background: rgba(var(--signal-rgb), 0.98); }
+.link-dot { width: 8px; height: 8px; border-radius: 50%; background: rgba(var(--signal-rgb), 0.98); box-shadow: 0 0 8px rgba(var(--signal-rgb), 0.9); }
 .link-dot-glow {
-  position: absolute; width: 28px; height: 28px; border-radius: 50%;
-  background: radial-gradient(circle, rgba(var(--signal-rgb), 0.85) 0%, rgba(var(--signal-rgb), 0.22) 52%, transparent 74%);
+  position: absolute; width: 32px; height: 32px; border-radius: 50%;
+  background: radial-gradient(circle, rgba(var(--signal-rgb), 0.88) 0%, rgba(var(--signal-rgb), 0.24) 52%, transparent 74%);
 }
 .sig-bars { display: inline-flex; align-items: flex-end; gap: 3.5px; height: 18px; }
 .sig-bars i { display: block; width: 3.5px; border-radius: 1px; }
 .channel-col { display: inline-flex; flex-direction: column; gap: 2px; }
 .channel-name {
-  color: rgba(244, 251, 255, 0.96);
+  color: rgba(242, 252, 255, 0.98);
   font-size: 21px;
   font-weight: 800;
   letter-spacing: 0.05em;
   line-height: 1.1;
-  text-shadow: 0 2px 6px rgba(0, 0, 0, 0.92);
+  text-shadow: 0 0 10px rgba(var(--glow-outer-rgb), 0.28), 0 2px 7px rgba(0, 8, 16, 0.94);
 }
 .temp-txt {
-  color: rgba(var(--highlight-rgb), 0.98);
+  color: rgba(var(--highlight-rgb), 0.99);
   font-size: 24px;
   font-weight: 900;
   font-variant-numeric: tabular-nums;
   letter-spacing: 0.03em;
   text-shadow:
-    calc(var(--hud-chroma-px) * -0.8) 0 0 rgba(var(--chroma-red-rgb), 0.28),
-    calc(var(--hud-chroma-px) * 0.8) 0 0 rgba(var(--chroma-blue-rgb), 0.34),
-    0 2px 6px rgba(0, 0, 0, 0.92);
+    calc(var(--hud-chroma-px) * -0.85) 0 0 rgba(var(--chroma-red-rgb), 0.30),
+    calc(var(--hud-chroma-px) * 0.85) 0 0 rgba(var(--chroma-blue-rgb), 0.44),
+    0 0 14px rgba(var(--glow-outer-rgb), 0.44),
+    0 2px 7px rgba(0, 8, 16, 0.94);
 }
 
-/* Bottom-left Danmaku stream */
-.danmaku-caption-wrap { display: inline-flex; align-items: center; gap: 10px; margin-bottom: 12px; }
+/* Bottom-left Glacial Hologram Danmaku Stream (high interactivity + razor readability) */
+.danmaku-caption-wrap { display: inline-flex; align-items: center; gap: 10px; margin-bottom: 10px; }
 .danmaku-caption {
-  display: inline-flex; align-items: center; gap: 10px; padding: 6px 16px 6px 12px;
-  border: 1px solid rgba(var(--accent-rgb), 0.48); border-radius: 4px;
-  color: rgba(var(--glow-core-rgb), 0.78); font-size: 16px; font-weight: 800; letter-spacing: 0.14em;
+  display: inline-flex; align-items: center; gap: 9px; padding: 5px 18px 5px 12px;
+  border-left: 2.5px solid rgba(var(--glow-core-rgb), 0.95);
+  border-bottom: 1px solid rgba(var(--accent-rgb), 0.36);
+  color: rgba(var(--glow-core-rgb), 0.92); font-size: 15px; font-weight: 800; letter-spacing: 0.14em;
 }
-.danmaku-caption .plate-bg { clip-path: none; border-radius: 4px; }
-.dc-tick { width: 12px; height: 3px; background: rgba(var(--glow-core-rgb), 0.96); box-shadow: 0 0 8px rgba(var(--glow-core-rgb), 0.8); }
+.danmaku-caption .plate-bg {
+  clip-path: polygon(0 0, calc(100% - 10px) 0, 100% 10px, 100% 100%, 0 100%);
+  background: linear-gradient(90deg, rgba(${theme.plateTopRgb}, 0.62) 0%, rgba(${theme.plateMidRgb}, 0.32) 72%, transparent 100%);
+  box-shadow: none;
+}
+.dc-tick { width: 8px; height: 8px; border-radius: 50%; background: rgba(var(--signal-rgb), 0.98); box-shadow: 0 0 10px rgba(var(--signal-rgb), 0.92); }
 .danmaku-viewport {
-  position: relative; width: 1120px; height: 246px; overflow: hidden;
+  position: relative; width: 1140px; height: 248px; overflow: hidden;
   -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 12%);
   mask-image: linear-gradient(to bottom, transparent 0%, #000 12%);
 }
 .bubble {
-  position: absolute; left: 0; bottom: 0; max-width: 1100px; white-space: nowrap;
-  display: inline-flex; align-items: center; gap: 10px; padding: 9px 42px 9px 18px;
-  border-radius: 7px; overflow: visible; opacity: 0; transform-origin: left center;
+  position: absolute; left: 0; bottom: 0; max-width: 1120px; white-space: nowrap;
+  display: inline-flex; align-items: center; gap: 10px; padding: 9px 48px 9px 18px;
+  overflow: visible; opacity: 0; transform-origin: left center;
 }
 .bubble > :not(.bubble-bg):not(.b-border):not(.b-glow-rim):not(.b-sweep-clip) { position: relative; z-index: 2; }
 .bubble-bg {
-  position: absolute; inset: 0; border-radius: 7px; overflow: hidden; pointer-events: none; z-index: 0;
-  background: linear-gradient(90deg, rgba(${theme.plateTopRgb}, 0.62) 0%, rgba(${theme.plateMidRgb}, 0.40) 68%, transparent 98%);
-  backdrop-filter: blur(calc(var(--hud-blur) * 0.75)) saturate(114%);
-  -webkit-backdrop-filter: blur(calc(var(--hud-blur) * 0.75)) saturate(114%);
+  position: absolute; inset: 0; overflow: hidden; pointer-events: none; z-index: 0;
+  clip-path: polygon(0 0, calc(100% - 14px) 0, 100% 14px, 100% 100%, 0 100%);
+  background: linear-gradient(90deg, rgba(${theme.plateTopRgb}, 0.72) 0%, rgba(${theme.plateMidRgb}, 0.48) 68%, rgba(${theme.plateDeepRgb}, 0.12) 92%, transparent 100%);
+  backdrop-filter: blur(calc(var(--hud-blur) * 0.75)) saturate(118%);
+  -webkit-backdrop-filter: blur(calc(var(--hud-blur) * 0.75)) saturate(118%);
 }
 .bubble-bg::before {
   content: ""; position: absolute; inset: 0; pointer-events: none;
-  background: repeating-linear-gradient(to bottom, transparent 0px, transparent 2px, rgba(220, 246, 255, calc(var(--hud-scanline-op) * 0.8)) 2px, rgba(220, 246, 255, calc(var(--hud-scanline-op) * 0.8)) 3px);
+  background: repeating-linear-gradient(to bottom, transparent 0px, transparent 2px, rgba(186, 246, 255, calc(var(--hud-scanline-op) * 0.9)) 2px, rgba(186, 246, 255, calc(var(--hud-scanline-op) * 0.9)) 3px);
 }
 .b-border {
   position: absolute; inset: 0;
-  border: 1.1px solid rgba(var(--accent-rgb), 0.52);
-  border-left: 3px solid rgba(var(--glow-core-rgb), 0.90);
-  border-radius: 7px; pointer-events: none;
-  -webkit-mask-image: linear-gradient(90deg, rgba(0, 0, 0, 0.92) 0%, rgba(0, 0, 0, 0.40) 68%, transparent 98%);
-  mask-image: linear-gradient(90deg, rgba(0, 0, 0, 0.92) 0%, rgba(0, 0, 0, 0.40) 68%, transparent 98%);
+  clip-path: polygon(0 0, calc(100% - 14px) 0, 100% 14px, 100% 100%, 0 100%);
+  border-top: 1px solid rgba(var(--accent-rgb), 0.56);
+  border-bottom: 1px solid rgba(var(--accent-rgb), 0.46);
+  border-left: 3px solid rgba(var(--glow-core-rgb), 0.96);
+  pointer-events: none;
+  -webkit-mask-image: linear-gradient(90deg, rgba(0, 0, 0, 0.96) 0%, rgba(0, 0, 0, 0.52) 66%, transparent 98%);
+  mask-image: linear-gradient(90deg, rgba(0, 0, 0, 0.96) 0%, rgba(0, 0, 0, 0.52) 66%, transparent 98%);
 }
 .b-glow-rim {
-  position: absolute; left: -2px; top: 1px; bottom: 1px; width: 10px;
-  background: rgba(var(--glow-core-rgb), 0.82); filter: blur(5.5px); pointer-events: none;
+  position: absolute; left: -3px; top: 0; bottom: 0; width: 12px;
+  background: rgba(var(--glow-core-rgb), 0.92); filter: blur(6.5px); pointer-events: none;
 }
 .b-sweep-clip {
-  position: absolute; inset: 0; border-radius: 7px; overflow: hidden; pointer-events: none; z-index: 3;
+  position: absolute; inset: 0; overflow: hidden; pointer-events: none; z-index: 3;
+  clip-path: polygon(0 0, calc(100% - 14px) 0, 100% 14px, 100% 100%, 0 100%);
 }
 .b-sweep {
-  position: absolute; top: -20%; bottom: -20%; width: 92px;
-  background: linear-gradient(108deg, transparent 0%, rgba(255, 224, 134, 0.16) 32%, rgba(255, 244, 196, 0.56) 52%, rgba(255, 214, 108, 0.16) 72%, transparent 100%);
+  position: absolute; top: -20%; bottom: -20%; width: 100px;
+  background: linear-gradient(108deg, transparent 0%, rgba(255, 224, 134, 0.18) 32%, rgba(255, 248, 214, 0.68) 52%, rgba(255, 214, 108, 0.18) 72%, transparent 100%);
   transform: skewX(-18deg); opacity: 0;
 }
 .b-lvl {
-  font-size: 16px; font-weight: 800; font-variant-numeric: tabular-nums; letter-spacing: 0.04em;
-  color: rgba(var(--secondary-rgb), var(--hud-secondary-alpha));
+  padding: 1px 7px; border-radius: 3px;
+  background: rgba(var(--accent-rgb), 0.14);
+  border: 1px solid rgba(var(--accent-rgb), 0.38);
+  font-size: 14px; font-weight: 800; font-variant-numeric: tabular-nums; letter-spacing: 0.04em;
+  color: rgba(var(--glow-core-rgb), 0.88);
 }
-.b-nation { font-size: 18px; font-weight: 700; color: rgba(114, 214, 244, 0.58); }
-.nation-us .b-nation { color: rgba(148, 192, 250, 0.60); }
-.nation-jp .b-nation { color: rgba(206, 172, 248, 0.60); }
-.nation-sys .b-nation { color: rgba(255, 222, 132, 0.78); }
-.b-user { color: rgba(var(--secondary-rgb), 0.62); font-size: 20px; font-weight: 700; }
+.b-nation { font-size: 18px; font-weight: 700; color: rgba(132, 226, 248, 0.78); }
+.nation-us .b-nation { color: rgba(146, 206, 255, 0.76); }
+.nation-jp .b-nation { color: rgba(212, 186, 255, 0.76); }
+.nation-sys .b-nation { color: rgba(255, 226, 138, 0.88); }
+.b-user { color: rgba(var(--secondary-rgb), 0.78); font-size: 19px; font-weight: 700; }
 .b-msg {
-  color: rgba(250, 253, 255, var(--hud-primary-alpha)); font-size: 27px; font-weight: 700;
-  text-shadow: 0 2px 8px rgba(0, 0, 0, 0.96);
+  color: rgba(244, 252, 255, var(--hud-primary-alpha)); font-size: 27px; font-weight: 700;
+  text-shadow: 0 2px 9px rgba(0, 8, 16, 0.98);
 }
 .bubble.voice-vip .bubble-bg {
-  background: linear-gradient(90deg, rgba(34, 21, 6, 0.72) 0%, rgba(18, 11, 4, 0.44) 74%, transparent 100%);
+  background: linear-gradient(90deg, rgba(28, 24, 14, 0.76) 0%, rgba(12, 22, 30, 0.50) 72%, transparent 100%);
 }
 .bubble.voice-vip .b-border {
-  border: 1.2px solid rgba(255, 218, 116, 0.78);
-  border-left: 3.5px solid rgba(255, 232, 148, 0.98);
+  border-top: 1.2px solid rgba(255, 224, 134, 0.86);
+  border-bottom: 1.1px solid rgba(255, 214, 118, 0.68);
+  border-left: 3.5px solid rgba(255, 238, 174, 1);
 }
-.bubble.voice-vip .b-glow-rim { background: rgba(255, 222, 118, 0.95); filter: blur(7px); }
+.bubble.voice-vip .b-glow-rim { background: rgba(255, 224, 128, 0.98); filter: blur(7.5px); }
 .bubble.voice-vip .b-lvl {
-  padding: 2px 10px; background: linear-gradient(135deg, #e5aa2b, #ffe48c);
-  border-radius: 3px; color: #1f1202; font-weight: 900;
+  padding: 2px 9px;
+  background: rgba(255, 214, 110, 0.22);
+  border: 1.2px solid rgba(255, 226, 140, 0.92);
+  border-radius: 3px; color: #fff2c2; font-weight: 900;
+  box-shadow: 0 0 10px rgba(255, 214, 110, 0.34);
 }
-.bubble.voice-vip .b-nation { color: rgba(255, 226, 142, 0.76); }
-.bubble.voice-vip .b-user { color: rgba(255, 220, 128, 0.84); font-weight: 800; }
+.bubble.voice-vip .b-nation { color: rgba(255, 228, 152, 0.86); }
+.bubble.voice-vip .b-user { color: rgba(255, 222, 138, 0.92); font-weight: 800; }
 .bubble.voice-vip .b-msg {
   color: rgba(255, 253, 244, 0.99); font-size: 29px; font-weight: 800;
-  text-shadow: -0.7px 0 0 rgba(255, 116, 86, 0.30), 0.7px 0 0 rgba(120, 226, 255, 0.26), 0 2px 9px rgba(0, 0, 0, 0.96);
+  text-shadow: -0.7px 0 0 rgba(255, 116, 86, 0.34), 0.7px 0 0 rgba(82, 232, 255, 0.34), 0 0 12px rgba(255, 218, 122, 0.28), 0 2px 9px rgba(0, 8, 16, 0.98);
 }
 .post-speaker { display: inline-flex; align-items: center; justify-content: center; width: 30px; height: 24px; }
 
-/* Bottom-right Holographic Crystal Heart Likes Node */
-.likes-stream { position: relative; width: 156px; height: 220px; }
+/* Bottom-right High-Energy Glacial Prism Crystal Heart Likes Node */
+.likes-stream { position: relative; width: 170px; height: 238px; }
 .float-react { position: absolute; left: 50%; bottom: 0; pointer-events: none; opacity: 0; }
 .like-node-wrap {
-  position: relative; width: 76px; height: 76px;
+  position: relative; width: 82px; height: 82px;
   display: flex; align-items: center; justify-content: center;
   transform-origin: center center;
 }
-.like-ripple {
-  position: absolute; inset: 0; border-radius: 20px;
-  border: 1.8px solid rgba(255, 150, 180, 0.82); opacity: 0;
+.like-ripple, .like-ripple2 {
+  position: absolute; inset: 2px;
+  clip-path: polygon(22% 0, 78% 0, 100% 22%, 100% 78%, 78% 100%, 22% 100%, 0 78%, 0 22%);
+  border: 1.8px solid rgba(var(--glow-core-rgb), 0.88);
+  box-shadow: inset 0 0 12px rgba(var(--glow-core-rgb), 0.42);
+  opacity: 0;
+}
+.like-ripple2 {
+  border-color: rgba(255, 108, 146, 0.82);
 }
 .like-holo-box {
-  position: relative; width: 72px; height: 72px;
+  position: relative; width: 76px; height: 76px;
   display: flex; align-items: center; justify-content: center;
-  border-radius: 18px;
 }
 .like-holo-box .plate-bg {
-  clip-path: none; border-radius: 18px;
-  background: linear-gradient(145deg, rgba(48, 16, 32, 0.56) 0%, rgba(10, 26, 48, 0.48) 100%);
-  border: 1.2px solid rgba(255, 162, 192, 0.66);
+  clip-path: polygon(22% 0, 78% 0, 100% 22%, 100% 78%, 78% 100%, 22% 100%, 0 78%, 0 22%);
+  background:
+    radial-gradient(circle at 50% 42%, rgba(255, 86, 132, 0.24) 0%, rgba(16, 62, 92, 0.34) 56%, rgba(4, 18, 30, 0.72) 100%);
+  box-shadow: inset 0 0 14px rgba(var(--glow-core-rgb), 0.28);
+}
+.like-oct-svg {
+  position: absolute; inset: -10px; width: 96px; height: 96px; pointer-events: none; z-index: 3;
 }
 .like-core-glow {
-  position: absolute; inset: -14px; border-radius: 26px;
-  background: radial-gradient(circle, rgba(255, 116, 158, 0.62) 0%, rgba(92, 226, 255, 0.24) 48%, transparent 74%);
-  filter: blur(8px); pointer-events: none;
+  position: absolute; inset: -22px; border-radius: 50%;
+  background: radial-gradient(circle, rgba(255, 86, 134, 0.62) 0%, rgba(56, 224, 255, 0.42) 44%, transparent 72%);
+  filter: blur(11px); pointer-events: none;
 }
 .likes-count-tag {
-  position: relative; padding: 4px 14px; border-radius: 999px;
-  border: 1px solid rgba(255, 174, 198, 0.52);
-  color: rgba(248, 251, 255, 0.96); font-size: 18px; font-weight: 800;
-  font-variant-numeric: tabular-nums; text-shadow: 0 2px 6px rgba(0, 0, 0, 0.92);
+  position: relative; padding: 4px 16px;
+  border-top: 1px solid rgba(var(--glow-core-rgb), 0.56);
+  border-bottom: 1px solid rgba(var(--accent-rgb), 0.64);
+  color: rgba(242, 253, 255, 0.98); font-size: 18px; font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  text-shadow: 0 0 10px rgba(var(--glow-outer-rgb), 0.44), 0 2px 6px rgba(0, 8, 16, 0.96);
 }
-.likes-count-tag .plate-bg { clip-path: none; border-radius: 999px; }
+.likes-count-tag .plate-bg {
+  clip-path: polygon(10px 0, calc(100% - 10px) 0, 100% 50%, calc(100% - 10px) 100%, 10px 100%, 0 50%);
+  background: linear-gradient(90deg, rgba(${theme.plateDeepRgb}, 0.52), rgba(${theme.plateTopRgb}, 0.76), rgba(${theme.plateDeepRgb}, 0.52));
+  box-shadow: none;
+}
 </style>
 </head>
 <body>
 <div id="liveLayer">
   <div id="globalScanHairline" class="global-scan-hairline glow-only"></div>
 
-  <!-- Upgraded Double-Layer Armored 4-Corner Viewfinder Brackets -->
+  <!-- Glacial Optical Side Rangefinder Micro-Scale Gauges (clean 4 corners, zero overlap) -->
   <svg class="hud-svg" viewBox="0 0 1920 1080" fill="none">
     <defs>
-      <filter id="cornerNear" x="-25%" y="-25%" width="150%" height="150%"><feGaussianBlur stdDeviation="2.6"/></filter>
-      <filter id="cornerFar" x="-35%" y="-35%" width="170%" height="170%"><feGaussianBlur stdDeviation="11.0"/></filter>
+      <filter id="lensGlow" x="-40%" y="-40%" width="180%" height="180%"><feGaussianBlur stdDeviation="2.6"/></filter>
     </defs>
-    <g id="cornerTL" class="corner-group">
-      <g class="glow-only">
-        <path d="M 20 92 L 20 32 L 34 18 L 106 18" stroke="rgba(${theme.glowOuterRgb},${Math.min(0.7, 0.36 * tuning.glowIntensity).toFixed(3)})" stroke-width="6.2" filter="url(#cornerFar)"/>
-        <path d="M 20 92 L 20 32 L 34 18 L 106 18" stroke="rgba(${theme.glowCoreRgb},${Math.min(0.92, 0.68 * tuning.glowIntensity).toFixed(3)})" stroke-width="2.4" filter="url(#cornerNear)"/>
-        <circle cx="34" cy="18" r="3.6" fill="rgba(${theme.glowCoreRgb},0.85)" filter="url(#cornerNear)"/>
-      </g>
+    <g id="lensGaugeL" class="lens-gauge">
       <g class="base-only">
-        <path transform="translate(-${tuning.chromaOffsetPx},0)" d="M 20 92 L 20 32 L 34 18 L 106 18" stroke="rgba(${theme.chromaRedRgb},0.32)" stroke-width="1.2"/>
-        <path transform="translate(${tuning.chromaOffsetPx},0)" d="M 20 92 L 20 32 L 34 18 L 106 18" stroke="rgba(${theme.chromaBlueRgb},0.38)" stroke-width="1.2"/>
-        <path d="M 20 92 L 20 32 L 34 18 L 106 18" stroke="rgba(${theme.glowCoreRgb},0.94)" stroke-width="2.2"/>
-        <path d="M 27 80 L 27 36 L 38 25 L 88 25" stroke="rgba(${theme.accentRgb},0.46)" stroke-width="1.0"/>
-        <circle cx="34" cy="18" r="2.0" fill="#f4fdff"/>
-        <line x1="112" y1="18" x2="132" y2="18" stroke="rgba(${theme.secondaryRgb},${tuning.secondaryInkAlpha})" stroke-width="1.2"/>
+        <line x1="20" y1="396" x2="20" y2="684" stroke="rgba(${theme.accentRgb},0.22)" stroke-width="1"/>
+        ${gaugeTicksLeft}
+        <circle cx="20" cy="540" r="2.1" fill="rgba(${theme.signalRgb},0.88)"/>
+        <g id="lensPtrL">
+          <path d="M 38 535 L 45 540 L 38 545 Z" fill="rgba(${theme.glowCoreRgb},0.92)"/>
+          <line x1="18" y1="540" x2="36" y2="540" stroke="rgba(${theme.glowCoreRgb},0.80)" stroke-width="1.2"/>
+        </g>
+      </g>
+      <g class="glow-only">
+        <line x1="20" y1="450" x2="20" y2="630" stroke="rgba(${theme.glowOuterRgb},0.34)" stroke-width="2.4" filter="url(#lensGlow)"/>
+        <g id="lensPtrLGlow">
+          <path d="M 38 535 L 45 540 L 38 545 Z" fill="rgba(${theme.glowCoreRgb},0.74)" filter="url(#lensGlow)"/>
+          <circle cx="20" cy="540" r="3.4" fill="rgba(${theme.signalRgb},0.64)" filter="url(#lensGlow)"/>
+        </g>
       </g>
     </g>
-    <g id="cornerTR" class="corner-group">
-      <g class="glow-only">
-        <path d="M 1900 92 L 1900 32 L 1886 18 L 1814 18" stroke="rgba(${theme.glowOuterRgb},${Math.min(0.7, 0.36 * tuning.glowIntensity).toFixed(3)})" stroke-width="6.2" filter="url(#cornerFar)"/>
-        <path d="M 1900 92 L 1900 32 L 1886 18 L 1814 18" stroke="rgba(${theme.glowCoreRgb},${Math.min(0.92, 0.68 * tuning.glowIntensity).toFixed(3)})" stroke-width="2.4" filter="url(#cornerNear)"/>
-        <circle cx="1886" cy="18" r="3.6" fill="rgba(${theme.glowCoreRgb},0.85)" filter="url(#cornerNear)"/>
-      </g>
+    <g id="lensGaugeR" class="lens-gauge">
       <g class="base-only">
-        <path transform="translate(-${tuning.chromaOffsetPx},0)" d="M 1900 92 L 1900 32 L 1886 18 L 1814 18" stroke="rgba(${theme.chromaRedRgb},0.32)" stroke-width="1.2"/>
-        <path transform="translate(${tuning.chromaOffsetPx},0)" d="M 1900 92 L 1900 32 L 1886 18 L 1814 18" stroke="rgba(${theme.chromaBlueRgb},0.38)" stroke-width="1.2"/>
-        <path d="M 1900 92 L 1900 32 L 1886 18 L 1814 18" stroke="rgba(${theme.glowCoreRgb},0.94)" stroke-width="2.2"/>
-        <path d="M 1893 80 L 1893 36 L 1882 25 L 1832 25" stroke="rgba(${theme.accentRgb},0.46)" stroke-width="1.0"/>
-        <circle cx="1886" cy="18" r="2.0" fill="#f4fdff"/>
-        <line x1="1788" y1="18" x2="1808" y2="18" stroke="rgba(${theme.secondaryRgb},${tuning.secondaryInkAlpha})" stroke-width="1.2"/>
+        <line x1="1900" y1="396" x2="1900" y2="684" stroke="rgba(${theme.accentRgb},0.22)" stroke-width="1"/>
+        ${gaugeTicksRight}
+        <circle cx="1900" cy="540" r="2.1" fill="rgba(${theme.signalRgb},0.88)"/>
+        <g id="lensPtrR">
+          <path d="M 1882 535 L 1875 540 L 1882 545 Z" fill="rgba(${theme.glowCoreRgb},0.92)"/>
+          <line x1="1884" y1="540" x2="1902" y2="540" stroke="rgba(${theme.glowCoreRgb},0.80)" stroke-width="1.2"/>
+        </g>
       </g>
-    </g>
-    <g id="cornerBL" class="corner-group">
       <g class="glow-only">
-        <path d="M 20 988 L 20 1048 L 34 1062 L 106 1062" stroke="rgba(${theme.glowOuterRgb},${Math.min(0.7, 0.36 * tuning.glowIntensity).toFixed(3)})" stroke-width="6.2" filter="url(#cornerFar)"/>
-        <path d="M 20 988 L 20 1048 L 34 1062 L 106 1062" stroke="rgba(${theme.glowCoreRgb},${Math.min(0.92, 0.68 * tuning.glowIntensity).toFixed(3)})" stroke-width="2.4" filter="url(#cornerNear)"/>
-        <circle cx="34" cy="1062" r="3.6" fill="rgba(${theme.glowCoreRgb},0.85)" filter="url(#cornerNear)"/>
-      </g>
-      <g class="base-only">
-        <path transform="translate(-${tuning.chromaOffsetPx},0)" d="M 20 988 L 20 1048 L 34 1062 L 106 1062" stroke="rgba(${theme.chromaRedRgb},0.32)" stroke-width="1.2"/>
-        <path transform="translate(${tuning.chromaOffsetPx},0)" d="M 20 988 L 20 1048 L 34 1062 L 106 1062" stroke="rgba(${theme.chromaBlueRgb},0.38)" stroke-width="1.2"/>
-        <path d="M 20 988 L 20 1048 L 34 1062 L 106 1062" stroke="rgba(${theme.glowCoreRgb},0.94)" stroke-width="2.2"/>
-        <path d="M 27 1000 L 27 1044 L 38 1055 L 88 1055" stroke="rgba(${theme.accentRgb},0.46)" stroke-width="1.0"/>
-        <circle cx="34" cy="1062" r="2.0" fill="#f4fdff"/>
-        <text x="118" y="1065" fill="rgba(${theme.secondaryRgb},${tuning.secondaryInkAlpha})" font-size="11" font-weight="700" letter-spacing="2">CAM.01 // LIVE.FEED</text>
-      </g>
-    </g>
-    <g id="cornerBR" class="corner-group">
-      <g class="glow-only">
-        <path d="M 1900 988 L 1900 1048 L 1886 1062 L 1814 1062" stroke="rgba(${theme.glowOuterRgb},${Math.min(0.7, 0.36 * tuning.glowIntensity).toFixed(3)})" stroke-width="6.2" filter="url(#cornerFar)"/>
-        <path d="M 1900 988 L 1900 1048 L 1886 1062 L 1814 1062" stroke="rgba(${theme.glowCoreRgb},${Math.min(0.92, 0.68 * tuning.glowIntensity).toFixed(3)})" stroke-width="2.4" filter="url(#cornerNear)"/>
-        <circle cx="1886" cy="1062" r="3.6" fill="rgba(${theme.glowCoreRgb},0.85)" filter="url(#cornerNear)"/>
-      </g>
-      <g class="base-only">
-        <path transform="translate(-${tuning.chromaOffsetPx},0)" d="M 1900 988 L 1900 1048 L 1886 1062 L 1814 1062" stroke="rgba(${theme.chromaRedRgb},0.32)" stroke-width="1.2"/>
-        <path transform="translate(${tuning.chromaOffsetPx},0)" d="M 1900 988 L 1900 1048 L 1886 1062 L 1814 1062" stroke="rgba(${theme.chromaBlueRgb},0.38)" stroke-width="1.2"/>
-        <path d="M 1900 988 L 1900 1048 L 1886 1062 L 1814 1062" stroke="rgba(${theme.glowCoreRgb},0.94)" stroke-width="2.2"/>
-        <path d="M 1893 1000 L 1893 1044 L 1882 1055 L 1832 1055" stroke="rgba(${theme.accentRgb},0.46)" stroke-width="1.0"/>
-        <circle cx="1886" cy="1062" r="2.0" fill="#f4fdff"/>
-        <text x="1696" y="1065" fill="rgba(${theme.secondaryRgb},${tuning.secondaryInkAlpha})" font-size="11" font-weight="700" letter-spacing="2">SYNC.24P // BT709</text>
+        <line x1="1900" y1="450" x2="1900" y2="630" stroke="rgba(${theme.glowOuterRgb},0.34)" stroke-width="2.4" filter="url(#lensGlow)"/>
+        <g id="lensPtrRGlow">
+          <path d="M 1882 535 L 1875 540 L 1882 545 Z" fill="rgba(${theme.glowCoreRgb},0.74)" filter="url(#lensGlow)"/>
+          <circle cx="1900" cy="540" r="3.4" fill="rgba(${theme.signalRgb},0.64)" filter="url(#lensGlow)"/>
+        </g>
       </g>
     </g>
   </svg>
@@ -1200,10 +1820,10 @@ export function renderLiveHudPage(cfg) {
           <span id="linkDot" class="link-dot base-only"></span>
         </span>
         <span id="sigBars" class="sig-bars base-box-hide">
-          <i style="height:6px;background:rgba(${theme.signalRgb},0.65)"></i>
-          <i style="height:10px;background:rgba(${theme.signalRgb},0.80)"></i>
-          <i style="height:14px;background:rgba(${theme.accentRgb},0.90)"></i>
-          <i style="height:18px;background:rgba(${theme.glowCoreRgb},0.98)"></i>
+          <i style="height:6px;background:rgba(${theme.signalRgb},0.72)"></i>
+          <i style="height:10px;background:rgba(${theme.signalRgb},0.86)"></i>
+          <i style="height:14px;background:rgba(${theme.accentRgb},0.94)"></i>
+          <i style="height:18px;background:rgba(${theme.glowCoreRgb},1)"></i>
         </span>
       </span>
       <span id="telContent" style="display:inline-flex;align-items:center;gap:15px;">
@@ -1231,25 +1851,48 @@ export function renderLiveHudPage(cfg) {
   </div>
 
   <div id="likesDock" class="likes-dock" style="${showLikes ? '' : 'display:none;'}">
-    <div id="likesStream" class="likes-stream"></div>
+    <div id="likesStream" class="likes-stream fallback-2d-stream"></div>
     <div class="like-node-wrap">
       <div class="like-core-glow glow-only"></div>
       <div id="likeRipple" class="like-ripple glow-only"></div>
+      <div id="likeRipple2" class="like-ripple2 glow-only"></div>
       <div id="likeHoloBox" class="like-holo-box holo-plate-surface">
         <div class="plate-bg abs-layer base-only"></div>
-        <svg class="base-box-hide" width="34" height="30" viewBox="0 0 24 22" fill="none" style="position:relative;z-index:2;filter:drop-shadow(0 0 8px rgba(255,112,154,0.75));">
-          <defs><linearGradient id="coreHeartG" x1="3" y1="2" x2="21" y2="21" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#ffb4cc"/><stop offset="55%" stop-color="#ff5286"/><stop offset="100%" stop-color="#d42258"/></linearGradient></defs>
-          <path d="M12 20.4C12 20.4 2.5 14.2 2.5 7.4C2.5 4.2 5 1.8 8 1.8C9.9 1.8 11.4 2.8 12 4.1C12.6 2.8 14.1 1.8 16 1.8C19 1.8 21.5 4.2 21.5 7.4C21.5 14.2 12 20.4 12 20.4Z" fill="url(#coreHeartG)" stroke="rgba(255,244,248,0.88)" stroke-width="1.0"/>
+        <svg class="like-oct-svg abs-layer" viewBox="0 0 96 96" fill="none">
+          <defs>
+            <filter id="lkGlow" x="-40%" y="-40%" width="180%" height="180%"><feGaussianBlur stdDeviation="3.2"/></filter>
+          </defs>
+          <g class="glow-only">
+            <polygon points="27,10 69,10 86,27 86,69 69,86 27,86 10,69 10,27" stroke="rgba(${theme.glowCoreRgb},0.85)" stroke-width="2.4" filter="url(#lkGlow)"/>
+          </g>
+          <g class="base-only">
+            <polygon points="27,10 69,10 86,27 86,69 69,86 27,86 10,69 10,27" stroke="rgba(${theme.glowCoreRgb},0.88)" stroke-width="1.35"/>
+            <polygon points="30,14 66,14 82,30 82,66 66,82 30,82 14,66 14,30" stroke="rgba(${theme.accentRgb},0.34)" stroke-width="0.8" stroke-dasharray="10 4"/>
+          </g>
+        </svg>
+        <svg class="base-box-hide fallback-2d-icon" width="38" height="34" viewBox="0 0 28 25" fill="none" style="position:relative;z-index:2;filter:drop-shadow(0 0 10px rgba(255,78,128,0.88));">
+          <defs>
+            <linearGradient id="coreHeartG" x1="3" y1="2" x2="25" y2="23" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#c6f8ff"/>
+              <stop offset="32%" stop-color="#ff8fb0"/>
+              <stop offset="72%" stop-color="#ff3c76"/>
+              <stop offset="100%" stop-color="#9e1446"/>
+            </linearGradient>
+          </defs>
+          <path d="M14 23.2L3.2 12.2L3.2 7.2L7.4 2.8L11.6 2.8L14 5.8L16.4 2.8L20.6 2.8L24.8 7.2L24.8 12.2Z" fill="url(#coreHeartG)" stroke="rgba(232,253,255,0.96)" stroke-width="1.15" stroke-linejoin="round"/>
+          <path d="M14 5.8L14 22.4M14 10.2L7.4 2.8M14 10.2L20.6 2.8M3.8 11.4L14 10.2L24.2 11.4" stroke="rgba(235,253,255,0.48)" stroke-width="0.75"/>
         </svg>
       </div>
     </div>
     <div id="likesCountTag" class="likes-count-tag holo-plate-surface base-box-hide"><div class="plate-bg abs-layer base-only"></div><span id="likesCountText" class="num-tabular" style="position:relative;z-index:2;">842.6万</span></div>
   </div>
 
+  <canvas id="threeFxCanvas" width="1920" height="1080"></canvas>
   <canvas id="fxGlowCanvas" width="1920" height="1080"></canvas>
 </div>
 <script type="module">
 ${SHARED_RUNTIME_JS}
+${SHARED_THREE_JS}
 const TIMELINE_CFG = ${safeJson(data)};
 const T = TIMELINE_CFG.tuning;
 const TH = TIMELINE_CFG.theme;
@@ -1262,12 +1905,12 @@ document.getElementById('liveCodeTag').textContent = TIMELINE_CFG.codeTag;
 
 const liveLayer = document.getElementById('liveLayer');
 const globalScanHairline = document.getElementById('globalScanHairline');
-const corners = [
-  { el: document.getElementById('cornerTL'), dx: -1, dy: -1 },
-  { el: document.getElementById('cornerTR'), dx: 1, dy: -1 },
-  { el: document.getElementById('cornerBL'), dx: -1, dy: 1 },
-  { el: document.getElementById('cornerBR'), dx: 1, dy: 1 },
-];
+const lensGaugeL = document.getElementById('lensGaugeL');
+const lensGaugeR = document.getElementById('lensGaugeR');
+const lensPtrL = document.getElementById('lensPtrL');
+const lensPtrLGlow = document.getElementById('lensPtrLGlow');
+const lensPtrR = document.getElementById('lensPtrR');
+const lensPtrRGlow = document.getElementById('lensPtrRGlow');
 const livePlate = document.getElementById('livePlate');
 const telPlate = document.getElementById('telPlate');
 const liveFrameSvg = document.getElementById('liveFrameSvg');
@@ -1295,9 +1938,11 @@ const likesDock = document.getElementById('likesDock');
 const likesStream = document.getElementById('likesStream');
 const likeHoloBox = document.getElementById('likeHoloBox');
 const likeRipple = document.getElementById('likeRipple');
+const likeRipple2 = document.getElementById('likeRipple2');
 const likesCountText = document.getElementById('likesCountText');
 const fxCanvas = document.getElementById('fxGlowCanvas');
 const fxCtx = fxCanvas.getContext('2d');
+const threeCanvas = document.getElementById('threeFxCanvas');
 
 function esc(s) {
   return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -1321,32 +1966,39 @@ const winEls = TIMELINE_CFG.windows.map(w => {
   return { w, list };
 });
 
-// Deterministic S-curve floating 4-color crystal reactions for bottom-right likes dock
+// Deterministic S-curve high-energy glacial prism reactions (ice-cyan, ice-white, coral-rose, arctic blue — zero muddy cartoon hearts!)
 const reactRng = makeRng(T.particleSeed + 555);
 const REACT_PALETTES = [
-  ['#ffb0c8', '#eb3f6b'],
-  ['#78ecff', '#1696e8'],
-  ['#ffe48c', '#e59a1c'],
-  ['#7af5d0', '#18b892'],
+  ['#c4faff', '#16b4ea'],
+  ['#ffacc4', '#eb3268'],
+  ['#ffffff', '#6eeaff'],
+  ['#b4dcff', '#3a7eff'],
 ];
 const FLOAT_REACTIONS = TIMELINE_CFG.showLikes
-  ? Array.from({ length: 14 }, (_, i) => {
+  ? Array.from({ length: 20 }, (_, i) => {
       const el = document.createElement('div');
       el.className = 'float-react base-box-hide';
       const [c1, c2] = REACT_PALETTES[i % REACT_PALETTES.length];
       const gid = \`rg\${i}\`;
-      const isDiamond = i % 3 === 1;
-      el.innerHTML = isDiamond
-        ? \`<svg width="22" height="22" viewBox="0 0 24 24" fill="none"><defs><linearGradient id="\${gid}" x1="4" y1="2" x2="20" y2="22" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="\${c1}"/><stop offset="100%" stop-color="\${c2}"/></linearGradient></defs><path d="M12 2L14.8 9.2L22 12L14.8 14.8L12 22L9.2 14.8L2 12L9.2 9.2L12 2Z" fill="url(#\${gid})" stroke="rgba(255,255,255,0.8)" stroke-width="0.9"/></svg>\`
-        : \`<svg width="24" height="22" viewBox="0 0 24 22" fill="none"><defs><linearGradient id="\${gid}" x1="4" y1="2" x2="20" y2="20" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="\${c1}"/><stop offset="100%" stop-color="\${c2}"/></linearGradient></defs><path d="M12 20.4C12 20.4 2.5 14.2 2.5 7.4C2.5 4.2 5 1.8 8 1.8C9.9 1.8 11.4 2.8 12 4.1C12.6 2.8 14.1 1.8 16 1.8C19 1.8 21.5 4.2 21.5 7.4C21.5 14.2 12 20.4 12 20.4Z" fill="url(#\${gid})" stroke="rgba(255,255,255,0.8)" stroke-width="0.9"/></svg>\`;
+      const shapeType = i % 3;
+      if (shapeType === 0) {
+        // Faceted holographic crystal heart
+        el.innerHTML = \`<svg width="22" height="20" viewBox="0 0 28 25" fill="none"><defs><linearGradient id="\${gid}" x1="3" y1="2" x2="25" y2="23" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="\${c1}" stop-opacity="0.92"/><stop offset="100%" stop-color="\${c2}" stop-opacity="0.84"/></linearGradient></defs><path d="M14 23.2L3.2 12.2L3.2 7.2L7.4 2.8L11.6 2.8L14 5.8L16.4 2.8L20.6 2.8L24.8 7.2L24.8 12.2Z" fill="url(#\${gid})" stroke="rgba(235,253,255,0.92)" stroke-width="1.1"/></svg>\`;
+      } else if (shapeType === 1) {
+        // 4-point glacial star spark
+        el.innerHTML = \`<svg width="20" height="20" viewBox="0 0 24 24" fill="none"><defs><linearGradient id="\${gid}" x1="4" y1="2" x2="20" y2="22" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="\${c1}"/><stop offset="100%" stop-color="\${c2}"/></linearGradient></defs><path d="M12 1.5L14.5 9.5L22.5 12L14.5 14.5L12 22.5L9.5 14.5L1.5 12L9.5 9.5L12 1.5Z" fill="url(#\${gid})" stroke="rgba(240,254,255,0.88)" stroke-width="0.9"/></svg>\`;
+      } else {
+        // Geometric prism diamond
+        el.innerHTML = \`<svg width="16" height="20" viewBox="0 0 18 22" fill="none"><defs><linearGradient id="\${gid}" x1="2" y1="2" x2="16" y2="20" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="\${c1}"/><stop offset="100%" stop-color="\${c2}"/></linearGradient></defs><polygon points="9,1 17,11 9,21 1,11" fill="url(#\${gid})" stroke="rgba(240,254,255,0.90)" stroke-width="1.0"/></svg>\`;
+      }
       likesStream.appendChild(el);
       return {
         el,
-        phase: i / 14,
-        amp: 18 + reactRng() * 22,
-        freq: 4.0 + reactRng() * 3.0,
-        rotAmp: (reactRng() > 0.5 ? 1 : -1) * (10 + reactRng() * 12),
-        baseScale: 0.68 + reactRng() * 0.42,
+        phase: i / 20,
+        amp: 20 + reactRng() * 28,
+        freq: 3.8 + reactRng() * 3.4,
+        rotAmp: (reactRng() > 0.5 ? 1 : -1) * (12 + reactRng() * 16),
+        baseScale: 0.62 + reactRng() * 0.48,
       };
     })
   : [];
@@ -1357,7 +2009,7 @@ function ensureFrames(force = false) {
   if (!force && sig === lastFrameSig) return;
   lastFrameSig = sig;
   const common = {
-    chamfer: 14,
+    corner: 11,
     chromaPx: T.chromaOffsetPx,
     glowIntensity: T.glowIntensity,
     edgeOp: T.edgeHairlineAlpha,
@@ -1367,24 +2019,133 @@ function ensureFrames(force = false) {
     glowOuterRgb: TH.glowOuterRgb,
     chromaRedRgb: TH.chromaRedRgb,
     chromaBlueRgb: TH.chromaBlueRgb,
-    secondaryRgb: TH.secondaryRgb,
+    signalRgb: TH.signalRgb,
   };
-  syncChamferFrame(livePlate, liveFrameSvg, { ...common, id: 'lp' });
-  syncChamferFrame(telPlate, telFrameSvg, { ...common, id: 'tp' });
+  syncBroadcastFrame(livePlate, liveFrameSvg, { ...common, id: 'lp', slantSide: 'right' });
+  syncBroadcastFrame(telPlate, telFrameSvg, { ...common, id: 'tp', slantSide: 'left' });
 }
 
+const LIVE_ZONES = [
+  { x: 42, y: 22, w: 560, h: 86 },
+  { x: 1360, y: 22, w: 515, h: 86 },
+  { x: 42, y: 690, w: 740, h: 265 },
+  ...(TIMELINE_CFG.showLikes ? [{ x: 1715, y: 665, w: 175, h: 350 }] : []),
+];
 const paintParticles = createHudParticleSystem({
   seed: T.particleSeed,
   density: T.particleDensity,
   glowIntensity: T.glowIntensity,
   rgb: TH.particleRgb,
-  goldRgb: '255, 226, 138',
-  zones: [
-    { x: 42, y: 24, w: 540, h: 86 },
-    { x: 1380, y: 24, w: 495, h: 86 },
-    { x: 42, y: 690, w: 720, h: 260 },
-    ...(TIMELINE_CFG.showLikes ? [{ x: 1730, y: 740, w: 150, h: 280 }] : []),
-  ],
+  goldRgb: '255, 134, 174',
+  zones: LIVE_ZONES,
+});
+
+// Initialize Three.js WebGL 3D Hologram Engine (true 3D faceted crystal heart + tilted gyro rings + 3D spiraling shards + GPU bokeh dust)
+let threeCtx = null;
+let heartRig = null;
+const threeReady = initThreeHudEngine(threeCanvas, {
+  seed: T.particleSeed,
+  density: T.particleDensity,
+  glowIntensity: T.glowIntensity,
+  rgb: TH.particleRgb,
+  altRgb: '255, 114, 158',
+  zones: LIVE_ZONES,
+  pass: RENDER_PASS,
+}).then(eng => {
+  if (!eng) return;
+  threeCtx = eng;
+  const { THREE, baseGroup, glowGroup, makeHoloFresnelMat, makeHaloBillboard, createFacetedHeartGeometry } = eng;
+  if (TIMELINE_CFG.showLikes) {
+    const heartBaseRoot = new THREE.Group();
+    const heartGlowRoot = new THREE.Group();
+    baseGroup.add(heartBaseRoot);
+    glowGroup.add(heartGlowRoot);
+
+    const heartGeo = createFacetedHeartGeometry(1.16);
+    const heartEdgeGeo = new THREE.EdgesGeometry(heartGeo, 14);
+    const heartCoreMat = makeHoloFresnelMat({
+      colorA: '#ff6ea2',
+      colorB: '#a60e44',
+      rimColor: '#8cf6ff',
+      opacity: 0.92,
+      additive: false,
+      fresnelPow: 2.3,
+    });
+    const heartGlowMat = makeHoloFresnelMat({
+      colorA: '#ff4884',
+      colorB: '#c81450',
+      rimColor: '#76f2ff',
+      opacity: 0.48,
+      additive: true,
+      fresnelPow: 2.8,
+    });
+    const heartBaseMesh = new THREE.Mesh(heartGeo, heartCoreMat);
+    const heartWireBase = new THREE.LineSegments(heartEdgeGeo, new THREE.LineBasicMaterial({ color: 0xbefaff, transparent: true, opacity: 0.85 }));
+    const heartGlowMesh = new THREE.Mesh(heartGeo, heartGlowMat);
+    const heartWireGlow = new THREE.LineSegments(heartEdgeGeo, new THREE.LineBasicMaterial({ color: 0x62ecff, transparent: true, opacity: 0.62, blending: THREE.AdditiveBlending }));
+    heartBaseRoot.add(heartBaseMesh, heartWireBase);
+    heartGlowRoot.add(heartGlowMesh, heartWireGlow);
+
+    // Dual tilted 3D orbital gyro rings around the crystal heart
+    const ringGeo1 = new THREE.TorusGeometry(37, 1.05, 10, 64);
+    const ringGeo2 = new THREE.TorusGeometry(45, 0.78, 8, 64);
+    const ringMat1 = new THREE.MeshBasicMaterial({ color: 0x5ceaff, transparent: true, opacity: 0.88, blending: THREE.AdditiveBlending, depthWrite: false });
+    const ringMat2 = new THREE.MeshBasicMaterial({ color: 0xff5a8a, transparent: true, opacity: 0.82, blending: THREE.AdditiveBlending, depthWrite: false });
+    const ring1 = new THREE.Mesh(ringGeo1, ringMat1);
+    const ring2 = new THREE.Mesh(ringGeo2, ringMat2);
+    const ring1Base = new THREE.Mesh(ringGeo1, new THREE.MeshBasicMaterial({ color: 0x7ef2ff, transparent: true, opacity: 0.65, depthWrite: false }));
+    heartBaseRoot.add(ring1Base);
+    heartGlowRoot.add(ring1, ring2);
+
+    // 3D expanding heartbeat shockwave ring
+    const waveGeo = new THREE.RingGeometry(23, 26.5, 48);
+    const waveMat = new THREE.MeshBasicMaterial({ color: 0x9ef8ff, transparent: true, opacity: 0.8, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false });
+    const waveMesh = new THREE.Mesh(waveGeo, waveMat);
+    waveMesh.rotation.x = 0.68;
+    heartGlowRoot.add(waveMesh);
+
+    // Volumetric 3D halo behind the crystal core
+    const haloCyan = makeHaloBillboard(66, '#3ee4ff', 0.56);
+    haloCyan.position.z = -18;
+    const haloRose = makeHaloBillboard(48, '#ff407a', 0.68);
+    haloRose.position.z = -10;
+    heartGlowRoot.add(haloCyan, haloRose);
+
+    // 20 true 3D tumbling crystal shards & mini hearts spiraling upward in 3D helix
+    const shardRng = makeRng(T.particleSeed + 888);
+    const miniHeartGeo = createFacetedHeartGeometry(0.40);
+    const octGeo = new THREE.OctahedronGeometry(5.6, 0);
+    const prismGeo = new THREE.OctahedronGeometry(4.4, 0);
+    const shardColors = [0x6cf2ff, 0xff548c, 0xdcfcff, 0x529eff];
+    const shards = Array.from({ length: 20 }, (_, idx) => {
+      const geo = idx % 3 === 0 ? miniHeartGeo : (idx % 3 === 1 ? octGeo : prismGeo);
+      const colHex = shardColors[idx % shardColors.length];
+      const bMat = new THREE.MeshBasicMaterial({ color: colHex, transparent: true, opacity: 0.82, depthWrite: false });
+      const gMat = new THREE.MeshBasicMaterial({ color: colHex, transparent: true, opacity: 0.92, blending: THREE.AdditiveBlending, depthWrite: false });
+      const bMesh = new THREE.Mesh(geo, bMat);
+      const gMesh = new THREE.Mesh(geo, gMat);
+      const wLine = new THREE.LineSegments(new THREE.EdgesGeometry(geo, 12), new THREE.LineBasicMaterial({ color: 0xf0feff, transparent: true, opacity: 0.9 }));
+      bMesh.add(wLine);
+      heartBaseRoot.add(bMesh);
+      heartGlowRoot.add(gMesh);
+      return {
+        bMesh, gMesh, bMat, gMat, wLine,
+        phase: idx / 20,
+        radius: 16 + shardRng() * 34,
+        turns: 2.2 + shardRng() * 2.2,
+        rotSpeedX: (shardRng() > 0.5 ? 1 : -1) * (1.8 + shardRng() * 2.6),
+        rotSpeedY: (shardRng() > 0.5 ? 1 : -1) * (2.2 + shardRng() * 3.0),
+        scale: 0.65 + shardRng() * 0.62,
+      };
+    });
+
+    heartRig = {
+      heartBaseRoot, heartGlowRoot,
+      heartBaseMesh, heartWireBase, heartGlowMesh, heartWireGlow,
+      heartCoreMat, heartGlowMat,
+      ring1, ring2, ring1Base, waveMesh, waveMat, haloCyan, haloRose, shards,
+    };
+  }
 });
 
 const ROW_STEP = 68;
@@ -1395,7 +2156,7 @@ const fontReady = document.fonts.load('700 27px VerifiedNotoSC').then(() => {
 
 window.film = {
   duration: TIMELINE_CFG.duration,
-  ready: fontReady,
+  ready: Promise.all([fontReady, threeReady]),
   frame(t) {
     ensureFrames();
     let activeGroup = null;
@@ -1405,6 +2166,10 @@ window.film = {
 
     if (!activeGroup) {
       liveLayer.style.opacity = '0';
+      if (threeCtx) {
+        if (heartRig) { heartRig.heartBaseRoot.visible = false; heartRig.heartGlowRoot.visible = false; }
+        threeCtx.renderFrame(t, 0, []);
+      }
       if (RENDER_PASS !== 'base') fxCtx.clearRect(0, 0, 1920, 1080);
       return;
     }
@@ -1421,31 +2186,41 @@ window.film = {
 
     if (!lc.active) {
       liveLayer.style.opacity = '0';
+      if (threeCtx) {
+        if (heartRig) { heartRig.heartBaseRoot.visible = false; heartRig.heartGlowRoot.visible = false; }
+        threeCtx.renderFrame(t, 0, []);
+      }
       if (RENDER_PASS !== 'base') fxCtx.clearRect(0, 0, 1920, 1080);
       return;
     }
 
     liveLayer.style.opacity = '1';
 
-    // Stage 1: Global center hairline + 4-corner armored brackets easeOutBack lock & retract
+    // Stage 1: Global center hairline + side optical micro-rangefinder gauges
     const dtIn = t - w.start;
     const dtOut = w.end - t;
-    const cExpand = w.skipExpand ? 1 : easeOutBack(clamp01(dtIn / 0.28));
-    const cCollapse = w.skipCollapse ? 0 : easeInCubic(clamp01((T.collapseDurationSec - dtOut) / T.collapseDurationSec));
-    const cOp = (w.skipExpand ? 1 : clamp01(dtIn / 0.10)) * (1 - cCollapse);
-    const gatherX = (1 - cExpand) * 120 + cCollapse * 140;
-    const gatherY = (1 - cExpand) * 72 + cCollapse * 84;
-    for (const c of corners) {
-      c.el.style.opacity = cOp.toFixed(3);
-      c.el.style.transform = \`translate(\${(-c.dx * gatherX).toFixed(1)}px, \${(-c.dy * gatherY).toFixed(1)}px)\`;
-    }
+    const gExpand = w.skipExpand ? 1 : easeDamped(clamp01(dtIn / 0.24));
+    const gCollapse = w.skipCollapse ? 0 : easeInCubic(clamp01((T.collapseDurationSec - dtOut) / T.collapseDurationSec));
+    const gOp = clamp01(gExpand * (1 - gCollapse));
+    const gScaleY = Math.max(0.08, gExpand * (1 - gCollapse * 0.85));
+    const ptrShiftL = Math.sin(t * 0.95) * 18;
+    const ptrShiftR = Math.sin(t * 0.95 + 0.9) * 18;
+    lensGaugeL.style.opacity = gOp.toFixed(3);
+    lensGaugeL.style.transform = \`scaleY(\${gScaleY.toFixed(3)})\`;
+    lensGaugeR.style.opacity = gOp.toFixed(3);
+    lensGaugeR.style.transform = \`scaleY(\${gScaleY.toFixed(3)})\`;
+    lensPtrL.setAttribute('transform', \`translate(0,\${ptrShiftL.toFixed(2)})\`);
+    lensPtrLGlow.setAttribute('transform', \`translate(0,\${ptrShiftL.toFixed(2)})\`);
+    lensPtrR.setAttribute('transform', \`translate(0,\${ptrShiftR.toFixed(2)})\`);
+    lensPtrRGlow.setAttribute('transform', \`translate(0,\${ptrShiftR.toFixed(2)})\`);
+
     if (!w.skipExpand && dtIn >= 0.01 && dtIn < 0.26) {
       const sp = (dtIn - 0.01) / 0.25;
-      globalScanHairline.style.opacity = (Math.sin(sp * Math.PI) * 0.72).toFixed(3);
+      globalScanHairline.style.opacity = (Math.sin(sp * Math.PI) * 0.78).toFixed(3);
       globalScanHairline.style.top = (540 - sp * 460).toFixed(1) + 'px';
       globalScanHairline.style.transform = \`scaleX(\${(0.32 + 0.68 * easeDamped(sp)).toFixed(3)})\`;
     } else if (!w.skipCollapse && lc.collapseLineOp > 0.01) {
-      globalScanHairline.style.opacity = (lc.collapseLineOp * 0.62).toFixed(3);
+      globalScanHairline.style.opacity = (lc.collapseLineOp * 0.68).toFixed(3);
       globalScanHairline.style.top = '50%';
       globalScanHairline.style.transform = \`scaleX(\${lc.collapseLineScaleX.toFixed(3)})\`;
     } else {
@@ -1476,21 +2251,21 @@ window.film = {
     telCollapseLine.style.opacity = lc.collapseLineOp.toFixed(3);
     telCollapseLine.style.transform = \`scaleX(\${lc.collapseLineScaleX.toFixed(3)})\`;
 
-    // Perimeter specular light trace
+    // Light-rail plasma sweep
     updateRimSweep(liveFrameSvg, t, T.rimSweepPeriodSec, T.rimSweepIntensity, 0.0);
     updateRimSweep(telFrameSvg, t, T.rimSweepPeriodSec, T.rimSweepIntensity, 0.48);
 
     // Embedded micro energy progress bars breathing smoothly
-    liveEnergyFill.style.width = (56 + 18 * Math.sin(t * 1.4)).toFixed(1) + '%';
-    telEnergyFill.style.width = (74 + 14 * Math.cos(t * 1.7 + 0.8)).toFixed(1) + '%';
+    liveEnergyFill.style.width = (58 + 20 * Math.sin(t * 1.5)).toFixed(1) + '%';
+    telEnergyFill.style.width = (74 + 16 * Math.cos(t * 1.8 + 0.8)).toFixed(1) + '%';
 
     // Sequential signal bar scan shimmer
-    const sigPhase = (t * 2.2) % 4;
+    const sigPhase = (t * 2.4) % 4;
     sigBars.forEach((barEl, idx) => {
       const dist = Math.abs(sigPhase - idx);
       barEl.style.opacity = (0.62 + 0.38 * Math.max(0, 1 - dist)).toFixed(2);
     });
-    linkDot.style.opacity = (0.58 + 0.42 * Math.sin(t * 5.2)).toFixed(2);
+    linkDot.style.opacity = (0.60 + 0.40 * Math.sin(t * 5.6)).toFixed(2);
 
     if (lc.beamOp > 0.01) {
       liveScanBeam.style.opacity = lc.beamOp.toFixed(3);
@@ -1503,45 +2278,53 @@ window.film = {
     }
 
     // Dual-ring LIVE pulse + lively EQ bars
-    const orb1 = (t % 1.15) / 1.15;
-    const orb2 = ((t + 0.575) % 1.15) / 1.15;
-    cyanOrbRing.style.transform = \`scale(\${(0.70 + orb1 * 1.05).toFixed(2)})\`;
-    cyanOrbRing.style.opacity = ((1 - orb1) * 0.88).toFixed(2);
-    cyanOrbRing2.style.transform = \`scale(\${(0.70 + orb2 * 1.05).toFixed(2)})\`;
-    cyanOrbRing2.style.opacity = ((1 - orb2) * 0.56).toFixed(2);
-    eqs[0].style.height = (5 + Math.abs(Math.sin(t * 8.8)) * 14).toFixed(1) + 'px';
-    eqs[1].style.height = (6 + Math.abs(Math.cos(t * 11.2 + 1.0)) * 13).toFixed(1) + 'px';
-    eqs[2].style.height = (4 + Math.abs(Math.sin(t * 12.8 + 2.2)) * 15).toFixed(1) + 'px';
-    eqs[3].style.height = (5 + Math.abs(Math.cos(t * 9.8 + 0.5)) * 13).toFixed(1) + 'px';
+    const orb1 = (t % 1.10) / 1.10;
+    const orb2 = ((t + 0.55) % 1.10) / 1.10;
+    cyanOrbRing.style.transform = \`scale(\${(0.70 + orb1 * 1.12).toFixed(2)})\`;
+    cyanOrbRing.style.opacity = ((1 - orb1) * 0.92).toFixed(2);
+    cyanOrbRing2.style.transform = \`scale(\${(0.70 + orb2 * 1.12).toFixed(2)})\`;
+    cyanOrbRing2.style.opacity = ((1 - orb2) * 0.60).toFixed(2);
+    eqs[0].style.height = (5 + Math.abs(Math.sin(t * 9.0)) * 14).toFixed(1) + 'px';
+    eqs[1].style.height = (6 + Math.abs(Math.cos(t * 11.4 + 1.0)) * 13).toFixed(1) + 'px';
+    eqs[2].style.height = (4 + Math.abs(Math.sin(t * 13.0 + 2.2)) * 15).toFixed(1) + 'px';
+    eqs[3].style.height = (5 + Math.abs(Math.cos(t * 10.0 + 0.5)) * 13).toFixed(1) + 'px';
 
     // Danmaku container lifecycle
     const dmScaleY = Math.max(0.05, lc.plateOp * lc.scaleY);
     danmakuStage.style.opacity = lc.plateOp.toFixed(3);
     danmakuStage.style.transform = \`\${T.danmakuTiltYDeg ? \`rotateY(\${T.danmakuTiltYDeg.toFixed(2)}deg) \` : ''}translateY(\${((1 - lc.plateOp) * 20).toFixed(1)}px) scaleY(\${dmScaleY.toFixed(3)})\`;
 
-    // Bottom-right Holographic Crystal Heart Likes Node
+    // Bottom-right High-Energy Holographic Prism Crystal Heart Node
     if (TIMELINE_CFG.showLikes) {
       const lkOp = lc.plateOp;
       likesDock.style.opacity = lkOp.toFixed(3);
       likesDock.style.transform = \`translateY(\${((1 - lkOp) * 24).toFixed(1)}px) scale(\${Math.max(0.25, 0.5 + 0.5 * lc.scaleX).toFixed(3)})\`;
-      likesCountText.textContent = \`\${(TIMELINE_CFG.baseLikesWan + dtIn * 4.8).toFixed(1)}万\`;
+      likesCountText.textContent = \`\${(TIMELINE_CFG.baseLikesWan + dtIn * 5.2).toFixed(1)}万\`;
       const tapCycle = (t % 0.42) / 0.42;
-      const btnScale = tapCycle < 0.34 ? (1 + 0.11 * Math.sin((tapCycle / 0.34) * Math.PI)) : 1;
+      const tapCycle2 = ((t + 0.21) % 0.42) / 0.42;
+      const btnScale = tapCycle < 0.34 ? (1 + 0.12 * Math.sin((tapCycle / 0.34) * Math.PI)) : 1;
       likeHoloBox.style.transform = \`rotateY(\${(-T.tiltYDeg * 0.85).toFixed(2)}deg) scale(\${btnScale.toFixed(3)})\`;
-      if (tapCycle < 0.72) {
-        const rp = tapCycle / 0.72;
-        likeRipple.style.opacity = ((1 - rp) * 0.76 * lc.indicatorOp).toFixed(3);
-        likeRipple.style.transform = \`scale(\${(1 + rp * 0.56).toFixed(3)})\`;
+      if (tapCycle < 0.78) {
+        const rp = tapCycle / 0.78;
+        likeRipple.style.opacity = ((1 - rp) * 0.86 * lc.indicatorOp).toFixed(3);
+        likeRipple.style.transform = \`scale(\${(1 + rp * 0.68).toFixed(3)})\`;
       } else {
         likeRipple.style.opacity = '0';
       }
+      if (tapCycle2 < 0.74) {
+        const rp2 = tapCycle2 / 0.74;
+        likeRipple2.style.opacity = ((1 - rp2) * 0.68 * lc.indicatorOp).toFixed(3);
+        likeRipple2.style.transform = \`scale(\${(1 + rp2 * 0.54).toFixed(3)})\`;
+      } else {
+        likeRipple2.style.opacity = '0';
+      }
       for (const fr of FLOAT_REACTIONS) {
-        const p = ((t * 0.72 + fr.phase) % 1);
-        const y = -p * 205;
-        const x = -12 + Math.sin(p * fr.freq + fr.phase * 7) * fr.amp;
+        const p = ((t * 0.76 + fr.phase) % 1);
+        const y = -p * 228;
+        const x = -10 + Math.sin(p * fr.freq + fr.phase * 7) * fr.amp;
         const rot = Math.sin(p * fr.freq * 0.8 + fr.phase * 5) * fr.rotAmp;
-        const op = Math.sin(Math.pow(p, 0.85) * Math.PI) * 0.90 * lc.contentOp;
-        const sc = fr.baseScale * (0.66 + 0.40 * Math.sin(p * Math.PI * 0.72));
+        const op = Math.sin(Math.pow(p, 0.82) * Math.PI) * 0.94 * lc.contentOp;
+        const sc = fr.baseScale * (0.64 + 0.46 * Math.sin(p * Math.PI * 0.72));
         fr.el.style.opacity = op.toFixed(3);
         fr.el.style.transform = \`translate(\${x.toFixed(1)}px, \${y.toFixed(1)}px) rotate(\${rot.toFixed(1)}deg) scale(\${sc.toFixed(2)})\`;
       }
@@ -1549,13 +2332,13 @@ window.film = {
 
     const bursts = [];
     if (!w.skipExpand) {
-      bursts.push({ at: w.start, x: 110, y: 68, seedOffset: 0.4, mul: 1.0 });
-      bursts.push({ at: w.start, x: 1805, y: 68, seedOffset: 2.1, mul: 1.0 });
+      bursts.push({ at: w.start, x: 110, y: 66, seedOffset: 0.4, mul: 1.15 });
+      bursts.push({ at: w.start, x: 1805, y: 66, seedOffset: 2.1, mul: 1.15 });
     }
     // Step 4 collapse outward ice-cyan dust dispersion!
     if (!w.skipCollapse && lc.collapseP > 0.25) {
-      bursts.push({ at: lc.collapseBurstAt, x: 240, y: 68, seedOffset: 4.1, mul: 1.15, spreadX: 2.4, spreadY: 0.9, ignoreGlobalAlpha: true });
-      bursts.push({ at: lc.collapseBurstAt, x: 1680, y: 68, seedOffset: 5.7, mul: 1.15, spreadX: 2.4, spreadY: 0.9, ignoreGlobalAlpha: true });
+      bursts.push({ at: lc.collapseBurstAt, x: 240, y: 66, seedOffset: 4.1, mul: 1.25, spreadX: 2.4, spreadY: 0.9, ignoreGlobalAlpha: true });
+      bursts.push({ at: lc.collapseBurstAt, x: 1680, y: 66, seedOffset: 5.7, mul: 1.25, spreadX: 2.4, spreadY: 0.9, ignoreGlobalAlpha: true });
     }
 
     for (const g of winEls) {
@@ -1590,7 +2373,7 @@ window.film = {
           if (cur.item.sw) {
             if (cur.dt >= 0 && cur.dt < 0.78) {
               const swP = cur.dt / 0.78;
-              cur.item.sw.style.opacity = (Math.sin(swP * Math.PI) * 0.92).toFixed(3);
+              cur.item.sw.style.opacity = (Math.sin(swP * Math.PI) * 0.96).toFixed(3);
               cur.item.sw.style.left = (-96 + swP * 860).toFixed(1) + 'px';
             } else {
               cur.item.sw.style.opacity = '0';
@@ -1603,13 +2386,82 @@ window.film = {
             cur.item.w2.style.opacity = (ph > 0.44 && ph < 0.90 ? 1 : 0.20).toFixed(2);
           }
           if (cur.dt >= 0 && cur.dt <= 0.60) {
-            bursts.push({ at: Number(cur.item.c.at || 0), x: 88, y: 924 + y, rgb: '255, 226, 138', seedOffset: i * 1.7, mul: 1.2 });
+            bursts.push({ at: Number(cur.item.c.at || 0), x: 88, y: 924 + y, rgb: '255, 226, 138', seedOffset: i * 1.7, mul: 1.3 });
           }
         }
       }
     }
 
-    if (RENDER_PASS !== 'base') {
+    if (threeCtx) {
+      if (heartRig && TIMELINE_CFG.showLikes) {
+        const rect = likeHoloBox.getBoundingClientRect();
+        const cx = rect.width > 10 ? (rect.left + rect.width * 0.5) : 1789;
+        const cy = rect.height > 10 ? (rect.top + rect.height * 0.5) : 956;
+        const pos = threeCtx.toWorld(cx, cy, 22);
+        const vis = lc.plateOp > 0.01;
+        heartRig.heartBaseRoot.visible = vis;
+        heartRig.heartGlowRoot.visible = vis;
+        if (vis) {
+          const tapCycle = (t % 0.42) / 0.42;
+          const pulse = tapCycle < 0.34 ? (1 + 0.14 * Math.sin((tapCycle / 0.34) * Math.PI)) : 1;
+          const lifeSc = Math.max(0.08, (0.35 + 0.65 * lc.scaleX) * lc.plateOp);
+          heartRig.heartBaseRoot.position.copy(pos);
+          heartRig.heartGlowRoot.position.copy(pos);
+          heartRig.heartBaseRoot.scale.setScalar(lifeSc);
+          heartRig.heartGlowRoot.scale.setScalar(lifeSc);
+
+          const rx = Math.sin(t * 1.9) * 0.24;
+          const ry = t * 1.65;
+          const rz = Math.cos(t * 1.3) * 0.08;
+          for (const m of [heartRig.heartBaseMesh, heartRig.heartWireBase, heartRig.heartGlowMesh, heartRig.heartWireGlow]) {
+            m.rotation.set(rx, ry, rz);
+            m.scale.setScalar(pulse);
+          }
+          heartRig.heartCoreMat.uniforms.uTime.value = t;
+          heartRig.heartCoreMat.uniforms.uOpacity.value = 0.92 * lc.plateOp;
+          heartRig.heartGlowMat.uniforms.uTime.value = t;
+          heartRig.heartGlowMat.uniforms.uOpacity.value = 0.48 * lc.plateOp;
+
+          heartRig.ring1.rotation.set(1.12 + Math.sin(t * 1.4) * 0.18, t * 1.85, 0.35);
+          heartRig.ring1Base.rotation.copy(heartRig.ring1.rotation);
+          heartRig.ring2.rotation.set(-0.96 + Math.cos(t * 1.2) * 0.18, -t * 1.45, -0.52);
+
+          if (tapCycle < 0.80) {
+            const wp = tapCycle / 0.80;
+            heartRig.waveMesh.visible = true;
+            heartRig.waveMesh.scale.setScalar(0.95 + wp * 1.35);
+            heartRig.waveMesh.rotation.z = t * 1.2;
+            heartRig.waveMat.opacity = (1 - wp) * 0.78 * lc.indicatorOp;
+          } else {
+            heartRig.waveMesh.visible = false;
+          }
+          heartRig.haloCyan.material.uniforms.uAlpha.value = 0.56 * lc.plateOp;
+          heartRig.haloRose.material.uniforms.uAlpha.value = (0.58 + 0.18 * (pulse - 1) * 7) * lc.plateOp;
+
+          for (const sh of heartRig.shards) {
+            const p = ((t * 0.68 + sh.phase) % 1);
+            const ang = p * Math.PI * 2 * sh.turns + sh.phase * 12;
+            const spread = sh.radius * (0.45 + 0.75 * p);
+            const sx = Math.cos(ang) * spread;
+            const sy = 26 + p * 238;
+            const sz = Math.sin(ang) * spread * 0.9;
+            const op = Math.sin(Math.pow(p, 0.78) * Math.PI) * lc.contentOp;
+            const sc = sh.scale * (0.62 + 0.52 * Math.sin(p * Math.PI * 0.75));
+            sh.bMesh.position.set(sx, sy, sz);
+            sh.gMesh.position.set(sx, sy, sz);
+            sh.bMesh.rotation.set(t * sh.rotSpeedX, t * sh.rotSpeedY, ang * 0.5);
+            sh.gMesh.rotation.copy(sh.bMesh.rotation);
+            sh.bMesh.scale.setScalar(sc);
+            sh.gMesh.scale.setScalar(sc * 1.15);
+            sh.bMat.opacity = op * 0.84;
+            sh.gMat.opacity = op * 0.92;
+            sh.wLine.material.opacity = op * 0.92;
+          }
+        }
+      }
+      threeCtx.renderFrame(t, lc.plateOp, bursts);
+      if (RENDER_PASS !== 'base') fxCtx.clearRect(0, 0, 1920, 1080);
+    } else if (RENDER_PASS !== 'base') {
       paintParticles(fxCtx, t, lc.plateOp, bursts);
     }
   }
@@ -1643,11 +2495,12 @@ export function renderSysBarPage(cfg) {
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
+<link rel="modulepreload" href="vendor/three.module.js">
 <style>${buildThemeCssVars(normalTheme, tuning)}${SHARED_STYLE_HEAD}
 .sys-stage {
   position: fixed;
-  top: 34px;
-  right: 50px;
+  top: 32px;
+  right: 48px;
   z-index: 12;
   perspective: var(--hud-persp);
   pointer-events: none;
@@ -1657,15 +2510,24 @@ export function renderSysBarPage(cfg) {
   display: inline-flex;
   align-items: center;
   gap: 15px;
-  min-height: 74px;
-  padding: 12px 28px 16px 20px;
+  min-height: 70px;
+  padding: 10px 24px 16px 38px;
   transform-origin: right center;
   opacity: 0;
 }
+.sys-bar .plate-bg {
+  clip-path: polygon(0 0, calc(100% - 12px) 0, 100% 12px, 100% calc(100% - 12px), calc(100% - 12px) 100%, 0 100%);
+  background:
+    linear-gradient(240deg, transparent 10%, rgba(190, 248, 255, 0.10) 26%, rgba(210, 252, 255, 0.02) 42%, transparent 56%),
+    linear-gradient(270deg, rgba(${normalTheme.plateTopRgb}, 0.66) 0%, rgba(${normalTheme.plateMidRgb}, 0.44) 64%, rgba(${normalTheme.plateDeepRgb}, 0.12) 88%, transparent 100%);
+  box-shadow: none;
+  mask-image: linear-gradient(270deg, #000 0%, #000 72%, transparent 100%);
+  -webkit-mask-image: linear-gradient(270deg, #000 0%, #000 72%, transparent 100%);
+}
 .sys-bar.warn {
-  --plate-top: rgba(${warnTheme.plateTopRgb}, ${Math.min(0.72, tuning.plateBgAlpha + 0.08).toFixed(3)});
-  --plate-mid: rgba(${warnTheme.plateMidRgb}, ${(tuning.plateBgAlpha * 0.86).toFixed(3)});
-  --plate-deep: rgba(${warnTheme.plateDeepRgb}, ${(tuning.plateBgAlpha * 0.70).toFixed(3)});
+  --plate-top: rgba(${warnTheme.plateTopRgb}, ${Math.min(0.68, tuning.plateBgAlpha + 0.18).toFixed(3)});
+  --plate-mid: rgba(${warnTheme.plateMidRgb}, ${(tuning.plateBgAlpha * 0.92).toFixed(3)});
+  --plate-deep: rgba(${warnTheme.plateDeepRgb}, ${(tuning.plateBgAlpha * 0.56).toFixed(3)});
   --accent-hex: ${warnTheme.accentHex};
   --accent-rgb: ${warnTheme.accentRgb};
   --glow-core-rgb: ${warnTheme.glowCoreRgb};
@@ -1674,68 +2536,67 @@ export function renderSysBarPage(cfg) {
   --highlight-hex: ${warnTheme.highlightHex};
   --highlight-rgb: ${warnTheme.highlightRgb};
 }
-.sys-accent-blade {
-  width: 4px; height: 34px; border-radius: 2px;
-  background: linear-gradient(to bottom, rgba(var(--glow-core-rgb), 0.98), rgba(var(--glow-outer-rgb), 0.78));
-}
-.sys-accent-blade-glow {
-  position: absolute; left: 16px; top: 15px; width: 14px; height: 40px;
-  background: rgba(var(--glow-core-rgb), 0.78); filter: blur(7px); pointer-events: none;
+.sys-bar.warn .plate-bg {
+  background:
+    linear-gradient(240deg, transparent 10%, rgba(255, 160, 174, 0.12) 26%, rgba(255, 192, 198, 0.03) 42%, transparent 56%),
+    linear-gradient(270deg, rgba(${warnTheme.plateTopRgb}, 0.72) 0%, rgba(${warnTheme.plateMidRgb}, 0.48) 64%, rgba(${warnTheme.plateDeepRgb}, 0.12) 88%, transparent 100%);
 }
 .sys-icon-slot {
   position: relative; width: 34px; height: 34px;
   display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
 }
 .sys-icon-glow {
-  position: absolute; inset: -6px; border-radius: 50%;
-  background: radial-gradient(circle, rgba(var(--glow-core-rgb), 0.74) 0%, rgba(var(--glow-outer-rgb), 0.24) 52%, transparent 74%);
+  position: absolute; inset: -8px; border-radius: 50%;
+  background: radial-gradient(circle, rgba(var(--glow-core-rgb), 0.86) 0%, rgba(var(--glow-outer-rgb), 0.32) 50%, transparent 74%);
   pointer-events: none;
 }
 .sys-copy { display: inline-flex; flex-direction: column; gap: 2px; }
 .sys-txt {
-  color: rgba(238, 250, 255, 0.88); font-size: 21px; font-weight: 700;
-  letter-spacing: 0.05em; line-height: 1.12; text-shadow: 0 2px 6px rgba(0, 0, 0, 0.94);
+  color: rgba(240, 252, 255, 0.94); font-size: 21px; font-weight: 700;
+  letter-spacing: 0.05em; line-height: 1.12;
+  text-shadow: 0 0 10px rgba(var(--glow-outer-rgb), 0.30), 0 2px 7px rgba(0, 8, 16, 0.96);
 }
 .sys-val-wrap {
   position: relative; display: inline-flex; align-items: center; margin-left: 8px;
 }
 .sys-val {
-  color: rgba(var(--highlight-rgb), var(--hud-primary-alpha)); font-size: 31px; font-weight: 900;
+  color: rgba(var(--highlight-rgb), var(--hud-primary-alpha)); font-size: 32px; font-weight: 900;
   font-variant-numeric: tabular-nums; letter-spacing: 0.03em;
   text-shadow:
-    calc(var(--hud-chroma-px) * -1) 0 0 rgba(var(--chroma-red-rgb), 0.36),
-    var(--hud-chroma-px) 0 0 rgba(var(--chroma-blue-rgb), 0.40),
-    0 2px 8px rgba(0, 0, 0, 0.95);
+    calc(var(--hud-chroma-px) * -1) 0 0 rgba(var(--chroma-red-rgb), 0.40),
+    var(--hud-chroma-px) 0 0 rgba(var(--chroma-blue-rgb), 0.48),
+    0 0 14px rgba(var(--glow-outer-rgb), 0.48),
+    0 2px 9px rgba(0, 8, 16, 0.96);
 }
 .sys-val-glow {
-  position: absolute; inset: 0; color: rgba(var(--highlight-rgb), 0.56);
-  font-size: 31px; font-weight: 900; font-variant-numeric: tabular-nums; letter-spacing: 0.03em;
-  filter: blur(7px); pointer-events: none;
+  position: absolute; inset: 0; color: rgba(var(--highlight-rgb), 0.70);
+  font-size: 32px; font-weight: 900; font-variant-numeric: tabular-nums; letter-spacing: 0.03em;
+  filter: blur(8px); pointer-events: none;
 }
-/* Synchronized animated energy progress bar along bottom edge */
+/* Synchronized animated energy progress rail tucked right above open bottom light-rail */
 .sys-energy-track {
-  position: absolute; left: 22px; right: 24px; bottom: 6px; height: 4px;
+  position: absolute; left: 42px; right: 20px; bottom: 5px; height: 3px;
   background: rgba(var(--accent-rgb), 0.16); border-radius: 2px; overflow: hidden; z-index: 3;
 }
 .sys-energy-fill {
   height: 100%; width: 0%;
-  background: linear-gradient(90deg, rgba(var(--glow-outer-rgb), 0.65), rgba(var(--glow-core-rgb), 0.98), #ffffff);
-  box-shadow: 0 0 10px rgba(var(--glow-core-rgb), 0.9);
+  background: linear-gradient(90deg, rgba(var(--glow-outer-rgb), 0.52), rgba(var(--glow-core-rgb), 0.98), #ffffff);
+  box-shadow: 0 0 12px rgba(var(--glow-core-rgb), 0.96);
 }
 .sys-bar.warn .sys-energy-fill {
   background: repeating-linear-gradient(
     -45deg,
-    rgba(255, 92, 82, 0.95) 0px,
-    rgba(255, 92, 82, 0.95) 8px,
-    rgba(255, 198, 128, 0.95) 8px,
-    rgba(255, 198, 128, 0.95) 14px
+    rgba(255, 74, 96, 0.98) 0px,
+    rgba(255, 74, 96, 0.98) 8px,
+    rgba(255, 206, 152, 0.98) 8px,
+    rgba(255, 206, 152, 0.98) 14px
   );
   background-size: 28px 28px;
 }
 .sys-lock-flash {
-  position: absolute; inset: -8px; pointer-events: none; opacity: 0; z-index: 5;
-  background: radial-gradient(ellipse at 78% 50%, rgba(var(--highlight-rgb), 0.48) 0%, rgba(var(--glow-core-rgb), 0.16) 45%, transparent 72%);
-  filter: blur(8px);
+  position: absolute; inset: -12px; pointer-events: none; opacity: 0; z-index: 5;
+  background: radial-gradient(ellipse at 78% 50%, rgba(var(--highlight-rgb), 0.58) 0%, rgba(var(--glow-core-rgb), 0.22) 45%, transparent 72%);
+  filter: blur(9px);
 }
 </style>
 </head>
@@ -1747,30 +2608,28 @@ export function renderSysBarPage(cfg) {
     <div id="sysScanBeam" class="scan-beam abs-layer glow-only"></div>
     <div id="sysCollapseLine" class="collapse-line abs-layer glow-only"></div>
     <div id="sysLockFlash" class="sys-lock-flash abs-layer glow-only"></div>
-    <span class="sys-accent-blade base-box-hide"></span>
-    <span class="sys-accent-blade-glow abs-layer glow-only"></span>
     <span id="sysIconSlot" class="sys-icon-slot">
       <span class="sys-icon-glow glow-only"></span>
-      <!-- Normal mode: rotating crystal diamond node -->
-      <svg id="iconNormal" class="base-box-hide" width="32" height="32" viewBox="0 0 32 32" fill="none">
-        <circle cx="16" cy="16" r="13" stroke="rgba(${normalTheme.accentRgb},0.46)" stroke-width="1.2" stroke-dasharray="10 5"/>
-        <g id="diamondSpin" style="transform-origin:16px 16px;">
-          <polygon points="16,5 25,16 16,27 7,16" fill="rgba(${normalTheme.accentRgb},0.22)" stroke="rgba(${normalTheme.glowCoreRgb},0.96)" stroke-width="1.5"/>
-          <polygon points="16,10 21,16 16,22 11,16" fill="rgba(232,252,255,0.92)"/>
+      <!-- Normal mode: rotating glacial crystal diamond node (2D fallback when WebGL unavailable) -->
+      <svg id="iconNormal" class="base-box-hide fallback-2d-icon" width="34" height="34" viewBox="0 0 34 34" fill="none">
+        <circle cx="17" cy="17" r="14" stroke="rgba(${normalTheme.accentRgb},0.56)" stroke-width="1.2" stroke-dasharray="10 5"/>
+        <g id="diamondSpin" style="transform-origin:17px 17px;">
+          <polygon points="17,4.5 27,17 17,29.5 7,17" fill="rgba(${normalTheme.accentRgb},0.22)" stroke="rgba(${normalTheme.glowCoreRgb},0.98)" stroke-width="1.5"/>
+          <polygon points="17,10.5 22.5,17 17,23.5 11.5,17" fill="rgba(235,253,255,0.96)"/>
         </g>
       </svg>
       <!-- Warn mode: 0.4s pulsing warning triangle + 4 inward-locking corner micro-brackets -->
-      <svg id="iconWarn" class="base-box-hide" width="34" height="34" viewBox="0 0 34 34" fill="none" style="display:none;">
-        <g id="warnLockBrackets" stroke="rgba(${warnTheme.glowCoreRgb},0.92)" stroke-width="1.5" style="transform-origin:17px 17px;">
+      <svg id="iconWarn" class="base-box-hide fallback-2d-icon" width="34" height="34" viewBox="0 0 34 34" fill="none" style="display:none;">
+        <g id="warnLockBrackets" stroke="rgba(${warnTheme.glowCoreRgb},0.96)" stroke-width="1.5" style="transform-origin:17px 17px;">
           <path d="M 3 10 L 3 3 L 10 3"/>
           <path d="M 24 3 L 31 3 L 31 10"/>
           <path d="M 31 24 L 31 31 L 24 31"/>
           <path d="M 10 31 L 3 31 L 3 24"/>
         </g>
         <g id="warnTri">
-          <path d="M 17 7 L 27.5 25.5 L 6.5 25.5 Z" fill="rgba(255,78,68,0.28)" stroke="#ff8278" stroke-width="1.8" stroke-linejoin="round"/>
-          <line x1="17" y1="13" x2="17" y2="19.5" stroke="#fff3e8" stroke-width="2.2" stroke-linecap="round"/>
-          <circle cx="17" cy="22.6" r="1.3" fill="#fff3e8"/>
+          <path d="M 17 7 L 27.5 25.5 L 6.5 25.5 Z" fill="rgba(255,64,86,0.34)" stroke="#ff7486" stroke-width="1.8" stroke-linejoin="round"/>
+          <line x1="17" y1="13" x2="17" y2="19.5" stroke="#fff6f2" stroke-width="2.2" stroke-linecap="round"/>
+          <circle cx="17" cy="22.6" r="1.35" fill="#fff6f2"/>
         </g>
       </svg>
     </span>
@@ -1787,9 +2646,11 @@ export function renderSysBarPage(cfg) {
     <div id="sysEnergyTrack" class="sys-energy-track abs-layer base-box-hide"><div id="sysEnergyFill" class="sys-energy-fill"></div></div>
   </div>
 </div>
+<canvas id="threeFxCanvas" width="1920" height="1080"></canvas>
 <canvas id="fxGlowCanvas" width="1920" height="1080"></canvas>
 <script type="module">
 ${SHARED_RUNTIME_JS}
+${SHARED_THREE_JS}
 const TIMELINE_CFG = ${safeJson(data)};
 const T = TIMELINE_CFG.tuning;
 const bar = document.getElementById('sysBar');
@@ -1811,6 +2672,7 @@ const valEl = document.getElementById('sysVal');
 const valGlowEl = document.getElementById('sysValGlow');
 const energyFill = document.getElementById('sysEnergyFill');
 const fxCtx = document.getElementById('fxGlowCanvas').getContext('2d');
+const threeCanvas = document.getElementById('threeFxCanvas');
 
 let lastLayoutSig = '';
 function syncSysFrame(isWarn) {
@@ -1820,7 +2682,7 @@ function syncSysFrame(isWarn) {
   lastLayoutSig = sig;
   syncChamferFrame(bar, frameSvg, {
     id: isWarn ? 'sbw' : 'sbn',
-    chamfer: 14,
+    chamfer: 12,
     chromaPx: T.chromaOffsetPx,
     glowIntensity: T.glowIntensity,
     edgeOp: T.edgeHairlineAlpha,
@@ -1834,27 +2696,98 @@ function syncSysFrame(isWarn) {
   });
 }
 
+const SYS_ZONES = [{ x: 1360, y: 22, w: 520, h: 96 }];
 const paintCyanParticles = createHudParticleSystem({
   seed: T.particleSeed + 101,
-  density: T.particleDensity * 0.85,
+  density: T.particleDensity * 0.92,
   glowIntensity: T.glowIntensity,
   rgb: TIMELINE_CFG.normalTheme.particleRgb,
-  goldRgb: '255, 226, 138',
-  zones: [{ x: 1380, y: 24, w: 500, h: 96 }],
+  goldRgb: '216, 252, 255',
+  zones: SYS_ZONES,
 });
 const paintWarnParticles = createHudParticleSystem({
   seed: T.particleSeed + 202,
-  density: T.particleDensity * 1.0,
+  density: T.particleDensity * 1.05,
   glowIntensity: T.glowIntensity,
   rgb: TIMELINE_CFG.warnTheme.particleRgb,
-  goldRgb: '255, 198, 128',
-  zones: [{ x: 1380, y: 24, w: 500, h: 96 }],
+  goldRgb: '148, 240, 255',
+  zones: SYS_ZONES,
 });
 
-const fontReady = document.fonts.load('700 24px VerifiedNotoSC');
+// Initialize Three.js WebGL 3D Hologram for sys_bar (3D Dual-Shell Octahedron / 3D Crimson Threat Pyramid + Value-Lock Shockwave)
+let threeCtx = null;
+let sysRig = null;
+const threeReady = initThreeHudEngine(threeCanvas, {
+  seed: T.particleSeed + 101,
+  density: T.particleDensity * 0.95,
+  glowIntensity: T.glowIntensity,
+  rgb: TIMELINE_CFG.normalTheme.particleRgb,
+  altRgb: TIMELINE_CFG.warnTheme.particleRgb,
+  zones: SYS_ZONES,
+  pass: RENDER_PASS,
+}).then(eng => {
+  if (!eng) return;
+  threeCtx = eng;
+  const { THREE, baseGroup, glowGroup, makeHoloFresnelMat, makeHaloBillboard } = eng;
+  const normBase = new THREE.Group();
+  const normGlow = new THREE.Group();
+  const warnBase = new THREE.Group();
+  const warnGlow = new THREE.Group();
+  baseGroup.add(normBase, warnBase);
+  glowGroup.add(normGlow, warnGlow);
+
+  // Normal: nested counter-rotating 3D Octahedron wireframe + Fresnel ice-cyan crystal core + tilted orbital ring
+  const octOuterGeo = new THREE.OctahedronGeometry(17.5, 0);
+  const octInnerGeo = new THREE.OctahedronGeometry(10.5, 0);
+  const octEdgeGeo = new THREE.EdgesGeometry(octOuterGeo);
+  const octCoreMatB = makeHoloFresnelMat({ colorA: '#ccfaff', colorB: '#12a8ea', rimColor: '#ffffff', opacity: 0.90, additive: false });
+  const octCoreMatG = makeHoloFresnelMat({ colorA: '#8cf4ff', colorB: '#16c8ff', rimColor: '#ffffff', opacity: 0.96, additive: true });
+  const octInnerB = new THREE.Mesh(octInnerGeo, octCoreMatB);
+  const octWireB = new THREE.LineSegments(octEdgeGeo, new THREE.LineBasicMaterial({ color: 0x9cf8ff, transparent: true, opacity: 0.95 }));
+  const octInnerG = new THREE.Mesh(octInnerGeo, octCoreMatG);
+  const octWireG = new THREE.LineSegments(octEdgeGeo, new THREE.LineBasicMaterial({ color: 0x62ecff, transparent: true, opacity: 0.92, blending: THREE.AdditiveBlending }));
+  const octRing = new THREE.Mesh(new THREE.TorusGeometry(23.5, 0.85, 8, 48), new THREE.MeshBasicMaterial({ color: 0x6cf2ff, transparent: true, opacity: 0.85, blending: THREE.AdditiveBlending, depthWrite: false }));
+  const normHalo = makeHaloBillboard(36, '#3ee6ff', 0.62);
+  normHalo.position.z = -12;
+  normBase.add(octInnerB, octWireB);
+  normGlow.add(octInnerG, octWireG, octRing, normHalo);
+
+  // Warn: spinning 3D crimson tactical threat pyramid + glacial-cyan chromatic counter-ring
+  const pyrGeo = new THREE.ConeGeometry(15.5, 24, 4);
+  pyrGeo.center();
+  const pyrEdgeGeo = new THREE.EdgesGeometry(pyrGeo);
+  const pyrMatB = makeHoloFresnelMat({ colorA: '#ff96a4', colorB: '#e81e3e', rimColor: '#fff2e8', opacity: 0.92, additive: false });
+  const pyrMatG = makeHoloFresnelMat({ colorA: '#ff6478', colorB: '#ff1e42', rimColor: '#ffded8', opacity: 0.98, additive: true });
+  const pyrMeshB = new THREE.Mesh(pyrGeo, pyrMatB);
+  const pyrWireB = new THREE.LineSegments(pyrEdgeGeo, new THREE.LineBasicMaterial({ color: 0xffd0d6, transparent: true, opacity: 0.96 }));
+  const pyrMeshG = new THREE.Mesh(pyrGeo, pyrMatG);
+  const pyrWireG = new THREE.LineSegments(pyrEdgeGeo, new THREE.LineBasicMaterial({ color: 0xff546c, transparent: true, opacity: 0.95, blending: THREE.AdditiveBlending }));
+  const warnRingRed = new THREE.Mesh(new THREE.TorusGeometry(22.5, 1.0, 8, 48), new THREE.MeshBasicMaterial({ color: 0xff445c, transparent: true, opacity: 0.90, blending: THREE.AdditiveBlending, depthWrite: false }));
+  const warnRingCyan = new THREE.Mesh(new THREE.TorusGeometry(26.5, 0.65, 8, 48), new THREE.MeshBasicMaterial({ color: 0x56ecff, transparent: true, opacity: 0.68, blending: THREE.AdditiveBlending, depthWrite: false }));
+  const warnHalo = makeHaloBillboard(40, '#ff3452', 0.72);
+  warnHalo.position.z = -12;
+  warnBase.add(pyrMeshB, pyrWireB);
+  warnGlow.add(pyrMeshG, pyrWireG, warnRingRed, warnRingCyan, warnHalo);
+
+  // Value-lock expanding 3D shockwave ring (ultra-fine hairline so digits stay 100% crisp)
+  const lockRingMat = new THREE.MeshBasicMaterial({ color: 0x9ef8ff, transparent: true, opacity: 0, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false });
+  const lockRing = new THREE.Mesh(new THREE.RingGeometry(24, 25.8, 48), lockRingMat);
+  glowGroup.add(lockRing);
+
+  sysRig = {
+    normBase, normGlow, warnBase, warnGlow,
+    octInnerB, octWireB, octInnerG, octWireG, octCoreMatB, octCoreMatG, octRing,
+    pyrMeshB, pyrWireB, pyrMeshG, pyrWireG, pyrMatB, pyrMatG, warnRingRed, warnRingCyan,
+    lockRing, lockRingMat,
+  };
+});
+
+const fontReady = document.fonts.load('700 24px VerifiedNotoSC').then(() => {
+  lastLayoutSig = '';
+});
 window.film = {
   duration: TIMELINE_CFG.duration,
-  ready: fontReady,
+  ready: Promise.all([fontReady, threeReady]),
   frame(t) {
     let active = null;
     for (const c of TIMELINE_CFG.cues) {
@@ -1862,6 +2795,10 @@ window.film = {
     }
     if (!active) {
       bar.style.opacity = '0';
+      if (threeCtx) {
+        if (sysRig) { sysRig.normBase.visible = sysRig.normGlow.visible = sysRig.warnBase.visible = sysRig.warnGlow.visible = sysRig.lockRing.visible = false; }
+        threeCtx.renderFrame(t, 0, []);
+      }
       if (RENDER_PASS !== 'base') fxCtx.clearRect(0, 0, 1920, 1080);
       return;
     }
@@ -1877,6 +2814,10 @@ window.film = {
 
     if (!lc.active) {
       bar.style.opacity = '0';
+      if (threeCtx) {
+        if (sysRig) { sysRig.normBase.visible = sysRig.normGlow.visible = sysRig.warnBase.visible = sysRig.warnGlow.visible = sysRig.lockRing.visible = false; }
+        threeCtx.renderFrame(t, 0, []);
+      }
       if (RENDER_PASS !== 'base') fxCtx.clearRect(0, 0, 1920, 1080);
       return;
     }
@@ -1897,7 +2838,7 @@ window.film = {
       const lockSc = 0.88 + 0.14 * Math.sin(warnPhase * Math.PI);
       warnLockBrackets.style.transform = \`scale(\${lockSc.toFixed(3)})\`;
     } else {
-      diamondSpin.style.transform = \`rotate(\${((t * 54) % 360).toFixed(1)}deg)\`;
+      diamondSpin.style.transform = \`rotate(\${((t * 58) % 360).toFixed(1)}deg)\`;
     }
 
     // Value ticker + synchronized energy progress bar + value-lock settle halo
@@ -1932,9 +2873,9 @@ window.film = {
       lockBurstAt = active.start + 0.10 + dur;
       const dtLock = t - lockBurstAt;
       if (dtLock >= 0 && dtLock <= 0.28) {
-        lockFlashOp = Math.sin((dtLock / 0.28) * Math.PI) * 0.92;
+        lockFlashOp = Math.sin((dtLock / 0.28) * Math.PI) * 0.94;
       }
-      valGlowEl.style.opacity = (0.52 + lockFlashOp * 0.48).toFixed(2);
+      valGlowEl.style.opacity = (0.58 + lockFlashOp * 0.42).toFixed(2);
     } else {
       valWrap.style.display = 'none';
       valEl.textContent = '';
@@ -1967,28 +2908,86 @@ window.film = {
       scanBeam.style.opacity = '0';
     }
 
-    if (RENDER_PASS !== 'base') {
+    const bursts = [];
+    const cx = 1860 - bar.offsetWidth * 0.5;
+    if (!active.skipExpand) {
+      bursts.push({ at: active.start, x: cx, y: 68, seedOffset: isWarn ? 3.2 : 1.1, mul: 1.15 });
+    }
+    if (lockBurstAt > 0 && t >= lockBurstAt && t <= lockBurstAt + 0.55) {
+      bursts.push({
+        at: lockBurstAt,
+        x: 1815,
+        y: 66,
+        rgb: isWarn ? '255, 198, 132' : '196, 250, 255',
+        seedOffset: 7.4,
+        mul: 1.25,
+        spreadX: 1.4,
+        spreadY: 0.9,
+      });
+    }
+    if (!active.skipCollapse && lc.collapseP > 0.25) {
+      bursts.push({ at: lc.collapseBurstAt, x: cx, y: 68, seedOffset: 9.2, mul: 1.25, spreadX: 2.3, spreadY: 0.9, ignoreGlobalAlpha: true });
+    }
+
+    if (threeCtx && sysRig) {
+      const r = iconSlot.getBoundingClientRect();
+      const ix = r.width > 4 ? (r.left + r.width * 0.5) : (1872 - bar.offsetWidth + 55);
+      const iy = r.height > 4 ? (r.top + r.height * 0.5) : 66;
+      const pos = threeCtx.toWorld(ix, iy, 18);
+      const vis = lc.indicatorOp > 0.01;
+      const sc = Math.max(0.05, lc.indicatorOp * (0.4 + 0.6 * lc.scaleX));
+
+      sysRig.normBase.visible = vis && !isWarn;
+      sysRig.normGlow.visible = vis && !isWarn;
+      sysRig.warnBase.visible = vis && isWarn;
+      sysRig.warnGlow.visible = vis && isWarn;
+
+      if (vis && !isWarn) {
+        sysRig.normBase.position.copy(pos);
+        sysRig.normGlow.position.copy(pos);
+        sysRig.normBase.scale.setScalar(sc);
+        sysRig.normGlow.scale.setScalar(sc);
+        sysRig.octWireB.rotation.set(0.45, t * 1.45, 0.2);
+        sysRig.octWireG.rotation.copy(sysRig.octWireB.rotation);
+        sysRig.octInnerB.rotation.set(-0.35, -t * 2.15, 0.4);
+        sysRig.octInnerG.rotation.copy(sysRig.octInnerB.rotation);
+        sysRig.octCoreMatB.uniforms.uTime.value = t;
+        sysRig.octCoreMatG.uniforms.uTime.value = t;
+        sysRig.octRing.rotation.set(1.18, t * 1.3, 0.4);
+      } else if (vis && isWarn) {
+        const warnPhase = (t % 0.40) / 0.40;
+        const wPulse = 0.92 + 0.16 * Math.sin(warnPhase * Math.PI);
+        sysRig.warnBase.position.copy(pos);
+        sysRig.warnGlow.position.copy(pos);
+        sysRig.warnBase.scale.setScalar(sc * wPulse);
+        sysRig.warnGlow.scale.setScalar(sc * wPulse);
+        sysRig.pyrMeshB.rotation.set(0.22, t * 2.4, 0);
+        sysRig.pyrWireB.rotation.copy(sysRig.pyrMeshB.rotation);
+        sysRig.pyrMeshG.rotation.copy(sysRig.pyrMeshB.rotation);
+        sysRig.pyrWireG.rotation.copy(sysRig.pyrMeshB.rotation);
+        sysRig.pyrMatB.uniforms.uTime.value = t;
+        sysRig.pyrMatG.uniforms.uTime.value = t;
+        sysRig.warnRingRed.rotation.set(1.05, -t * 2.2, 0.3);
+        sysRig.warnRingCyan.rotation.set(-0.85, t * 1.7, -0.4);
+      }
+
+      const dtLock = lockBurstAt > 0 ? (t - lockBurstAt) : -1;
+      if (dtLock >= 0 && dtLock <= 0.34) {
+        const lp = dtLock / 0.34;
+        sysRig.lockRing.visible = true;
+        sysRig.lockRing.position.copy(threeCtx.toWorld(1815, 66, 20));
+        sysRig.lockRing.scale.setScalar(1.15 + lp * 2.2);
+        sysRig.lockRing.rotation.set(0.55, t * 2.0, 0);
+        sysRig.lockRingMat.color.setHex(isWarn ? 0xff7082 : 0x9ef8ff);
+        sysRig.lockRingMat.opacity = (1 - lp) * 0.56;
+      } else {
+        sysRig.lockRing.visible = false;
+      }
+
+      threeCtx.renderFrame(t, lc.plateOp, bursts);
+      if (RENDER_PASS !== 'base') fxCtx.clearRect(0, 0, 1920, 1080);
+    } else if (RENDER_PASS !== 'base') {
       const painter = isWarn ? paintWarnParticles : paintCyanParticles;
-      const bursts = [];
-      const cx = 1860 - bar.offsetWidth * 0.5;
-      if (!active.skipExpand) {
-        bursts.push({ at: active.start, x: cx, y: 70, seedOffset: isWarn ? 3.2 : 1.1, mul: 1.05 });
-      }
-      if (lockBurstAt > 0 && t >= lockBurstAt && t <= lockBurstAt + 0.55) {
-        bursts.push({
-          at: lockBurstAt,
-          x: 1815,
-          y: 68,
-          rgb: isWarn ? '255, 198, 132' : '255, 226, 138',
-          seedOffset: 7.4,
-          mul: 1.15,
-          spreadX: 1.4,
-          spreadY: 0.9,
-        });
-      }
-      if (!active.skipCollapse && lc.collapseP > 0.25) {
-        bursts.push({ at: lc.collapseBurstAt, x: cx, y: 70, seedOffset: 9.2, mul: 1.2, spreadX: 2.3, spreadY: 0.9, ignoreGlobalAlpha: true });
-      }
       painter(fxCtx, t, lc.plateOp, bursts);
     }
   }
@@ -2000,11 +2999,11 @@ window.film.frame(0);
 }
 
 /**
- * 1080p deterministic location / time corner badge with rotating tactical radar reticle & coordinate ticks.
+ * 1080p deterministic location / time corner badge with rotating glacial radar reticle & open light-rail.
  */
 export function renderLocBadgePage(cfg) {
   const tuning = resolveHudTuning(cfg.tuning);
-  const theme = resolveHudTheme(cfg.theme, 'cyan');
+  const theme = resolveHudTheme(cfg.theme, 'glacial');
   const data = {
     duration: Number(cfg.duration || 10),
     fps: Number(cfg.fps || 24),
@@ -2019,11 +3018,12 @@ export function renderLocBadgePage(cfg) {
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
+<link rel="modulepreload" href="vendor/three.module.js">
 <style>${buildThemeCssVars(theme, tuning)}${SHARED_STYLE_HEAD}
 .loc-stage {
   position: fixed;
-  top: 36px;
-  left: 50px;
+  top: 32px;
+  left: 48px;
   z-index: 12;
   perspective: var(--hud-persp);
   pointer-events: none;
@@ -2033,41 +3033,38 @@ export function renderLocBadgePage(cfg) {
   display: inline-flex;
   align-items: center;
   gap: 15px;
-  min-height: 70px;
-  padding: 12px 28px 15px 18px;
+  min-height: 68px;
+  padding: 10px 44px 14px 20px;
   transform-origin: left center;
   opacity: 0;
 }
-.loc-bar {
-  width: 4px; height: 32px; border-radius: 2px;
-  background: linear-gradient(to bottom, rgba(var(--glow-core-rgb), 0.98), rgba(var(--glow-outer-rgb), 0.78));
-}
-.loc-bar-glow {
-  position: absolute; left: 14px; top: 15px; width: 14px; height: 38px;
-  background: rgba(var(--glow-core-rgb), 0.78); filter: blur(7px); pointer-events: none;
+.loc-badge .plate-bg {
+  clip-path: polygon(0 0, 100% 0, 100% 100%, 10px 100%, 0 calc(100% - 10px));
+  background:
+    linear-gradient(118deg, transparent 10%, rgba(190, 248, 255, 0.09) 26%, rgba(210, 252, 255, 0.02) 42%, transparent 56%),
+    linear-gradient(90deg, rgba(${theme.plateTopRgb}, 0.62) 0%, rgba(${theme.plateMidRgb}, 0.40) 62%, rgba(${theme.plateDeepRgb}, 0.10) 86%, transparent 100%);
+  box-shadow: none;
+  mask-image: linear-gradient(90deg, #000 0%, #000 68%, transparent 100%);
+  -webkit-mask-image: linear-gradient(90deg, #000 0%, #000 68%, transparent 100%);
 }
 .loc-reticle-slot {
-  position: relative; width: 36px; height: 36px;
+  position: relative; width: 38px; height: 38px;
   display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
 }
 .loc-reticle-glow {
-  position: absolute; inset: -6px; border-radius: 50%;
-  background: radial-gradient(circle, rgba(var(--glow-core-rgb), 0.64) 0%, rgba(var(--glow-outer-rgb), 0.22) 52%, transparent 74%);
+  position: absolute; inset: -8px; border-radius: 50%;
+  background: radial-gradient(circle, rgba(var(--glow-core-rgb), 0.78) 0%, rgba(var(--glow-outer-rgb), 0.28) 50%, transparent 74%);
   pointer-events: none;
 }
 .loc-copy { display: inline-flex; flex-direction: column; gap: 2px; }
 .loc-text {
-  color: rgba(248, 253, 255, var(--hud-primary-alpha)); font-size: 26px; font-weight: 800;
+  color: rgba(244, 253, 255, var(--hud-primary-alpha)); font-size: 26px; font-weight: 800;
   letter-spacing: 0.08em; line-height: 1.14;
   text-shadow:
-    calc(var(--hud-chroma-px) * -0.95) 0 0 rgba(var(--chroma-red-rgb), 0.32),
-    calc(var(--hud-chroma-px) * 0.95) 0 0 rgba(var(--chroma-blue-rgb), 0.38),
-    0 2px 7px rgba(0, 0, 0, 0.94);
-}
-.loc-ruler-bar {
-  position: absolute; left: 22px; right: 24px; bottom: 5px; height: 2px;
-  background: linear-gradient(90deg, rgba(var(--glow-core-rgb), 0.75) 0%, rgba(var(--accent-rgb), 0.28) 55%, transparent 100%);
-  z-index: 3;
+    calc(var(--hud-chroma-px) * -0.95) 0 0 rgba(var(--chroma-red-rgb), 0.34),
+    calc(var(--hud-chroma-px) * 0.95) 0 0 rgba(var(--chroma-blue-rgb), 0.44),
+    0 0 14px rgba(var(--glow-outer-rgb), 0.36),
+    0 2px 8px rgba(0, 8, 16, 0.96);
 }
 </style>
 </head>
@@ -2078,35 +3075,34 @@ export function renderLocBadgePage(cfg) {
     <svg id="locFrameSvg" class="plate-frame-svg abs-layer" fill="none"></svg>
     <div id="locScanBeam" class="scan-beam abs-layer glow-only"></div>
     <div id="locCollapseLine" class="collapse-line abs-layer glow-only"></div>
-    <span class="loc-bar base-box-hide"></span>
-    <span class="loc-bar-glow abs-layer glow-only"></span>
     <span id="locReticleSlot" class="loc-reticle-slot">
       <span class="loc-reticle-glow glow-only"></span>
-      <svg class="base-box-hide" width="36" height="36" viewBox="0 0 36 36" fill="none">
-        <g id="reticleOuter" style="transform-origin:18px 18px;">
-          <circle cx="18" cy="18" r="14.5" stroke="rgba(${theme.accentRgb},0.72)" stroke-width="1.3" stroke-dasharray="14 6 4 6"/>
+      <svg class="base-box-hide fallback-2d-icon" width="38" height="38" viewBox="0 0 38 38" fill="none">
+        <g id="reticleOuter" style="transform-origin:19px 19px;">
+          <circle cx="19" cy="19" r="15.5" stroke="rgba(${theme.accentRgb},0.78)" stroke-width="1.3" stroke-dasharray="14 6 4 6"/>
         </g>
-        <g id="reticleInner" style="transform-origin:18px 18px;">
-          <path d="M 18 7.5 A 10.5 10.5 0 0 1 28.5 18" stroke="rgba(${theme.glowCoreRgb},0.96)" stroke-width="2.0" stroke-linecap="round"/>
-          <path d="M 18 28.5 A 10.5 10.5 0 0 1 7.5 18" stroke="rgba(${theme.accentRgb},0.55)" stroke-width="1.2" stroke-linecap="round"/>
+        <g id="reticleInner" style="transform-origin:19px 19px;">
+          <path d="M 19 8 A 11 11 0 0 1 30 19" stroke="rgba(${theme.signalRgb},0.96)" stroke-width="2.1" stroke-linecap="round"/>
+          <path d="M 19 30 A 11 11 0 0 1 8 19" stroke="rgba(${theme.glowCoreRgb},0.70)" stroke-width="1.3" stroke-linecap="round"/>
         </g>
-        <line x1="18" y1="11" x2="18" y2="14.5" stroke="rgba(${theme.glowCoreRgb},0.85)" stroke-width="1.1"/>
-        <line x1="18" y1="21.5" x2="18" y2="25" stroke="rgba(${theme.glowCoreRgb},0.85)" stroke-width="1.1"/>
-        <line x1="11" y1="18" x2="14.5" y2="18" stroke="rgba(${theme.glowCoreRgb},0.85)" stroke-width="1.1"/>
-        <line x1="21.5" y1="18" x2="25" y2="18" stroke="rgba(${theme.glowCoreRgb},0.85)" stroke-width="1.1"/>
-        <circle id="reticleCore" cx="18" cy="18" r="2.2" fill="#eefdff"/>
+        <line x1="19" y1="11.5" x2="19" y2="15" stroke="rgba(${theme.glowCoreRgb},0.90)" stroke-width="1.15"/>
+        <line x1="19" y1="23" x2="19" y2="26.5" stroke="rgba(${theme.glowCoreRgb},0.90)" stroke-width="1.15"/>
+        <line x1="11.5" y1="19" x2="15" y2="19" stroke="rgba(${theme.glowCoreRgb},0.90)" stroke-width="1.15"/>
+        <line x1="23" y1="19" x2="26.5" y2="19" stroke="rgba(${theme.glowCoreRgb},0.90)" stroke-width="1.15"/>
+        <circle id="reticleCore" cx="19" cy="19" r="2.4" fill="#eefdff"/>
       </svg>
     </span>
     <span id="locCopy" class="loc-copy">
       <span id="locSub" class="micro-tag base-only"></span>
       <span id="locText" class="loc-text base-text-hide"></span>
     </span>
-    <div class="loc-ruler-bar abs-layer base-box-hide"></div>
   </div>
 </div>
+<canvas id="threeFxCanvas" width="1920" height="1080"></canvas>
 <canvas id="fxGlowCanvas" width="1920" height="1080"></canvas>
 <script type="module">
 ${SHARED_RUNTIME_JS}
+${SHARED_THREE_JS}
 const TIMELINE_CFG = ${safeJson(data)};
 const T = TIMELINE_CFG.tuning;
 const TH = TIMELINE_CFG.theme;
@@ -2122,15 +3118,15 @@ const locCopy = document.getElementById('locCopy');
 const locSub = document.getElementById('locSub');
 const locText = document.getElementById('locText');
 const fxCtx = document.getElementById('fxGlowCanvas').getContext('2d');
+const threeCanvas = document.getElementById('threeFxCanvas');
 
 let lastLayoutSig = '';
 function syncLocFrame() {
   const sig = \`\${badge.offsetWidth}x\${badge.offsetHeight}\`;
   if (sig === lastLayoutSig) return;
   lastLayoutSig = sig;
-  syncChamferFrame(badge, frameSvg, {
+  syncOpenCinemaFrame(badge, frameSvg, {
     id: 'locf',
-    chamfer: 14,
     chromaPx: T.chromaOffsetPx,
     glowIntensity: T.glowIntensity,
     edgeOp: T.edgeHairlineAlpha,
@@ -2144,19 +3140,64 @@ function syncLocFrame() {
   });
 }
 
+const LOC_ZONES = [{ x: 42, y: 22, w: 540, h: 94 }];
 const paintParticles = createHudParticleSystem({
   seed: T.particleSeed + 303,
-  density: T.particleDensity * 0.78,
+  density: T.particleDensity * 0.90,
   glowIntensity: T.glowIntensity,
   rgb: TH.particleRgb,
-  goldRgb: '255, 226, 138',
-  zones: [{ x: 42, y: 24, w: 520, h: 94 }],
+  goldRgb: '216, 252, 255',
+  zones: LOC_ZONES,
 });
 
-const fontReady = document.fonts.load('700 25px VerifiedNotoSC');
+// Initialize Three.js WebGL 3D Geodesic Wireframe Radar Globe + Tilted Equatorial Orbit + Sonar Wave
+let threeCtx = null;
+let locRig = null;
+const threeReady = initThreeHudEngine(threeCanvas, {
+  seed: T.particleSeed + 303,
+  density: T.particleDensity * 0.92,
+  glowIntensity: T.glowIntensity,
+  rgb: TH.particleRgb,
+  altRgb: '104, 246, 224',
+  zones: LOC_ZONES,
+  pass: RENDER_PASS,
+}).then(eng => {
+  if (!eng) return;
+  threeCtx = eng;
+  const { THREE, baseGroup, glowGroup, makeHoloFresnelMat, makeHaloBillboard } = eng;
+  const globeBase = new THREE.Group();
+  const globeGlow = new THREE.Group();
+  baseGroup.add(globeBase);
+  glowGroup.add(globeGlow);
+
+  const icoGeo = new THREE.IcosahedronGeometry(16.5, 1);
+  const icoEdges = new THREE.EdgesGeometry(icoGeo);
+  const coreGeo = new THREE.OctahedronGeometry(6.8, 0);
+  const coreMatB = makeHoloFresnelMat({ colorA: '#dcfcff', colorB: '#1ec4f4', rimColor: '#ffffff', opacity: 0.90, additive: false });
+  const coreMatG = makeHoloFresnelMat({ colorA: '#94f8ff', colorB: '#12d2ff', rimColor: '#ffffff', opacity: 0.96, additive: true });
+
+  const wireB = new THREE.LineSegments(icoEdges, new THREE.LineBasicMaterial({ color: 0x8ef4ff, transparent: true, opacity: 0.88 }));
+  const coreB = new THREE.Mesh(coreGeo, coreMatB);
+  const wireG = new THREE.LineSegments(icoEdges, new THREE.LineBasicMaterial({ color: 0x52e8ff, transparent: true, opacity: 0.90, blending: THREE.AdditiveBlending }));
+  const coreG = new THREE.Mesh(coreGeo, coreMatG);
+  const orbitRing = new THREE.Mesh(new THREE.TorusGeometry(23.5, 0.85, 8, 56), new THREE.MeshBasicMaterial({ color: 0x58f8d8, transparent: true, opacity: 0.88, blending: THREE.AdditiveBlending, depthWrite: false }));
+  const sonarMat = new THREE.MeshBasicMaterial({ color: 0x9cf8ff, transparent: true, opacity: 0.72, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false });
+  const sonarRing = new THREE.Mesh(new THREE.RingGeometry(15, 17.5, 48), sonarMat);
+  const halo = makeHaloBillboard(36, '#3ee6ff', 0.58);
+  halo.position.z = -12;
+
+  globeBase.add(wireB, coreB);
+  globeGlow.add(wireG, coreG, orbitRing, sonarRing, halo);
+  locRig = { globeBase, globeGlow, wireB, coreB, wireG, coreG, coreMatB, coreMatG, orbitRing, sonarRing, sonarMat };
+});
+
+const fontReady = document.fonts.load('700 25px VerifiedNotoSC').then(() => {
+  lastLayoutSig = '';
+  syncLocFrame();
+});
 window.film = {
   duration: TIMELINE_CFG.duration,
-  ready: fontReady,
+  ready: Promise.all([fontReady, threeReady]),
   frame(t) {
     let active = null;
     for (const c of TIMELINE_CFG.cues) {
@@ -2164,6 +3205,10 @@ window.film = {
     }
     if (!active) {
       badge.style.opacity = '0';
+      if (threeCtx) {
+        if (locRig) { locRig.globeBase.visible = locRig.globeGlow.visible = false; }
+        threeCtx.renderFrame(t, 0, []);
+      }
       if (RENDER_PASS !== 'base') fxCtx.clearRect(0, 0, 1920, 1080);
       return;
     }
@@ -2179,6 +3224,10 @@ window.film = {
 
     if (!lc.active) {
       badge.style.opacity = '0';
+      if (threeCtx) {
+        if (locRig) { locRig.globeBase.visible = locRig.globeGlow.visible = false; }
+        threeCtx.renderFrame(t, 0, []);
+      }
       if (RENDER_PASS !== 'base') fxCtx.clearRect(0, 0, 1920, 1080);
       return;
     }
@@ -2190,9 +3239,9 @@ window.film = {
     updateRimSweep(frameSvg, t, T.rimSweepPeriodSec, T.rimSweepIntensity, 0.65);
 
     // Continuously rotating tactical radar reticle
-    reticleOuter.style.transform = \`rotate(\${((t * 38) % 360).toFixed(1)}deg)\`;
-    reticleInner.style.transform = \`rotate(\${((-(t * 72)) % 360).toFixed(1)}deg)\`;
-    reticleCore.style.opacity = (0.65 + 0.35 * Math.sin(t * 5.6)).toFixed(2);
+    reticleOuter.style.transform = \`rotate(\${((t * 42) % 360).toFixed(1)}deg)\`;
+    reticleInner.style.transform = \`rotate(\${((-(t * 78)) % 360).toFixed(1)}deg)\`;
+    reticleCore.style.opacity = (0.65 + 0.35 * Math.sin(t * 5.8)).toFixed(2);
 
     const floatOmega = (Math.PI * 2) / Math.max(1, T.floatPeriodSec);
     const floatY = Math.sin(t * floatOmega + 0.4) * T.floatAmpPx;
@@ -2213,15 +3262,44 @@ window.film = {
       scanBeam.style.opacity = '0';
     }
 
-    if (RENDER_PASS !== 'base') {
-      const bursts = [];
-      const cx = 50 + badge.offsetWidth * 0.48;
-      if (!active.skipExpand) {
-        bursts.push({ at: active.start, x: cx, y: 70, seedOffset: 0.8, mul: 0.95 });
+    const bursts = [];
+    const cx = 50 + badge.offsetWidth * 0.48;
+    if (!active.skipExpand) {
+      bursts.push({ at: active.start, x: cx, y: 68, seedOffset: 0.8, mul: 1.05 });
+    }
+    if (!active.skipCollapse && lc.collapseP > 0.25) {
+      bursts.push({ at: lc.collapseBurstAt, x: cx, y: 68, seedOffset: 6.1, mul: 1.20, spreadX: 2.3, spreadY: 0.9, ignoreGlobalAlpha: true });
+    }
+
+    if (threeCtx && locRig) {
+      const r = reticleSlot.getBoundingClientRect();
+      const rx = r.width > 4 ? (r.left + r.width * 0.5) : 88;
+      const ry = r.height > 4 ? (r.top + r.height * 0.5) : 66;
+      const pos = threeCtx.toWorld(rx, ry, 18);
+      const vis = lc.indicatorOp > 0.01;
+      const sc = Math.max(0.05, lc.indicatorOp * (0.4 + 0.6 * lc.scaleX));
+      locRig.globeBase.visible = vis;
+      locRig.globeGlow.visible = vis;
+      if (vis) {
+        locRig.globeBase.position.copy(pos);
+        locRig.globeGlow.position.copy(pos);
+        locRig.globeBase.scale.setScalar(sc);
+        locRig.globeGlow.scale.setScalar(sc);
+        locRig.wireB.rotation.set(0.41, t * 1.15, 0.22);
+        locRig.wireG.rotation.copy(locRig.wireB.rotation);
+        locRig.coreB.rotation.set(-0.35, -t * 2.1, 0.3);
+        locRig.coreG.rotation.copy(locRig.coreB.rotation);
+        locRig.coreMatB.uniforms.uTime.value = t;
+        locRig.coreMatG.uniforms.uTime.value = t;
+        locRig.orbitRing.rotation.set(1.12, -t * 1.55, 0.38);
+        const sp = (t % 1.2) / 1.2;
+        locRig.sonarRing.scale.setScalar(0.85 + sp * 1.35);
+        locRig.sonarRing.rotation.set(0.55, 0, t * 0.8);
+        locRig.sonarMat.opacity = (1 - sp) * 0.72 * lc.indicatorOp;
       }
-      if (!active.skipCollapse && lc.collapseP > 0.25) {
-        bursts.push({ at: lc.collapseBurstAt, x: cx, y: 70, seedOffset: 6.1, mul: 1.15, spreadX: 2.3, spreadY: 0.9, ignoreGlobalAlpha: true });
-      }
+      threeCtx.renderFrame(t, lc.plateOp, bursts);
+      if (RENDER_PASS !== 'base') fxCtx.clearRect(0, 0, 1920, 1080);
+    } else if (RENDER_PASS !== 'base') {
       paintParticles(fxCtx, t, lc.plateOp, bursts);
     }
   }
@@ -2233,11 +3311,11 @@ window.film.frame(0);
 }
 
 /**
- * 1080p deterministic 2.5D static-image Ken Burns + optical bokeh particle salvage overlay.
+ * 1080p deterministic 2.5D static-image Ken Burns + glacial optical bokeh particle salvage overlay.
  */
 export function renderParallax25dPage(cfg) {
   const tuning = resolveHudTuning(cfg.tuning);
-  const theme = resolveHudTheme(cfg.theme, 'cyan');
+  const theme = resolveHudTheme(cfg.theme, 'glacial');
   const cues = Array.isArray(cfg.cues) ? cfg.cues : [];
   const data = {
     duration: Number(cfg.duration || 4),
@@ -2254,6 +3332,7 @@ export function renderParallax25dPage(cfg) {
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
+<link rel="modulepreload" href="vendor/three.module.js">
 ${preloadTags}
 <style>${buildThemeCssVars(theme, tuning)}${SHARED_STYLE_HEAD}
 #stage { position: fixed; inset: 0; width: 1920px; height: 1080px; overflow: hidden; opacity: 0; }
@@ -2266,10 +3345,12 @@ ${preloadTags}
 <div id="stage">
   <img id="bgImg" alt="" />
   <img id="fgImg" alt="" />
+  <canvas id="threeFxCanvas" width="1920" height="1080"></canvas>
   <canvas id="dust" width="1920" height="1080"></canvas>
 </div>
 <script type="module">
 ${SHARED_RUNTIME_JS}
+${SHARED_THREE_JS}
 const TIMELINE_CFG = ${safeJson(data)};
 const T = TIMELINE_CFG.tuning;
 const TH = TIMELINE_CFG.theme;
@@ -2278,6 +3359,7 @@ const bgImg = document.getElementById('bgImg');
 const fgImg = document.getElementById('fgImg');
 const canvas = document.getElementById('dust');
 const ctx = canvas.getContext('2d');
+const threeCanvas = document.getElementById('threeFxCanvas');
 
 const rng = makeRng(T.particleSeed + 707);
 const moteCount = Math.round(T.parallaxMoteCount * Math.max(0, T.particleDensity));
@@ -2297,15 +3379,30 @@ const MOTES = Array.from({ length: moteCount }, () => {
   };
 });
 
+let threeCtx = null;
+const threeReady = initThreeHudEngine(threeCanvas, {
+  seed: T.particleSeed + 707,
+  density: T.particleDensity * 1.15,
+  glowIntensity: T.glowIntensity,
+  rgb: TH.particleRgb,
+  altRgb: '216, 250, 255',
+  zones: [{ x: 0, y: 0, w: 1920, h: 1080 }],
+  pass: 'combined',
+}).then(eng => { threeCtx = eng; });
+
 window.film = {
   duration: TIMELINE_CFG.duration,
-  ready: Promise.resolve(),
+  ready: threeReady,
   frame(t) {
     let active = null;
     for (const c of TIMELINE_CFG.cues) {
       if (t >= c.start && t <= c.end) { active = c; break; }
     }
-    if (!active) { stage.style.opacity = '0'; return; }
+    if (!active) {
+      stage.style.opacity = '0';
+      if (threeCtx) threeCtx.renderFrame(t, 0, []);
+      return;
+    }
     stage.style.opacity = '1';
     if (bgImg.getAttribute('src') !== active.bgSrc) bgImg.setAttribute('src', active.bgSrc || '');
     if (active.fgSrc) {
@@ -2323,18 +3420,23 @@ window.film = {
     bgImg.style.transform = \`translate(\${(tx * 0.6).toFixed(1)}px, \${(ty * 0.6).toFixed(1)}px) scale(\${(sFrom + (sTo - sFrom) * p).toFixed(4)})\`;
     fgImg.style.transform = \`translate(\${tx.toFixed(1)}px, \${ty.toFixed(1)}px) scale(\${(sFrom + (sTo - sFrom) * p * 1.35).toFixed(4)})\`;
 
-    ctx.clearRect(0, 0, 1920, 1080);
-    if (active.particles !== false && T.glowIntensity > 0) {
-      ctx.save();
-      ctx.globalCompositeOperation = 'lighter';
-      for (const m of MOTES) {
-        const x = ((m.x0 + m.vx * t + Math.sin(t * m.swayFreq + m.phase) * m.swayAmp) % 1920 + 1920) % 1920;
-        const y = ((m.y0 + m.vy * t) % 1080 + 1080) % 1080;
-        const shimmer = 0.62 + 0.38 * Math.sin(t * 2.1 + m.phase);
-        const edgeY = Math.min(1, Math.min(y, 1080 - y) / 80);
-        drawOpticalMote(ctx, x, y, m.r, m.warm ? '255, 226, 158' : TH.particleRgb, m.a * shimmer * edgeY);
+    if (threeCtx) {
+      threeCtx.renderFrame(t, active.particles !== false && T.glowIntensity > 0 ? 1 : 0, []);
+      ctx.clearRect(0, 0, 1920, 1080);
+    } else {
+      ctx.clearRect(0, 0, 1920, 1080);
+      if (active.particles !== false && T.glowIntensity > 0) {
+        ctx.save();
+        ctx.globalCompositeOperation = 'lighter';
+        for (const m of MOTES) {
+          const x = ((m.x0 + m.vx * t + Math.sin(t * m.swayFreq + m.phase) * m.swayAmp) % 1920 + 1920) % 1920;
+          const y = ((m.y0 + m.vy * t) % 1080 + 1080) % 1080;
+          const shimmer = 0.62 + 0.38 * Math.sin(t * 2.1 + m.phase);
+          const edgeY = Math.min(1, Math.min(y, 1080 - y) / 80);
+          drawOpticalMote(ctx, x, y, m.r, m.warm ? '148, 228, 255' : TH.particleRgb, m.a * shimmer * edgeY);
+        }
+        ctx.restore();
       }
-      ctx.restore();
     }
   }
 };

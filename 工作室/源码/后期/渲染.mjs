@@ -15,7 +15,7 @@ import { 编译时间线 } from './编译与分流.mjs';
 import { HUD_OPTICAL_TUNING } from './HUD模板.mjs';
 
 const HUD_DUAL_PASS_MARKER = '<!-- HUD_DUAL_PASS_V2 -->';
-const OPTICAL_COMPOSITE_REV = 'optical_v3';
+const OPTICAL_COMPOSITE_REV = 'optical_v5_three3d';
 
 export function mergeOverlayWindows(specs, opts = 0.5) {
   const gapSec = typeof opts === 'number' ? opts : Number(opts?.gapSec ?? 0.5);
@@ -253,6 +253,16 @@ async function renderOverlayAlphaWindows({ projDir, plan, bins, gpuLockPath }) {
       fs.mkdirSync(path.join(stageDir, 'fonts'), { recursive: true });
       if (fs.existsSync(fontAbs)) {
         fs.copyFileSync(fontAbs, path.join(stageDir, 'fonts', 'NotoSansSC-Bold.ttf'));
+      }
+      const vendorSrcDir = path.join(projDir, 'pages', 'vendor');
+      if (fs.existsSync(vendorSrcDir)) {
+        const vendorDstDir = path.join(stageDir, 'pages', 'vendor');
+        fs.mkdirSync(vendorDstDir, { recursive: true });
+        for (const vf of fs.readdirSync(vendorSrcDir)) {
+          if (/\.(?:m?js)$/iu.test(vf)) {
+            fs.copyFileSync(path.join(vendorSrcDir, vf), path.join(vendorDstDir, vf));
+          }
+        }
       }
       const writeStagedPages = (passMode) => {
         for (const p of winPages) {

@@ -455,14 +455,14 @@ test('反编译含定制 HUD 页与音频 #t 裁切的旧工程并重编译时�
   }
 });
 
-test('HUD 模板光学精修保持确定性 frame(t)、零 rAF、双通道标记、v3 动效常量与水晶 SFX 合成', () => {
+test('HUD 模板光学精修保持确定性 frame(t)、零 rAF、双通道标记、v5 冰原深海高能全息与水晶 SFX 合成', () => {
   assert.ok(HUD_OPTICAL_TUNING.glowIntensity > 1.0);
   assert.ok(HUD_OPTICAL_TUNING.backdropBlurPx > 0);
-  assert.ok(HUD_OPTICAL_TUNING.gridOpacity >= 0);
+  assert.equal(HUD_OPTICAL_TUNING.gridOpacity, 0);
   assert.ok(HUD_OPTICAL_TUNING.rimSweepPeriodSec > 0);
   assert.ok(HUD_OPTICAL_TUNING.collapseDurationSec > 0);
   assert.equal(HUD_OPTICAL_TUNING.showLikesDefault, true);
-  assert.ok(HUD_THEMES.cyan && HUD_THEMES.gold && HUD_THEMES.crimson);
+  assert.ok(HUD_THEMES.glacial && HUD_THEMES.copper && HUD_THEMES.brLive && HUD_THEMES.cyan && HUD_THEMES.gold && HUD_THEMES.crimson);
 
   const liveHtml = renderLiveHudPage({
     duration: 5,
@@ -483,13 +483,25 @@ test('HUD 模板光学精修保持确定性 frame(t)、零 rAF、双通道标记
     cues: [{ start: 0, end: 4, bgSrc: '../assets/still.png' }],
   });
 
-  for (const [name, html] of [['live', liveHtml], ['sys', sysHtml], ['loc', locHtml], ['par', parHtml]]) {
-    assert.ok(html.includes('window.film = {'), `${name} 缺少 window.film`);
-    assert.ok(html.includes('frame(t)'), `${name} 缺少 frame(t)`);
-    assert.ok(!html.includes('requestAnimationFrame'), `${name} 严禁使用 requestAnimationFrame`);
-    assert.ok(!html.includes('Math.random('), `${name} 严禁使用 Math.random`);
-    assert.ok(!html.includes('Date.now('), `${name} 严禁使用 Date.now`);
-    assert.ok(html.includes('tabular-nums'), `${name} 应启用 tabular-nums`);
+  const scriptCheckTmp = fs.mkdtempSync(path.join(TEST_BASE, '.hud-syntax-'));
+  try {
+    for (const [name, html] of [['live', liveHtml], ['sys', sysHtml], ['loc', locHtml], ['par', parHtml]]) {
+      assert.ok(html.includes('window.film = {'), `${name} 缺少 window.film`);
+      assert.ok(html.includes('frame(t)'), `${name} 缺少 frame(t)`);
+      assert.ok(!html.includes('requestAnimationFrame'), `${name} 严禁使用 requestAnimationFrame`);
+      assert.ok(!html.includes('Math.random('), `${name} 严禁使用 Math.random`);
+      assert.ok(!html.includes('Date.now('), `${name} 严禁使用 Date.now`);
+      assert.ok(html.includes('tabular-nums'), `${name} 应启用 tabular-nums`);
+      assert.ok(html.includes('vendor/three.module.js'), `${name} 应挂载离线 Three.js`);
+      assert.ok(html.includes('THREE.AdditiveBlending'), `${name} 应启用 Three.js AdditiveBlending 体积发光`);
+      const sm = html.match(/<script type="module">([\s\S]*?)<\/script>/u);
+      assert.ok(sm && sm[1], `${name} 缺少内联 module 脚本`);
+      const tmpScript = path.join(scriptCheckTmp, `${name}.mjs`);
+      fs.writeFileSync(tmpScript, sm[1], 'utf8');
+      execFileSync(process.execPath, ['--check', tmpScript], { stdio: 'pipe' });
+    }
+  } finally {
+    fs.rmSync(scriptCheckTmp, { recursive: true, force: true });
   }
   for (const html of [liveHtml, sysHtml, locHtml]) {
     assert.ok(html.includes('<!-- HUD_DUAL_PASS_V2 -->'));
@@ -499,10 +511,20 @@ test('HUD 模板光学精修保持确定性 frame(t)、零 rAF、双通道标记
     assert.ok(html.includes('rim-sweep-core'));
     assert.ok(html.includes('computeLifecycle'));
   }
+  const liveDefaultHtml = renderLiveHudPage({
+    duration: 5,
+    windows: [{ start: 0.2, end: 3.0 }],
+  });
+  assert.ok(liveDefaultHtml.includes(HUD_THEMES.glacial.accentHex));
   assert.ok(liveHtml.includes(HUD_THEMES.gold.accentHex));
   assert.ok(liveHtml.includes('"tiltYDeg": 3.5'));
   assert.ok(liveHtml.includes('likesDock'));
+  assert.ok(liveHtml.includes('lensGaugeL') && liveHtml.includes('lensGaugeR'));
+  assert.ok(liveHtml.includes('syncBroadcastFrame'));
+  assert.ok(!liveHtml.includes('cornerTL') && !liveHtml.includes('CAM.01 // LIVE.FEED'));
+  assert.ok(sysHtml.includes(HUD_THEMES.cyan.accentHex));
   assert.ok(sysHtml.includes('warnLockBrackets'));
+  assert.ok(locHtml.includes('syncOpenCinemaFrame'));
   assert.ok(locHtml.includes('reticleOuter'));
 
   // Verify muteDefaultSfx switch
