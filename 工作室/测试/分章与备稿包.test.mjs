@@ -286,6 +286,33 @@ test('分章导出、批量建章、编剧备稿包防剧透切片与设定同�
     assert.match(packCh4.备稿正文, /T3 规则条款|T3规则已生效/);
     assert.doesNotMatch(packCh4.备稿正文, /第五章后期禁止泄漏条目/);
     assert.doesNotMatch(packCh4.备稿正文, /Ch006 的远期机密不能剧透/);
+
+    // 9. [C4] LOC 场景台账三大边界：数据行含“第3章”不被误判表头、“卷2·第15章”解析为15、保留行内未来剧透分句被剥离
+    fs.writeFileSync(
+      path.join(settingDir, 'LOC_场景台账.md'),
+      [
+        '# 场景台账',
+        '',
+        '| 编号 | 备注说明 |',
+        '| --- | --- |',
+        '| N1 | 第3章补注摘要 |',
+        '| N2 | 第9章备注不应被误识别为台账表头后拦截 |',
+        '',
+        '| 编号 | 场景 / 营地阶段 | 首次出现章 | 关键戏份说明 |',
+        '| --- | --- | :---: | --- |',
+        '| L1 | 风雪营地 | Ch04 | Ch4 登场；Ch18 开三宝箱、Ch20 返程 |',
+        '| L2 | 卷二火山遗迹 | 卷2·第15章 | 卷二隐藏终局剧透 |',
+      ].join('\n'),
+      'utf8',
+    );
+    const packLocC4 = cli('编剧 备稿包', ['--章', '4', '--上集', 'EP03']);
+    assert.match(packLocC4.备稿正文, /N1 \| 第3章补注摘要/);
+    assert.match(packLocC4.备稿正文, /N2 \| 第9章备注不应被误识别为台账表头后拦截/);
+    assert.match(packLocC4.备稿正文, /风雪营地/);
+    assert.match(packLocC4.备稿正文, /Ch4 登场/);
+    assert.doesNotMatch(packLocC4.备稿正文, /Ch18|开三宝箱|Ch20|返程/);
+    assert.doesNotMatch(packLocC4.备稿正文, /卷二火山遗迹|卷二隐藏终局剧透/);
+    assert.match(packLocC4.备稿正文, /自第15章起/);
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
   }

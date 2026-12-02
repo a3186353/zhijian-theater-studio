@@ -1,8 +1,31 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
+import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { createBridgeServer } from '../源码/红队网页桥/服务.mjs';
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const BRIDGE_HDR = { 'X-Studio-Bridge': '1' };
+const JSON_BRIDGE_HDR = { 'Content-Type': 'application/json', 'X-Studio-Bridge': '1' };
+
+function rawHttpRequest({ port, method = 'GET', path = '/', headers = {}, body = null }) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, method, path, headers }, res => {
+      const chunks = [];
+      res.on('data', c => chunks.push(c));
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        let json = null;
+        try { json = text ? JSON.parse(text) : null; } catch {}
+        resolve({ status: res.statusCode, headers: res.headers, text, json });
+      });
+    });
+    req.on('error', reject);
+    if (body) req.write(body);
+    req.end();
+  });
+}
 
 function startMockExtension(baseUrl, handler, { maxConcurrent = 2 } = {}) {
   let stopped = false;
@@ -16,7 +39,7 @@ function startMockExtension(baseUrl, handler, { maxConcurrent = 2 } = {}) {
         continue;
       }
       try {
-        const res = await fetch(`${baseUrl}/bridge/next-task?version=1.2.0`, { signal: ac.signal });
+        const res = await fetch(`${baseUrl}/bridge/next-task?version=1.2.0`, { headers: BRIDGE_HDR, signal: ac.signal });
         if (!res.ok) {
           await sleep(30);
           continue;
@@ -32,7 +55,7 @@ function startMockExtension(baseUrl, handler, { maxConcurrent = 2 } = {}) {
               const replyPayload = await handler(data);
               await fetch(`${baseUrl}/bridge/task-result`, {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: JSON_BRIDGE_HDR,
                 body: JSON.stringify({ taskId: data.taskId, slotIndex: data.slotIndex, ...replyPayload }),
                 signal: ac.signal,
               });
@@ -91,19 +114,19 @@ test('红队网页桥：支持健康检查、OpenAI 接口、模型/笔记透传
     const longChinese = '第6集分场测试正文：田啸进入黑牙猪领地。'.repeat(120);
     const reviewRes = await fetch(`${baseUrl}/review`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: JSON_BRIDGE_HDR,
       body: JSON.stringify({ prompt: longChinese, modelMode: 'pro', notebookName: 'IP004设定集' }),
     });
     assert.equal(reviewRes.status, 200);
     const reviewBody = await reviewRes.json();
     assert.equal(reviewBody.ok, true);
-    assert.equal(reviewBody.modelMode, 'pro');
+    assert.equal(reviewBody.modelMode, 'carbon');
     assert.equal(reviewBody.notebookName, 'IP004设定集');
     assert.match(reviewBody.reply, /必改硬伤/);
 
     const oaiRes = await fetch(`${baseUrl}/v1/chat/completions`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: JSON_BRIDGE_HDR,
       body: JSON.stringify({
         model: 'gemini-web-thinking',
         notebook: '避坑池笔记',
@@ -117,8 +140,8 @@ test('红队网页桥：支持健康检查、OpenAI 接口、模型/笔记透传
     const oaiBody = await oaiRes.json();
     assert.equal(oaiBody.object, 'chat.completion');
     assert.equal(oaiBody.choices[0].finish_reason, 'stop');
-    assert.match(oaiBody.choices[0].message.content, /模型:thinking\|笔记:避坑池笔记/);
-    assert.equal(seenTasks[1].modelMode, 'thinking');
+    assert.match(oaiBody.choices[0].message.content, /模型:neon\|笔记:避坑池笔记/);
+    assert.equal(seenTasks[1].modelMode, 'neon');
     assert.equal(seenTasks[1].notebookName, '避坑池笔记');
   } finally {
     await stopExt();
@@ -151,20 +174,20 @@ test('红队网页桥：支持双标签页2并发错峰分配，超额第3并发
     await sleep(60);
     const p1 = fetch(`${baseUrl}/review`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: JSON_BRIDGE_HDR,
       body: JSON.stringify({ prompt: '第一条任务' }),
     });
     await sleep(20);
     const p2 = fetch(`${baseUrl}/review`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: JSON_BRIDGE_HDR,
       body: JSON.stringify({ prompt: '第二条并发任务' }),
     });
 
     await sleep(30);
     const thirdRes = await fetch(`${baseUrl}/review`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: JSON_BRIDGE_HDR,
       body: JSON.stringify({ prompt: '超额第三条并发' }),
     });
     assert.equal(thirdRes.status, 429);
@@ -182,7 +205,7 @@ test('红队网页桥：支持双标签页2并发错峰分配，超额第3并发
     // 紧接着同一批次继续连发 2 条，验证单槽强制遵守冷却间隔
     const p4 = fetch(`${baseUrl}/review`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: JSON_BRIDGE_HDR,
       body: JSON.stringify({ prompt: '第四条（应触发单槽冷却）' }),
     });
     const res4 = await p4;
@@ -224,14 +247,14 @@ test('红队网页桥：支持 /bridge/reload-extension 热重载下发，且遇
 
   try {
     await sleep(60);
-    const reloadRes = await fetch(`${baseUrl}/bridge/reload-extension`, { method: 'POST' });
+    const reloadRes = await fetch(`${baseUrl}/bridge/reload-extension`, { method: 'POST', headers: BRIDGE_HDR });
     assert.equal(reloadRes.status, 200);
     await sleep(60);
     assert.equal(reloadReceived, true);
 
     const res = await fetch(`${baseUrl}/review`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: JSON_BRIDGE_HDR,
       body: JSON.stringify({ prompt: '待审内容' }),
     });
     assert.equal(res.status, 403);
@@ -240,6 +263,127 @@ test('红队网页桥：支持 /bridge/reload-extension 热重载下发，且遇
     assert.equal(dispatchCount, 1);
   } finally {
     await stopExt();
+    await bridge.close();
+  }
+});
+
+test('[C1] 红队网页桥安全加固：拦截非法 Host / 网页 Origin / 缺失桥接头 / 非法 targetUrl，并硬钳制并发<=2', async () => {
+  const bridge = createBridgeServer({
+    port: 0,
+    maxConcurrent: 5, // 应强制钳制为 2
+    minIntervalMs: 30,
+    minStartGapMs: 5,
+    pollTimeoutMs: 400,
+    waitConnectMs: 500,
+  });
+  const addr = await bridge.listen();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    // 1. maxConcurrent > 2 自动钳制为 2
+    const healthRes = await fetch(`${baseUrl}/health`);
+    assert.equal(healthRes.status, 200);
+    const health = await healthRes.json();
+    assert.equal(health.maxConcurrent, 2, 'maxConcurrent 必须硬钳制 <= 2');
+
+    // 2. 非法 Host（防 DNS Rebinding）返回 403
+    const badHost = await rawHttpRequest({
+      port: addr.port,
+      method: 'GET',
+      path: '/bridge/next-task',
+      headers: { Host: `evil.rebind.example:${addr.port}`, 'X-Studio-Bridge': '1' },
+    });
+    assert.equal(badHost.status, 403);
+    assert.equal(badHost.json?.code, 'FORBIDDEN_HOST');
+
+    // 3. 普通网页 Origin 返回 403；浏览器扩展 Origin + OPTIONS 预检放行 204
+    const webOrigin = await rawHttpRequest({
+      port: addr.port,
+      method: 'POST',
+      path: '/review',
+      headers: {
+        Host: `127.0.0.1:${addr.port}`,
+        Origin: 'https://malicious.site',
+        'Content-Type': 'application/json',
+        'X-Studio-Bridge': '1',
+      },
+      body: JSON.stringify({ prompt: '偷发请求' }),
+    });
+    assert.equal(webOrigin.status, 403);
+    assert.equal(webOrigin.json?.code, 'FORBIDDEN_ORIGIN');
+
+    const extPreflight = await rawHttpRequest({
+      port: addr.port,
+      method: 'OPTIONS',
+      path: '/bridge/task-result',
+      headers: {
+        Host: `127.0.0.1:${addr.port}`,
+        Origin: 'chrome-extension://abcdefghijklmnop',
+      },
+    });
+    assert.equal(extPreflight.status, 204);
+    assert.equal(extPreflight.headers['access-control-allow-origin'], 'chrome-extension://abcdefghijklmnop');
+    assert.match(String(extPreflight.headers['access-control-allow-headers'] || ''), /X-Studio-Bridge/i);
+
+    // 4. 缺失 X-Studio-Bridge: 1 请求头返回 403（覆盖 /review, /v1/chat/completions, /bridge/*）
+    for (const [method, reqPath] of [
+      ['POST', '/review'],
+      ['POST', '/v1/chat/completions'],
+      ['GET', '/bridge/next-task'],
+      ['POST', '/bridge/reload-extension'],
+    ]) {
+      const noHdr = await rawHttpRequest({
+        port: addr.port,
+        method,
+        path: reqPath,
+        headers: { Host: `127.0.0.1:${addr.port}`, 'Content-Type': 'application/json' },
+        body: method === 'POST' ? '{}' : null,
+      });
+      assert.equal(noHdr.status, 403, `${method} ${reqPath} 缺失桥接头应返回 403`);
+      assert.equal(noHdr.json?.code, 'MISSING_BRIDGE_HEADER');
+    }
+
+    // 4b. /bridge/* 带合法扩展 Origin（chrome-extension:// / moz-extension://）时兼容未热重载旧扩展，无 X-Studio-Bridge 也放行
+    const legacyExtPoll = await rawHttpRequest({
+      port: addr.port,
+      method: 'GET',
+      path: '/bridge/next-task?version=1.2.0&idleOnly=1',
+      headers: {
+        Host: `127.0.0.1:${addr.port}`,
+        Origin: 'chrome-extension://abcdefghijklmnop',
+      },
+    });
+    assert.equal(legacyExtPoll.status, 200, '已加载扩展带合法 chrome-extension:// Origin 访问 /bridge/* 应兼容放行');
+    assert.equal(legacyExtPoll.json?.idle, true);
+
+    const webBridgePoll = await rawHttpRequest({
+      port: addr.port,
+      method: 'GET',
+      path: '/bridge/next-task?idleOnly=1',
+      headers: {
+        Host: `127.0.0.1:${addr.port}`,
+        Origin: 'https://malicious.site',
+        'X-Studio-Bridge': '1',
+      },
+    });
+    assert.equal(webBridgePoll.status, 403, '网页 Origin 访问 /bridge/* 一律返回 403');
+    assert.equal(webBridgePoll.json?.code, 'FORBIDDEN_ORIGIN');
+
+    // 5. /review 非法 targetUrl 返回 400
+    const badUrlRes = await fetch(`${baseUrl}/review`, {
+      method: 'POST',
+      headers: JSON_BRIDGE_HDR,
+      body: JSON.stringify({ prompt: '测试', targetUrl: 'https://evil.example/phish' }),
+    });
+    assert.equal(badUrlRes.status, 400);
+    const badUrlBody = await badUrlRes.json();
+    assert.equal(badUrlBody.code, 'INVALID_TARGET_URL');
+
+    // 6. manifest.json 不再包含未使用的 storage 权限
+    const manifestPath = fileURLToPath(new URL('../源码/红队网页桥/extension/manifest.json', import.meta.url));
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    assert.ok(!manifest.permissions.includes('storage'), 'manifest.json 应移除未使用的 storage 权限');
+  } finally {
     await bridge.close();
   }
 });

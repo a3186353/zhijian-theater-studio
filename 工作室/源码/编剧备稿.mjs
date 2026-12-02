@@ -355,6 +355,66 @@ function 提取上集状态(stateText, prevEp) {
   return [...header, dataRows.at(-1)].join('\n');
 }
 
+function 提取台账首现章号(cell) {
+  const text = String(cell ?? '').replace(/\*\*/gu, '').trim();
+  const explicit = text.match(/Ch\s*0*(\d+)|第\s*0*(\d+)\s*章/iu);
+  if (explicit) return Number(explicit[1] ?? explicit[2]);
+  const plain = text.match(/^\s*0*(\d+)\b/u) ?? text.match(/(\d+)/u);
+  return plain ? Number(plain[1]) : null;
+}
+
+function 含未来章节引用(text, maxCh) {
+  for (const m of String(text ?? '').matchAll(/Ch\s*0*(\d+)|第\s*0*(\d+)\s*章/giu)) {
+    const n = Number(m[1] ?? m[2]);
+    if (Number.isFinite(n) && n > maxCh) return true;
+  }
+  return false;
+}
+
+function 过滤台账单元格未来剧透(cell, maxCh) {
+  if (!含未来章节引用(cell, maxCh)) return cell;
+  // 1. 先剔除括号内指向未来章节的补充说明
+  let cleaned = String(cell).replace(/[（(][^）)]*[）)]/gu, m => (含未来章节引用(m, maxCh) ? '' : m));
+  // 2. 将跨未来范围（如 Ch16–Ch20 / 第16—20章，起点<=maxCh且终点>maxCh）截断为已解锁起点
+  cleaned = cleaned.replace(
+    /(Ch\s*0*(\d+)|第\s*0*(\d+)\s*章)\s*[—\-–~至]\s*(?:Ch\s*0*(\d+)|第?\s*0*(\d+)\s*章?)/giu,
+    (full, startExpr, chA, zhA, chB, zhB) => {
+      const s = Number(chA ?? zhA);
+      const e = Number(chB ?? zhB);
+      if (s <= maxCh && e > maxCh) return startExpr;
+      return full;
+    },
+  );
+  if (!含未来章节引用(cleaned, maxCh)) {
+    return cleaned.trim() || `[> 第 ${maxCh} 章已屏蔽]`;
+  }
+  // 3. 按大句（。；;）与小分句（、，,→/）剔除指向未来章节的剧透分句及其后置延续
+  const majorParts = cleaned.split(/([。；;])/u);
+  const keptMajors = [];
+  for (let i = 0; i < majorParts.length; i += 2) {
+    const clause = majorParts[i] ?? '';
+    const sep = majorParts[i + 1] ?? '';
+    if (!clause.trim()) continue;
+    if (!含未来章节引用(clause, maxCh)) {
+      keptMajors.push(clause.trim() + sep);
+      continue;
+    }
+    const subParts = clause.split(/([、，,→]|->|\s*\/\s*)/u);
+    const keptSubs = [];
+    for (let j = 0; j < subParts.length; j += 2) {
+      const sub = subParts[j] ?? '';
+      const subSep = subParts[j + 1] ?? '';
+      if (!sub.trim()) continue;
+      if (含未来章节引用(sub, maxCh)) break;
+      keptSubs.push(sub.trim() + subSep);
+    }
+    const rebuilt = keptSubs.join('').replace(/[、，,→/\-\s]+$/u, '').trim();
+    if (rebuilt) keptMajors.push(rebuilt + sep);
+  }
+  const result = keptMajors.join('').replace(/[。；;、，,→/\-\s]+$/u, '').trim();
+  return result || `[> 第 ${maxCh} 章已屏蔽]`;
+}
+
 function 提取按章过滤台账(tableText, maxCh, itemLabel = '道具/生物') {
   const lines = tableText.split(/\r?\n/u);
   const out = [];
@@ -368,7 +428,7 @@ function 提取按章过滤台账(tableText, maxCh, itemLabel = '道具/生物')
     if (trimmed.startsWith('|')) {
       const cells = trimmed.split('|').slice(1, -1).map(s => s.trim());
       if (!inTable) {
-        const idx = cells.findIndex(c => /首次|出现章|起始章|章/u.test(c));
+        const idx = cells.findIndex(c => /首次|出现章|起始章/u.test(c));
         if (idx !== -1) {
           inTable = true;
           chColIdx = idx;
@@ -384,11 +444,15 @@ function 提取按章过滤台账(tableText, maxCh, itemLabel = '道具/生物')
       }
       if (inTable && chColIdx >= 0) {
         const cell = cells[chColIdx] ?? '';
-        const m = cell.match(/(?:Ch|第)?\s*0*(\d+)/iu);
-        if (m && Number(m[1]) > maxCh) {
-          blockedChapters.push(`第${Number(m[1])}章`);
+        const chNum = 提取台账首现章号(cell);
+        if (chNum !== null && chNum > maxCh) {
+          blockedChapters.push(`第${chNum}章`);
           continue;
         }
+        const filteredCells = cells.map(c => 过滤台账单元格未来剧透(c, maxCh));
+        const changed = filteredCells.some((c, idx) => c !== cells[idx]);
+        out.push(changed ? `| ${filteredCells.join(' | ')} |` : line);
+        continue;
       }
       out.push(line);
     } else {

@@ -97,7 +97,11 @@ export function createBridgeServer({
     throw new Error(`出于安全隔离限制，仅允许绑定本机地址 127.0.0.1（收到: ${host}）`);
   }
 
-  const effectiveMaxConcurrent = Math.max(1, Number(maxConcurrent) || 2);
+  const parsedConcurrent = Number(maxConcurrent);
+  const effectiveMaxConcurrent = Math.min(
+    2,
+    Math.max(1, Number.isFinite(parsedConcurrent) && parsedConcurrent > 0 ? Math.floor(parsedConcurrent) : 2),
+  );
   const effectiveStartGapMs = minStartGapMs !== undefined
     ? Math.max(0, Number(minStartGapMs) || 0)
     : Math.min(2500, Math.floor(minIntervalMs / 2));
@@ -356,8 +360,46 @@ export function createBridgeServer({
   }
 
   const server = http.createServer(async (req, res) => {
-    const reqUrl = new URL(req.url || '/', `http://${host}:${port}`);
+    const actualPort = server.address()?.port || port;
+    const rawHost = String(req.headers.host || '').trim().toLowerCase();
+    const allowedHosts = new Set([`127.0.0.1:${actualPort}`, `localhost:${actualPort}`]);
+    if (!allowedHosts.has(rawHost)) {
+      sendJson(res, 403, { ok: false, code: 'FORBIDDEN_HOST', error: '非法 Host 请求头，仅允许本机回环地址访问' });
+      return;
+    }
+
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    const isExtensionOrigin = /^(?:chrome|moz)-extension:\/\//i.test(origin);
+    if (origin) {
+      if (!isExtensionOrigin) {
+        sendJson(res, 403, { ok: false, code: 'FORBIDDEN_ORIGIN', error: '禁止网页 Origin 访问本地红队网页桥' });
+        return;
+      }
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+    }
+
+    const reqUrl = new URL(req.url || '/', `http://${host}:${actualPort}`);
     const pathname = reqUrl.pathname;
+
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, {
+        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type, X-Studio-Bridge',
+        'Access-Control-Max-Age': '600',
+      });
+      res.end();
+      return;
+    }
+
+    const isBridgeRoute = pathname.startsWith('/bridge/');
+    const requiresBridgeHeader = pathname === '/review'
+      || pathname === '/v1/chat/completions'
+      || (isBridgeRoute && !isExtensionOrigin);
+    if (requiresBridgeHeader && String(req.headers['x-studio-bridge'] || '').trim() !== '1') {
+      sendJson(res, 403, { ok: false, code: 'MISSING_BRIDGE_HEADER', error: '缺少必需请求头 X-Studio-Bridge: 1' });
+      return;
+    }
 
     if (req.method === 'GET' && pathname === '/health') {
       const now = Date.now();
@@ -514,9 +556,14 @@ export function createBridgeServer({
         sendJson(res, 400, { ok: false, error: '缺少非空 prompt 字符串' });
         return;
       }
+      const targetUrl = typeof body.targetUrl === 'string' ? body.targetUrl.trim() : '';
+      if (targetUrl && !targetUrl.startsWith('https://gemini.google.com/')) {
+        sendJson(res, 400, { ok: false, code: 'INVALID_TARGET_URL', error: 'targetUrl 仅允许 https://gemini.google.com/ 前缀链接' });
+        return;
+      }
       const outcome = await executeSerialTask({
         prompt,
-        targetUrl: typeof body.targetUrl === 'string' ? body.targetUrl.trim() : '',
+        targetUrl,
         modelMode: body.modelMode ?? body.model ?? null,
         notebookName: body.notebookName ?? body.notebook ?? null,
         resetChat: body.resetChat !== false,
@@ -630,7 +677,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const host = typeof cli.host === 'string' ? cli.host : '127.0.0.1';
   const port = cli.port !== undefined ? Number(cli.port) : 18765;
   const minIntervalMs = cli['cooldown-ms'] !== undefined ? Number(cli['cooldown-ms']) : 6000;
-  const maxConcurrent = cli['max-concurrent'] !== undefined ? Number(cli['max-concurrent']) : 2;
+  const rawConcurrent = cli['max-concurrent'] !== undefined ? Number(cli['max-concurrent']) : 2;
+  const maxConcurrent = Math.min(2, Math.max(1, Number.isFinite(rawConcurrent) && rawConcurrent > 0 ? Math.floor(rawConcurrent) : 2));
   const logDir = typeof cli['log-dir'] === 'string' && cli['log-dir'].trim() ? cli['log-dir'].trim() : '';
 
   if (logDir) {

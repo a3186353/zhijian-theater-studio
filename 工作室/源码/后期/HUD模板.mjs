@@ -198,11 +198,19 @@ html, body {
 }
 
 /* Dual-pass rendering modes:
-   - combined (default): standalone preview / full film.html (backdrop-filter + mix-blend-mode: screen)
-   - base: FFmpeg Pass 1 (--alpha) smoked glass plate + tactical grid + crisp typography
-   - glow: FFmpeg Pass 2 transparent additive bloom + rim sweep + particles over #000000 stage */
+   - combined (default): standalone preview / film.html (note: iframe backdrop-filter does NOT pierce parent <video>; real frosted glass is composited by FFmpeg in 渲染.mjs)
+   - base: FFmpeg Pass 1 (--alpha) smoked glass plate + tactical grid + crisp typography (zero bloom alpha fringe, backdrop-filter disabled)
+   - glow: FFmpeg Pass 2 transparent additive bloom + rim sweep + particles over #000000 stage canvas */
 html[data-pass="glow"], html[data-pass="glow"] body {
   background: transparent !important;
+}
+html[data-pass="base"] .plate-bg {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+html[data-pass="base"] .bubble-bg {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
 }
 html[data-pass="base"] .glow-only,
 html[data-pass="base"] #fxGlowCanvas {
@@ -1343,10 +1351,11 @@ const FLOAT_REACTIONS = TIMELINE_CFG.showLikes
     })
   : [];
 
-let framesSynced = false;
-function ensureFrames() {
-  if (framesSynced) return;
-  framesSynced = true;
+let lastFrameSig = '';
+function ensureFrames(force = false) {
+  const sig = \`\${livePlate.offsetWidth}x\${livePlate.offsetHeight}|\${telPlate.offsetWidth}x\${telPlate.offsetHeight}\`;
+  if (!force && sig === lastFrameSig) return;
+  lastFrameSig = sig;
   const common = {
     chamfer: 14,
     chromaPx: T.chromaOffsetPx,
@@ -1380,7 +1389,8 @@ const paintParticles = createHudParticleSystem({
 
 const ROW_STEP = 68;
 const fontReady = document.fonts.load('700 27px VerifiedNotoSC').then(() => {
-  ensureFrames();
+  lastFrameSig = '';
+  ensureFrames(true);
 });
 
 window.film = {
@@ -1555,7 +1565,6 @@ window.film = {
       }
       if (g.w.tempText && tempTxtEl.textContent !== g.w.tempText) {
         tempTxtEl.textContent = g.w.tempText;
-        framesSynced = false;
         ensureFrames();
       }
       const baseYi = Number(g.w.baseYi ?? 1.28);
@@ -2232,6 +2241,7 @@ export function renderParallax25dPage(cfg) {
   const cues = Array.isArray(cfg.cues) ? cfg.cues : [];
   const data = {
     duration: Number(cfg.duration || 4),
+    fps: Number(cfg.fps || 24),
     cues,
     tuning,
     theme,

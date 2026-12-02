@@ -955,3 +955,40 @@ test('guardToonflowMcpWrite 忽略顶层 VueFlow 瞬态字段并按 20 节点分
     fs.rmSync(temp, { recursive: true, force: true });
   }
 });
+
+test('[R7] verify_all_sync 提示词长度门禁：超 4000 字记入 warnings，超 5000 字硬阻断并附分段明细', () => {
+  const { temp, toonsDir } = buildTempFixtureProject('.prompt-len-gate-');
+  try {
+    const c42Path = path.join(toonsDir, '42 制作｜第2集.json');
+    const c42 = JSON.parse(fs.readFileSync(c42Path, 'utf8'));
+    const vg = c42.nodes.find(n => n.id === 'vg-long');
+    const origPrompt = vg.data.prompt;
+
+    // 1. 4100 chars (>4000 creation cap, <=5000 local hard cap) -> allowed with warning
+    const warnPrompt = `【00.0–12.0 秒｜主段】${origPrompt}${'寒风扫过雪林树梢。'.repeat(455)}`;
+    assert.ok(warnPrompt.length > 4000 && warnPrompt.length < 4900);
+    vg.data.prompt = warnPrompt;
+    vg.data.promptModel = [[{ text: warnPrompt }]];
+    fs.writeFileSync(c42Path, JSON.stringify(c42, null, 2));
+    const warnRes = verifyAllSync({ toonsDir, offline: true });
+    assert.equal(warnRes.允许手点, true, warnRes.错误.join('\n'));
+    assert.ok(warnRes.warnings.length >= 1, '超 4000 字应记入 warnings');
+    assert.match(warnRes.warnings.join('\n'), /超出创作硬顶 4000 字/);
+
+    // 2. >5000 chars -> blocked (ok: false) with per-segment breakdown and updated wording
+    const blockPrompt = `【00.0–12.0 秒｜前段】${origPrompt}${'镜头跟拍踏雪推进。'.repeat(300)}\n【12.0–25.0 秒｜后段】${'主角侧身警觉张望。'.repeat(300)}`;
+    assert.ok(blockPrompt.length > 5000);
+    vg.data.prompt = blockPrompt;
+    vg.data.promptModel = blockPrompt.split('\n').map(line => [{ text: line }]);
+    fs.writeFileSync(c42Path, JSON.stringify(c42, null, 2));
+    const blockRes = verifyAllSync({ toonsDir, offline: true });
+    assert.equal(blockRes.允许手点, false);
+    assert.equal(blockRes.状态, 'blocked');
+    const errText = blockRes.错误.join('\n');
+    assert.match(errText, /超出本地上限 5000 字/);
+    assert.match(errText, /整段展开目标 ≤ 4500 字（创作硬顶 ≤ 4000 字）/);
+    assert.match(errText, /逐段明细（共 2 段/);
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});

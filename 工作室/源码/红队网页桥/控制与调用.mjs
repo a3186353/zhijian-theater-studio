@@ -13,6 +13,11 @@ const DEFAULT_HOST = '127.0.0.1';
 const DEFAULT_PORT = 18765;
 const DEFAULT_COOLDOWN_MS = 6000;
 const DEFAULT_MAX_CONCURRENT = 2;
+const BRIDGE_HEADERS = Object.freeze({ 'X-Studio-Bridge': '1' });
+const clampConcurrent = (val) => {
+  const n = Number(val);
+  return Math.min(2, Math.max(1, Number.isFinite(n) && n > 0 ? Math.floor(n) : DEFAULT_MAX_CONCURRENT));
+};
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 const DEFAULT_REDTEAM_SYSTEM = `你是《纸间剧场》漫剧独立红队盲审官。请完全站在“没看过原著、刷手机看漫剧的路人观众”视角，对照我发给你的【原著备稿参考】与【待审剧本/分镜词】，不客气地挑刺，只抓以下 4 类硬伤（没问题的不用夸）：
@@ -71,6 +76,7 @@ async function fetchHealth(baseUrl) {
 }
 
 async function start(port = DEFAULT_PORT, cooldownMs = DEFAULT_COOLDOWN_MS, maxConcurrent = DEFAULT_MAX_CONCURRENT) {
+  const safeConcurrent = clampConcurrent(maxConcurrent);
   const baseUrl = `http://${DEFAULT_HOST}:${port}/`;
   const previous = readRecord();
   const running = await fetchHealth(baseUrl);
@@ -82,7 +88,7 @@ async function start(port = DEFAULT_PORT, cooldownMs = DEFAULT_COOLDOWN_MS, maxC
   }
 
   fs.mkdirSync(logDir, { recursive: true });
-  const cmdLine = `"${process.execPath}" "${serverScript}" --host ${DEFAULT_HOST} --port ${port} --cooldown-ms ${cooldownMs} --max-concurrent ${maxConcurrent} --log-dir "${logDir}"`;
+  const cmdLine = `"${process.execPath}" "${serverScript}" --host ${DEFAULT_HOST} --port ${port} --cooldown-ms ${cooldownMs} --max-concurrent ${safeConcurrent} --log-dir "${logDir}"`;
   const pidRaw = runPS(
     '$si = New-CimInstance -ClassName Win32_ProcessStartup -Namespace root/cimv2 -ClientOnly -Property @{ ShowWindow = [uint16]0 };' +
     '$res = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = ' + psQuote(cmdLine) + '; CurrentDirectory = ' + psQuote(studioRoot) + '; ProcessStartupInformation = $si };' +
@@ -106,7 +112,7 @@ async function start(port = DEFAULT_PORT, cooldownMs = DEFAULT_COOLDOWN_MS, maxC
     Script: serverScript,
     Host: DEFAULT_HOST,
     Port: port,
-    MaxConcurrent: maxConcurrent,
+    MaxConcurrent: safeConcurrent,
     MinIntervalMs: cooldownMs,
     Status: 'starting',
   });
@@ -146,6 +152,7 @@ async function reloadExt(port = DEFAULT_PORT) {
   }
   const res = await fetch(`${baseUrl}bridge/reload-extension`, {
     method: 'POST',
+    headers: { ...BRIDGE_HEADERS },
     signal: AbortSignal.timeout(5000),
   });
   const data = await res.json();
@@ -174,7 +181,7 @@ async function review(values) {
   const port = values['端口'] ? Number(values['端口']) : DEFAULT_PORT;
   const baseUrl = `http://${DEFAULT_HOST}:${port}/`;
   const cooldownMs = values['冷却'] ? Number(values['冷却']) : DEFAULT_COOLDOWN_MS;
-  const maxConcurrent = values['并发'] ? Number(values['并发']) : DEFAULT_MAX_CONCURRENT;
+  const maxConcurrent = clampConcurrent(values['并发']);
 
   if (!values['剧本'] && !values['分镜'] && !values['备稿包'] && !values['原著']) {
     throw new Error('至少需要通过 --剧本、--分镜、--备稿包 或 --原著 指定 1 份待审文件');
@@ -202,7 +209,7 @@ async function review(values) {
 
   const res = await fetch(`${baseUrl}review`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...BRIDGE_HEADERS },
     body: JSON.stringify({
       prompt: fullPrompt,
       targetUrl: normalizeGemUrl(values['gem']),
@@ -264,7 +271,7 @@ async function main() {
   if (mode === 'start') {
     const port = values['端口'] ? Number(values['端口']) : DEFAULT_PORT;
     const cooldownMs = values['冷却'] ? Number(values['冷却']) : DEFAULT_COOLDOWN_MS;
-    const maxConcurrent = values['并发'] ? Number(values['并发']) : DEFAULT_MAX_CONCURRENT;
+    const maxConcurrent = clampConcurrent(values['并发']);
     console.log(JSON.stringify(await start(port, cooldownMs, maxConcurrent), null, 2));
     return;
   }

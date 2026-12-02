@@ -1,6 +1,7 @@
 ---
 name: dsh-model-dispatch
 description: 为本地 GPT/Codex 通过 DSH Crew 选择并委派独立分析、方案、审读或代码辅助任务。仅调用 grok1 分组内的 DeepSeek、Gemini、Claude，Claude 优先 Opus 5.5；DSH 不调用 GPT。用户提到 DSH、多模型分工或第二模型复核时使用，不用于操作画布或代替正式业务入口。
+allow_implicit_invocation: false
 metadata:
   version: "1.0.4"
 ---
@@ -15,7 +16,7 @@ metadata:
 - 仅授权本地准备时，交付离线选模和任务草稿，不做连接检查、会话配置或派发。零预算不执行模型探测或 worker；独立获准的不消费连接检查仍可完成。
 - DSH 仅调用当前 grok1 分组内可用的 **DeepSeek、Gemini、Claude**；不委派 GPT，配置中可见或历史清单中的 GPT 也不是候选。本地 GPT/Codex 仍可负责总控，这不属于通过 DSH 调用 GPT。
 - 在上述范围内按任务所需工具、已核回执、成本边界和样本质量选择。外审优先 Gemini 是已有偏好；选择 Claude 时优先 **Opus 5.5**，先核实际模型标签与可用性。具体可选型号以 `dsh_worker_config({})` 实时读回的 `grok1` 活配置为准，不凭品牌名称或静态快照断言当前可用性与质量。
-- 可见模型、曾成功、当前可调用、工具能力、内容质量及费用分别判断。本工作室的注册入口见[本地接入配置](../../config.toml)；不要复制一份永久模型榜单。
+- 可见模型、曾成功、当前可调用、工具能力、内容质量及费用分别判断。本工作室的注册入口见本地接入配置 `config.toml`（已随 Codex 退役停用）；不要复制一份永久模型榜单。
 
 ## 调用前核对
 

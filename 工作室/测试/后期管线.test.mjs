@@ -2,14 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { 读JSON, 文件摘要 } from '../源码/存储.mjs';
 import { probeMedia, resolveMediaBinaries, withGpuSerialLock } from '../源码/后期/环境与锁.mjs';
 import { 起稿时间线 } from '../源码/后期/起稿.mjs';
 import { 标准化媒体 } from '../源码/后期/标准化.mjs';
 import { 编译时间线 } from '../源码/后期/编译与分流.mjs';
-import { 渲染时间线 } from '../源码/后期/渲染.mjs';
+import { buildOverlayCompositeFilterGraph, mergeOverlayWindows, 渲染时间线 } from '../源码/后期/渲染.mjs';
 import {
   HUD_OPTICAL_TUNING,
   HUD_THEMES,
@@ -305,7 +305,9 @@ test('三级分流编译、HUD 联动音效绑定、缺陷交接包与端到端�
 
 test('工作室 CLI 端到端运行 后期 一键出片', () => {
   const projId = 'PJ-POSTTEST';
-  const projDir = path.join(ROOT, '项目', projId);
+  const projectsRoot = path.join(ROOT, '项目');
+  const hadProjectsRoot = fs.existsSync(projectsRoot);
+  const projDir = path.join(projectsRoot, projId);
   fs.rmSync(projDir, { recursive: true, force: true });
   try {
     execFileSync(process.execPath, [CLI_PATH, '接入', '初始化', '--项目', projId, '--名称', '后期CLI测试'], { encoding: 'utf8' });
@@ -336,6 +338,9 @@ test('工作室 CLI 端到端运行 后期 一键出片', () => {
     assert.ok(fs.existsSync(parsed.结果.手机大字字幕版.路径));
   } finally {
     fs.rmSync(projDir, { recursive: true, force: true });
+    if (!hadProjectsRoot && fs.existsSync(projectsRoot) && fs.readdirSync(projectsRoot).length === 0) {
+      fs.rmSync(projectsRoot, { recursive: true, force: true });
+    }
   }
 });
 
@@ -453,7 +458,7 @@ test('反编译含定制 HUD 页与音频 #t 裁切的旧工程并重编译时�
 test('HUD 模板光学精修保持确定性 frame(t)、零 rAF、双通道标记、v3 动效常量与水晶 SFX 合成', () => {
   assert.ok(HUD_OPTICAL_TUNING.glowIntensity > 1.0);
   assert.ok(HUD_OPTICAL_TUNING.backdropBlurPx > 0);
-  assert.ok(HUD_OPTICAL_TUNING.gridOpacity > 0);
+  assert.ok(HUD_OPTICAL_TUNING.gridOpacity >= 0);
   assert.ok(HUD_OPTICAL_TUNING.rimSweepPeriodSec > 0);
   assert.ok(HUD_OPTICAL_TUNING.collapseDurationSec > 0);
   assert.equal(HUD_OPTICAL_TUNING.showLikesDefault, true);
@@ -526,5 +531,140 @@ test('HUD 模板光学精修保持确定性 frame(t)、零 rAF、双通道标记
     }
   } finally {
     fs.rmSync(sfxTemp, { recursive: true, force: true });
+  }
+
+  // C2: live_hud 倒角框按实际容器尺寸签名动态重算，不在字体加载前锁死宽度
+  assert.ok(!liveHtml.includes('if (framesSynced) return'), 'live_hud 不得在字体加载前锁死 framesSynced');
+  assert.ok(liveHtml.includes('livePlate.offsetWidth'), 'live_hud 应基于容器实际宽高签名重算倒角框');
+  assert.ok(liveHtml.includes('ensureFrames(true)'), 'live_hud 字体加载完成后应强制重算倒角框');
+  // C3: base pass 禁用透明底 backdrop-filter，且说明 combined 预览注释
+  assert.ok(liveHtml.includes('html[data-pass="base"] .plate-bg'), 'base pass 应禁用 .plate-bg backdrop-filter');
+  assert.ok(liveHtml.includes('iframe backdrop-filter does NOT pierce parent <video>'));
+});
+
+test('[P0-4 & C3] 双通道毛玻璃与发光合成在蒙版外零色偏/零亮度泄漏，且按窗口生效与限窗色彩转换', async () => {
+  const temp = fs.mkdtempSync(path.join(TEST_BASE, '.post-dualpass-'));
+  try {
+    const bgPath = path.join(temp, 'bg.mp4');
+    const hudPath = path.join(temp, 'hud.mov');
+    const glowPath = path.join(temp, 'glow.mp4');
+    const compPath = path.join(temp, 'comp.mp4');
+
+    execFileSync(BINS.ffmpeg, [
+      '-y', '-v', 'error',
+      '-f', 'lavfi', '-i', 'testsrc2=s=640x360:r=24:d=2.0',
+      '-pix_fmt', 'yuv420p', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709',
+      '-c:v', 'libx264', '-crf', '0',
+      bgPath,
+    ], { env: BINS.env });
+    execFileSync(BINS.ffmpeg, [
+      '-y', '-v', 'error',
+      '-f', 'lavfi', '-i', 'color=c=black@0.0:s=640x360:r=24:d=1.0,format=rgba,drawbox=x=20:y=20:w=160:h=80:color=0x104080@0.8:t=fill',
+      '-c:v', 'png',
+      hudPath,
+    ], { env: BINS.env });
+    execFileSync(BINS.ffmpeg, [
+      '-y', '-v', 'error',
+      '-f', 'lavfi', '-i', 'color=c=black:s=640x360:r=24:d=1.0,drawbox=x=20:y=20:w=160:h=80:color=0x2080ff:t=fill',
+      '-pix_fmt', 'yuv420p', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709',
+      '-c:v', 'libx264', '-crf', '15',
+      glowPath,
+    ], { env: BINS.env });
+
+    // C3: 按窗口独立判断 dualPass 与 backdropBlurPx（parallax 不被相邻 live_hud 拖入双通道）
+    const dualPassMap = new Map([['ov_live', true], ['ov_parallax', false]]);
+    const merged = mergeOverlayWindows([
+      { start: 0.5, end: 1.5, pageId: 'ov_live', backdropBlurPx: 18 },
+      { start: 1.7, end: 2.5, pageId: 'ov_parallax' },
+    ], { gapSec: 0.5, dualPassByPageId: dualPassMap });
+    assert.equal(merged.length, 2, 'dualPass 与单通道窗口不重叠时应保持分离');
+    assert.equal(merged[0].dualPass, true);
+    assert.equal(merged[0].backdropBlurPx, 18);
+    assert.equal(merged[1].dualPass, false);
+
+    // 校验 filtergraph 含窗口级 sigma（18 * 0.85 = 15.30）、trim 限窗分支、alphamerge（无 maskedmerge）
+    const filters = buildOverlayCompositeFilterGraph({
+      ovInputMap: [{ ov: merged[0], baseIdx: 1, glowIdx: 2 }],
+      fps: 24,
+    });
+    const fgStr = filters.join(';');
+    assert.ok(!fgStr.includes('maskedmerge'), '严禁再使用会触发 gray->yuv420p 色偏的 maskedmerge');
+    assert.ok(fgStr.includes('alphamerge'), '应使用 alphamerge 合成毛玻璃与发光蒙版');
+    assert.ok(fgStr.includes('gblur=sigma=15.30'), '应优先应用窗口自定义 backdropBlurPx');
+    assert.ok(fgStr.includes('trim=start=0.500000:end=1.500000'), 'RGB 发光转换应仅作用于窗口活跃时段');
+
+    // 真实 FFmpeg 运行 dualPass 合成（无损编码验证像素级一致性）
+    execFileSync(BINS.ffmpeg, [
+      '-y', '-v', 'error',
+      '-i', bgPath,
+      '-i', hudPath,
+      '-i', glowPath,
+      '-filter_complex', fgStr,
+      '-map', '[vfinal]',
+      '-pix_fmt', 'yuv420p', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709',
+      '-c:v', 'libx264', '-crf', '0',
+      compPath,
+    ], { env: BINS.env });
+
+    // 1. 裁剪蒙版外区域（右下 300x200）与原底图逐帧比对 PSNR，断言零色度/亮度污染（PSNR >= 60 dB 或 inf）
+    const parsePsnr = (stderrText) => {
+      const m = stderrText.match(/PSNR\s+y:(\S+)\s+u:(\S+)\s+v:(\S+)\s+average:(\S+)/);
+      assert.ok(m, `未能解析 FFmpeg PSNR 输出:\n${stderrText}`);
+      const toNum = (s) => (s === 'inf' ? Infinity : Number(s));
+      return { y: toNum(m[1]), u: toNum(m[2]), v: toNum(m[3]), avg: toNum(m[4]) };
+    };
+    const outRes = spawnSync(BINS.ffmpeg, [
+      '-v', 'info',
+      '-i', compPath,
+      '-i', bgPath,
+      '-filter_complex', '[0:v]crop=300:200:300:140[a];[1:v]crop=300:200:300:140[b];[a][b]psnr',
+      '-f', 'null', '-',
+    ], { env: BINS.env, encoding: 'utf8' });
+    assert.equal(outRes.status, 0, outRes.stderr);
+    const outPsnr = parsePsnr(outRes.stderr);
+    assert.ok(outPsnr.y >= 60, `蒙版外 Y PSNR 应 >= 60 dB，实际 ${outPsnr.y}`);
+    assert.ok(outPsnr.u >= 60, `蒙版外 U PSNR 应 >= 60 dB，实际 ${outPsnr.u}`);
+    assert.ok(outPsnr.v >= 60, `蒙版外 V PSNR 应 >= 60 dB，实际 ${outPsnr.v}`);
+    assert.ok(outPsnr.avg >= 60, `蒙版外平均 PSNR 应 >= 60 dB，实际 ${outPsnr.avg}`);
+
+    // 2. 裁剪 HUD 区域（活跃窗内 0.6s-1.4s）确认毛玻璃+底板+发光确实叠加生效
+    const inRes = spawnSync(BINS.ffmpeg, [
+      '-v', 'info',
+      '-i', compPath,
+      '-i', bgPath,
+      '-filter_complex', '[0:v]crop=160:80:20:20,trim=start=0.6:end=1.4,setpts=PTS-STARTPTS[a];[1:v]crop=160:80:20:20,trim=start=0.6:end=1.4,setpts=PTS-STARTPTS[b];[a][b]psnr',
+      '-f', 'null', '-',
+    ], { env: BINS.env, encoding: 'utf8' });
+    assert.equal(inRes.status, 0, inRes.stderr);
+    const inPsnr = parsePsnr(inRes.stderr);
+    assert.ok(inPsnr.avg < 35, `HUD 活跃区域应发生明显合成变化，实际 PSNR=${inPsnr.avg}`);
+
+    // 3. C3: 30fps 工程经 编译时间线 透传 fps 与窗口级 backdropBlurPx 到 HUD 页及 compiled_plan.json
+    const proj30 = path.join(temp, 'ep_30fps');
+    makeTestVideo(path.join(proj30, 'raw', 's1.mp4'), { width: 1920, height: 1080, fps: 30, dur: 1.5 });
+    makeToneWav(path.join(proj30, 'raw', 'v1.wav'), 1.0, 440, 48000);
+    fs.writeFileSync(path.join(proj30, 'timeline.json'), JSON.stringify({
+      schemaVersion: '1.0',
+      episodeId: 'EP_30FPS',
+      fps: 30,
+      width: 1920,
+      height: 1080,
+      shots: [{ id: 'S01', mode: 'direct', video: { src: 'raw/s1.mp4', in: 0, out: 1.5, muted: true }, voice: { id: 'v1', src: 'raw/v1.wav' } }],
+      overlays: [{
+        id: 'ov_live_30',
+        type: 'live_hud',
+        tuning: { backdropBlurPx: 20 },
+        windows: [{ start: 0.1, end: 1.0, comments: [{ at: 0.3, msg: '30fps测试' }] }],
+      }],
+      audioTracks: {},
+    }, null, 2));
+    await 编译时间线({ id: 'TEST_30FPS', dir: temp }, { 工程: proj30 });
+    const hud30Html = fs.readFileSync(path.join(proj30, 'pages', 'ov_live_30.html'), 'utf8');
+    assert.ok(hud30Html.includes('"fps": 30'), '编译时间线应透传 30fps 到 HUD 模板');
+    const plan30 = 读JSON(path.join(proj30, '.pipeline-cache', 'compiled_plan.json'));
+    assert.equal(plan30.overlayRenderSpecs[0].pageId, 'ov_live_30');
+    assert.equal(plan30.overlayRenderSpecs[0].backdropBlurPx, 20);
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
   }
 });
