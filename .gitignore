@@ -8,7 +8,6 @@
 /工作室/工具/安装包/
 /工作室/工具/中转部署包/
 /工作室/工具/旧版工作室CLI/
-/工作室/工具/Codex接入/config.toml
 node_modules/
 __pycache__/
 *.pyc

@@ -1,6 +1,0 @@
-interface:
-  display_name: "Blender MCP 三维与 HUD 特效"
-  short_description: "通过 blender-mcp-ultra 控制 Blender 5.2.1 LTS，使用 RX 7900 XTX HIP 渲染测试与 HUD 特效出图"
-
-policy:
-  allow_implicit_invocation: true

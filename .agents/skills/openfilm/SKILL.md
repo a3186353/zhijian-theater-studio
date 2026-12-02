@@ -1,6 +1,6 @@
 ---
 name: openfilm
-version: "1.5.1"
+version: "1.5.3"
 description: 使用 OpenFilm 编辑 `film.html` 时间线与 `window.film` 透明叠层页，执行拼片剪辑、字幕叠加、`1080p`/`720p` 导出、`-14 LUFS` 混音与 `look --full` 验收。
 ---
 
@@ -13,14 +13,14 @@ description: 使用 OpenFilm 编辑 `film.html` 时间线与 `window.film` 透�
 ## 自动化后期管线（`timeline.json` SSOT）
 
 - **起稿与标准化**：用 `node 工作室/入口/工作室.mjs 后期 起稿` 扫描新集音频/底片或反编译旧 `film.html` 生成 `timeline.json`；`后期 标准化` 按实剪区间与 SHA-256 增量缓存统一底片为 `1920×1080 @ 24fps bt709`（预告 `30fps`）与 `48kHz` 音频（`--档位 preview` 走 Lanczos 秒出，`--档位 master` 串行加 `.gpu-render.lock` 调 Topaz `prob-4` 超分 `720p` 片段）。
-- **三级分流与双通道合流**：`85%+` 常规镜走 `direct` 纯底片直出跳过 Chromium 渲染；仅 `live_hud` / `sys_bar` / `loc_badge` / `parallax_25d` 活跃窗调 `openfilm render --alpha`（含 `HUD_DUAL_PASS_V2` 页同步渲染 `glow` 辉光层并在 FFmpeg 窗口内按蒙版合流毛玻璃与 Screen 辉光）缓存复用并绑定 UI 音效；`defect`（缺片或 `speed < 0.80`）垫占位卡并导出 `exports/defect_pack/`（清单、切片、FCP7 XML 与 EDL）交人工兜底，运行 `后期 一键出片` 出双版成片；局部穿帮备料（`exports/flow_pack/<镜号>/`）依[最小代价顺位](../../../AGENTS.md#交付与返修)生成。
-- **参数化 HUD 字段速查**：`overlays[]` 支持 `theme`（`cyan`|`gold`|`amber`|`crimson` 或色板对象）、`sys_bar` 的 `warnTheme`、局部 `tuning`（覆盖 `backdropBlurPx`、`glowIntensity`、`tiltYDeg`、`particleDensity` 等光学常量）；`parallax_25d` 支持 `bgSrc`、`fgSrc`、`scaleFrom`/`scaleTo`、`panX`/`panY` 与 `particles`。
+- **三级分流与双通道合流**：`85%+` 常规镜走 `direct` 纯底片直出跳过 Chromium 渲染；仅镜头平面的 `live_hud` / `sys_bar` / `loc_badge` / `parallax_25d` 活跃窗调 `openfilm render --alpha`（含 `HUD_DUAL_PASS_V2` 与离线 Three.js 光学辉光壳层，在 FFmpeg 窗口内按蒙版合流毛玻璃与 Screen 辉光）缓存复用并绑定 UI 音效；`defect`（缺片或 `speed < 0.80`）垫占位卡并导出 `exports/defect_pack/`（清单、切片、FCP7 XML 与 EDL）交人工兜底，运行 `后期 一键出片` 出双版成片；局部穿帮备料（`exports/flow_pack/<镜号>/`）依[最小代价顺位](../../../AGENTS.md#交付与返修)生成。
+- **参数化 HUD 字段速查**：`overlays[]` 支持 `theme`（`glacial`|`cyan`|`gold`|`amber`|`crimson` 或色板对象）、`sys_bar` 的 `warnTheme`、局部 `tuning`（覆盖 `backdropBlurPx`、`glowIntensity`、`tiltYDeg`、`particleDensity` 等光学常量）；`parallax_25d` 支持 `bgSrc`、`fgSrc`、`scaleFrom`/`scaleTo`、`panX`/`panY` 与 `particles`。
 
 ## 剪辑、`film.html` 与内库素材取用
 
-- **非破坏编辑**：改 `film.html` 前先重读并时间戳备份，保 `locked` 轨与 `overrides`；删 `assets/` 前先清引用；**禁加载 `DO-NOT-LOAD`**。
+- **非破坏编辑**：改 `film.html` 前先重读并时间戳备份，保 `locked` 轨与 `overrides`；删 `assets/` 前先清引用。
 - **时间线与 B 轨剪辑**：`<section>` 自上而下叠层；用 `#t=in,out`、`at`、`speed`、`volume` 编辑并裁净 AI 首尾静滞帧；承接**跨空间 `0` 帧冷暖硬切、峰值抽冷骤静及三拍 `Cut-on-Action` 快切**；底噪、带通漏音、J/L-Cut 与收乐拍点遵 [comic-audio](../comic-audio/SKILL.md)。
-- **公播 HUD 与零剧透**：2D HTML 仅承平面叠层、密集小字或精确余额条（禁贴三维空屏，[动态特效规则](../../../AGENTS.md#选择创作和制作依据)）；避让系统/内心语音，预警时弹幕音轨压底；反打切离用 `skipCollapse: true`、切回用 `skipExpand: true`。**先画后弹（`+0.25–0.50s`）**；外文带 `译 ...` 并入 `.vtt` 且与配音逐字一致；语音弹幕单轨 **`0 ms` 零重叠**（间隔 `70–140 ms`）；近战与停播禁挂框，淘汰 `3s+` 黑弹窗。
+- **公播 HUD 与零剧透**：OpenFilm 叠层**仅承接镜头平面的公播直播外壳（角标、精简弹幕、底部大字字幕、时间角标与精确动态余额/进度条）**，严禁替片内无字空板硬补字或硬造片内与人物交互的 3D 全息面板（[动态特效与片内 UI 边界](../../../AGENTS.md#选择创作和制作依据)）；避让系统/内心语音，预警时弹幕音轨压底；反打切离用 `skipCollapse: true`、切回用 `skipExpand: true`。**先画后弹（`+0.25–0.50s`）**；外文带 `译 ...` 并入 `.vtt` 且与配音逐字一致；语音弹幕单轨 **`0 ms` 零重叠**（间隔 `70–140 ms`）；近战与停播禁挂框，淘汰 `3s+` 黑弹窗。
 - **四级找素材（离线优先）**：① `get my-media --prompt "<词>"`；② `get music-search` / `sfx-search` / `sticker` 与社区特效实听后 `--take <id>`；③ `get image-search` / `video-search`（英文 ≤100 字，仅作底衬，禁直剪正片）；④ 前三级均缺且经确认才付费。
 - **先核声画再渲染**：清晰口型保原生对白；区分有意留白与漏配；混音前 `astats` 查削波。
 

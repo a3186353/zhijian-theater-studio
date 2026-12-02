@@ -1,6 +1,0 @@
-interface:
-  display_name: "OpenFilm 剪辑与成片交接"
-  short_description: "编辑 film.html 时间线与叠加页，执行 1080p/720p 导出、-14 LUFS 混音、look --full 检验与 99 总台收尾"
-
-policy:
-  allow_implicit_invocation: true

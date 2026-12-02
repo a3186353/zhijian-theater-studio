@@ -1,6 +1,6 @@
-# IP004 1080p 后期超分定版规范（720p 视频本体超分 + 1080p UI/字幕重渲染）
+# 1080p 后期超分定版规范（720p 视频本体超分 + 1080p UI/字幕重渲染）
 
-- **状态**：已定版（Task 2 实测通过，自第 2–5 集及后续 1080p 成片母版起执行；已完结的第 1 集与主预告成片保持不动）
+- **状态**：已定版（实测通过，全工作室后续 1080p 成片母版通用规范；实测对比数据基于 `IP004` 第 1 集样本，已完结早期 720p 成片保持不动）
 - **核心原则**：**只超分 720p 纯净视频本体到 `1920×1080`（1.5×），严禁携带 OpenFilm HUD 叠加层或硬字幕直接喂给超分模型；超分结束后再在 `1080p` 画布下重新渲染 UI/HUD 与矢量字幕。**
 
 ---
@@ -15,7 +15,7 @@
 
 ---
 
-## 2. 第 1 集三段实测对照表（`1280×720 → 1920×1080`，`24 fps`）
+## 2. 实测对照基准（以 IP004 第 1 集三段为例，`1280×720 → 1920×1080`，`24 fps`）
 
 ### 2.1 段 A：私 HUD 特写（第 1 集 `56.0–62.0s` · 实长 `6.02s` · 原片视频 `4,460 kbps` / 总 `4,663 kbps`）
 
@@ -98,7 +98,7 @@ openfilm render <ui_only_film.html> <start-end> --alpha --scale 1.5 --fps <24|30
 - **1080p 手机大字硬字幕发布版**（基于 720p `48px` 按 `1.5×` 等比重算 `PlayRes 1920×1080` ASS 样式，与实测 `sub_1080p.ass` 一致）：
   - `PlayResX: 1920`，`PlayResY: 1080`
   - `MobileMain`：`Fontname=Noto Sans SC`，`Fontsize=72`（内心独白建议 `69`），`Bold=-1`，`Spacing=3`，`Outline=5.7`，`Shadow=2.7`，`MarginL=72`，`MarginR=72`，`MarginV=54`
-    - 字体文件：静态 `NotoSansSC-Bold.ttf`（由 `NotoSansSC-VF.ttf` 经 `fontTools.varLib.instancer wght=700` 派生，SIL OFL 1.1 免费商用），本机存放于 `项目/IP004/交付/OpenFilm工程/IP004_正剧_公播直播后期UI模板/fonts/`；禁止仅给 `libass` 喂 VF 文件（`libass 0.17.5` 经 `fontsdir` 或 DirectWrite 加载 VF 均会回落到 `NotoSansSC-Thin`，2026-11-27 实测）。`fontsdir` 建议在工作目录下使用相对路径（如 `fonts`）以避开 Windows 盘符冒号转义；首次压制加 `-loglevel verbose` 确认 `fontselect` 命中 `NotoSansSC-Bold`（2026-11-27 1 帧 `1920×1080` 实测通过：字重扎实无粘连、无缺字、描边与阴影锐利）。
+    - 字体文件：静态 `NotoSansSC-Bold.ttf`（由 `NotoSansSC-VF.ttf` 经 `fontTools.varLib.instancer wght=700` 派生，SIL OFL 1.1 免费商用），建议存放在通用 `素材库/字体/` 或项目 `交付/OpenFilm工程/<UI模板工程>/fonts/`；禁止仅给 `libass` 喂 VF 文件（`libass 0.17.5` 经 `fontsdir` 或 DirectWrite 加载 VF 均会回落到 `NotoSansSC-Thin`，2026-11-27 实测）。`fontsdir` 建议在工作目录下使用相对路径（如 `fonts`）以避开 Windows 盘符冒号转义；首次压制加 `-loglevel verbose` 确认 `fontselect` 命中 `NotoSansSC-Bold`（2026-11-27 1 帧 `1920×1080` 实测通过：字重扎实无粘连、无缺字、描边与阴影锐利）。
   - 使用 `-vf "ass=<subs_1080p.ass>:fontsdir=fonts"` 烧录并压制 `-c:v libx264 -crf 15 -preset medium -pix_fmt yuv420p -c:a copy`。
 
 ---

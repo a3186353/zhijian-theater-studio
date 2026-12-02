@@ -23,7 +23,7 @@
 | 为已有对白定读法和声线，安排音乐、音效或调整混音 | [comic-audio](.agents/skills/comic-audio/SKILL.md) |
 | 排期、成本和有实际数据的制作复盘 | [comic-production](.agents/skills/comic-production/SKILL.md) |
 | 核看已有画面、动作、声音和返修结果 | [comic-media-review](.agents/skills/comic-media-review/SKILL.md) |
-| OpenFilm 剪辑、时间线、字幕和成片交接 | [OpenFilm 官方 Skill](.agents/skills/openfilm/SKILL.md) |
+| OpenFilm 剪辑、时间线、字幕和成片交接 | [OpenFilm 剪辑 Skill](.agents/skills/openfilm/SKILL.md) |
 | Blender 5.2 三维道具、程序化扫描线 HUD 与 Cycles HIP 渲染 | [blender-mcp](.agents/skills/blender-mcp/SKILL.md) |
 | 查某项素材的使用范围或发布条件 | [comic-rights-release](.agents/skills/comic-rights-release/SKILL.md) |
 
@@ -31,7 +31,7 @@
 
 ## 本地命令
 
-本机使用 Node.js 24，CLI 只依赖 Node 内置模块。在本目录的 PowerShell 中运行
+本机使用 Node.js 24，Node 端 CLI 只依赖内置模块无需 `npm install`（OpenFilm 浏览器 HUD 叠层内置离线 Three.js，许可见 [three-js-LICENSE](工作室/资料来源/第三方许可/three-js-LICENSE.txt)）。在本目录的 PowerShell 中运行
 
 ```powershell
 node 工作室/入口/工作室.mjs --帮助
