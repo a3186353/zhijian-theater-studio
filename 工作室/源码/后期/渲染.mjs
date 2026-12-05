@@ -536,14 +536,14 @@ export async function 渲染时间线(ctx, req = {}) {
   // Auto-run standardize & compile if timeline changed or tier upgraded to master
   const existingPlan = fs.existsSync(compiledPlanPath) ? 读JSON(compiledPlanPath) : null;
   const existingManifest = fs.existsSync(manifestPath) ? 读JSON(manifestPath) : null;
-  if (
-    !existingManifest
+  const needStandardize = !existingManifest
     || existingManifest.lastTimelineSha256 !== curTimelineSha
     || (tier === 'master' && existingManifest.lastTier !== 'master')
-  ) {
+    || Boolean(req.强制超分 || req.强制超分镜头);
+  if (needStandardize) {
     await 标准化媒体(ctx, { ...req, 工程: projDir, 档位: tier });
   }
-  if (!existingPlan || existingPlan.timelineSha256 !== curTimelineSha) {
+  if (needStandardize || !existingPlan || existingPlan.timelineSha256 !== curTimelineSha) {
     await 编译时间线(ctx, { ...req, 工程: projDir });
   }
 
@@ -681,7 +681,7 @@ export async function 渲染时间线(ctx, req = {}) {
 export async function 一键出片(ctx, req = {}) {
   const stdRes = await 标准化媒体(ctx, req);
   const compRes = await 编译时间线(ctx, req);
-  const renderRes = await 渲染时间线(ctx, req);
+  const renderRes = await 渲染时间线(ctx, { ...req, 强制超分: false, 强制超分镜头: '' });
   return {
     状态: 'passed',
     项目编号: ctx.id,

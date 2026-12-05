@@ -1,0 +1,179 @@
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { discoverToonflowWorkspace } from './同步检查.mjs';
+
+const VIDEO_EXT_RE = /\.(mp4|mov|mkv|webm)$/iu;
+const AUDIO_EXT_RE = /\.(wav|mp3|m4a|flac|ogg)$/iu;
+
+const MIME_MAP = {
+  '.mp4': 'video/mp4',
+  '.mov': 'video/quicktime',
+  '.mkv': 'video/x-matroska',
+  '.webm': 'video/webm',
+  '.wav': 'audio/wav',
+  '.mp3': 'audio/mpeg',
+  '.m4a': 'audio/mp4',
+  '.flac': 'audio/flac',
+  '.ogg': 'audio/ogg',
+};
+
+/**
+ * 判断 Toonflow 相对子目录是否应跳过 00 预览画布检查与自动生成。
+ * @param {string} relDirInTf 相对 Toonflow 根目录的正斜杠路径
+ */
+export function isIgnoredPreviewSubdir(relDirInTf) {
+  const rel = String(relDirInTf || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  if (!rel || rel === '.') return true;
+  if (rel === 'assets' || rel.startsWith('assets/')) return true;
+  if (rel === '已完结画布' || rel.startsWith('已完结画布/')) return true;
+  return rel.split('/').some(seg => /备份|废片|淘汰/u.test(seg));
+}
+
+function walkDirs(dir) {
+  if (!fs.existsSync(dir)) return [];
+  const out = [dir];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.isDirectory()) out.push(...walkDirs(path.join(dir, entry.name)));
+  }
+  return out;
+}
+
+function createMediaNode(relUrl, fileName, idx) {
+  const ext = path.extname(fileName).toLowerCase();
+  const isVideo = VIDEO_EXT_RE.test(fileName);
+  const label = path.basename(fileName, ext);
+  const col = idx % 4;
+  const row = Math.floor(idx / 4);
+  return {
+    id: randomUUID(),
+    type: isVideo ? 'remote-videoNode' : 'remote-audioNode',
+    initialized: false,
+    position: { x: col * 420, y: row * 340 },
+    data: {
+      label,
+      handles: [
+        {
+          id: isVideo ? 'video' : 'audio',
+          type: 'source',
+          dataType: isVideo ? 'VIDEO' : 'AUDIO',
+          label: isVideo ? '视频输出' : '音频输出',
+        },
+      ],
+      outputs: {
+        [isVideo ? 'video' : 'audio']: {
+          dataType: isVideo ? 'VIDEO' : 'AUDIO',
+          value: {
+            url: relUrl,
+            mimeType: MIME_MAP[ext] || (isVideo ? 'video/mp4' : 'audio/wav'),
+          },
+        },
+      },
+    },
+  };
+}
+
+/**
+ * 幂等扫描 Toonflow 含音视频子目录，补全/刷新 `00 预览.json`（支持 --目录 与 --演练）。
+ */
+export function 刷新画布预览(ctx, req = {}) {
+  const tfDir = discoverToonflowWorkspace(ctx.dir, req.工作区);
+  if (!tfDir || !fs.existsSync(tfDir)) {
+    throw new Error(`未找到项目 ${ctx.id} 下的 Toonflow 工作区（可通过 --工作区 指定）。`);
+  }
+  const dryRun = Boolean(req.演练);
+  const targetDirs = req.目录
+    ? (() => {
+        const cleanSub = String(req.目录).replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+        const absTf = path.resolve(tfDir);
+        const absSub = path.resolve(absTf, cleanSub);
+        const relSub = path.relative(absTf, absSub);
+        if (relSub.startsWith('..') || path.isAbsolute(relSub)) {
+          throw new Error(`--目录 必须位于 Toonflow 工作区内: ${req.目录}`);
+        }
+        return fs.existsSync(absSub) ? walkDirs(absSub) : [];
+      })()
+    : walkDirs(tfDir);
+
+  const details = [];
+  let updatedCount = 0;
+  let createdCount = 0;
+  let addedNodesCount = 0;
+
+  for (const mediaDir of targetDirs) {
+    const relDir = path.relative(tfDir, mediaDir).replace(/\\/g, '/');
+    if (isIgnoredPreviewSubdir(relDir)) continue;
+    const entries = fs.readdirSync(mediaDir, { withFileTypes: true });
+    const mediaFiles = entries
+      .filter(e => e.isFile() && (VIDEO_EXT_RE.test(e.name) || AUDIO_EXT_RE.test(e.name)))
+      .map(e => e.name)
+      .sort();
+    if (!mediaFiles.length) continue;
+
+    const previewJsons = entries
+      .filter(e => e.isFile() && /^00.*\.json$/u.test(e.name))
+      .map(e => path.join(mediaDir, e.name))
+      .sort();
+
+    const mounted = new Set();
+    let primaryPath = previewJsons[0] || path.join(mediaDir, '00 预览.json');
+    let primaryCanvas = null;
+
+    for (const pj of previewJsons) {
+      const parsed = JSON.parse(fs.readFileSync(pj, 'utf8'));
+      if (pj === primaryPath) primaryCanvas = parsed;
+      for (const node of parsed?.nodes || []) {
+        for (const outItem of Object.values(node?.data?.outputs || {})) {
+          const u = outItem?.value?.url;
+          if (typeof u === 'string' && u) {
+            mounted.add(path.relative(tfDir, path.resolve(tfDir, u)).replace(/\\/g, '/'));
+          }
+        }
+      }
+    }
+
+    const missing = mediaFiles.filter(name => !mounted.has(`${relDir}/${name}`));
+    if (!missing.length) {
+      details.push({ 目录: relDir, 动作: 'skipped', 已有媒体数: mediaFiles.length, 新增挂载数: 0, 画布: path.relative(tfDir, primaryPath).replace(/\\/g, '/') });
+      continue;
+    }
+
+    const isNewFile = previewJsons.length === 0;
+    const canvas = primaryCanvas || { toonflowCanvas: true, nodes: [], edges: [] };
+    canvas.toonflowCanvas = true;
+    if (!Array.isArray(canvas.nodes)) canvas.nodes = [];
+    if (!Array.isArray(canvas.edges)) canvas.edges = [];
+
+    const startIdx = canvas.nodes.length;
+    for (let i = 0; i < missing.length; i++) {
+      const relUrl = `${relDir}/${missing[i]}`;
+      canvas.nodes.push(createMediaNode(relUrl, missing[i], startIdx + i));
+    }
+
+    if (!dryRun) {
+      fs.writeFileSync(primaryPath, JSON.stringify(canvas, null, 2) + '\n', 'utf8');
+    }
+    if (isNewFile) createdCount++;
+    else updatedCount++;
+    addedNodesCount += missing.length;
+    details.push({
+      目录: relDir,
+      动作: isNewFile ? (dryRun ? 'would_create' : 'created') : (dryRun ? 'would_update' : 'updated'),
+      已有媒体数: mediaFiles.length,
+      新增挂载数: missing.length,
+      新增文件: missing,
+      画布: path.relative(tfDir, primaryPath).replace(/\\/g, '/'),
+    });
+  }
+
+  return {
+    状态: 'passed',
+    项目编号: ctx.id,
+    工作区目录: tfDir,
+    演练: dryRun,
+    新建画布数: createdCount,
+    更新画布数: updatedCount,
+    新增挂载节点数: addedNodesCount,
+    明细: details,
+  };
+}

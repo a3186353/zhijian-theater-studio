@@ -61,3 +61,17 @@ test('标准 8 段结构按权重配额评估超限（不误伤正常长动作�
   assert.match(formatted, /按 8 段权重配额分配/);
   assert.match(formatted, /超加权线 \+/);
 });
+
+test('自然导演段按时长分级给出非阻断优化建议且状态仍为 ready', () => {
+  const shortNatural = '电影级 UE5 半写实质感。'.repeat(85); // > 1000 字
+  const shortRep = 统计提示词分段预算(shortNatural, { durationSec: 12 });
+  assert.equal(shortRep.状态, 'ready');
+  assert.equal(shortRep.优化建议.length, 1);
+  assert.match(shortRep.优化建议[0], /建议精简至 1000 字内/);
+
+  const longSingleBlock = '长镜单段无分段连续动作描写。'.repeat(130); // > 1600 字
+  const longRep = 统计提示词分段预算(longSingleBlock, { durationSec: 22 });
+  assert.equal(longRep.状态, 'ready');
+  assert.equal(longRep.优化建议.length, 1);
+  assert.match(longRep.优化建议[0], /建议拆为/);
+});

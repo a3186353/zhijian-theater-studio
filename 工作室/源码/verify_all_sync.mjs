@@ -4,15 +4,17 @@ import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { orderIncomingEdges, resolveSourceOutput, runOiioii } from './build_oiioii_workspace.mjs';
-import { 统计提示词分段预算, 格式化分段超限明细 } from './镜头正文.mjs';
+import { DEFAULT_PROMPT_POLICY, 统计提示词分段预算, 格式化分段超限明细 } from './镜头正文.mjs';
+
+export const MAX_REF_AUDIO_SECONDS = 15.0;
 
 export const PROMPT_LENGTH_LIMITS = Object.freeze({
-  创作硬顶: 4000,
-  目标长度上限: 4500,
-  本地长度上限: 5000,
+  创作硬顶: DEFAULT_PROMPT_POLICY.创作硬顶 ?? 4000,
+  目标长度上限: DEFAULT_PROMPT_POLICY.目标长度上限 ?? 4500,
+  本地长度上限: DEFAULT_PROMPT_POLICY.本地长度上限 ?? 5000,
 });
 
-export function validatePromptLength(label, promptText, errors, warnings, limits = PROMPT_LENGTH_LIMITS) {
+export function validatePromptLength(label, promptText, errors, warnings, limits = PROMPT_LENGTH_LIMITS, tips = null) {
   const text = String(promptText ?? '');
   if (!text.trim()) return;
   const report = 统计提示词分段预算(text, limits);
@@ -23,11 +25,27 @@ export function validatePromptLength(label, promptText, errors, warnings, limits
   } else if (totalLen > creationCap) {
     warnings.push(`${label} 提示词长度 ${totalLen} 字（正文 ${report.长度.正文UTF16} / JSON ${report.长度.JSON字段UTF16}）超出创作硬顶 ${creationCap} 字。`);
   }
+  if (Array.isArray(tips) && Array.isArray(report.优化建议) && report.优化建议.length) {
+    for (const tip of report.优化建议) tips.push(`${label}: ${tip}`);
+  }
 }
 
-export const DEFAULT_LEAKED_META_RE = /后期|剪辑|安全区|叠放|胶囊|角标|气泡|2D\s*飘字|观众字幕|刷屏|付费语音|直播观众|画外观众|直播画外|校正|旧标题|旧版|样音|复读|不生字幕|仅取音色|仅借|左栏面特|正侧背定体态|确保字迹|严禁|绝不|切勿|免得|以免|防污染|干净底图|实心白块|黑条边栏|直播蓝框/u;
+export const DEFAULT_LEAKED_META_RE = /后期|剪辑|安全区|角标|2D\s*飘字|观众字幕|付费语音|画外观众|直播画外|校正|旧标题|旧版|样音|复读|不生字幕|仅取音色|左栏面特|正侧背定体态|确保字迹|严禁|绝不|切勿|防污染|干净底图|实心白块|黑条边栏|直播蓝框|眼部自发光|蜡像感|塑料蜡像|无任何(?:字幕|文字|水印|角标|台标|UI|贴片|边框|画外)|不生成(?:字幕|文字|UI|角标|音效|BGM)/u;
 
 export const DEFAULT_CLEAR_4VIEW_REGEX = /清晰四视图/u;
+
+export const DEFAULT_EPISODE_CANVAS_RE = /^(?!00(?:\s|_|\||｜|$|首屏|预览)|99(?:\s|_|\||｜|$)|1[1-6][A-Z]?(?:\s|_|\||｜|$))(?!.*(?:出图台|资产台|定妆|补图|关键帧|固定资产|正剧场景|四视图|审看[｜|]|母版[｜|]|预览\.json))(?:(?:0[1-9]|[1-8]\d|9[0-8])[A-Z]?[\s_｜|]+|.*制作[｜|].*(?:正剧|预告|先导|番外|试播|第\d+集|EP\d+)).*\.json$/iu;
+
+export function isEpisodeOrActiveVideoCanvas(fileName, canvasObj = null, episodeCanvasRegex = DEFAULT_EPISODE_CANVAS_RE) {
+  const rel = String(fileName || '').replace(/\\/g, '/');
+  const base = path.posix.basename(rel);
+  if (!/\.json$/iu.test(base)) return false;
+  if (rel.startsWith('已完结画布/') || /^(?:00(?:\s|_|\||｜|$|首屏|预览)|99(?:\s|_|\||｜|$))/iu.test(base)) {
+    return false;
+  }
+  if (episodeCanvasRegex && episodeCanvasRegex.test(base)) return true;
+  return Array.isArray(canvasObj?.nodes) && canvasObj.nodes.some(n => n?.type === 'remote-videoGenerationNode');
+}
 
 export function buildLeakedMetaRegex(baseRegex = DEFAULT_LEAKED_META_RE, extraPatterns = []) {
   if (!baseRegex) return null;
@@ -38,10 +56,22 @@ export function buildLeakedMetaRegex(baseRegex = DEFAULT_LEAKED_META_RE, extraPa
 }
 
 export function isClear4ViewPath(filePath, patterns = DEFAULT_CLEAR_4VIEW_PATTERNS) {
-  const s = String(filePath || '');
+  const s = String(filePath || '').replace(/\\/g, '/');
   if (!s) return false;
-  if (DEFAULT_CLEAR_4VIEW_REGEX.test(s) && !s.includes('送模四视图') && !s.includes('单图送模')) return true;
-  return (patterns || []).some(p => p && s.includes(p));
+  const base = path.posix.basename(s);
+  // ① 任何目录下文件名含“清晰四视图”且不含“送模四视图”的未裁母版必拦
+  if (base.includes('清晰四视图') && !base.includes('送模四视图')) return true;
+  // ② 合规“*_送模四视图”及拆出的四栏单图后缀不限目录名一律放行
+  if (/_?送模四视图(?:[_.-][a-z0-9]+)?\.(?:png|jpe?g|webp)$/iu.test(base)) return false;
+  if (/_(?:脸部特写|正面全身|侧面全身|背面全身|face|front|side|back)(?:_面部模糊)?\.(?:png|jpe?g|webp)$/iu.test(base)) {
+    return false;
+  }
+  // ③ 其余按项目 clear4ViewPatterns 匹配
+  return (patterns || []).some(p => {
+    if (!p) return false;
+    const np = String(p).replace(/\\/g, '/');
+    return np.includes('/') ? s.includes(np) : base.includes(np);
+  });
 }
 
 export function stripDialogueQuotes(text) {
@@ -139,7 +169,8 @@ export function checkToonflowCanvases({
   clear4ViewPatterns = DEFAULT_CLEAR_4VIEW_PATTERNS,
   leakedMetaRegex = DEFAULT_LEAKED_META_RE,
   extraLeakedMetaPatterns = [],
-  maxAudioSeconds = 15.0,
+  maxAudioSeconds = MAX_REF_AUDIO_SECONDS,
+  episodeCanvasRegex = DEFAULT_EPISODE_CANVAS_RE,
   expectedVgSpecs = null,
   ignoreMissingMediaFiles = new Set(),
   durationReader = wavDurationSeconds,
@@ -150,12 +181,13 @@ export function checkToonflowCanvases({
     : new Set(ignoreMissingMediaFiles || []);
   const errors = [];
   const warnings = [];
+  const tips = [];
   const passes = [];
   const vgDetails = [];
 
   if (!toonsDir || !fs.existsSync(toonsDir)) {
     errors.push(`Missing Toonflow workspace directory: ${toonsDir}`);
-    return { ok: false, errors, warnings, passes, vgDetails };
+    return { ok: false, errors, warnings, tips, passes, vgDetails };
   }
 
   const files = canvasFiles || fs.readdirSync(toonsDir).filter(f => f.endsWith('.json')).sort();
@@ -169,7 +201,7 @@ export function checkToonflowCanvases({
     const absCanvas = path.join(toonsDir, jf);
     const cv = JSON.parse(fs.readFileSync(absCanvas, 'utf8'));
     const nodeMap = new Map((cv.nodes || []).map(n => [n.id, n]));
-    const isEpCanvas = /^(?:4[1-9]|[5-8]\d)\s/u.test(jf) && !/^(?:99|00)\s/u.test(jf);
+    const isEpCanvas = isEpisodeOrActiveVideoCanvas(jf, cv, episodeCanvasRegex);
     const skipMediaCheck = ignoredFiles.has(jf);
 
     for (const n of cv.nodes || []) {
@@ -274,7 +306,7 @@ export function checkToonflowCanvases({
         if (!hasGenerated) {
           const resErr = validateModelResolution(`${jf} ${seg}`, modelId, rawResolution);
           if (resErr) errors.push(resErr);
-          validatePromptLength(`${jf} ${seg}`, prompt, errors, warnings);
+          validatePromptLength(`${jf} ${seg}`, prompt, errors, warnings, { ...PROMPT_LENGTH_LIMITS, durationSec: dur }, tips);
         }
         vgDetails.push({
           canvas: jf,
@@ -302,7 +334,7 @@ export function checkToonflowCanvases({
   if (brokenMedia === 0 && brokenText === 0 && brokenEdges === 0 && activeTasks === 0 && clear4vCount === 0) {
     passes.push(`Scanned ${files.length} Toonflow canvas(es): 0 broken media, 0 broken text, 0 broken edges, 0 active tasks.`);
   }
-  return { ok: errors.length === 0, errors, warnings, passes, vgDetails };
+  return { ok: errors.length === 0, errors, warnings, tips, passes, vgDetails };
 }
 
 /** Verify OiiOii manifests, upload cache, checklist Markdown, and remote workspace nodes (duration, prompt hash, ref IDs). */
@@ -596,6 +628,8 @@ export function checkOiioiiManifestAndRemote({
 export function verifyAllSync({
   toonsDir,
   oiioiiDir = null,
+  enableOiioii = undefined,
+  episodeCanvasRegex = DEFAULT_EPISODE_CANVAS_RE,
   offline = false,
   cliJs = undefined,
   oiioii = runOiioii,
@@ -610,14 +644,17 @@ export function verifyAllSync({
   ignoreMissingMediaFiles = new Set(),
 } = {}) {
   const actualOiioiiDir = oiioiiDir || path.join(toonsDir, 'OiiOii短段手点入口');
+  const shouldCheckOiioii = enableOiioii !== undefined
+    ? Boolean(enableOiioii)
+    : (Boolean(oiioiiDir) || fs.existsSync(actualOiioiiDir));
   const draftsPath = path.join(actualOiioiiDir, 'oiioii_drafts_result.json');
   const compPath = path.join(actualOiioiiDir, 'oiioii_composition.json');
   const cachePath = path.join(actualOiioiiDir, 'oiioii_upload_cache.json');
 
-  const draftsResult = fs.existsSync(draftsPath) ? JSON.parse(fs.readFileSync(draftsPath, 'utf8')) : null;
-  const composition = fs.existsSync(compPath) ? JSON.parse(fs.readFileSync(compPath, 'utf8')) : null;
-  const uploadCache = fs.existsSync(cachePath) ? JSON.parse(fs.readFileSync(cachePath, 'utf8')) : {};
-  const mdFiles = fs.existsSync(actualOiioiiDir)
+  const draftsResult = shouldCheckOiioii && fs.existsSync(draftsPath) ? JSON.parse(fs.readFileSync(draftsPath, 'utf8')) : null;
+  const composition = shouldCheckOiioii && fs.existsSync(compPath) ? JSON.parse(fs.readFileSync(compPath, 'utf8')) : null;
+  const uploadCache = shouldCheckOiioii && fs.existsSync(cachePath) ? JSON.parse(fs.readFileSync(cachePath, 'utf8')) : {};
+  const mdFiles = shouldCheckOiioii && fs.existsSync(actualOiioiiDir)
     ? fs.readdirSync(actualOiioiiDir).filter(f => f.endsWith('.md')).sort()
     : [];
   const checklistMarkdown = mdFiles.length
@@ -625,7 +662,7 @@ export function verifyAllSync({
     : null;
 
   let expectedVgSpecs = initialExpectedVgSpecs;
-  if (!expectedVgSpecs && (draftsResult?.toonflowRemainingVgs || checklistMarkdown)) {
+  if (shouldCheckOiioii && !expectedVgSpecs && (draftsResult?.toonflowRemainingVgs || checklistMarkdown)) {
     expectedVgSpecs = {};
     const normMd = typeof checklistMarkdown === 'string' ? checklistMarkdown.replace(/\r\n/g, '\n') : '';
     const tfSections = normMd ? normMd.split(/\n(?=### )/u).filter(s => s.startsWith('### ')) : [];
@@ -660,6 +697,7 @@ export function verifyAllSync({
     toonsDir,
     expectedVgSpecs,
     durationReader,
+    episodeCanvasRegex,
     clear4ViewPatterns,
     extraLeakedMetaPatterns,
     ignoreMissingMediaFiles,
@@ -668,7 +706,7 @@ export function verifyAllSync({
   // Collect OiiOii/external-platform segment registries from all OiiOii* folders under toonsDir + active oiioiiDir.
   const allExternalSegs = new Set();
   const allExternalNodeIds = new Set();
-  const scanManifestDirs = new Set([actualOiioiiDir]);
+  const scanManifestDirs = new Set(shouldCheckOiioii ? [actualOiioiiDir] : []);
   if (toonsDir && fs.existsSync(toonsDir)) {
     for (const ent of fs.readdirSync(toonsDir, { withFileTypes: true })) {
       if (ent.isDirectory() && /^(?:OiiOii|Magi)/iu.test(ent.name)) {
@@ -717,7 +755,7 @@ export function verifyAllSync({
   let liveAssets = null;
   let balancePoints = null;
   const remoteErrors = [];
-  if (!offline && draftsResult?.workspaceId) {
+  if (shouldCheckOiioii && !offline && draftsResult?.workspaceId) {
     try {
       const bal = oiioii(['points', 'balance', '--json'], { cliJs });
       balancePoints = bal.data?.points ?? bal.totalPoints ?? bal.points ?? bal.balance ?? null;
@@ -728,25 +766,28 @@ export function verifyAllSync({
     }
   }
 
-  const oiioiiCheck = checkOiioiiManifestAndRemote({
-    toonsDir,
-    draftsResult,
-    composition,
-    uploadCache,
-    checklistMarkdown,
-    liveAssets,
-    balancePoints,
-    durationReader,
-    clear4ViewPatterns,
-    bannedHudBasenames,
-    bannedHudUriPatterns,
-    singleCardBasenames,
-    uiMasterBasename,
-    extraLeakedMetaPatterns,
-  });
+  const oiioiiCheck = shouldCheckOiioii
+    ? checkOiioiiManifestAndRemote({
+      toonsDir,
+      draftsResult,
+      composition,
+      uploadCache,
+      checklistMarkdown,
+      liveAssets,
+      balancePoints,
+      durationReader,
+      clear4ViewPatterns,
+      bannedHudBasenames,
+      bannedHudUriPatterns,
+      singleCardBasenames,
+      uiMasterBasename,
+      extraLeakedMetaPatterns,
+    })
+    : { ok: true, errors: [], warnings: [], passes: ['已跳过 OiiOii 校验（未启用 OiiOii短段手点入口/）。'], segDetails: [] };
 
   const errors = [...canvasCheck.errors, ...duplicateErrors, ...remoteErrors, ...oiioiiCheck.errors];
   const warnings = [...(canvasCheck.warnings || []), ...(oiioiiCheck.warnings || [])];
+  const tips = [...(canvasCheck.tips || [])];
   const passes = [...canvasCheck.passes, ...oiioiiCheck.passes];
   const ok = errors.length === 0;
 
@@ -767,6 +808,7 @@ export function verifyAllSync({
     通过项: passes,
     警告: warnings,
     warnings,
+    提示: tips,
     错误: errors,
     Toonflow明细: canvasCheck.vgDetails,
     OiiOii明细: oiioiiCheck.segDetails,

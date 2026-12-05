@@ -89,13 +89,26 @@ function checkHandoffSheets(ctx, errors, warnings, passes, syncPolicy = {}) {
   }
 }
 
-function discoverToonflowWorkspace(projectDir, explicitWorkspace) {
+export function discoverToonflowWorkspace(projectDir, explicitWorkspace) {
   if (explicitWorkspace) {
     return path.isAbsolute(explicitWorkspace) ? explicitWorkspace : 本地路径(projectDir, explicitWorkspace);
   }
   const prepRoot = path.join(projectDir, '生产过程', '制作准备');
   if (!fs.existsSync(prepRoot)) return null;
   const dirs = fs.readdirSync(prepRoot, { withFileTypes: true }).filter(d => d.isDirectory());
+  for (const d of dirs) {
+    const candidate = path.join(prepRoot, d.name);
+    if (/toonflow/iu.test(d.name)) return candidate;
+    const files = fs.readdirSync(candidate).filter(f => f.endsWith('.json'));
+    const hasToonflowCanvas = files.some(f => {
+      try {
+        return JSON.parse(fs.readFileSync(path.join(candidate, f), 'utf8'))?.toonflowCanvas === true;
+      } catch {
+        return false;
+      }
+    });
+    if (hasToonflowCanvas) return candidate;
+  }
   for (const d of dirs) {
     const candidate = path.join(prepRoot, d.name);
     if (fs.existsSync(path.join(candidate, 'OiiOii短段手点入口'))) return candidate;
@@ -163,10 +176,15 @@ export async function 同步检查(ctx, options = {}) {
   const oiioiiDir = options.OiiOii目录
     ? (path.isAbsolute(options.OiiOii目录) ? options.OiiOii目录 : 本地路径(ctx.dir, options.OiiOii目录))
     : path.join(toonsDir, 'OiiOii短段手点入口');
+  const episodeCanvasRegex = syncPolicy.episodeCanvasPattern
+    ? new RegExp(syncPolicy.episodeCanvasPattern, 'iu')
+    : undefined;
 
   const syncReport = verifyAllSync({
     toonsDir,
-    oiioiiDir,
+    oiioiiDir: options.OiiOii目录 ? oiioiiDir : null,
+    enableOiioii: options.OiiOii目录 ? true : syncPolicy.enableOiiOii,
+    ...(episodeCanvasRegex ? { episodeCanvasRegex } : {}),
     offline: Boolean(options.offline),
     cliJs: options.cliJs,
     oiioii: options.oiioii,
@@ -189,6 +207,7 @@ export async function 同步检查(ctx, options = {}) {
       workspaceDir: toonsDir,
       provider: options.provider || null,
       providerPath,
+      ...(episodeCanvasRegex ? { episodeCanvasRegex } : {}),
     });
   } catch (err) {
     errors.push(`Toonflow 预检失败: ${err.message}`);
@@ -222,6 +241,7 @@ export async function 同步检查(ctx, options = {}) {
     通过项: allPasses,
     警告: allWarnings,
     warnings: allWarnings,
+    提示: syncReport.提示 || [],
     错误: allErrors,
     Toonflow明细: syncReport.Toonflow明细,
     OiiOii明细: syncReport.OiiOii明细,

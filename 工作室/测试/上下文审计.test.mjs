@@ -7,10 +7,12 @@ import { auditContextGovernance } from '../源码/上下文审计.mjs';
 
 const ROOT = path.resolve(fileURLToPath(new URL('../../', import.meta.url)));
 
-test('真实工作区通过上下文审计：大小≤80KB、0断链、0重复规则、登记与退役合规', () => {
+test('真实工作区通过上下文审计：大小≤52KB、AGENTS≤6KB、0断链、0重复规则、登记与退役合规', () => {
   const res = auditContextGovernance(ROOT);
   assert.equal(res.ok, true, '审计失败:\n' + res.issues.join('\n'));
-  assert.ok(res.totalBytes <= 80000, `总字节 ${res.totalBytes} 超过 80000`);
+  assert.ok(res.totalBytes <= 52000, `总字节 ${res.totalBytes} 超过 52000`);
+  const agentsBytes = fs.statSync(path.join(ROOT, 'AGENTS.md')).size;
+  assert.ok(agentsBytes <= 6000, `AGENTS.md 字节 ${agentsBytes} 超过 6000`);
   assert.equal(res.brokenLinks.length, 0);
   assert.equal(res.duplicates.length, 0);
 });
@@ -42,6 +44,7 @@ test('上下文审计阻断未登记 Skill、超限文件、断链、重复规�
       '任务记录/2026-11-25_第147项_规则知识与制作经验迁移评估.md',
       'dot收件/2026-11-19_原云端任务_通用交付摘录.md',
       '项目/IP004/制作资料/界面与特效/IP004_UI与HUD统一总库清单_v3.md',
+      '项目/IP004/制作资料/IP004专属制作补充.md',
     ]) fs.writeFileSync(path.join(tmp, doc), '# stub\n');
     fs.writeFileSync(
       path.join(tmp, '项目/IP004/任务记录/2026-11-25_第111项_IP004文档版本归并.md'),
@@ -71,7 +74,7 @@ test('上下文审计阻断未登记 Skill、超限文件、断链、重复规�
     assert.ok(r1.issues.some(x => x.includes('unregistered-skill') && x.includes('未出现在 SKILL-INDEX.md')));
     fs.rmSync(rogueDir, { recursive: true, force: true });
 
-    // 2. 单 reference > 6000 B 与整树 > 80000 B 必须拦截
+    // 2. 单 reference > 6000 B、整树 > 52000 B 与 AGENTS.md 超限必须拦截
     const bigRef = path.join(tmp, '.agents', 'skills', 'comic-production', 'references', '复盘.md');
     const origRef = fs.readFileSync(bigRef, 'utf8');
     fs.writeFileSync(bigRef, origRef + '\n' + '超限测试句。'.repeat(1800));
@@ -81,7 +84,14 @@ test('上下文审计阻断未登记 Skill、超限文件、断链、重复规�
     assert.ok(r2.issues.some(x => x.includes('整树总量超限')));
     fs.writeFileSync(bigRef, origRef);
 
-    // 3. 断链与跨文件重复规则必须拦截
+    const origAgents = fs.readFileSync(path.join(tmp, 'AGENTS.md'), 'utf8');
+    fs.writeFileSync(path.join(tmp, 'AGENTS.md'), origAgents + '\n' + '超限文本。'.repeat(500));
+    let rAgents = auditContextGovernance(tmp);
+    assert.equal(rAgents.ok, false);
+    assert.ok(rAgents.issues.some(x => x.includes('AGENTS.md 超限')));
+    fs.writeFileSync(path.join(tmp, 'AGENTS.md'), origAgents);
+
+    // 3. 断链与跨文件重复规则（含 AGENTS.md <-> Skill）必须拦截
     const dupLine = '这是一条用于审计测试的跨文件完全重复长规则句，用于确认系统会拦截重复条款。';
     const prodSkill = path.join(tmp, '.agents', 'skills', 'comic-production', 'SKILL.md');
     const rightsSkill = path.join(tmp, '.agents', 'skills', 'comic-rights-release', 'SKILL.md');
@@ -96,6 +106,15 @@ test('上下文审计阻断未登记 Skill、超限文件、断链、重复规�
     fs.writeFileSync(prodSkill, origProd);
     fs.writeFileSync(rightsSkill, origRights);
 
+    const dupAgentsLine = '这是一条验证根规则与技能文件之间不能出现跨文件重复长句的测试条款。';
+    fs.writeFileSync(path.join(tmp, 'AGENTS.md'), origAgents + '\n' + dupAgentsLine + '\n');
+    fs.writeFileSync(rightsSkill, origRights + '\n' + dupAgentsLine + '\n');
+    let r3b = auditContextGovernance(tmp);
+    assert.equal(r3b.ok, false);
+    assert.ok(r3b.issues.some(x => x.includes('AGENTS.md') && x.includes('跨文件重复规则')));
+    fs.writeFileSync(path.join(tmp, 'AGENTS.md'), origAgents);
+    fs.writeFileSync(rightsSkill, origRights);
+
     // 4. SKILL-INDEX.md 版本号与 SKILL.md 本体不一致必须拦截
     const mismatched = origProd.replace(/version:\s*["']?[^"'\r\n]+["']?/, 'version: "9.9.9"');
     fs.writeFileSync(prodSkill, mismatched);
@@ -104,13 +123,20 @@ test('上下文审计阻断未登记 Skill、超限文件、断链、重复规�
     assert.ok(r4.issues.some(x => x.includes('comic-production') && x.includes('版本号与本体不一致')));
     fs.writeFileSync(prodSkill, origProd);
 
-    // 5. 已清理过时空壳回流与外部全局 Skill 隔离缺失必须拦截
+    // 5. 已清理过时空壳/合并碎文件回流与外部全局 Skill 隔离缺失必须拦截
     const retiredStub = path.join(tmp, '.agents', 'skills', 'comic-studio', 'references', 'GPT-6.2可视化剧本.md');
     fs.writeFileSync(retiredStub, '# stale\n');
     let r5 = auditContextGovernance(tmp);
     assert.equal(r5.ok, false);
     assert.ok(r5.issues.some(x => x.includes('GPT-6.2可视化剧本.md') && x.includes('回流')));
     fs.rmSync(retiredStub);
+
+    const mergedStub = path.join(tmp, '.agents', 'skills', 'jimeng-video-prompts', 'references', '提示词预算表.md');
+    fs.writeFileSync(mergedStub, '# merged\n');
+    let r5b = auditContextGovernance(tmp);
+    assert.equal(r5b.ok, false);
+    assert.ok(r5b.issues.some(x => x.includes('提示词预算表.md') && x.includes('回流')));
+    fs.rmSync(mergedStub);
 
     const idxPath = path.join(tmp, '.agents', 'skills', 'SKILL-INDEX.md');
     const origIdx = fs.readFileSync(idxPath, 'utf8');
@@ -120,7 +146,7 @@ test('上下文审计阻断未登记 Skill、超限文件、断链、重复规�
     assert.ok(r6.issues.some(x => x.includes('外部全局多媒体 Skill')));
     fs.writeFileSync(idxPath, origIdx);
 
-    // 6. 任务记录 > 10240 B 必须拦截
+    // 6. 任务记录 > 10240 B 仍拦截，但历史记录内死链已豁免
     const bigRecord = path.join(tmp, '任务记录', '2026-12-01_超限记录测试.md');
     fs.writeFileSync(bigRecord, '# 超限测试\n' + '过程日志。'.repeat(1500));
     let r7 = auditContextGovernance(tmp);
@@ -128,14 +154,20 @@ test('上下文审计阻断未登记 Skill、超限文件、断链、重复规�
     assert.ok(r7.issues.some(x => x.includes('任务记录超限') && x.includes('2026-12-01_超限记录测试.md')));
     fs.rmSync(bigRecord);
 
-    // 7. 代码块内伪链接放行，活动任务记录断链拦截，file:/// 与 %20 编码正常解析
-    const activeRecord = path.join(tmp, '任务记录', '2026-12-01_链接解析验证.md');
+    const legacyBrokenRec = path.join(tmp, '任务记录', '2026-11-99_历史死链豁免.md');
+    fs.writeFileSync(legacyBrokenRec, '# 历史记录\n[旧路径](已退役脚本/不存在.mjs)\n', 'utf8');
+    let r7b = auditContextGovernance(tmp);
+    assert.equal(r7b.ok, true, '任务记录历史死链应豁免:\n' + r7b.issues.join('\n'));
+    fs.rmSync(legacyBrokenRec);
+
+    // 7. 代码块内伪链接放行，现役 docs 断链拦截，file:/// 与 %20 编码正常解析
+    const activeDoc = path.join(tmp, 'docs', '_link_parse_test.md');
     const targetDoc = path.join(tmp, 'docs', '带空格 文档.md');
     fs.mkdirSync(path.dirname(targetDoc), { recursive: true });
     fs.writeFileSync(targetDoc, '# 标题\n## 目标小节\n内容。\n', 'utf8');
     const fileUrl = `file:///${tmp.replace(/\\/g, '/')}/docs/%E5%B8%A6%E7%A9%BA%E6%A0%BC%20%E6%96%87%E6%A1%A3.md#L1-L3`;
     fs.writeFileSync(
-      activeRecord,
+      activeDoc,
       [
         '# 链接解析验证',
         `[有效带空格链接](${fileUrl})`,
@@ -148,11 +180,12 @@ test('上下文审计阻断未登记 Skill、超限文件、断链、重复规�
     let r8 = auditContextGovernance(tmp);
     assert.equal(r8.ok, true, r8.issues.join('\n'));
 
-    fs.writeFileSync(activeRecord, '# 链接解析验证\n[坏链接](docs/不存在的记录引用.md)\n', 'utf8');
+    fs.writeFileSync(activeDoc, '# 链接解析验证\n[坏链接](不存在的记录引用.md)\n', 'utf8');
     let r9 = auditContextGovernance(tmp);
     assert.equal(r9.ok, false);
     assert.ok(r9.issues.some(x => x.includes('目标文件不存在') && x.includes('不存在的记录引用.md')));
-    fs.rmSync(activeRecord);
+    fs.rmSync(activeDoc);
+    fs.rmSync(targetDoc);
 
     // 8. C7: 项目/*/任务记录/*.md 超限拦截，历史归档/ 子目录豁免
     const projBigRec = path.join(tmp, '项目', 'IP004', '任务记录', '2026-12-02_项目超限测试.md');

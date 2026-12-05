@@ -313,6 +313,13 @@ test('分章导出、批量建章、编剧备稿包防剧透切片与设定同�
     assert.doesNotMatch(packLocC4.备稿正文, /Ch18|开三宝箱|Ch20|返程/);
     assert.doesNotMatch(packLocC4.备稿正文, /卷二火山遗迹|卷二隐藏终局剧透/);
     assert.match(packLocC4.备稿正文, /自第15章起/);
+
+    // 10. --挑卡 按卡号从通用知识库与冻结卡片库提取单卡切片
+    const packPicked = cli('编剧 备稿包', ['--章', '4', '--上集', 'EP03', '--挑卡', '01,21']);
+    assert.deepEqual(packPicked.命中知识卡, ['卡 01', '卡 21']);
+    assert.match(packPicked.备稿正文, /## 附：按需挑卡切片/);
+    assert.match(packPicked.备稿正文, /### 卡 01｜中段切入/);
+    assert.match(packPicked.备稿正文, /### 卡 21｜寒冷与失温的生理动作具象化/);
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
   }

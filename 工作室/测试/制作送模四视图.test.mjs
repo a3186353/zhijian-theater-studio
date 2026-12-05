@@ -92,7 +92,7 @@ test('制作送模四视图：支持手动坐标覆盖且保持原分辨率', ()
   }
 });
 
-test('制作送模四视图：--split 一键拆出路径 A 四张单图且像素与防误拦校验通过', () => {
+test('制作送模四视图：--split 默认无损拆出全清晰四张单图，传 blurSplitFaces 才模糊正侧', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), '4v-split-'));
   try {
     const { ffmpeg } = resolveMediaTools();
@@ -102,6 +102,7 @@ test('制作送模四视图：--split 一键拆出路径 A 四张单图且像素
     assert.equal(cleanSplitPrefix(inImg), '田啸_征召冬装_对脸返修');
     assert.equal(cleanSplitPrefix('菲儿_清晰四视图.jpg'), '菲儿');
 
+    // 默认路径 A：全部 4 张单图均从清晰原图无损裁切（0 像素差分）
     const res = makeVideoSafeFourView({ inputPath: inImg, split: true });
     assert.ok(res.split);
     assert.equal(res.split.prefix, '田啸_征召冬装_对脸返修');
@@ -109,6 +110,8 @@ test('制作送模四视图：--split 一键拆出路径 A 四张单图且像素
     const { crops, files, sizes } = res.split;
     const sumW = sizes.face.width + sizes.front.width + sizes.side.width + sizes.back.width;
     assert.equal(sumW, 1024);
+    assert.equal(path.basename(files.front), '田啸_征召冬装_对脸返修_正面全身.png');
+    assert.equal(path.basename(files.side), '田啸_征召冬装_对脸返修_侧面全身.png');
     for (const key of ['face', 'front', 'side', 'back']) {
       assert.ok(fs.existsSync(files[key]), `缺少单图: ${files[key]}`);
       assert.equal(sizes[key].height, 576);
@@ -137,9 +140,22 @@ test('制作送模四视图：--split 一键拆出路径 A 四张单图且像素
     };
 
     assert.equal(compareRegion(files.face, crops.face).maxDiff, 0);
+    assert.equal(compareRegion(files.front, crops.front).maxDiff, 0);
+    assert.equal(compareRegion(files.side, crops.side).maxDiff, 0);
     assert.equal(compareRegion(files.back, crops.back).maxDiff, 0);
-    assert.ok(compareRegion(files.front, crops.front).changedPx > 100);
-    assert.ok(compareRegion(files.side, crops.side).changedPx > 100);
+
+    // 可选 --blur-split-faces：正/侧单图才输出 *_面部模糊.png
+    const blurSplitDir = path.join(tmp, 'blur_split_out');
+    const resBlurSplit = makeVideoSafeFourView({
+      inputPath: inImg,
+      split: true,
+      blurSplitFaces: true,
+      splitDir: blurSplitDir,
+    });
+    assert.equal(path.basename(resBlurSplit.split.files.front), '田啸_征召冬装_对脸返修_正面全身_面部模糊.png');
+    assert.equal(path.basename(resBlurSplit.split.files.side), '田啸_征召冬装_对脸返修_侧面全身_面部模糊.png');
+    assert.ok(compareRegion(resBlurSplit.split.files.front, resBlurSplit.split.crops.front).changedPx > 100);
+    assert.ok(compareRegion(resBlurSplit.split.files.side, resBlurSplit.split.crops.side).changedPx > 100);
 
     // 边界：空白 splitPrefix 回退文件名清洗结果，含清晰四视图的自定义前缀自动剥离，且清晰四视图目录下的单图送模目录不误拦
     const clearDir = path.join(tmp, '清晰四视图');

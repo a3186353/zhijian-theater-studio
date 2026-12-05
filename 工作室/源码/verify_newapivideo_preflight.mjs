@@ -4,12 +4,26 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { orderIncomingEdges } from './build_oiioii_workspace.mjs';
-import { validateModelResolution, wavDurationSeconds } from './verify_all_sync.mjs';
+import {
+  DEFAULT_EPISODE_CANVAS_RE,
+  isEpisodeOrActiveVideoCanvas,
+  MAX_REF_AUDIO_SECONDS,
+  validateModelResolution,
+  wavDurationSeconds,
+} from './verify_all_sync.mjs';
 
-function discoverActiveEpisodeCanvases(workspaceDir) {
+function discoverActiveEpisodeCanvases(workspaceDir, episodeCanvasRegex = DEFAULT_EPISODE_CANVAS_RE) {
   if (!workspaceDir || !fs.existsSync(workspaceDir)) return [];
   return fs.readdirSync(workspaceDir)
-    .filter(name => /^(?:4[1-9]|[5-8]\d) .*\.json$/u.test(name))
+    .filter(name => /\.json$/iu.test(name))
+    .filter(name => {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(path.join(workspaceDir, name), 'utf8'));
+        return isEpisodeOrActiveVideoCanvas(name, parsed, episodeCanvasRegex);
+      } catch {
+        return episodeCanvasRegex ? episodeCanvasRegex.test(name) : false;
+      }
+    })
     .sort();
 }
 
@@ -90,7 +104,8 @@ export async function runNewApiVideoPreflight({
   canvases = null,
   provider = null,
   providerPath = null,
-  maxAudioSeconds = 15.0,
+  maxAudioSeconds = MAX_REF_AUDIO_SECONDS,
+  episodeCanvasRegex = DEFAULT_EPISODE_CANVAS_RE,
   runNegativeCheck = true,
 } = {}) {
   if (!workspaceDir) throw new Error('runNewApiVideoPreflight requires workspaceDir');
@@ -98,7 +113,7 @@ export async function runNewApiVideoPreflight({
     || (providerPath ? await loadProviderFromFile(providerPath) : null)
     || createOfflineMockProvider();
 
-  const targetCanvases = canvases || discoverActiveEpisodeCanvases(workspaceDir);
+  const targetCanvases = canvases || discoverActiveEpisodeCanvases(workspaceDir, episodeCanvasRegex);
   const origGlobalFetch = globalThis.fetch;
   let currentCapturer = null;
   globalThis.fetch = async (url, init) => {
@@ -111,18 +126,20 @@ export async function runNewApiVideoPreflight({
 
   const siblingOiioiiSegs = new Set();
   const siblingOiioiiNodeIds = new Set();
-  for (const ent of fs.readdirSync(workspaceDir, { withFileTypes: true })) {
-    if (!ent.isDirectory() || !/^OiiOii/u.test(ent.name)) continue;
-    const drPath = path.join(workspaceDir, ent.name, 'oiioii_drafts_result.json');
-    if (!fs.existsSync(drPath)) continue;
-    try {
-      const dr = JSON.parse(fs.readFileSync(drPath, 'utf8'));
-      for (const m of dr.mapping || []) {
-        if (m.toonflowNodeId) siblingOiioiiNodeIds.add(m.toonflowNodeId);
-        const mSeg = String(m.seg || m.title || '').split('｜')[0].trim();
-        if (mSeg) siblingOiioiiSegs.add(mSeg);
-      }
-    } catch { /* skip unreadable manifest */ }
+  if (fs.existsSync(workspaceDir)) {
+    for (const ent of fs.readdirSync(workspaceDir, { withFileTypes: true })) {
+      if (!ent.isDirectory() || !/^OiiOii/u.test(ent.name)) continue;
+      const drPath = path.join(workspaceDir, ent.name, 'oiioii_drafts_result.json');
+      if (!fs.existsSync(drPath)) continue;
+      try {
+        const dr = JSON.parse(fs.readFileSync(drPath, 'utf8'));
+        for (const m of dr.mapping || []) {
+          if (m.toonflowNodeId) siblingOiioiiNodeIds.add(m.toonflowNodeId);
+          const mSeg = String(m.seg || m.title || '').split('｜')[0].trim();
+          if (mSeg) siblingOiioiiSegs.add(mSeg);
+        }
+      } catch { /* skip unreadable manifest */ }
+    }
   }
 
   try {

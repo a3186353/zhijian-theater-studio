@@ -1,3 +1,23 @@
+import fs from 'node:fs';
+
+function loadPromptPolicyFallback() {
+  try {
+    const p = new URL('../../配置/提示词策略.json', import.meta.url);
+    if (fs.existsSync(p)) {
+      const parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
+      if (parsed && typeof parsed === 'object') return parsed;
+    }
+  } catch { /* fallback to built-in defaults */ }
+  return {
+    创作三档推荐预算: [1800, 2600, 3600],
+    创作硬顶: 4000,
+    目标长度上限: 4500,
+    本地长度上限: 5000,
+  };
+}
+
+export const DEFAULT_PROMPT_POLICY = Object.freeze(loadPromptPolicyFallback());
+
 function 拆分提示词分段(text) {
   const normalized = String(text ?? '').replace(/\r\n/g, '\n');
   const lines = normalized.split('\n');
@@ -74,10 +94,11 @@ function resolveSectionLimits(parts, 目标上限, 硬上限) {
   };
 }
 
-/** 统计整段与各细分段落的长度、目标(4500)及硬限(5000)超限明细。 */
+/** 统计整段与各细分段落的长度、目标(4500)、硬限(5000)超限明细及自然段优化建议。 */
 export function 统计提示词分段预算(text, policy = {}) {
-  const 目标上限 = policy.目标长度上限 ?? 4500;
-  const 硬上限 = policy.本地长度上限 ?? 5000;
+  const 目标上限 = policy.目标长度上限 ?? DEFAULT_PROMPT_POLICY.目标长度上限 ?? 4500;
+  const 硬上限 = policy.本地长度上限 ?? DEFAULT_PROMPT_POLICY.本地长度上限 ?? 5000;
+  const durationSec = policy.durationSec;
   const 正文UTF16 = text.length;
   const JSON字段UTF16 = JSON.stringify(text).length;
   const 计入总长 = Math.max(正文UTF16, JSON字段UTF16);
@@ -100,6 +121,14 @@ export function 统计提示词分段预算(text, policy = {}) {
       超出均分硬限: 字数 - 均分上限,
     };
   });
+  const 优化建议 = [];
+  if (mode !== 'weighted_8') {
+    if (Number.isFinite(durationSec) && durationSec > 0 && durationSec <= 15 && 正文UTF16 > 1000) {
+      优化建议.push(`短镜自然导演段（${durationSec}s）当前 ${正文UTF16} 字，建议精简至 1000 字内以保焦点与动作张力。`);
+    } else if ((!Number.isFinite(durationSec) || durationSec > 15) && 段数 === 1 && 正文UTF16 > 1600) {
+      优化建议.push(`长镜无分段单块当前 ${正文UTF16} 字，建议拆为「参考职责 + 按秒段动作流」简洁结构。`);
+    }
+  }
   const ok = 计入总长 <= 硬上限;
   const 达标 = 计入总长 <= 目标上限;
   return {
@@ -111,6 +140,7 @@ export function 统计提示词分段预算(text, policy = {}) {
     超出上限: Math.max(0, 计入总长 - 硬上限),
     分段数: 段数,
     分段明细,
+    优化建议,
   };
 }
 

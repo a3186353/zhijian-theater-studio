@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { basename, dirname, join, relative, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isIgnoredPreviewSubdir } from './画布预览.mjs';
 
 const REQUIRED_SKILLS = [
   'comic-studio',
@@ -18,6 +19,11 @@ const RETIRED_SKILL_FILES = [
   'jimeng-video-prompts/references/输入方式与成稿.md',
   'comic-image-assets/references/母版与视角.md',
   'comic-studio/references/GPT-6.2可视化剧本.md',
+  'jimeng-video-prompts/references/提示词预算表.md',
+  'jimeng-video-prompts/references/体积核对与回片反查.md',
+  'jimeng-video-prompts/references/节点读回与交接核对.md',
+  'comic-image-assets/references/生图纹理与局部返修.md',
+  'comic-image-assets/references/转绘多视图与拼板.md',
 ];
 
 const GITIGNORED_TOP_DIRS = new Set(['任务记录', '项目', 'dot收件', '素材库']);
@@ -94,11 +100,19 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
   const limits = {
     skillMaxBytes: opts.skillMaxBytes ?? 9000,
     refMaxBytes: opts.refMaxBytes ?? 6000,
-    totalMaxBytes: opts.totalMaxBytes ?? 80000,
+    totalMaxBytes: opts.totalMaxBytes ?? 52000,
+    agentsMaxBytes: opts.agentsMaxBytes ?? 6000,
     recordMaxBytes: opts.recordMaxBytes ?? 10240,
     dupMinLen: opts.dupMinLen ?? 26,
   };
   const issues = [];
+  const agentsPath = join(rootDir, 'AGENTS.md');
+  if (existsSync(agentsPath)) {
+    const agentsBytes = statSync(agentsPath).size;
+    if (agentsBytes > limits.agentsMaxBytes) {
+      issues.push(`AGENTS.md 超限 (${agentsBytes} B > ${limits.agentsMaxBytes} B)`);
+    }
+  }
   const skillsRoot = join(rootDir, '.agents', 'skills');
   if (!existsSync(skillsRoot)) {
     return { ok: false, totalBytes: 0, fileSizes: [], issues: ['缺少 .agents/skills/ 目录'], brokenLinks: [], duplicates: [] };
@@ -185,9 +199,9 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
     }
   }
 
-  const budgetMd = join(skillsRoot, 'jimeng-video-prompts', 'references', '提示词预算表.md');
+  const reviewChecklistMd = join(skillsRoot, 'jimeng-video-prompts', 'references', '改稿与送前核对.md');
   const policyPath = join(rootDir, '配置', '提示词策略.json');
-  if (!existsSync(budgetMd)) issues.push('缺少 jimeng-video-prompts/references/提示词预算表.md');
+  if (!existsSync(reviewChecklistMd)) issues.push('缺少 jimeng-video-prompts/references/改稿与送前核对.md');
   if (!existsSync(policyPath)) {
     issues.push('缺少 配置/提示词策略.json');
   } else {
@@ -195,11 +209,11 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
     if (policy.目标长度上限 !== 4500 || policy.本地长度上限 !== 5000) {
       issues.push(`提示词策略.json 限额不符预期: ${JSON.stringify(policy)}`);
     }
-    if (existsSync(budgetMd)) {
-      const bText = readFileSync(budgetMd, 'utf8').replace(/,/g, '');
+    if (existsSync(reviewChecklistMd)) {
+      const bText = readFileSync(reviewChecklistMd, 'utf8').replace(/,/g, '');
       for (const [k, v] of [['创作硬顶', policy.创作硬顶], ['目标长度上限', policy.目标长度上限], ['本地长度上限', policy.本地长度上限]]) {
         if (v && !bText.includes(String(v))) {
-          issues.push(`提示词预算表.md 缺少与提示词策略.json 一致的 ${k} (${v})`);
+          issues.push(`改稿与送前核对.md 缺少与提示词策略.json 一致的 ${k} (${v})`);
         }
       }
     }
@@ -306,6 +320,7 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
           });
         return [
           join(projRoot, 'README.md'),
+          ...listMdInDir(join(projRoot, '制作资料')),
           ...listMdInDir(join(projRoot, '制作资料', '剧情与设定')),
           ...listMdInDir(join(projRoot, '制作资料', '剧情与设定', '角色')),
           ...listMdInDir(join(projRoot, '制作资料', '视觉底座')),
@@ -357,7 +372,6 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
     ...docsFiles,
     ...templateDocs,
     ...exampleDocs,
-    ...activeRecords,
     ...projectActiveDocs,
     ...toonflowActiveDocs,
     join(retiredRoot, 'DO-NOT-LOAD', 'SKILL.md'),
@@ -378,22 +392,18 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
     const docText = rawDocText.replace(/```[\s\S]*?```/gu, '');
     const relDoc = relative(rootDir, absDoc).replace(/\\/g, '/');
     const isRetired = relDoc.includes('已退役/');
-    const isLegacyNovRecord = /^任务记录\/2026-11-/u.test(relDoc);
     for (const m of docText.matchAll(/\[[^\]]+\]\(<([^>]+)>\)|\[[^\]]+\]\(((?:[^()\s]|\([^()]*\))+)\)/gu)) {
       const target = (m[1] ?? m[2]).trim();
       if (/^(https?:|mailto:|conversation:|codex:)/i.test(target)) continue;
-      if (!isRetired && !isLegacyNovRecord && /(输入方式与成稿\.md|母版与视角\.md|GPT-6\.2可视化剧本\.md)/.test(target)) {
-        brokenLinks.push(`现役文档仍指向已清理/未拆分旧名 (${relDoc} -> ${target})`);
+      if (!isRetired && /(输入方式与成稿\.md|母版与视角\.md|GPT-6\.2可视化剧本\.md|提示词预算表\.md|体积核对与回片反查\.md|节点读回与交接核对\.md|生图纹理与局部返修\.md|转绘多视图与拼板\.md)/.test(target)) {
+        brokenLinks.push(`现役文档仍指向已清理/已合并旧名 (${relDoc} -> ${target})`);
       }
-      if (!isRetired && !isLegacyNovRecord && /comic-capcut-post/.test(target)) {
+      if (!isRetired && /comic-capcut-post/.test(target)) {
         brokenLinks.push(`现役文档仍链接已退役目录 (${relDoc} -> ${target})`);
       }
       const hashIdx = target.indexOf('#');
       const filePartRaw = hashIdx >= 0 ? target.slice(0, hashIdx) : target;
       const anchorPart = hashIdx >= 0 ? target.slice(hashIdx + 1) : '';
-      if (isLegacyNovRecord && /(?:^|\/)dot收件\/|(?:输入方式与成稿|母版与视角|GPT-6\.2可视化剧本)\.md$|\/交付\/双编译\.mjs$/u.test(filePartRaw)) {
-        continue;
-      }
       let targetFile;
       if (!filePartRaw) {
         targetFile = resolve(absDoc);
@@ -459,6 +469,8 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
       const rel = relative(skillsRoot, p).replace(/\\/g, '/');
       return rel !== 'SKILL-INDEX.md';
     }),
+    join(rootDir, 'AGENTS.md'),
+    join(rootDir, '工作室', '制作工作流.md'),
     join(retiredRoot, 'DO-NOT-LOAD', 'SKILL.md'),
     join(retiredRoot, 'DO-NOT-LOAD', 'assets', '取用表.md'),
   ].filter(p => existsSync(p));
@@ -549,10 +561,7 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
 
         for (const mediaDir of walkDirs(tfDir)) {
           const relDirInTf = relative(tfDir, mediaDir).replace(/\\/g, '/');
-          if (
-            relDirInTf === 'assets' || relDirInTf.startsWith('assets/')
-            || relDirInTf === '已完结画布' || relDirInTf.startsWith('已完结画布/')
-          ) continue;
+          if (isIgnoredPreviewSubdir(relDirInTf)) continue;
           const entries = readdirSync(mediaDir, { withFileTypes: true });
           const mediaFiles = entries.filter(e => e.isFile() && mediaExtRe.test(e.name)).map(e => e.name);
           if (mediaFiles.length === 0) continue;
@@ -599,7 +608,7 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
 
 if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))) {
   const report = auditContextGovernance(resolve('.'));
-  console.log(`Skill 树总计: ${report.totalBytes} B / 80000 B | 文件数: ${report.fileSizes.length} | 问题数: ${report.issues.length}`);
+  console.log(`Skill 树总计: ${report.totalBytes} B / 52000 B | 文件数: ${report.fileSizes.length} | 问题数: ${report.issues.length}`);
   if (!report.ok) {
     for (const item of report.issues) console.error('FAIL:', item);
     process.exit(1);

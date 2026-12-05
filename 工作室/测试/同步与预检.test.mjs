@@ -19,9 +19,14 @@ import {
   stripMigratedVgNodes,
 } from '../源码/build_oiioii_workspace.mjs';
 import {
+  buildLeakedMetaRegex,
   checkOiioiiManifestAndRemote,
   checkToonflowCanvases,
   compileOiiOiiPromptTags,
+  DEFAULT_EPISODE_CANVAS_RE,
+  DEFAULT_LEAKED_META_RE,
+  isClear4ViewPath,
+  isEpisodeOrActiveVideoCanvas,
   sha256Text,
   verifyAllSync,
   wavDurationSeconds,
@@ -127,7 +132,6 @@ function buildTempFixtureProject(prefix = '.同步测试-') {
   };
   fs.writeFileSync(path.join(toonsDir, '42 制作｜第2集.json'), JSON.stringify(canvas42, null, 2));
 
-  // Separate short-segment source canvas for build_oiioii_workspace testing
   const shortCanvas = {
     toonflowCanvas: true,
     nodes: [
@@ -156,7 +160,6 @@ function buildTempFixtureProject(prefix = '.同步测试-') {
       { id: 'es2', source: 'aud-1', target: 'vg-short', sourceHandle: 'audio', targetHandle: 'in' },
     ],
   };
-  fs.writeFileSync(path.join(toonsDir, 'short_source.json'), JSON.stringify(shortCanvas, null, 2));
 
   const imgUri = 'hogi://image/test_scene_001.png';
   const audUri = 'hogi://audio/test_voice_001.wav';
@@ -228,12 +231,13 @@ function buildTempFixtureProject(prefix = '.同步测试-') {
   ].join('\n');
   fs.writeFileSync(path.join(entryDir, '00_清单.md'), checklistMd);
 
-  return { temp, projectId, projectDir, toonsDir, entryDir, imgUri, audUri, compPrompt, longPromptRaw };
+  return { temp, projectId, projectDir, toonsDir, entryDir, imgUri, audUri, compPrompt, longPromptRaw, shortCanvas };
 }
 
 test('build_oiioii_workspace 槽序、标签转换、增量保护与 dry-run 演练', () => {
-  const { temp, toonsDir } = buildTempFixtureProject('.build-');
+  const { temp, toonsDir, shortCanvas } = buildTempFixtureProject('.build-');
   try {
+    fs.writeFileSync(path.join(toonsDir, 'short_source.json'), JSON.stringify(shortCanvas, null, 2));
     assert.deepEqual(parseReferenceOrderKey(encodeURIComponent(JSON.stringify(['n1', 'image']))), {
       source: 'n1',
       sourceHandle: 'image',
@@ -501,7 +505,7 @@ test('studio sync --check CLI 端到端核验主源并阻断清单漂移', () =>
 });
 
 test('双端互斥去重与分端时长/分辨率门禁（OiiOii 仅限 <20s、Toonflow 穿插按模校验并自动清理重复节点）', async () => {
-  const { temp, toonsDir, entryDir, imgUri, audUri } = buildTempFixtureProject('.dedup-tier-');
+  const { temp, toonsDir, entryDir, imgUri, audUri, shortCanvas } = buildTempFixtureProject('.dedup-tier-');
   try {
     // 1. Overlapping seg between Toonflow 42.json and OiiOii drafts_result must fail sync check
     const drPath = path.join(entryDir, 'oiioii_drafts_result.json');
@@ -565,6 +569,7 @@ test('双端互斥去重与分端时长/分辨率门禁（OiiOii 仅限 <20s、T
     c42.nodes = c42.nodes.filter(n => n.id !== 'vg-mix');
 
     // 4. collectCompositionPlan defaults to <20s (<=19s) for OiiOii and excludes >=20s Toonflow nodes
+    fs.writeFileSync(path.join(toonsDir, 'short_source.json'), JSON.stringify(shortCanvas, null, 2));
     c42.nodes.find(n => n.id === 'vg-long').data.duration = 25;
     fs.writeFileSync(c42Path, JSON.stringify(c42, null, 2));
     const skipLongPlan = collectCompositionPlan({
@@ -589,6 +594,7 @@ test('双端互斥去重与分端时长/分辨率门禁（OiiOii 仅限 <20s、T
     assert.equal(shortAfter.nodes.filter(n => n.type === 'remote-videoGenerationNode').length, 0);
     assert.equal(shortAfter.edges.length, 0);
     assert.ok(shortAfter.nodes.some(n => n.type === 'remote-textNode' && n.data.label.includes('回片槽位｜EP2-SEG05')));
+    fs.rmSync(path.join(toonsDir, 'short_source.json'));
 
     // 6. Strict targetChannel guards: >=20s never allowed into OiiOii even with targetChannel:'oiioii'; <20s with external targetChannel excluded from OiiOii; sibling OiiOii* folder >=20s blocked
     const tcCanvas = JSON.parse(fs.readFileSync(c42Path, 'utf8'));
@@ -606,6 +612,7 @@ test('双端互斥去重与分端时长/分辨率门禁（OiiOii 仅限 <20s、T
       dryRun: true,
     });
     assert.equal(tcPlan.nodes.length, 0);
+    fs.rmSync(path.join(toonsDir, '47_route_test.json'));
 
     const siblingDir = path.join(toonsDir, 'OiiOii_extra');
     fs.mkdirSync(siblingDir, { recursive: true });
@@ -665,6 +672,7 @@ test('双端互斥去重与分端时长/分辨率门禁（OiiOii 仅限 <20s、T
       () => runNewApiVideoPreflight({ workspaceDir: toonsDir, canvases: ['48_short_preflight.json'], providerPath: dummyProviderPath, runNegativeCheck: false }),
       /PREFLIGHT BLOCKED.*\.webp image forbidden/,
     );
+    fs.rmSync(c48Path);
 
     fs.writeFileSync(
       path.join(toonsDir, '49_dup_preflight.json'),
@@ -674,6 +682,7 @@ test('双端互斥去重与分端时长/分辨率门禁（OiiOii 仅限 <20s、T
       () => runNewApiVideoPreflight({ workspaceDir: toonsDir, canvases: ['49_dup_preflight.json'], providerPath: dummyProviderPath, runNegativeCheck: false }),
       /PREFLIGHT BLOCKED.*duplicate video generation node/,
     );
+    fs.rmSync(path.join(toonsDir, '49_dup_preflight.json'));
 
     // 8. runBuildPipeline with updateExisting:true auto-strips <20s VG node into 回片槽位 when stripToonflowVg is omitted
     fs.writeFileSync(
@@ -703,6 +712,7 @@ test('双端互斥去重与分端时长/分辨率门禁（OiiOii 仅限 <20s、T
     const updAfter = JSON.parse(fs.readFileSync(path.join(toonsDir, 'short_update.json'), 'utf8'));
     assert.equal(updAfter.nodes.filter(n => n.type === 'remote-videoGenerationNode').length, 0);
     assert.ok(updAfter.nodes.some(n => n.type === 'remote-textNode' && n.data.label.includes('回片槽位｜EP2-SEG05')));
+    fs.rmSync(path.join(toonsDir, 'short_update.json'));
 
     // 9. Strict 480p ban across build_oiioii_workspace, verifyAllSync (Toonflow + OiiOii), and runNewApiVideoPreflight; default fallback resolution is 1080p
     fs.writeFileSync(
@@ -722,6 +732,7 @@ test('双端互斥去重与分端时长/分辨率门禁（OiiOii 仅限 <20s、T
       dryRun: true,
     });
     assert.equal(defaultPlan.nodes[0].generation_config.resolution, '1080p');
+    fs.rmSync(path.join(toonsDir, 'short_no_res.json'));
 
     fs.writeFileSync(
       path.join(toonsDir, 'short_480p.json'),
@@ -746,6 +757,7 @@ test('双端互斥去重与分端时长/分辨率门禁（OiiOii 仅限 <20s、T
       }),
       /PREFLIGHT BLOCKED.*resolution=480p is forbidden/,
     );
+    fs.rmSync(path.join(toonsDir, 'short_480p.json'));
     const bad480Sync = checkOiioiiManifestAndRemote({
       toonsDir,
       draftsResult: {
@@ -1030,6 +1042,42 @@ test('多项目同步规则隔离：通用清晰四视图自动拦截，剧目�
     const errStr = out.结果.错误.join('\n');
     assert.match(errStr, /still uses clear 4-view: refs\/主角甲_清晰四视图\.png/);
     assert.match(errStr, /leaked meta\/negative terms: 剧目专属违禁元词/);
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+test('排雷专项：isClear4ViewPath 三层判定、元词不误杀、剧集画布识别与无 OiiOii 项目解耦', () => {
+  // 1. isClear4ViewPath 严格三层优先级
+  assert.equal(isClear4ViewPath('单图送模/主角_清晰四视图.png'), true);
+  assert.equal(isClear4ViewPath('任意自定义目录/田啸_征召冬装_正面全身.png', ['田啸_征召冬装']), false);
+  assert.equal(isClear4ViewPath('custom/田啸_征召冬装_送模四视图_v2.png', ['田啸_征召冬装']), false);
+  assert.equal(isClear4ViewPath('refs/094_田母搬后家居服_1.0.1.png', ['094_田母搬后家居服_1.0.1']), true);
+
+  // 2. DEFAULT_LEAKED_META_RE 不误杀正常叙事、拦截限定元词
+  const normalProse = '荒原无任何掩体，她惨白如蜡像，仅借微弱火光看清面前折叠胶囊。';
+  assert.equal(DEFAULT_LEAKED_META_RE.test(normalProse), false);
+  assert.equal(DEFAULT_LEAKED_META_RE.test('屏幕无任何字幕，角色眼部自发光。'), true);
+
+  // 3. 剧集画布识别排除资产台与 md、捕获 01-98 集与含 VG 节点非标画布
+  assert.equal(DEFAULT_EPISODE_CANVAS_RE.test('13 制作｜EP06新角色_2K四视图出图台.json'), false);
+  assert.equal(DEFAULT_EPISODE_CANVAS_RE.test('00首屏索引.json'), false);
+  assert.equal(DEFAULT_EPISODE_CANVAS_RE.test('91 制作｜第41集.json'), true);
+  assert.equal(isEpisodeOrActiveVideoCanvas('任意自由命名.md', { nodes: [{ type: 'remote-videoGenerationNode' }] }), false);
+  assert.equal(isEpisodeOrActiveVideoCanvas('自由命名分镜.json', { nodes: [{ type: 'remote-videoGenerationNode' }] }), true);
+
+  // 4. OiiOii 解耦：无 OiiOii 目录的新项目直接跳过通过；目录存在但缺映射文件必须报错阻断
+  const { temp, toonsDir, entryDir } = buildTempFixtureProject('.oiioii-decouple-');
+  try {
+    fs.rmSync(entryDir, { recursive: true, force: true });
+    const noOiioiiOk = verifyAllSync({ toonsDir, offline: true });
+    assert.equal(noOiioiiOk.允许手点, true, noOiioiiOk.错误.join('\n'));
+    assert.ok(noOiioiiOk.通过项.some(p => p.includes('已跳过 OiiOii 校验')));
+
+    fs.mkdirSync(entryDir, { recursive: true });
+    const brokenOiioii = verifyAllSync({ toonsDir, offline: true });
+    assert.equal(brokenOiioii.允许手点, false);
+    assert.match(brokenOiioii.错误.join('\n'), /Missing oiioii_drafts_result\.json/);
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
   }

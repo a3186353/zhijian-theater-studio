@@ -21,6 +21,8 @@ import {
   deriveHudUiSfx,
 } from '../源码/后期/HUD模板.mjs';
 import { auditOpenFilmProjectDir } from '../源码/OpenFilm体检.mjs';
+import { isIgnoredPreviewSubdir, 刷新画布预览 } from '../源码/画布预览.mjs';
+import { runExec } from '../源码/后期/环境与锁.mjs';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const TEST_BASE = path.join(ROOT, '工作室', '测试');
@@ -824,6 +826,129 @@ test('[回归] 混剪 yuvj420p(pc) 静帧占位片与 yuv420p(tv) 视频在双�
     assert.ok(compProbe.videoStartTime <= 0.1, `混剪合成视频流应从 0s 起播，实际 ${compProbe.videoStartTime}s`);
     assert.ok(compProbe.videoDuration >= 4.2, `混剪合成视频流时长应 >= 4.2s（不得丢弃前段），实际 ${compProbe.videoDuration}s`);
     assert.equal(res.状态, 'passed');
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+test('--强制超分 与 --强制超分镜头 保护原生真1080p、前置2/3防4K缩尺并复用超分缓存', async () => {
+  const temp = fs.mkdtempSync(path.join(TEST_BASE, '.post-force-up-'));
+  try {
+    const proj = path.join(temp, 'ep_force');
+    const lowSrc = path.join(proj, 'raw', 'seedance_720.mp4');
+    const softSrc = path.join(proj, 'raw', 'magic_soft_1080.mp4');
+    const magiSrc = path.join(proj, 'raw', 'magi2_1080.mp4');
+    makeTestVideo(lowSrc, { width: 1280, height: 720, fps: 24, dur: 1.0 });
+    makeTestVideo(softSrc, { width: 1920, height: 1080, fps: 24, dur: 1.0 });
+    makeTestVideo(magiSrc, { width: 1920, height: 1080, fps: 24, dur: 1.0 });
+
+    fs.writeFileSync(path.join(proj, 'timeline.json'), JSON.stringify({
+      schemaVersion: '1.0',
+      episodeId: 'EP_FORCE',
+      fps: 24,
+      width: 1920,
+      height: 1080,
+      shots: [
+        { id: 'S720', mode: 'direct', video: { src: 'raw/seedance_720.mp4', in: 0, out: 1.0, muted: true } },
+        { id: 'SSOFT', mode: 'direct', video: { src: 'raw/magic_soft_1080.mp4', in: 0, out: 1.0, muted: true } },
+        { id: 'SMAGI', mode: 'direct', video: { src: 'raw/magi2_1080.mp4', in: 0, out: 1.0, muted: true } },
+      ],
+      overlays: [],
+      audioTracks: {},
+    }, null, 2));
+
+    const fakeTopazBin = BINS.ffmpeg;
+    const topazCalls = [];
+    const mockRunExec = async (bin, args, opts) => {
+      if (bin === fakeTopazBin && args.some(a => String(a).includes('tvai_up='))) {
+        const vfArg = args[args.indexOf('-vf') + 1];
+        const inFile = args[args.indexOf('-i') + 1];
+        const outFile = args[args.length - 1];
+        topazCalls.push({ inFile: path.basename(inFile), vfArg });
+        const cleanVf = vfArg.replace(/tvai_up=[^,]+,/u, 'eq=brightness=0.02,');
+        return runExec(BINS.ffmpeg, ['-y', '-v', 'error', '-i', inFile, '-vf', cleanVf, '-c:v', 'prores_ks', '-profile:v', '3', '-pix_fmt', 'yuv422p10le', '-an', outFile], opts);
+      }
+      return runExec(bin, args, opts);
+    };
+
+    const ctx = { id: 'TEST_FORCE', dir: temp };
+    const binsOverride = { ...BINS, topazFfmpeg: fakeTopazBin };
+
+    // 1. 常规 master + 首次编译：仅 S720 走 Topaz，SSOFT(含 magic 字样但不误判为 magi) / SMAGI 走 passthrough
+    const r1 = await 标准化媒体(ctx, { 工程: proj, 档位: 'master', _bins: binsOverride, _runExec: mockRunExec });
+    assert.equal(r1.统计.超分片段数, 1);
+    assert.equal(topazCalls.length, 1);
+    assert.equal(topazCalls[0].inFile, 'seedance_720.mp4');
+    await 编译时间线(ctx, { 工程: proj, _bins: binsOverride });
+    const preForceClipBuf = fs.readFileSync(path.join(proj, 'assets', 'clip_SSOFT.mp4'));
+
+    // 2. 不改 timeline.json 直接跑 渲染时间线 --强制超分：S720 缓存跳过；SMAGI 原生真 1080p 被保护；SSOFT 触发前缩 2/3 超分并同步刷新 assets/clip_SSOFT.mp4
+    topazCalls.length = 0;
+    const renderForce = await 渲染时间线(ctx, {
+      工程: proj,
+      档位: 'master',
+      强制超分: true,
+      跳过验收: true,
+      _bins: binsOverride,
+      _runExec: mockRunExec,
+    });
+    assert.equal(renderForce.状态, 'passed');
+    assert.equal(topazCalls.length, 1, '720p 应命中缓存、Magi-2 应被排除，仅软 1080p 触发');
+    assert.equal(topazCalls[0].inFile, 'magic_soft_1080.mp4');
+    assert.ok(topazCalls[0].vfArg.includes('scale=trunc(iw/3)*2:trunc(ih/3)*2:flags=area,tvai_up=model=prob-4:scale=2'));
+
+    // 3. 再次传普通 --档位 master（不带 --强制超分）：SSOFT 应自动复用已有 topaz-prob4 缓存而不回退，且 assets/clip_SSOFT.mp4 已同步为新超分产物
+    topazCalls.length = 0;
+    const r3 = await 标准化媒体(ctx, { 工程: proj, 档位: 'master', _bins: binsOverride, _runExec: mockRunExec });
+    assert.equal(topazCalls.length, 0);
+    assert.equal(r3.统计.视频跳过数, 3);
+    const mf = 读JSON(r3.缓存清单);
+    assert.equal(mf.resolvedRefs.videos.SSOFT.upscaledBy, 'topaz-prob4');
+    const postForceClipBuf = fs.readFileSync(path.join(proj, 'assets', 'clip_SSOFT.mp4'));
+    const expectedUpscaledBuf = fs.readFileSync(path.join(proj, mf.resolvedRefs.videos.SSOFT.outputRel));
+    assert.equal(Buffer.compare(postForceClipBuf, expectedUpscaledBuf), 0, '渲染时间线 --强制超分 必须同步重编译刷新 assets/clip_SSOFT.mp4');
+    assert.notEqual(Buffer.compare(preForceClipBuf, postForceClipBuf), 0, '强制超分前后切片内容应更新为新超分底片');
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+test('画布 刷新预览 支持 --演练 0写盘、跳过备份淘汰与幂等生成相对路径 00 预览.json', () => {
+  const temp = fs.mkdtempSync(path.join(TEST_BASE, '.preview-refresh-'));
+  try {
+    const tfDir = path.join(temp, '生产过程', '制作准备', '2026-12-05_Toonflow测试');
+    fs.mkdirSync(path.join(tfDir, '回片审看_EP6'), { recursive: true });
+    fs.mkdirSync(path.join(tfDir, '回片审看_EP6_备份'), { recursive: true });
+    fs.mkdirSync(path.join(tfDir, '已完结画布'), { recursive: true });
+    fs.writeFileSync(path.join(tfDir, '回片审看_EP6', 'seg01.mp4'), 'stub');
+    fs.writeFileSync(path.join(tfDir, '回片审看_EP6', 'vo01.wav'), 'stub');
+    fs.writeFileSync(path.join(tfDir, '回片审看_EP6_备份', 'old.mp4'), 'stub');
+
+    assert.equal(isIgnoredPreviewSubdir(''), true);
+    assert.equal(isIgnoredPreviewSubdir('assets/123'), true);
+    assert.equal(isIgnoredPreviewSubdir('已完结画布'), true);
+    assert.equal(isIgnoredPreviewSubdir('回片审看_EP6_备份'), true);
+    assert.equal(isIgnoredPreviewSubdir('回片/OiiOii'), false);
+
+    const ctx = { id: 'PREV01', dir: temp };
+    const dry = 刷新画布预览(ctx, { 演练: true });
+    assert.equal(dry.新建画布数, 1);
+    assert.equal(dry.新增挂载节点数, 2);
+    assert.equal(fs.existsSync(path.join(tfDir, '回片审看_EP6', '00 预览.json')), false);
+
+    const real = 刷新画布预览(ctx, {});
+    assert.equal(real.新建画布数, 1);
+    assert.equal(real.新增挂载节点数, 2);
+    const prevJson = 读JSON(path.join(tfDir, '回片审看_EP6', '00 预览.json'));
+    assert.equal(prevJson.toonflowCanvas, true);
+    assert.equal(prevJson.nodes.length, 2);
+    assert.equal(prevJson.nodes[0].data.outputs.video.value.url, '回片审看_EP6/seg01.mp4');
+    assert.equal(prevJson.nodes[1].data.outputs.audio.value.url, '回片审看_EP6/vo01.wav');
+
+    const second = 刷新画布预览(ctx, {});
+    assert.equal(second.新建画布数, 0);
+    assert.equal(second.更新画布数, 0);
+    assert.equal(second.新增挂载节点数, 0);
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
   }

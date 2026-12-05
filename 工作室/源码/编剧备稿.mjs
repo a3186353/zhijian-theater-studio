@@ -1,7 +1,91 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { 本地路径, SHA } from './存储.mjs';
 import { 登记, 保存, 精确版本, 采用版本 } from './资产.mjs';
+
+const REPO_ROOT = fileURLToPath(new URL('../../', import.meta.url));
+
+function 解析知识卡编号列表(spec) {
+  if (spec == null || String(spec).trim() === '') return [];
+  const nums = [];
+  const seen = new Set();
+  for (const raw of String(spec).split(/[,，\s]+/u)) {
+    const clean = raw.trim().replace(/^卡/u, '');
+    if (!clean) continue;
+    const m = clean.match(/^0*(\d+)$/u);
+    if (!m) throw Error(`无效的知识卡编号: ${raw}`);
+    const id = `卡 ${String(Number(m[1])).padStart(2, '0')}`;
+    if (!seen.has(id)) {
+      seen.add(id);
+      nums.push({ num: Number(m[1]), label: id });
+    }
+  }
+  return nums;
+}
+
+function 提取按需知识卡(ctxDir, spec) {
+  const targets = 解析知识卡编号列表(spec);
+  if (!targets.length) return { picked: [], missing: [], sections: [] };
+  const candidateRoots = [
+    path.join(path.resolve(ctxDir, '../..'), '工作室', '资料来源', '知识库'),
+    path.join(REPO_ROOT, '工作室', '资料来源', '知识库'),
+    path.join(process.cwd(), '工作室', '资料来源', '知识库'),
+    path.join(path.resolve(process.cwd(), '../..'), '工作室', '资料来源', '知识库'),
+  ];
+  const kbRoot = candidateRoots.find(d => fs.existsSync(d));
+  if (!kbRoot) return { picked: [], missing: targets.map(t => t.label), sections: [] };
+
+  const files = [];
+  for (const ent of fs.readdirSync(kbRoot, { withFileTypes: true })) {
+    if (ent.isFile() && ent.name.endsWith('.md') && ent.name !== '00_index.md') {
+      files.push(path.join(kbRoot, ent.name));
+    }
+  }
+  const frozenDir = path.join(kbRoot, '冻结卡片库');
+  if (fs.existsSync(frozenDir)) {
+    for (const ent of fs.readdirSync(frozenDir, { withFileTypes: true })) {
+      if (ent.isFile() && ent.name.endsWith('.md') && ent.name !== 'README.md') {
+        files.push(path.join(frozenDir, ent.name));
+      }
+    }
+  }
+
+  const cardMap = new Map();
+  for (const fileAbs of files.sort()) {
+    const raw = fs.readFileSync(fileAbs, 'utf8');
+    const blocks = raw.split(/(?=^###\s+)/gmu);
+    for (const block of blocks) {
+      const hm = block.match(/^###\s+卡\s*0*(\d+)\b/u);
+      if (hm) {
+        const num = Number(hm[1]);
+        if (!cardMap.has(num)) {
+          // 截断至下一个 ## 章节标题前，避免带入后续分类头
+          const cleanBlock = block.split(/\r?\n(?=##\s)/u)[0].trim();
+          cardMap.set(num, {
+            source: path.relative(kbRoot, fileAbs).replace(/\\/g, '/'),
+            content: cleanBlock,
+          });
+        }
+      }
+    }
+  }
+
+  const picked = [];
+  const missing = [];
+  const sections = [];
+  for (const t of targets) {
+    const hit = cardMap.get(t.num);
+    if (hit) {
+      picked.push(t.label);
+      sections.push(`> 来源：\`工作室/资料来源/知识库/${hit.source}\`\n\n${hit.content}`);
+    } else {
+      missing.push(t.label);
+      sections.push(`> [未找到知识卡：${t.label}]`);
+    }
+  }
+  return { picked, missing, sections };
+}
 
 function 解析目标章列表(spec) {
   if (typeof spec !== 'string' || !spec.trim()) throw Error('请通过 --章 指定目标章节（如 "4"、"4-5" 或 "4,5,6"）。');
@@ -656,6 +740,12 @@ export function 生成备稿包(ctx, r) {
     parts.push(numbered, '');
   }
 
+  const pickedKb = r.挑卡 ? 提取按需知识卡(ctx.dir, r.挑卡) : { picked: [], missing: [], sections: [] };
+  if (pickedKb.sections.length) {
+    parts.push('## 附：按需挑卡切片', '');
+    parts.push(...pickedKb.sections.flatMap(s => [s, '']));
+  }
+
   const markdown = parts.join('\n');
   if (r.输出) {
     const outAbs = 本地路径(ctx.dir, r.输出);
@@ -668,6 +758,7 @@ export function 生成备稿包(ctx, r) {
     目标章节: chapters,
     最大章号: maxCh,
     命中角色: roleCards.map(c => c.aliases[0] ?? c.file),
+    ...(r.挑卡 ? { 命中知识卡: pickedKb.picked, 未命中知识卡: pickedKb.missing } : {}),
     已屏蔽后期规则章: blockedWorldChapters,
     命中高潮预警: warnings.map(w => {
       const cleanId = w.编号.replaceAll('**', '').trim();

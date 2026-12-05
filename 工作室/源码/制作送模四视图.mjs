@@ -409,13 +409,23 @@ export function computeSplitCrops(cols, W, H) {
   return crops;
 }
 
-function splitFourViewOutputs({ origPath, blurPath, outDir, prefix, cols, W, H, ffmpeg, ffprobe }) {
+function splitFourViewOutputs({ origPath, blurPath, outDir, prefix, cols, W, H, ffmpeg, ffprobe, blurSplitFaces = false }) {
   const crops = computeSplitCrops(cols, W, H);
   fs.mkdirSync(outDir, { recursive: true });
   const specs = [
     { key: 'face', src: origPath, file: path.join(outDir, `${prefix}_脸部特写.png`), crop: crops.face },
-    { key: 'front', src: blurPath, file: path.join(outDir, `${prefix}_正面全身_面部模糊.png`), crop: crops.front },
-    { key: 'side', src: blurPath, file: path.join(outDir, `${prefix}_侧面全身_面部模糊.png`), crop: crops.side },
+    {
+      key: 'front',
+      src: blurSplitFaces ? blurPath : origPath,
+      file: path.join(outDir, blurSplitFaces ? `${prefix}_正面全身_面部模糊.png` : `${prefix}_正面全身.png`),
+      crop: crops.front,
+    },
+    {
+      key: 'side',
+      src: blurSplitFaces ? blurPath : origPath,
+      file: path.join(outDir, blurSplitFaces ? `${prefix}_侧面全身_面部模糊.png` : `${prefix}_侧面全身.png`),
+      crop: crops.side,
+    },
     { key: 'back', src: origPath, file: path.join(outDir, `${prefix}_背面全身.png`), crop: crops.back },
   ];
   const files = {};
@@ -481,6 +491,7 @@ export function makeVideoSafeFourView({
   side = null,
   previewPath = null,
   split = false,
+  blurSplitFaces = false,
   splitDir = null,
   splitPrefix = null,
 } = {}) {
@@ -542,6 +553,7 @@ export function makeVideoSafeFourView({
       H,
       ffmpeg,
       ffprobe,
+      blurSplitFaces: Boolean(blurSplitFaces),
     });
   }
 
@@ -577,6 +589,7 @@ function runCli() {
       side: { type: 'string' },
       preview: { type: 'string' },
       split: { type: 'boolean' },
+      'blur-split-faces': { type: 'boolean' },
       'split-dir': { type: 'string' },
       'split-prefix': { type: 'string' },
       json: { type: 'boolean' },
@@ -585,7 +598,7 @@ function runCli() {
   });
 
   if (values.help || !values.input) {
-    console.log('用法: node 工作室/源码/制作送模四视图.mjs --input <清晰四视图路径> [--output <输出路径>] [--sigma <模糊半径>] [--side-dir auto|left|right] [--front cx,cy,rx,ry] [--side cx,cy,rx,ry] [--preview <对比拼图路径>] [--split] [--split-dir <单图输出目录>] [--split-prefix <前缀>] [--json]');
+    console.log('用法: node 工作室/源码/制作送模四视图.mjs --input <清晰四视图路径> [--output <输出路径>] [--sigma <模糊半径>] [--side-dir auto|left|right] [--front cx,cy,rx,ry] [--side cx,cy,rx,ry] [--preview <对比拼图路径>] [--split] [--blur-split-faces] [--split-dir <单图输出目录>] [--split-prefix <前缀>] [--json]');
     process.exit(values.help ? 0 : 1);
   }
 
@@ -598,6 +611,7 @@ function runCli() {
     side: parseEllipseArg(values.side, '--side'),
     previewPath: values.preview || null,
     split: Boolean(values.split),
+    blurSplitFaces: Boolean(values['blur-split-faces']),
     splitDir: values['split-dir'] || null,
     splitPrefix: values['split-prefix'] || null,
   });

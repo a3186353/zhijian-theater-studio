@@ -53,6 +53,27 @@ function buildVideoScaleFilter({ width, height, targetFps, srcFps, muted, retime
   return filters.join(',');
 }
 
+function findReusableUpscaledCache({ projDir, manifest, srcSha256, trimStart, trimEnd, targetW, targetH, targetFps, muted, retime }) {
+  for (const entry of Object.values(manifest.entries || {})) {
+    if (
+      entry?.kind === 'video'
+      && entry.upscaledBy === 'topaz-prob4'
+      && entry.srcSha256 === srcSha256
+      && entry.trimStart === trimStart
+      && entry.trimEnd === trimEnd
+      && entry.width === targetW
+      && entry.height === targetH
+      && entry.targetFps === targetFps
+      && Boolean(entry.muted) === Boolean(muted)
+      && (entry.retime || 'preserve_sync') === (retime || 'preserve_sync')
+      && hasUsableCache(projDir, entry)
+    ) {
+      return entry;
+    }
+  }
+  return null;
+}
+
 async function normalizeSingleVideo({
   projDir,
   cacheDir,
@@ -60,7 +81,11 @@ async function normalizeSingleVideo({
   shot,
   timeline,
   tier,
+  forceUpscaleFlag = false,
+  forceAll = false,
+  forceShotIds = new Set(),
   bins,
+  execFn = runExec,
   gpuLockPath,
 }) {
   const v = shot.video;
@@ -89,7 +114,34 @@ async function normalizeSingleVideo({
     ? Math.min(probe.duration, Number((Math.ceil(Math.min(probe.duration, outSec + 0.5) * targetFps) / targetFps).toFixed(6)))
     : probe.duration;
   const isLowRes = probe.width < targetW || probe.height < targetH;
-  const effectiveTier = isLowRes ? tier : 'passthrough_norm';
+  const isNativeTrue1080p = /(?:^|[\\/._-])(?:magi[-_]?2?|veo[-_]?3?)(?:[\\/._-]|$)|magi(?![cgn])|veo/iu.test(String(v.src || ''));
+  const shouldForceUpscale = !isLowRes && tier === 'master' && (
+    v.forceUpscale === true
+    || (forceShotIds.has(shot.id) && !isNativeTrue1080p)
+    || (forceAll && !isNativeTrue1080p)
+    || (forceUpscaleFlag && !isNativeTrue1080p && probe.bitRate > 0 && probe.bitRate < 4_500_000)
+  );
+  if (!isLowRes && tier === 'master' && !shouldForceUpscale) {
+    const reused = findReusableUpscaledCache({
+      projDir,
+      manifest,
+      srcSha256: srcMeta.sha256,
+      trimStart,
+      trimEnd,
+      targetW,
+      targetH,
+      targetFps,
+      muted: Boolean(v.muted),
+      retime: v.retime || 'preserve_sync',
+    });
+    if (reused) {
+      return { skipped: true, processed: false, cacheKey: reused.cacheKey, entry: reused };
+    }
+  }
+  // 720p 的 keyPayload 不掺入 forceUpscale（保护已超分缓存）
+  const effectiveTier = isLowRes
+    ? tier
+    : (shouldForceUpscale ? 'master_force_upscale' : 'passthrough_norm');
   const isSmoothRetime = Boolean(v.muted) && v.retime === 'smooth' && probe.fps > 0 && Math.abs(probe.fps - targetFps) > 0.05;
   const timeScale = isSmoothRetime ? Number((probe.fps / targetFps).toFixed(6)) : 1;
 
@@ -121,7 +173,7 @@ async function normalizeSingleVideo({
   let trimAppliedBeforeTopaz = false;
   let topazDroppedTailSec = 0;
 
-  if (isLowRes && tier === 'master') {
+  if ((isLowRes || shouldForceUpscale) && tier === 'master') {
     if (!bins.topazFfmpeg || !fs.existsSync(bins.topazFfmpeg)) {
       throw new Error(`--档位 master 需要本机 Topaz Video AI ffmpeg.exe，但未找到: ${bins.topazFfmpeg || 'null'}`);
     }
@@ -137,16 +189,20 @@ async function normalizeSingleVideo({
           ? `trim=start_frame=${startFrame}:end_frame=${endFrame},setpts=PTS-STARTPTS,`
           : `trim=start=${trimStart}:end=${trimEnd},setpts=PTS-STARTPTS,`)
         : '';
+      // 假 1080p 进 tvai_up=scale=2 前必须先做等比 2/3 还原，防止直接扩成 4K 爆显存
+      const preRestoreScale = !isLowRes && shouldForceUpscale
+        ? 'scale=trunc(iw/3)*2:trunc(ih/3)*2:flags=area,'
+        : '';
       trimAppliedBeforeTopaz = needWindowTrim;
       const topazArgs = [
         '-y', '-hide_banner',
         '-i', srcAbs,
-        '-vf', `${topazPreTrim}tvai_up=model=prob-4:scale=2:device=0:vram=0.9:download=0:estimate=0,scale=${targetW}:${targetH}:flags=lanczos`,
+        '-vf', `${topazPreTrim}${preRestoreScale}tvai_up=model=prob-4:scale=2:device=0:vram=0.9:download=0:estimate=0,scale=${targetW}:${targetH}:flags=lanczos`,
         '-c:v', 'prores_ks', '-profile:v', '3', '-pix_fmt', 'yuv422p10le',
         '-an',
         tempUpscaledMov,
       ];
-      await runExec(bins.topazFfmpeg, topazArgs, { env: bins.env });
+      await execFn(bins.topazFfmpeg, topazArgs, { env: bins.env });
     });
     const movProbe = probeMedia(bins.ffprobe, tempUpscaledMov, bins.env);
     if (expectedSrcFrames > 0 && movProbe.videoFrames > 0) {
@@ -191,7 +247,7 @@ async function normalizeSingleVideo({
     }
     ffArgs.push(outAbs);
 
-    await runExec(bins.ffmpeg, ffArgs, { env: bins.env });
+    await execFn(bins.ffmpeg, ffArgs, { env: bins.env });
   } finally {
     if (tempUpscaledMov && fs.existsSync(tempUpscaledMov)) {
       fs.rmSync(tempUpscaledMov, { force: true });
@@ -200,10 +256,17 @@ async function normalizeSingleVideo({
 
   const outProbe = probeMedia(bins.ffprobe, outAbs, bins.env);
   const outSha = 文件摘要(outAbs).sha256;
+  const usedTopaz = Boolean(tempUpscaledMov);
   const entry = {
     kind: 'video',
     shotId: shot.id,
     cacheKey,
+    srcSha256: srcMeta.sha256,
+    trimStart,
+    trimEnd,
+    targetFps,
+    muted: Boolean(v.muted),
+    retime: v.retime || 'preserve_sync',
     outputRel: outRel,
     outputSha256: outSha,
     sourceOffset: trimStart,
@@ -213,7 +276,8 @@ async function normalizeSingleVideo({
     height: outProbe.height,
     fps: outProbe.fps,
     tier: effectiveTier,
-    upscaledFrom: isLowRes ? `${probe.width}x${probe.height}` : null,
+    ...(usedTopaz ? { upscaledBy: 'topaz-prob4' } : {}),
+    upscaledFrom: usedTopaz ? `${probe.width}x${probe.height}${shouldForceUpscale ? '(soft->2/3)' : ''}` : null,
   };
   manifest.entries[cacheKey] = entry;
   return { skipped: false, processed: true, cacheKey, entry };
@@ -313,11 +377,20 @@ async function normalizeSingleAudio({ projDir, manifest, item, role, bins }) {
  */
 export async function 标准化媒体(ctx, req = {}) {
   const bins = resolveMediaBinaries(req._bins);
+  const execFn = req._runExec || runExec;
   const projDir = resolveTargetDir(ctx, req.工程, path.join('交付', 'OpenFilm工程', '新建后期工程'));
   const timelinePath = path.join(projDir, 'timeline.json');
   if (!fs.existsSync(timelinePath)) throw new Error(`找不到 timeline.json: ${timelinePath}`);
 
   const tier = req.档位 === 'master' ? 'master' : 'preview';
+  const rawForceShots = String(req.强制超分镜头 ?? '').trim();
+  const forceAll = rawForceShots.toLowerCase() === 'all';
+  const forceShotIds = new Set(
+    rawForceShots && !forceAll
+      ? rawForceShots.split(/[,，\s]+/u).map(s => s.trim()).filter(Boolean)
+      : [],
+  );
+  const forceUpscaleFlag = Boolean(req.强制超分) && !rawForceShots;
   const timeline = 读JSON(timelinePath);
   const cacheDir = path.join(projDir, '.pipeline-cache');
   const manifestPath = path.join(cacheDir, 'manifest.json');
@@ -337,7 +410,18 @@ export async function 标准化媒体(ctx, req = {}) {
   for (const shot of timeline.shots || []) {
     if (shot.mode !== 'defect' && shot.status !== 'defect' && shot.video?.src) {
       const res = await normalizeSingleVideo({
-        projDir, cacheDir, manifest, shot, timeline, tier, bins, gpuLockPath,
+        projDir,
+        cacheDir,
+        manifest,
+        shot,
+        timeline,
+        tier,
+        forceUpscaleFlag,
+        forceAll,
+        forceShotIds,
+        bins,
+        execFn,
+        gpuLockPath,
       });
       if (res.missing) stats.缺失文件数++;
       else {

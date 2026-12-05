@@ -10,6 +10,7 @@ import { 导入, 核验原文, 选章, 校验章节, 导出分章 } from '../源
 import { 同步检查 } from '../源码/同步检查.mjs';
 import { 分场试写输入 } from '../源码/分场试写.mjs';
 import { 生成备稿包, 同步设定入库 } from '../源码/编剧备稿.mjs';
+import { 刷新画布预览 } from '../源码/画布预览.mjs';
 import { 检查OpenFilm工程 } from '../源码/OpenFilm体检.mjs';
 import { 起稿时间线 } from '../源码/后期/起稿.mjs';
 import { 标准化媒体 } from '../源码/后期/标准化.mjs';
@@ -19,7 +20,8 @@ import { 渲染时间线, 一键出片 } from '../源码/后期/渲染.mjs';
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const actions = {
   '编剧 试写输入': [false, '模型 选段 专属约束', 分场试写输入],
-  '编剧 备稿包': [false, '章 上集 角色 输出', 生成备稿包],
+  '编剧 备稿包': [false, '章 上集 角色 挑卡 输出', 生成备稿包],
+  '画布 刷新预览': [false, '工作区 目录 演练', 刷新画布预览],
   '接入 原文预演': [false, '来源相对路径 原文SHA256 编码 模式 章节起始行', (c,r) => 导入(c,r,true)],
   '接入 导入原文': [true, '来源相对路径 原文SHA256 编码 模式 章节起始行', (c,r) => 导入(c,r,false)],
   '接入 核验原文': [false, '导入编号', 核验原文],
@@ -31,10 +33,10 @@ const actions = {
   '质检 采用': [true, '资产编号 版本号 依据', 采用版本],
   '质检 OpenFilm工程': [false, '工程', 检查OpenFilm工程],
   '后期 起稿': [false, '工程 来源工程 来源HTML 音频目录 底片目录 帧率 输出', 起稿时间线],
-  '后期 标准化': [false, '工程 档位', 标准化媒体],
+  '后期 标准化': [false, '工程 档位 强制超分 强制超分镜头', 标准化媒体],
   '后期 编译': [false, '工程', 编译时间线],
-  '后期 渲染': [false, '工程 档位 跳过验收', 渲染时间线],
-  '后期 一键出片': [false, '工程 档位 跳过验收', 一键出片]
+  '后期 渲染': [false, '工程 档位 跳过验收 强制超分 强制超分镜头', 渲染时间线],
+  '后期 一键出片': [false, '工程 档位 跳过验收 强制超分 强制超分镜头', 一键出片]
 };
 function resolveProjectForSync(explicitId) {
   if (explicitId) return 文字(explicitId, '--项目');
@@ -47,8 +49,8 @@ function resolveProjectForSync(explicitId) {
   throw Error('请通过 --项目 <编号> 显式指定要核对的项目。');
 }
 async function command() {
-  const strings = ['项目','请求','名称','幂等键','资产','版本','工作区','OiiOii目录','导入','输出','章','上集','角色','工程','来源工程','音频目录','底片目录','档位','帧率'];
-  const flags = ['帮助','help','json','check','offline','跳过验收'];
+  const strings = ['项目','请求','名称','幂等键','资产','版本','工作区','OiiOii目录','导入','输出','章','上集','角色','挑卡','工程','来源工程','音频目录','底片目录','档位','帧率','目录','强制超分镜头'];
+  const flags = ['帮助','help','json','check','offline','跳过验收','强制超分','演练'];
   const { values, positionals } = parseArgs({ allowPositionals: true, options: Object.fromEntries([
     ...strings.map(k => [k, { type: 'string' }]), ...flags.map(k => [k, { type: 'boolean' }])
   ]) });
@@ -69,13 +71,14 @@ async function command() {
   const id = 文字(values.项目, '--项目');
   const directArgs = {
     '接入 导出分章': ['请求','导入','输出'],
-    '编剧 备稿包': ['请求','章','上集','角色','输出'],
+    '编剧 备稿包': ['请求','章','上集','角色','挑卡','输出'],
+    '画布 刷新预览': ['请求','工作区','目录','演练'],
     '质检 OpenFilm工程': ['请求','工程'],
     '后期 起稿': ['请求','工程','来源工程','音频目录','底片目录','帧率','输出'],
-    '后期 标准化': ['请求','工程','档位'],
+    '后期 标准化': ['请求','工程','档位','强制超分','强制超分镜头'],
     '后期 编译': ['请求','工程'],
-    '后期 渲染': ['请求','工程','档位','跳过验收'],
-    '后期 一键出片': ['请求','工程','档位','跳过验收'],
+    '后期 渲染': ['请求','工程','档位','跳过验收','强制超分','强制超分镜头'],
+    '后期 一键出片': ['请求','工程','档位','跳过验收','强制超分','强制超分镜头'],
   };
   const applicable = action === '接入 初始化' ? ['名称','幂等键'] : action === '接入 状态' ? ['资产']
     : ['质检 章节正文','接入 读取版本'].includes(action) ? ['资产','版本']
@@ -97,10 +100,11 @@ async function command() {
       request = 读JSON(本地路径(projCtx.dir, values.请求));
     } else {
       request = {};
-      for (const k of ['工程','来源工程','音频目录','底片目录','档位','帧率','输出']) {
+      for (const k of ['工程','来源工程','音频目录','底片目录','档位','帧率','输出','强制超分镜头']) {
         if (values[k] !== undefined) request[k] = values[k];
       }
       if (values.跳过验收) request.跳过验收 = true;
+      if (values.强制超分) request.强制超分 = true;
     }
     if (!request || typeof request !== 'object' || Array.isArray(request)) throw Error('请求须为 JSON 对象。');
     const allowed = new Set([...fields.split(' '),'幂等键']);
@@ -119,7 +123,13 @@ async function command() {
       request = { 章: values.章 };
       if (values.上集 !== undefined) request.上集 = values.上集;
       if (values.角色 !== undefined) request.角色 = values.角色;
+      if (values.挑卡 !== undefined) request.挑卡 = values.挑卡;
       if (values.输出 !== undefined) request.输出 = values.输出;
+    } else if (action === '画布 刷新预览') {
+      request = {};
+      if (values.工作区 !== undefined) request.工作区 = values.工作区;
+      if (values.目录 !== undefined) request.目录 = values.目录;
+      if (values.演练) request.演练 = true;
     } else if (action === '质检 OpenFilm工程') {
       request = {};
       if (values.工程 !== undefined) request.工程 = values.工程;
