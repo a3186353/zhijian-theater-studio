@@ -53,10 +53,13 @@ function buildVideoScaleFilter({ width, height, targetFps, srcFps, muted, retime
   return filters.join(',');
 }
 
+const VIDEO_CACHE_KIND = 'video_v4_topaz_keep_audio_bt709_tv';
+
 function findReusableUpscaledCache({ projDir, manifest, srcSha256, trimStart, trimEnd, targetW, targetH, targetFps, muted, retime }) {
   for (const entry of Object.values(manifest.entries || {})) {
     if (
       entry?.kind === 'video'
+      && entry.cacheKind === VIDEO_CACHE_KIND
       && entry.upscaledBy === 'topaz-prob4'
       && entry.srcSha256 === srcSha256
       && entry.trimStart === trimStart
@@ -146,7 +149,7 @@ async function normalizeSingleVideo({
   const timeScale = isSmoothRetime ? Number((probe.fps / targetFps).toFixed(6)) : 1;
 
   const keyPayload = {
-    kind: 'video_v3_filter_trim_bt709_tv',
+    kind: VIDEO_CACHE_KIND,
     srcSha256: srcMeta.sha256,
     trimStart,
     trimEnd,
@@ -172,6 +175,9 @@ async function normalizeSingleVideo({
   let tempUpscaledMov = null;
   let trimAppliedBeforeTopaz = false;
   let topazDroppedTailSec = 0;
+  let topazAudioTrim = null;
+  let topazExpectedDurSec = 0;
+  let movProbeDuration = 0;
 
   if ((isLowRes || shouldForceUpscale) && tier === 'master') {
     if (!bins.topazFfmpeg || !fs.existsSync(bins.topazFfmpeg)) {
@@ -183,6 +189,19 @@ async function normalizeSingleVideo({
     const expectedSrcFrames = needWindowTrim && probe.fps > 0
       ? Math.max(0, endFrame - startFrame)
       : (probe.videoFrames || 0);
+    if (needWindowTrim) {
+      topazAudioTrim = probe.fps > 0
+        ? {
+            start: Number((startFrame / probe.fps).toFixed(6)),
+            end: Number((endFrame / probe.fps).toFixed(6)),
+          }
+        : { start: trimStart, end: trimEnd };
+      topazExpectedDurSec = Math.max(0, Number((topazAudioTrim.end - topazAudioTrim.start).toFixed(6)));
+    } else {
+      topazExpectedDurSec = expectedSrcFrames > 0 && probe.fps > 0
+        ? Number((expectedSrcFrames / probe.fps).toFixed(6))
+        : probe.duration;
+    }
     await withGpuSerialLock(gpuLockPath, `topaz:${shot.id}`, async () => {
       const topazPreTrim = needWindowTrim
         ? (probe.fps > 0
@@ -205,6 +224,7 @@ async function normalizeSingleVideo({
       await execFn(bins.topazFfmpeg, topazArgs, { env: bins.env });
     });
     const movProbe = probeMedia(bins.ffprobe, tempUpscaledMov, bins.env);
+    movProbeDuration = movProbe.duration || 0;
     if (expectedSrcFrames > 0 && movProbe.videoFrames > 0) {
       const diffFrames = expectedSrcFrames - movProbe.videoFrames;
       if (diffFrames >= 1 && diffFrames <= 2) {
@@ -215,8 +235,12 @@ async function normalizeSingleVideo({
   }
 
   try {
-    const ffArgs = ['-y', '-hide_banner'];
-    ffArgs.push('-i', sourceForNorm);
+    const keepAudio = !v.muted && probe.hasAudio;
+    const muxSourceAudio = Boolean(tempUpscaledMov && keepAudio);
+    const ffArgs = ['-y', '-hide_banner', '-i', sourceForNorm];
+    if (muxSourceAudio) {
+      ffArgs.push('-i', srcAbs);
+    }
     const applyFilterTrim = needWindowTrim && !trimAppliedBeforeTopaz;
 
     const vf = buildVideoScaleFilter({
@@ -229,6 +253,9 @@ async function normalizeSingleVideo({
       preTrim: applyFilterTrim ? { start: trimStart, end: trimEnd } : null,
       srcTailPadSec: topazDroppedTailSec,
     });
+    if (muxSourceAudio) {
+      ffArgs.push('-map', '0:v:0', '-map', '1:a:0');
+    }
     ffArgs.push(
       '-vf', vf,
       '-c:v', 'libx264', '-profile:v', 'high', '-crf', '14', '-preset', 'fast',
@@ -237,11 +264,30 @@ async function normalizeSingleVideo({
       '-color_range', 'tv', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709',
     );
 
-    if (v.muted || !probe.hasAudio || tempUpscaledMov) {
+    if (!keepAudio) {
       ffArgs.push('-an');
     } else {
-      if (applyFilterTrim) {
-        ffArgs.push('-af', `atrim=start=${trimStart}:end=${trimEnd},asetpts=PTS-STARTPTS`);
+      const afParts = [];
+      if (muxSourceAudio) {
+        if (topazAudioTrim) {
+          afParts.push(`atrim=start=${topazAudioTrim.start}:end=${topazAudioTrim.end}`, 'asetpts=PTS-STARTPTS');
+        } else {
+          afParts.push('asetpts=PTS-STARTPTS');
+        }
+        if (topazDroppedTailSec > 0) {
+          const targetAudioDur = topazExpectedDurSec > 0
+            ? topazExpectedDurSec
+            : Number((movProbeDuration + topazDroppedTailSec).toFixed(6));
+          afParts.push(`apad=pad_dur=${topazDroppedTailSec.toFixed(6)}`);
+          if (targetAudioDur > 0) {
+            afParts.push(`atrim=0:${targetAudioDur.toFixed(6)}`);
+          }
+        }
+      } else if (applyFilterTrim) {
+        afParts.push(`atrim=start=${trimStart}:end=${trimEnd}`, 'asetpts=PTS-STARTPTS');
+      }
+      if (afParts.length) {
+        ffArgs.push('-af', afParts.join(','));
       }
       ffArgs.push('-ar', '48000', '-ac', '2', '-c:a', 'aac', '-b:a', '192k');
     }
@@ -259,6 +305,7 @@ async function normalizeSingleVideo({
   const usedTopaz = Boolean(tempUpscaledMov);
   const entry = {
     kind: 'video',
+    cacheKind: VIDEO_CACHE_KIND,
     shotId: shot.id,
     cacheKey,
     srcSha256: srcMeta.sha256,
@@ -266,10 +313,11 @@ async function normalizeSingleVideo({
     trimEnd,
     targetFps,
     muted: Boolean(v.muted),
+    hasAudio: Boolean(outProbe.hasAudio),
     retime: v.retime || 'preserve_sync',
     outputRel: outRel,
     outputSha256: outSha,
-    sourceOffset: trimStart,
+    sourceOffset: topazAudioTrim ? topazAudioTrim.start : trimStart,
     timeScale,
     duration: outProbe.duration,
     width: outProbe.width,

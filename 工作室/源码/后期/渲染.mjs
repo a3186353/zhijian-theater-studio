@@ -372,15 +372,19 @@ async function buildConcatVideoBase({ projDir, plan, bins }) {
 
   for (let i = 0; i < plan.solvedShots.length; i++) {
     const s = plan.solvedShots[i];
+    const durationFrames = Number.isInteger(s.durationFrames) && s.durationFrames > 0
+      ? s.durationFrames
+      : Math.max(1, Math.round(s.duration * plan.fps));
     const segPrefix = `seg_${String(i).padStart(3, '0')}_`;
     const segKey = SHA(JSON.stringify({
       sha: 文件摘要(s.absVideoPath).sha256,
       clipIn: s.clipIn,
       clipOut: s.clipOut,
       duration: s.duration,
+      durationFrames,
       speed: s.speed,
       fps: plan.fps,
-      colorNorm: 'bt709_tv_v1',
+      colorNorm: 'bt709_tv_v2_frame_exact',
     })).slice(0, 16);
     const stampedName = `${segPrefix}${segKey}.mp4`;
     const stampedPath = path.join(segDir, stampedName);
@@ -388,12 +392,13 @@ async function buildConcatVideoBase({ projDir, plan, bins }) {
     if (!fs.existsSync(stampedPath) || fs.statSync(stampedPath).size === 0) {
       const ptsSpeed = Math.abs(s.speed - 1) > 0.001 ? `setpts=PTS/${s.speed},` : '';
       const vf = `${ptsSpeed}fps=${plan.fps},scale=${plan.width}:${plan.height}:flags=lanczos:out_color_matrix=bt709:out_range=tv,setsar=1,format=yuv420p,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709`;
+      const safeTo = Number((s.clipOut + (Math.max(1, Number(s.speed || 1)) / plan.fps)).toFixed(6));
       await runExec(bins.ffmpeg, [
         '-y', '-hide_banner',
-        '-ss', s.clipIn.toFixed(3),
-        '-to', s.clipOut.toFixed(3),
+        '-ss', Number(s.clipIn || 0).toFixed(6),
+        '-to', safeTo.toFixed(6),
         '-i', s.absVideoPath,
-        '-t', s.duration.toFixed(3),
+        '-frames:v', String(durationFrames),
         '-vf', vf,
         '-c:v', 'libx264', '-profile:v', 'high', '-crf', '13', '-preset', 'fast',
         '-g', String(plan.fps), '-pix_fmt', 'yuv420p',
@@ -448,11 +453,16 @@ async function buildMixedAudioMaster({ projDir, plan, bins }) {
     }
   }
 
-  if (!events.length) {
+  const activeEvents = events.filter(ev => {
+    const dur = ev.duration !== undefined ? Number(ev.duration) : (Number(ev.out ?? 0) - Number(ev.in ?? 0));
+    return Number.isFinite(dur) && dur > 1e-6;
+  });
+
+  if (!activeEvents.length) {
     await runExec(bins.ffmpeg, [
       '-y', '-hide_banner',
       '-f', 'lavfi', '-i', `anullsrc=channel_layout=stereo:sample_rate=48000`,
-      '-t', plan.totalDuration.toFixed(3),
+      '-t', plan.totalDuration.toFixed(6),
       '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s24le',
       outAudioWav,
     ], { env: bins.env });
@@ -460,15 +470,15 @@ async function buildMixedAudioMaster({ projDir, plan, bins }) {
   }
 
   const args = ['-y', '-hide_banner'];
-  args.push('-f', 'lavfi', '-t', plan.totalDuration.toFixed(3), '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000');
+  args.push('-f', 'lavfi', '-t', plan.totalDuration.toFixed(6), '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000');
 
   const filterParts = [];
   const mixLabels = ['[0:a]'];
-  for (let i = 0; i < events.length; i++) {
-    const ev = events[i];
+  for (let i = 0; i < activeEvents.length; i++) {
+    const ev = activeEvents[i];
     const idx = i + 1;
-    args.push('-ss', Number(ev.in || 0).toFixed(3));
-    if (ev.out > ev.in) args.push('-to', Number(ev.out).toFixed(3));
+    args.push('-ss', Number(ev.in || 0).toFixed(6));
+    if (ev.out > ev.in) args.push('-to', Number(ev.out).toFixed(6));
     args.push('-i', ev.absPath);
 
     const delayMs = Math.max(0, Math.round(Number(ev.at || 0) * 1000));
@@ -484,7 +494,7 @@ async function buildMixedAudioMaster({ projDir, plan, bins }) {
   }
 
   filterParts.push(
-    `${mixLabels.join('')}amix=inputs=${mixLabels.length}:duration=first:dropout_transition=0:normalize=0,atrim=0:${plan.totalDuration.toFixed(3)},aresample=192000,alimiter=limit=0.841:attack=3:release=40:level=disabled,aresample=48000[aout]`
+    `${mixLabels.join('')}amix=inputs=${mixLabels.length}:duration=first:dropout_transition=0:normalize=0,atrim=0:${plan.totalDuration.toFixed(6)},aresample=192000,alimiter=limit=0.841:attack=3:release=40:level=disabled,aresample=48000[aout]`
   );
   args.push('-filter_complex', filterParts.join(';'), '-map', '[aout]', '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s24le', outAudioWav);
   await runExec(bins.ffmpeg, args, { env: bins.env });
@@ -493,7 +503,7 @@ async function buildMixedAudioMaster({ projDir, plan, bins }) {
   const targetLufs = Number(plan.loudnessTargetLufs ?? -14);
   // Only apply whole-program -14 LUFS normalization when primary audio (VO/BGM/ambience/video) exists;
   // prevents sparse UI-SFX-only clips from getting slammed +18dB into the limiter.
-  const hasPrimaryAudio = events.some(e => e.section !== 'track_sfx_ui');
+  const hasPrimaryAudio = activeEvents.some(e => e.section !== 'track_sfx_ui');
   if (
     hasPrimaryAudio
     && loudness.integratedLufs !== null

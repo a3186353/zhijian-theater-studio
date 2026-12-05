@@ -5,12 +5,17 @@ import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { orderIncomingEdges } from './build_oiioii_workspace.mjs';
 import {
+  buildLeakedMetaRegex,
   DEFAULT_EPISODE_CANVAS_RE,
+  DEFAULT_LEAKED_META_RE,
   isEpisodeOrActiveVideoCanvas,
   MAX_REF_AUDIO_SECONDS,
+  stripDialogueQuotes,
   validateModelResolution,
   wavDurationSeconds,
 } from './verify_all_sync.mjs';
+
+export { buildLeakedMetaRegex, DEFAULT_LEAKED_META_RE };
 
 function discoverActiveEpisodeCanvases(workspaceDir, episodeCanvasRegex = DEFAULT_EPISODE_CANVAS_RE) {
   if (!workspaceDir || !fs.existsSync(workspaceDir)) return [];
@@ -106,9 +111,12 @@ export async function runNewApiVideoPreflight({
   providerPath = null,
   maxAudioSeconds = MAX_REF_AUDIO_SECONDS,
   episodeCanvasRegex = DEFAULT_EPISODE_CANVAS_RE,
+  leakedMetaRegex = DEFAULT_LEAKED_META_RE,
+  extraLeakedMetaPatterns = [],
   runNegativeCheck = true,
 } = {}) {
   if (!workspaceDir) throw new Error('runNewApiVideoPreflight requires workspaceDir');
+  const effectiveMetaRegex = buildLeakedMetaRegex(leakedMetaRegex, extraLeakedMetaPatterns);
   const activeProvider = provider
     || (providerPath ? await loadProviderFromFile(providerPath) : null)
     || createOfflineMockProvider();
@@ -324,6 +332,13 @@ export async function runNewApiVideoPreflight({
         }
         if (audios.length > 0 && atAud.length === 0) {
           throw new Error(`${short} has ${audios.length} audio files but 0 @音频N/@audioN tags in compiled prompt!`);
+        }
+        const promptNoDlg = stripDialogueQuotes(captured.promptFull || '');
+        if (effectiveMetaRegex && effectiveMetaRegex.test(promptNoDlg)) {
+          const hits = promptNoDlg.match(new RegExp(effectiveMetaRegex.source, 'gu')) || [];
+          throw new Error(
+            `PREFLIGHT BLOCKED on ${canvasName} :: ${short} (${vg.id}): leaked meta/negative terms: ${hits.map(h => h.trim()).join(', ')}`,
+          );
         }
 
         results.push({

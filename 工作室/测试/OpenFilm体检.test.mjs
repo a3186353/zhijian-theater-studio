@@ -271,3 +271,195 @@ test('OpenFilm体检对静音镜头缺失局部原声覆盖发出预警并在补
     fs.rmSync(temp, { recursive: true, force: true });
   }
 });
+
+test('OpenFilm体检预警 loc_badge 跨切点溢出、对白 speed>1.05（含 timeline 烘焙）与非计划静音断层', () => {
+  const temp = fs.mkdtempSync(path.join(BASE, '.openfilm-qc-extra-'));
+  const bins = resolveMediaBinaries();
+  try {
+    const assetsDir = path.join(temp, 'assets');
+    fs.mkdirSync(assetsDir, { recursive: true });
+    // Real silent mp4 (no audio stream, >4KB via testsrc2) to test unmuted-video missing-audio detection
+    execFileSync(bins.ffmpeg, [
+      '-y', '-v', 'error',
+      '-f', 'lavfi', '-i', 'testsrc2=s=640x360:r=24:d=2.0',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+      '-an',
+      path.join(assetsDir, 'clip_no_audio.mp4'),
+    ], { env: bins.env });
+    fs.writeFileSync(path.join(assetsDir, 'clip_s1.mp4'), Buffer.from('mp4-stub'));
+    fs.writeFileSync(path.join(assetsDir, 'clip_s2.mp4'), Buffer.from('mp4-stub'));
+    fs.writeFileSync(path.join(assetsDir, 'vo1.wav'), makeWav(1.0));
+    fs.writeFileSync(path.join(assetsDir, 'vo2.wav'), makeWav(1.0));
+
+    fs.writeFileSync(path.join(temp, 'film.html'), [
+      '<film>',
+      '<section id="track_main_picture">',
+      '  <video id="S01" src="assets/clip_s1.mp4#t=0.000,3.000" at="0.000" muted></video>',
+      '  <video id="S02" src="assets/clip_s2.mp4#t=0.000,2.000" at="3.000" muted></video>',
+      '  <video id="S03" src="assets/clip_no_audio.mp4#t=0.000,2.000" at="5.000"></video>',
+      '</section>',
+      '<section id="track_vo_main">',
+      '  <audio id="vo_fast_html" src="assets/vo1.wav" at="0.000" speed="1.12"></audio>',
+      '  <audio id="vo_baked_fast" src="assets/vo2.wav" at="3.000"></audio>',
+      '</section>',
+      '</film>',
+    ].join('\n'), 'utf8');
+
+    // S01 & S02 have different scenes -> loc_badge [0.2, 3.8] spills past S01 (3.0s) by 0.8s
+    // S01 [0, 3.0] only covered [0, 0.893] -> internal silence gap 2.107s >= 1.2s
+    // S03 unmuted without audio stream -> missing audio stream silence gap warning
+    // vo_baked_fast speed=1.08 baked into wav (recorded in timeline.json) -> speed warning
+    fs.writeFileSync(path.join(temp, 'timeline.json'), JSON.stringify({
+      fps: 24,
+      shots: [
+        { id: 'S01', scene: 'cave', video: { src: 'assets/clip_s1.mp4', muted: true }, voice: { id: 'vo_fast_html', src: 'assets/vo1.wav', speed: 1.12 } },
+        { id: 'S02', scene: 'hq', video: { src: 'assets/clip_s2.mp4', muted: true }, voice: { id: 'vo_baked_fast', src: 'assets/vo2.wav', speed: 1.08 } },
+        { id: 'S03', scene: 'hq', video: { src: 'assets/clip_no_audio.mp4', muted: false } },
+      ],
+      overlays: [
+        { id: 'ov_loc', type: 'loc_badge', cues: [{ start: 0.2, end: 3.8, text: '旧巴熊洞' }] },
+      ],
+    }, null, 2), 'utf8');
+
+    const rep = auditOpenFilmProjectDir(temp);
+    assert.equal(rep.状态, 'passed', '三类新增质检项应为 warning 不阻断 passed 状态');
+    assert.ok(rep.警告.some(w => w.includes('地点角标跨切点溢出预警') && w.includes('旧巴熊洞')), JSON.stringify(rep.警告));
+    assert.ok(rep.警告.some(w => w.includes('对白加速预警') && w.includes('vo_fast_html')), JSON.stringify(rep.警告));
+    assert.ok(rep.警告.some(w => w.includes('对白加速预警') && w.includes('vo_baked_fast')), JSON.stringify(rep.警告));
+    assert.equal(rep.警告.filter(w => w.includes('vo_fast_html')).length, 1, '同条对白不得在 film.html 与 timeline.json 重复告警');
+    assert.ok(rep.警告.some(w => w.includes('非计划静音断层预警') && w.includes('video/S01')), JSON.stringify(rep.警告));
+    assert.ok(rep.警告.some(w => w.includes('非计划静音断层预警') && w.includes('video/S03') && w.includes('无音轨流')), JSON.stringify(rep.警告));
+
+    // Unmuted video missing audio stream partially covered by a short 0.3s SFX must still warn internal >=1.2s gap
+    fs.writeFileSync(path.join(assetsDir, 'short_ding.wav'), makeWav(0.3));
+    fs.writeFileSync(path.join(temp, 'film.html'), [
+      '<film>',
+      '<section id="track_main_picture">',
+      '  <video id="S01" src="assets/clip_s1.mp4#t=0.000,3.000" at="0.000" muted></video>',
+      '  <video id="S02" src="assets/clip_s2.mp4#t=0.000,2.000" at="3.000" muted></video>',
+      '  <video id="S03" src="assets/clip_no_audio.mp4#t=0.000,2.000" at="5.000"></video>',
+      '</section>',
+      '<section id="track_vo_main">',
+      '  <audio id="vo_fast_html" src="assets/vo1.wav" at="0.000" speed="1.12"></audio>',
+      '  <audio id="vo_baked_fast" src="assets/vo2.wav" at="3.000"></audio>',
+      '</section>',
+      '<section id="track_sfx">',
+      '  <audio id="ding" src="assets/short_ding.wav" at="5.000"></audio>',
+      '</section>',
+      '</film>',
+    ].join('\n'), 'utf8');
+    const partialNoAudRep = auditOpenFilmProjectDir(temp);
+    assert.ok(partialNoAudRep.警告.some(w => w.includes('非计划静音断层预警') && w.includes('video/S03') && w.includes('无音轨流')), JSON.stringify(partialNoAudRep.警告));
+    fs.rmSync(path.join(assetsDir, 'short_ding.wav'));
+
+    // When S01 & S02 share the same scene ('cave'), speed<=1.05, and gaps are covered or silentOk -> warnings clear
+    fs.writeFileSync(path.join(temp, 'film.html'), [
+      '<film>',
+      '<section id="track_main_picture">',
+      '  <video id="S01" src="assets/clip_s1.mp4#t=0.000,3.000" at="0.000" muted data-silent-ok="true"></video>',
+      '  <video id="S02" src="assets/clip_s2.mp4#t=0.000,2.000" at="3.000" muted></video>',
+      '  <video id="S03" src="assets/clip_no_audio.mp4#t=0.000,2.000" at="5.000" data-silent-ok="true"></video>',
+      '</section>',
+      '<section id="track_vo_main">',
+      '  <audio id="vo_fast_html" src="assets/vo1.wav" at="0.000" speed="1.05"></audio>',
+      '  <audio id="vo_baked_fast" src="assets/vo2.wav" at="3.000"></audio>',
+      '</section>',
+      '</film>',
+    ].join('\n'), 'utf8');
+    fs.writeFileSync(path.join(temp, 'timeline.json'), JSON.stringify({
+      fps: 24,
+      shots: [
+        { id: 'S01', scene: 'cave', silentOk: true, video: { src: 'assets/clip_s1.mp4', muted: true }, voice: { id: 'vo_fast_html', src: 'assets/vo1.wav', speed: 1.05 } },
+        { id: 'S02', scene: 'cave', video: { src: 'assets/clip_s2.mp4', muted: true }, voice: { id: 'vo_baked_fast', src: 'assets/vo2.wav', speed: 1.05 } },
+        { id: 'S03', scene: 'hq', silentOk: true, video: { src: 'assets/clip_no_audio.mp4', muted: false } },
+      ],
+      overlays: [
+        { id: 'ov_loc', type: 'loc_badge', cues: [{ start: 0.2, end: 4.8, text: '旧巴熊洞' }] },
+      ],
+    }, null, 2), 'utf8');
+
+    const okRep = auditOpenFilmProjectDir(temp);
+    assert.equal(okRep.警告.length, 0, JSON.stringify(okRep.警告));
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+test('OpenFilm体检对混音主干真数字死寂黑洞 (≤-60dB, ≥0.45s) 预警并排除首0.5s/尾1.5s与底噪/silentOk', () => {
+  const temp = fs.mkdtempSync(path.join(BASE, '.openfilm-digital-silence-'));
+  const bins = resolveMediaBinaries();
+  try {
+    const assetsDir = path.join(temp, 'assets');
+    const cacheDir = path.join(temp, '.pipeline-cache');
+    fs.mkdirSync(assetsDir, { recursive: true });
+    fs.mkdirSync(cacheDir, { recursive: true });
+    fs.writeFileSync(path.join(assetsDir, 'c1.mp4'), Buffer.from('mp4-stub'));
+    fs.writeFileSync(path.join(assetsDir, 'vo.wav'), makeWav(4.5));
+
+    const filmPath = path.join(temp, 'film.html');
+    fs.writeFileSync(filmPath, [
+      '<film>',
+      '<section id="track_main_picture">',
+      '  <video id="S01" src="assets/c1.mp4#t=0.000,4.500" at="0.000" muted></video>',
+      '</section>',
+      '<section id="track_vo_main">',
+      '  <audio id="vo1" src="assets/vo.wav" at="0.000"></audio>',
+      '</section>',
+      '</film>',
+    ].join('\n'), 'utf8');
+
+    const masterWav = path.join(cacheDir, 'mixed_master.wav');
+    // 1. Tone [0, 1.2s] + dead digital silence [1.2, 1.9s] (0.7s >= 0.45s) + Tone [1.9, 4.5s] -> must warn
+    execFileSync(bins.ffmpeg, [
+      '-y', '-v', 'error',
+      '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=1.2',
+      '-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000:duration=0.7',
+      '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=2.6',
+      '-filter_complex', '[0:a]aformat=channel_layouts=stereo,volume=-18dB[a0];[1:a]aformat=channel_layouts=stereo[a1];[2:a]aformat=channel_layouts=stereo,volume=-18dB[a2];[a0][a1][a2]concat=n=3:v=0:a=1[out]',
+      '-map', '[out]', '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s16le',
+      masterWav,
+    ], { env: bins.env });
+    const holeRep = auditOpenFilmProjectDir(temp);
+    assert.equal(holeRep.状态, 'passed');
+    assert.ok(holeRep.警告.some(w => w.includes('数字死寂黑洞预警') && w.includes('mixed_master.wav')), JSON.stringify(holeRep.警告));
+
+    // 2. Same wav with data-silent-ok="true" covering the hole -> warning cleared
+    fs.writeFileSync(filmPath, [
+      '<film>',
+      '<section id="track_main_picture">',
+      '  <video id="S01" src="assets/c1.mp4#t=0.000,4.500" at="0.000" muted data-silent-ok="true"></video>',
+      '</section>',
+      '<section id="track_vo_main">',
+      '  <audio id="vo1" src="assets/vo.wav" at="0.000"></audio>',
+      '</section>',
+      '</film>',
+    ].join('\n'), 'utf8');
+    const exemptRep = auditOpenFilmProjectDir(temp);
+    assert.equal(exemptRep.警告.filter(w => w.includes('数字死寂黑洞预警')).length, 0, JSON.stringify(exemptRep.警告));
+
+    // 3. Head 0.45s silence + soft ~-42dBFS ambience in middle (ffmpeg sine defaults to -18dBFS, -18-24=-42dBFS) + tail 1.3s silence -> 0 warnings
+    fs.writeFileSync(filmPath, [
+      '<film>',
+      '<section id="track_main_picture">',
+      '  <video id="S01" src="assets/c1.mp4#t=0.000,4.500" at="0.000" muted></video>',
+      '</section>',
+      '<section id="track_vo_main">',
+      '  <audio id="vo1" src="assets/vo.wav" at="0.000"></audio>',
+      '</section>',
+      '</film>',
+    ].join('\n'), 'utf8');
+    execFileSync(bins.ffmpeg, [
+      '-y', '-v', 'error',
+      '-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000:duration=0.45',
+      '-f', 'lavfi', '-i', 'sine=frequency=180:sample_rate=48000:duration=2.75',
+      '-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000:duration=1.30',
+      '-filter_complex', '[0:a]aformat=channel_layouts=stereo[a0];[1:a]aformat=channel_layouts=stereo,volume=-24dB[a1];[2:a]aformat=channel_layouts=stereo[a2];[a0][a1][a2]concat=n=3:v=0:a=1[out]',
+      '-map', '[out]', '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s16le',
+      masterWav,
+    ], { env: bins.env });
+    const ambRep = auditOpenFilmProjectDir(temp);
+    assert.equal(ambRep.警告.filter(w => w.includes('数字死寂黑洞预警')).length, 0, JSON.stringify(ambRep.警告));
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});

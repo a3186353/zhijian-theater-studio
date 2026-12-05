@@ -953,3 +953,244 @@ test('画布 刷新预览 支持 --演练 0写盘、跳过备份淘汰与幂等�
     fs.rmSync(temp, { recursive: true, force: true });
   }
 });
+
+test('Topaz master 超分保留原片同步音轨（同区间 atrim、丢尾帧 apad 对齐与旧 v3 缓存自动刷新）', async () => {
+  const temp = fs.mkdtempSync(path.join(TEST_BASE, '.post-topaz-audio-'));
+  try {
+    const proj = path.join(temp, 'ep_topaz_aud');
+    const longSrc = path.join(proj, 'raw', 'seedance_long_720.mp4');
+    const dropSrc = path.join(proj, 'raw', 'seedance_drop_720.mp4');
+    const muteSrc = path.join(proj, 'raw', 'seedance_mute_720.mp4');
+    const softSrc = path.join(proj, 'raw', 'soft_unmuted_1080.mp4');
+    makeTestVideo(longSrc, { width: 1280, height: 720, fps: 24, dur: 6.0, audioSr: 32000 });
+    makeTestVideo(dropSrc, { width: 1280, height: 720, fps: 24, dur: 1.5, audioSr: 44100 });
+    makeTestVideo(muteSrc, { width: 1280, height: 720, fps: 24, dur: 1.5, audioSr: 44100 });
+    makeTestVideo(softSrc, { width: 1920, height: 1080, fps: 24, dur: 1.0, audioSr: 44100 });
+
+    // Pre-seed stale v3 muted upscaled cache for soft_unmuted_1080.mp4 (must NOT be reused)
+    const staleRel = '.pipeline-cache/media/v_legacy_v3_silent.mp4';
+    const staleAbs = path.join(proj, staleRel);
+    makeTestVideo(staleAbs, { width: 1920, height: 1080, fps: 24, dur: 1.0, audioSr: 0 });
+    fs.writeFileSync(path.join(proj, '.pipeline-cache', 'manifest.json'), JSON.stringify({
+      schemaVersion: '1.0',
+      entries: {
+        legacy_v3_silent: {
+          kind: 'video',
+          cacheKind: 'video_v3_filter_trim_bt709_tv',
+          cacheKey: 'legacy_v3_silent',
+          upscaledBy: 'topaz-prob4',
+          srcSha256: 文件摘要(softSrc).sha256,
+          trimStart: 0,
+          trimEnd: probeMedia(BINS.ffprobe, softSrc, BINS.env).duration,
+          width: 1920,
+          height: 1080,
+          targetFps: 24,
+          muted: false,
+          retime: 'preserve_sync',
+          outputRel: staleRel,
+          outputSha256: 文件摘要(staleAbs).sha256,
+        },
+      },
+    }, null, 2));
+
+    fs.writeFileSync(path.join(proj, 'timeline.json'), JSON.stringify({
+      schemaVersion: '1.0',
+      episodeId: 'EP_TOPAZ_AUD',
+      fps: 24,
+      width: 1920,
+      height: 1080,
+      shots: [
+        // 6.0s -> [1.5, 2.5] triggers needWindowTrim (5.0s > 4.0s)
+        { id: 'S_KEEP', mode: 'direct', video: { src: 'raw/seedance_long_720.mp4', in: 1.5, out: 2.5, muted: false } },
+        { id: 'S_DROP', mode: 'direct', video: { src: 'raw/seedance_drop_720.mp4', in: 0, out: 1.5, muted: false } },
+        { id: 'S_MUTE', mode: 'direct', video: { src: 'raw/seedance_mute_720.mp4', in: 0, out: 1.5, muted: true } },
+        { id: 'S_SOFT', mode: 'direct', video: { src: 'raw/soft_unmuted_1080.mp4', in: 0, out: 1.0, muted: false } },
+      ],
+      overlays: [],
+      audioTracks: {},
+    }, null, 2));
+
+    const fakeTopazBin = BINS.ffmpeg;
+    const secondPassArgs = [];
+    const mockRunExec = async (bin, args, opts) => {
+      if (bin === fakeTopazBin && args.some(a => String(a).includes('tvai_up='))) {
+        const vfArg = args[args.indexOf('-vf') + 1];
+        const inFile = args[args.indexOf('-i') + 1];
+        const outFile = args[args.length - 1];
+        const cleanVf = vfArg.replace(/tvai_up=[^,]+,/u, 'eq=brightness=0.01,');
+        const extra = [];
+        if (path.basename(inFile) === 'seedance_drop_720.mp4') {
+          // Simulate Topaz dropping 1 trailing frame (36 -> 35 frames)
+          extra.push('-frames:v', '35');
+        }
+        return runExec(BINS.ffmpeg, ['-y', '-v', 'error', '-i', inFile, '-vf', cleanVf, ...extra, '-c:v', 'prores_ks', '-profile:v', '3', '-pix_fmt', 'yuv422p10le', '-an', outFile], opts);
+      }
+      if (bin === BINS.ffmpeg && args.some(a => String(a).endsWith('.mp4'))) {
+        secondPassArgs.push(args.map(String));
+      }
+      return runExec(bin, args, opts);
+    };
+
+    const res = await 标准化媒体(
+      { id: 'TEST_TA', dir: temp },
+      { 工程: proj, 档位: 'master', _bins: { ...BINS, topazFfmpeg: fakeTopazBin }, _runExec: mockRunExec },
+    );
+    assert.equal(res.统计.视频处理数, 4, '旧 v3 静音缓存不得被复用，4 镜均应重新标准化');
+    assert.equal(res.统计.超分片段数, 3);
+
+    const mf = 读JSON(res.缓存清单);
+    const keepEntry = mf.resolvedRefs.videos.S_KEEP;
+    const dropEntry = mf.resolvedRefs.videos.S_DROP;
+    const muteEntry = mf.resolvedRefs.videos.S_MUTE;
+    const softEntry = mf.resolvedRefs.videos.S_SOFT;
+    assert.equal(keepEntry.cacheKind, 'video_v4_topaz_keep_audio_bt709_tv');
+    assert.notEqual(softEntry.cacheKey, 'legacy_v3_silent');
+
+    const keepProbe = probeMedia(BINS.ffprobe, path.join(proj, keepEntry.outputRel), BINS.env);
+    assert.equal(keepProbe.hasAudio, true, '未静音 Topaz 超分片必须保留同步音轨');
+    assert.equal(keepProbe.sampleRate, 48000);
+    assert.equal(keepProbe.channels, 2);
+    assert.ok(Math.abs(keepProbe.duration - 2.0) < 0.12, `预裁窗口 [1.0, 3.0] 音画时长应约 2.0s，实际 ${keepProbe.duration}`);
+
+    const dropProbe = probeMedia(BINS.ffprobe, path.join(proj, dropEntry.outputRel), BINS.env);
+    assert.equal(dropProbe.hasAudio, true);
+    assert.equal(dropProbe.sampleRate, 48000);
+    assert.equal(dropProbe.channels, 2);
+    assert.ok(Math.abs(dropProbe.duration - 1.5) < 0.12, `补尾后时长应贴近 1.5s 不膨胀，实际 ${dropProbe.duration}`);
+
+    const muteProbe = probeMedia(BINS.ffprobe, path.join(proj, muteEntry.outputRel), BINS.env);
+    assert.equal(muteProbe.hasAudio, false, 'muted: true 镜头仍应保持无音轨');
+
+    const softProbe = probeMedia(BINS.ffprobe, path.join(proj, softEntry.outputRel), BINS.env);
+    assert.equal(softProbe.hasAudio, true, '刷新旧 v3 缓存后未静音 1080p 必须保留原片音轨');
+
+    const keepCmd = secondPassArgs.find(a => a[a.length - 1].endsWith(path.basename(keepEntry.outputRel)));
+    assert.ok(keepCmd.includes('-map') && keepCmd.includes('0:v:0') && keepCmd.includes('1:a:0'));
+    const keepAf = keepCmd[keepCmd.indexOf('-af') + 1];
+    assert.match(keepAf, /atrim=start=1:end=3,asetpts=PTS-STARTPTS/);
+
+    const dropCmd = secondPassArgs.find(a => a[a.length - 1].endsWith(path.basename(dropEntry.outputRel)));
+    const dropVf = dropCmd[dropCmd.indexOf('-vf') + 1];
+    const dropAf = dropCmd[dropCmd.indexOf('-af') + 1];
+    assert.ok(dropVf.includes('tpad=stop_mode=clone:stop_duration='), dropVf);
+    assert.ok(dropAf.includes('apad=pad_dur=') && dropAf.includes('atrim=0:'), dropAf);
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+test('24fps 整数帧网格零累计漂移与 audioTracks/overlays 相对锚点 (anchorShotId + offsetSec)', async () => {
+  const temp = fs.mkdtempSync(path.join(TEST_BASE, '.post-frame-anchor-'));
+  try {
+    const proj = path.join(temp, 'ep_grid');
+    makeTestVideo(path.join(proj, 'raw', 'base.mp4'), { width: 1920, height: 1080, fps: 24, dur: 3.0 });
+    makeToneWav(path.join(proj, 'raw', 'sfx_rel.wav'), 2.0, 520, 48000);
+    makeToneWav(path.join(proj, 'raw', 'sfx_abs.wav'), 0.4, 660, 48000);
+
+    // 6 shots each 29 frames (29/24 = 1.208333s, frames % 3 === 2 -> old .toFixed(3) dropped 1 frame/shot = -0.25s drift)
+    const makeTimeline = (s1Dur) => ({
+      schemaVersion: '1.0',
+      episodeId: 'EP_GRID',
+      fps: 24,
+      width: 1920,
+      height: 1080,
+      shots: [
+        { id: 'S01', mode: 'direct', duration: s1Dur, video: { src: 'raw/base.mp4', in: 0, out: 3.0, muted: true } },
+        { id: 'S02', mode: 'direct', duration: 29 / 24, video: { src: 'raw/base.mp4', in: 0, out: 2.0, muted: true } },
+        { id: 'S03', mode: 'direct', duration: 29 / 24, video: { src: 'raw/base.mp4', in: 0, out: 2.0, muted: true } },
+        { id: 'S04', mode: 'direct', duration: 29 / 24, video: { src: 'raw/base.mp4', in: 0, out: 2.0, muted: true } },
+        { id: 'S05', mode: 'direct', duration: 29 / 24, video: { src: 'raw/base.mp4', in: 0, out: 2.0, muted: true } },
+        { id: 'S06', mode: 'direct', duration: 29 / 24, video: { src: 'raw/base.mp4', in: 0, out: 2.0, muted: true } },
+      ],
+      overlays: [
+        {
+          id: 'ov_loc',
+          type: 'loc_badge',
+          cues: [
+            // duration 5.0s exceeds S02 (1.208333s) -> must clamp to S02.endAt automatically
+            { id: 'loc_s2', anchorShotId: 'S02', offsetSec: 0.1, duration: 5.0, text: '冻林营地' },
+            { id: 'loc_abs', start: 0.2, end: 0.8, text: '绝对时间角标' },
+          ],
+        },
+        {
+          id: 'ov_sys',
+          type: 'sys_bar',
+          cues: [{ id: 'sys_s3', anchorShotId: 'S03', offsetSec: 0.15, endAnchorShotId: 'S04', offsetEnd: -0.05, text: '跨镜提示' }],
+        },
+      ],
+      audioTracks: {
+        sfx: [
+          { id: 'sfx_anchored', src: 'raw/sfx_rel.wav', anchorShotId: 'S03', offsetSec: 0.2, clampToShotEnd: true, volume: 0.8 },
+          { id: 'sfx_legacy_abs', src: 'raw/sfx_abs.wav', at: 0.5, volume: 0.8 },
+        ],
+      },
+    });
+
+    const ctx = { id: 'TEST_GRID', dir: temp };
+    fs.writeFileSync(path.join(proj, 'timeline.json'), JSON.stringify(makeTimeline(29 / 24), null, 2));
+    await 编译时间线(ctx, { 工程: proj });
+    const plan1 = 读JSON(path.join(proj, '.pipeline-cache', 'compiled_plan.json'));
+    assert.equal(plan1.totalFrames, 174);
+    assert.equal(plan1.totalDuration, 7.25);
+    assert.equal(plan1.solvedShots[1].startFrame, 29);
+    assert.equal(plan1.solvedShots[2].startFrame, 58);
+
+    // Render base video only (overlays cleared in sub-project to skip Chromium) and verify exact 174 frames
+    const projFrames = path.join(temp, 'ep_frames_only');
+    makeTestVideo(path.join(projFrames, 'raw', 'base.mp4'), { width: 1920, height: 1080, fps: 24, dur: 3.0 });
+    const tlNoOv = makeTimeline(29 / 24);
+    tlNoOv.overlays = [];
+    tlNoOv.audioTracks = {};
+    fs.writeFileSync(path.join(projFrames, 'timeline.json'), JSON.stringify(tlNoOv, null, 2));
+    await 渲染时间线(ctx, { 工程: projFrames, 档位: 'preview', 跳过验收: true });
+    const baseProbe = probeMedia(BINS.ffprobe, path.join(projFrames, '.pipeline-cache', 'base_video_only.mp4'), BINS.env);
+    assert.equal(baseProbe.videoFrames, 174, `6×29 帧拼接必须严格输出 174 帧零丢帧，实际 ${baseProbe.videoFrames}`);
+
+    // Verify anchor calculation & clamping before shifting S01
+    const s2End1 = plan1.solvedShots[1].endAt;
+    const s3At1 = plan1.solvedShots[2].at;
+    const s3End1 = plan1.solvedShots[2].endAt;
+    const loc1 = plan1.locBadgeCues.find(c => c.id === 'loc_s2');
+    assert.ok(Math.abs(loc1.start - (plan1.solvedShots[1].at + 0.1)) < 1e-5);
+    assert.ok(Math.abs(loc1.end - s2End1) < 1e-5, 'loc_badge 相对锚点默认应跟随所属镜头切点收尾');
+    const sfxRel1 = plan1.audioEvents.find(a => a.id === 'sfx_anchored');
+    assert.ok(Math.abs(sfxRel1.at - (s3At1 + 0.2)) < 1e-5);
+    assert.ok(Math.abs((sfxRel1.at + sfxRel1.duration) - s3End1) < 1e-5, 'clampToShotEnd 应将外挂音轨裁齐镜头切点');
+
+    // Extend S01 by +1.5s (+36 frames) -> relative anchors shift +1.5s, absolute entries stay fixed
+    fs.writeFileSync(path.join(proj, 'timeline.json'), JSON.stringify(makeTimeline((29 + 36) / 24), null, 2));
+    await 编译时间线(ctx, { 工程: proj });
+    const plan2 = 读JSON(path.join(proj, '.pipeline-cache', 'compiled_plan.json'));
+    assert.equal(plan2.totalFrames, 210);
+    const loc2 = plan2.locBadgeCues.find(c => c.id === 'loc_s2');
+    const locAbs2 = plan2.locBadgeCues.find(c => c.id === 'loc_abs');
+    assert.ok(Math.abs((loc2.start - loc1.start) - 1.5) < 1e-5);
+    assert.ok(Math.abs((loc2.end - loc1.end) - 1.5) < 1e-5);
+    assert.equal(locAbs2.start, 0.2);
+    const sfxRel2 = plan2.audioEvents.find(a => a.id === 'sfx_anchored');
+    const sfxAbs2 = plan2.audioEvents.find(a => a.id === 'sfx_legacy_abs');
+    assert.ok(Math.abs((sfxRel2.at - sfxRel1.at) - 1.5) < 1e-5);
+    assert.equal(sfxAbs2.at, 0.5);
+
+    // Shrinking anchor shot below offsetSec with clampToShotEnd must skip 0s clip cleanly (no orphan asset, no unclipped full playback)
+    const zeroClipTl = makeTimeline(1.0);
+    zeroClipTl.overlays = [];
+    zeroClipTl.shots = [{ id: 'S01', mode: 'direct', duration: 0.4, video: { src: 'raw/base.mp4', in: 0, out: 1.0, muted: true } }];
+    zeroClipTl.audioTracks = {
+      sfx: [{ id: 'sfx_zeroed', src: 'raw/sfx_rel.wav', anchorShotId: 'S01', offsetSec: 0.5, clampToShotEnd: true, volume: 0.8 }],
+    };
+    fs.writeFileSync(path.join(proj, 'timeline.json'), JSON.stringify(zeroClipTl, null, 2));
+    await 编译时间线(ctx, { 工程: proj });
+    const zeroPlan = 读JSON(path.join(proj, '.pipeline-cache', 'compiled_plan.json'));
+    assert.equal(zeroPlan.audioEvents.length, 0, '裁切后时长 <= 0 的外挂音频应跳过不得写入 audioEvents');
+    assert.equal(fs.existsSync(path.join(proj, 'assets', 'sfx_sfx_zeroed.wav')), false, '跳过的 0s 音频不得在 assets/ 留下孤立文件');
+
+    // Unknown anchorShotId must fail fast instead of silently shifting to 0s
+    const badTl = makeTimeline(1.0);
+    badTl.audioTracks.sfx = [{ id: 'bad', src: 'raw/sfx_rel.wav', anchorShotId: 'S999', offsetSec: 0 }];
+    fs.writeFileSync(path.join(proj, 'timeline.json'), JSON.stringify(badTl, null, 2));
+    await assert.rejects(() => 编译时间线(ctx, { 工程: proj }), /不存在的锚点镜头.*S999/);
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});

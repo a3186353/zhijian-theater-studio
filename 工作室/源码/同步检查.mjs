@@ -207,6 +207,7 @@ export async function 同步检查(ctx, options = {}) {
       workspaceDir: toonsDir,
       provider: options.provider || null,
       providerPath,
+      extraLeakedMetaPatterns: syncPolicy.extraLeakedMetaPatterns || [],
       ...(episodeCanvasRegex ? { episodeCanvasRegex } : {}),
     });
   } catch (err) {

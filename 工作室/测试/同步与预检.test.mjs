@@ -31,7 +31,10 @@ import {
   verifyAllSync,
   wavDurationSeconds,
 } from '../源码/verify_all_sync.mjs';
-import { runNewApiVideoPreflight } from '../源码/verify_newapivideo_preflight.mjs';
+import {
+  DEFAULT_LEAKED_META_RE as PREFLIGHT_LEAKED_META_RE,
+  runNewApiVideoPreflight,
+} from '../源码/verify_newapivideo_preflight.mjs';
 import { canonicalCanvasHash, checkToonflowWriteGuard, guardToonflowMcpWrite } from '../源码/Toonflow写前校验.mjs';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
@@ -1047,17 +1050,77 @@ test('多项目同步规则隔离：通用清晰四视图自动拦截，剧目�
   }
 });
 
-test('排雷专项：isClear4ViewPath 三层判定、元词不误杀、剧集画布识别与无 OiiOii 项目解耦', () => {
+test('排雷专项：isClear4ViewPath 三层判定、元词不误杀、剧集画布识别与无 OiiOii 项目解耦', async () => {
   // 1. isClear4ViewPath 严格三层优先级
   assert.equal(isClear4ViewPath('单图送模/主角_清晰四视图.png'), true);
   assert.equal(isClear4ViewPath('任意自定义目录/田啸_征召冬装_正面全身.png', ['田啸_征召冬装']), false);
   assert.equal(isClear4ViewPath('custom/田啸_征召冬装_送模四视图_v2.png', ['田啸_征召冬装']), false);
   assert.equal(isClear4ViewPath('refs/094_田母搬后家居服_1.0.1.png', ['094_田母搬后家居服_1.0.1']), true);
 
-  // 2. DEFAULT_LEAKED_META_RE 不误杀正常叙事、拦截限定元词
-  const normalProse = '荒原无任何掩体，她惨白如蜡像，仅借微弱火光看清面前折叠胶囊。';
-  assert.equal(DEFAULT_LEAKED_META_RE.test(normalProse), false);
+  // 2. DEFAULT_LEAKED_META_RE 不误杀正常叙事、拦截限定元词与七段动作节拍标签
+  assert.equal(PREFLIGHT_LEAKED_META_RE, DEFAULT_LEAKED_META_RE, 'preflight 与 verify_all_sync 必须共享同一元标签正则');
+  const normalProse = '荒原无任何掩体，她惨白如蜡像，白发专家重重点头强调，刀客趁空当抢步贴近折叠胶囊。';
+  assert.equal(DEFAULT_LEAKED_META_RE.test(normalProse), false, '不得误杀正常叙事中的“强调”“空当”');
   assert.equal(DEFAULT_LEAKED_META_RE.test('屏幕无任何字幕，角色眼部自发光。'), true);
+  for (const leaked of [
+    '0-1s 起势预载，重心下沉。',
+    '1-2s 发力逼近对手。',
+    '3-4s 接触释放砸中胸甲。',
+    '4-6s 余力传导至树冠积雪。',
+    '6-8s 制动收势停住。',
+    '6-8s 制动接招稳住重心。',
+    '【空当】双方呼吸一顿。',
+    '[强调] 甲片向内凹陷。',
+    '（空当）节奏骤停。',
+    '2-3s｜强调｜火星迸溅。',
+    '【2-3s｜空当】两人对峙。',
+    '【空当：双方停顿】',
+    '(强调：甲片凹陷)',
+    '**强调**：树皮崩裂。',
+    '2-3s｜空当\n下一行动作。',
+    '空当：一方停住半拍。',
+    '5. 强调: 树皮崩裂。',
+  ]) {
+    assert.equal(DEFAULT_LEAKED_META_RE.test(leaked), true, `应拦截动作节拍标签: ${leaked}`);
+  }
+
+  // 2b. runNewApiVideoPreflight 直接拦截含七段动作节拍标签的待提交提示词，放行引号内台词与正常“强调”
+  {
+    const { temp: pfTmp, toonsDir: pfDir } = buildTempFixtureProject('.preflight-beat-meta-');
+    try {
+      const dummyProv = path.join(pfTmp, 'prov.mjs');
+      fs.writeFileSync(
+        dummyProv,
+        'export default { models: [{ id: "seedance2.5-720-max", name: "seedance2.5-720-max" }], async generateVideo(req) { const fd = new FormData(); fd.append("prompt", req.prompt || ""); await this.tool.fetch("https://api.example.com/v1/videos", { method: "POST", body: fd }); } };',
+      );
+      const pfCanvas = path.join(pfDir, '50_meta_check.json');
+      const writePrompt = (prompt) => fs.writeFileSync(
+        pfCanvas,
+        JSON.stringify({
+          nodes: [{
+            id: 'vg-meta',
+            type: 'remote-videoGenerationNode',
+            data: { label: 'EP7-M01｜元词检测', duration: 24, resolution: '720p', prompt, model: '["newApiVideo","seedance2.5-720-max"]' },
+          }],
+          edges: [],
+        }),
+      );
+      writePrompt('专家压低声音，强调：“这一步要强调：起势预载！”刀客趁空当闪身。');
+      const okPf = await runNewApiVideoPreflight({ workspaceDir: pfDir, canvases: ['50_meta_check.json'], providerPath: dummyProv, runNegativeCheck: false });
+      assert.equal(okPf.ok, true);
+
+      for (const badPrompt of ['0-2s 起势预载后前冲。', '2-3s 【空当】双方停顿。', '3-4s 强调：甲片凹陷。', '6-8s 制动收势。']) {
+        writePrompt(badPrompt);
+        await assert.rejects(
+          () => runNewApiVideoPreflight({ workspaceDir: pfDir, canvases: ['50_meta_check.json'], providerPath: dummyProv, runNegativeCheck: false }),
+          /PREFLIGHT BLOCKED.*leaked meta\/negative terms/,
+          `preflight 应阻断: ${badPrompt}`,
+        );
+      }
+    } finally {
+      fs.rmSync(pfTmp, { recursive: true, force: true });
+    }
+  }
 
   // 3. 剧集画布识别排除资产台与 md、捕获 01-98 集与含 VG 节点非标画布
   assert.equal(DEFAULT_EPISODE_CANVAS_RE.test('13 制作｜EP06新角色_2K四视图出图台.json'), false);

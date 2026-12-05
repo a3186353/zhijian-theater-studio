@@ -255,9 +255,13 @@ async function generateDefectPlaceholder({ projDir, shot, fps, width, height, bi
   const fontOpt = hasFont ? 'fontfile=fonts/NotoSansSC-Bold.ttf:' : '';
   const vf = `drawtext=${fontOpt}textfile=${txtRel}:fontcolor=white:fontsize=38:line_spacing=16:x=(w-text_w)/2:y=(h-text_h)/2:box=1:boxcolor=0x000000AA:boxborderw=24`;
 
+  const durationFrames = Number.isInteger(shot.durationFrames) && shot.durationFrames > 0
+    ? shot.durationFrames
+    : Math.max(1, Math.round(shot.duration * fps));
   await runExec(bins.ffmpeg, [
     '-y', '-hide_banner',
-    '-f', 'lavfi', '-i', `color=c=#141a26:s=${width}x${height}:r=${fps}:d=${shot.duration.toFixed(3)}`,
+    '-f', 'lavfi', '-i', `color=c=#141a26:s=${width}x${height}:r=${fps}:d=${shot.duration.toFixed(6)}`,
+    '-frames:v', String(durationFrames),
     '-vf', vf,
     '-c:v', 'libx264', '-profile:v', 'high', '-crf', '18', '-preset', 'ultrafast',
     '-pix_fmt', 'yuv420p', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709',
@@ -271,10 +275,14 @@ async function generateDefectPlaceholder({ projDir, shot, fps, width, height, bi
 async function generateBlackCanvasBase({ projDir, shot, fps, width, height, bins }) {
   const outRel = `assets/parallax_base_${shot.id}.mp4`;
   const outAbs = path.join(projDir, outRel);
+  const durationFrames = Number.isInteger(shot.durationFrames) && shot.durationFrames > 0
+    ? shot.durationFrames
+    : Math.max(1, Math.round(shot.duration * fps));
   fs.mkdirSync(path.dirname(outAbs), { recursive: true });
   await runExec(bins.ffmpeg, [
     '-y', '-hide_banner',
-    '-f', 'lavfi', '-i', `color=c=black:s=${width}x${height}:r=${fps}:d=${shot.duration.toFixed(3)}`,
+    '-f', 'lavfi', '-i', `color=c=black:s=${width}x${height}:r=${fps}:d=${shot.duration.toFixed(6)}`,
+    '-frames:v', String(durationFrames),
     '-c:v', 'libx264', '-profile:v', 'high', '-crf', '20', '-preset', 'ultrafast',
     '-pix_fmt', 'yuv420p', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709',
     '-an',
@@ -317,7 +325,7 @@ export async function 编译时间线(ctx, req = {}) {
   const autoSubs = [];
   const parallaxCues = [];
 
-  let cursorAt = 0;
+  let cursorFrame = 0;
 
   for (const shot of timeline.shots || []) {
     const vRef = resolvedVideos[shot.id];
@@ -337,6 +345,7 @@ export async function 编译时间线(ctx, req = {}) {
     let voiceIn = 0;
     let voiceOut = 0;
     let voiceSpeed = 1;
+    const voiceSourceSpeed = Number(shot.voice?.speed ?? 1) || 1;
     if (audioExists) {
       if (usedNormAudio) {
         voiceDur = aRef?.duration ?? probeMedia(bins.ffprobe, useAudioAbs, bins.env).duration;
@@ -348,7 +357,7 @@ export async function 编译时间线(ctx, req = {}) {
         voiceOut = shot.voice?.out !== undefined
           ? Math.min(rawProbeDur, Number(shot.voice.out))
           : rawProbeDur;
-        voiceSpeed = Number(shot.voice?.speed ?? 1) || 1;
+        voiceSpeed = voiceSourceSpeed;
         voiceDur = Math.max(0, (voiceOut - voiceIn) / voiceSpeed);
       }
     }
@@ -359,10 +368,11 @@ export async function 编译时间线(ctx, req = {}) {
     const sourceOffset = Number(vRef?.sourceOffset || 0);
     const timeScale = Number(vRef?.timeScale || 1);
 
+    let vProbeDur = 0;
     let videoAvailDur = 0;
     let videoExists = Boolean(useVideoAbs && fs.existsSync(useVideoAbs));
     if (videoExists) {
-      const vProbeDur = vRef?.duration ?? probeMedia(bins.ffprobe, useVideoAbs, bins.env).duration;
+      vProbeDur = vRef?.duration ?? probeMedia(bins.ffprobe, useVideoAbs, bins.env).duration;
       const adjIn = Math.max(0, (rawIn - sourceOffset) * timeScale);
       const rawOut = shot.video?.out !== undefined
         ? Math.min(vProbeDur, (Number(shot.video.out) - sourceOffset) * timeScale)
@@ -370,12 +380,26 @@ export async function 编译时间线(ctx, req = {}) {
       videoAvailDur = Math.max(0, rawOut - adjIn);
     }
 
+    const hasExplicitDur = Number(shot.duration || 0) > 0;
     let rawTargetDur = Number(shot.duration || 0);
-    if (rawTargetDur <= 0) {
+    if (!hasExplicitDur) {
       rawTargetDur = audioExists ? (voiceDur + padPre + padPost) : (videoAvailDur / (Number(shot.video?.speed || 1) || 1));
     }
-    const duration = Math.max(snapToFrame(1 / fps, fps), snapToFrame(rawTargetDur, fps));
-    const at = snapToFrame(cursorAt, fps);
+    const roundedFrames = Math.max(1, Math.round(rawTargetDur * fps));
+    const durationFrames = (
+      !hasExplicitDur
+      && !audioExists
+      && videoExists
+      && shot.video?.speed === undefined
+      && (roundedFrames / fps) > videoAvailDur + 1e-4
+    )
+      ? Math.max(1, Math.floor(rawTargetDur * fps + 1e-6))
+      : roundedFrames;
+    const startFrame = cursorFrame;
+    const endFrame = startFrame + durationFrames;
+    const at = Number((startFrame / fps).toFixed(6));
+    const duration = Number((durationFrames / fps).toFixed(6));
+    const endAt = Number((endFrame / fps).toFixed(6));
 
     let mode = shot.mode || 'direct';
     let defectReason = shot.defectReason || '';
@@ -412,7 +436,7 @@ export async function 编译时间线(ctx, req = {}) {
     if (mode === 'defect') {
       const placeholder = await generateDefectPlaceholder({
         projDir,
-        shot: { id: shot.id, at, duration, defectReason },
+        shot: { id: shot.id, at, duration, durationFrames, defectReason },
         fps,
         width,
         height,
@@ -425,7 +449,7 @@ export async function 编译时间线(ctx, req = {}) {
     } else if (mode === 'parallax') {
       const baseVid = await generateBlackCanvasBase({
         projDir,
-        shot: { id: shot.id, duration },
+        shot: { id: shot.id, duration, durationFrames },
         fps,
         width,
         height,
@@ -452,7 +476,7 @@ export async function 编译时间线(ctx, req = {}) {
       }
       parallaxCues.push({
         start: at,
-        end: snapToFrame(at + duration, fps),
+        end: endAt,
         bgSrc: `../${bgRel}`,
         fgSrc: fgRel ? `../${fgRel}` : null,
         scaleFrom: shot.parallax.scaleFrom ?? 1.0,
@@ -466,8 +490,21 @@ export async function 编译时间线(ctx, req = {}) {
       absVideoPath = path.join(projDir, assetRel);
       copyIfChanged(useVideoAbs, absVideoPath);
       keepAssetRels.add(assetRel);
-      clipIn = Math.max(0, Number(((rawIn - sourceOffset) * timeScale).toFixed(3)));
-      clipOut = Number((clipIn + duration * speed).toFixed(3));
+      const rawClipIn = Math.max(0, (rawIn - sourceOffset) * timeScale);
+      clipIn = snapToFrame(rawClipIn, fps);
+      if (Math.abs(speed - 1) <= 0.001) {
+        clipOut = snapToFrame(clipIn + duration, fps);
+        if (vProbeDur > 0 && clipOut > vProbeDur + 1e-4) {
+          clipIn = Math.max(0, Number((Math.floor(rawClipIn * fps + 1e-6) / fps).toFixed(6)));
+          clipOut = Math.min(Number(vProbeDur.toFixed(6)), snapToFrame(clipIn + duration, fps));
+        }
+      } else {
+        clipOut = Number((clipIn + duration * speed).toFixed(6));
+        if (vProbeDur > 0 && clipOut > vProbeDur + 1e-4) {
+          clipIn = Math.max(0, Number((Math.floor(rawClipIn * fps + 1e-6) / fps).toFixed(6)));
+          clipOut = Math.min(Number(vProbeDur.toFixed(6)), Number((clipIn + duration * speed).toFixed(6)));
+        }
+      }
     }
 
     solvedShots.push({
@@ -475,9 +512,14 @@ export async function 编译时间线(ctx, req = {}) {
       mode,
       status: mode === 'defect' ? 'defect' : 'ok',
       defectReason,
+      scene: shot.scene ?? shot.sceneId ?? shot.location ?? null,
+      silentOk: Boolean(shot.silentOk),
+      startFrame,
+      endFrame,
+      durationFrames,
       at,
       duration,
-      endAt: snapToFrame(at + duration, fps),
+      endAt,
       assetRel,
       absVideoPath,
       rawVideoAbs,
@@ -499,7 +541,7 @@ export async function 编译时间线(ctx, req = {}) {
       solvedShots[solvedShots.length - 1].voiceAbs = voiceDst;
 
       const offsetSec = Number(shot.voice?.offsetSec ?? padPre);
-      const voiceAt = Math.max(0, Number((at + offsetSec).toFixed(3)));
+      const voiceAt = Math.max(0, Number((at + offsetSec).toFixed(6)));
       const secName = resolveVoiceSection(shot.voice?.track);
       audioEvents.push({
         id: shot.voice?.id || `vo_${shot.id}`,
@@ -507,30 +549,39 @@ export async function 编译时间线(ctx, req = {}) {
         srcRel: voiceRel,
         absPath: voiceDst,
         at: voiceAt,
-        in: Number(voiceIn.toFixed(3)),
-        out: Number(voiceOut.toFixed(3)),
+        in: Number(voiceIn.toFixed(6)),
+        out: Number(voiceOut.toFixed(6)),
         duration: voiceDur,
         speed: voiceSpeed,
+        sourceSpeed: voiceSourceSpeed,
         volume: Number(shot.voice?.volume ?? 1),
       });
 
       if (shot.voice?.text) {
         autoSubs.push({
           start: voiceAt,
-          end: Number((voiceAt + voiceDur).toFixed(3)),
+          end: Number((voiceAt + voiceDur).toFixed(6)),
           text: shot.voice.text,
           style: /内心|OS/i.test(shot.voice.style || '') ? 'inner' : 'main',
         });
       }
     }
 
-    cursorAt = snapToFrame(at + duration, fps);
+    cursorFrame = endFrame;
   }
 
-  const totalDuration = cursorAt;
-  const totalFrames = Math.max(1, Math.round(totalDuration * fps));
+  const totalFrames = Math.max(1, cursorFrame);
+  const totalDuration = Number((cursorFrame / fps).toFixed(6));
 
-  // Extra audio tracks (danmakuVoices, sfx, ambience, bgm, vo_extra)
+  const shotById = new Map(solvedShots.map(s => [s.id, s]));
+  const toFiniteOpt = (v) => (v === undefined || v === null || v === '' ? NaN : Number(v));
+  const lookupAnchorShot = (id, label) => {
+    const found = shotById.get(id);
+    if (!found) throw new Error(`${label} 引用了不存在的锚点镜头: ${id}`);
+    return found;
+  };
+
+  // Extra audio tracks (danmakuVoices, sfx, ambience, bgm, vo_extra) with optional anchorShotId + offsetSec
   const bucketToSection = {
     vo_extra: 'track_vo_main',
     danmakuVoices: 'track_vo_danmaku',
@@ -548,6 +599,7 @@ export async function 编译时间线(ctx, req = {}) {
       if (!fs.existsSync(useAbs)) continue;
 
       const usedNorm = Boolean(aEntryAbs && useAbs === aEntryAbs);
+      const sourceSpeed = Number(item.speed ?? 1) || 1;
       let aIn = 0;
       let aOut = 0;
       let effDur = 0;
@@ -559,10 +611,33 @@ export async function 编译时间线(ctx, req = {}) {
         const rawDur = probeMedia(bins.ffprobe, useAbs, bins.env).duration;
         aIn = Math.max(0, Number(item.in ?? 0));
         aOut = item.out !== undefined ? Math.min(rawDur, Number(item.out)) : rawDur;
-        aSpeed = Number(item.speed ?? 1) || 1;
+        aSpeed = sourceSpeed;
         effDur = Math.max(0, (aOut - aIn) / aSpeed);
       }
       const safeId = (item.id || path.basename(item.src, path.extname(item.src))).replace(/[^a-zA-Z0-9_-]/g, '_');
+      const itemLabel = `外挂音频 ${item.id || safeId}`;
+      const explicitAnchor = item.anchorShotId ?? null;
+      const absAt = toFiniteOpt(item.at);
+      const anchorId = explicitAnchor || (!Number.isFinite(absAt) ? (item.shotId ?? null) : null);
+      let resolvedAt = Number.isFinite(absAt) ? absAt : 0;
+      if (anchorId) {
+        const anchorShot = lookupAnchorShot(anchorId, itemLabel);
+        const offsetSec = Number(item.offsetSec ?? item.offsetAt ?? 0);
+        resolvedAt = Math.max(0, Number((anchorShot.at + offsetSec).toFixed(6)));
+      }
+      const clampFlag = Boolean(item.clampToShotEnd || item.clipToShotEnd || item.followShotEnd);
+      const endAnchorId = item.endAnchorShotId ?? item.endShot ?? (clampFlag ? anchorId : null);
+      if (endAnchorId) {
+        const endShot = lookupAnchorShot(endAnchorId, `${itemLabel} (endAnchor)`);
+        const cutAt = endShot.endAt + Number(item.offsetEnd ?? item.offsetOut ?? 0);
+        const maxDur = Math.max(0, cutAt - resolvedAt);
+        if (effDur > maxDur) {
+          effDur = Number(maxDur.toFixed(6));
+          aOut = Number((aIn + effDur * aSpeed).toFixed(6));
+        }
+      }
+      if (effDur <= 1e-6) continue;
+
       const rel = `assets/${bucket}_${safeId}.wav`;
       const dst = path.join(projDir, rel);
       copyIfChanged(useAbs, dst);
@@ -574,32 +649,61 @@ export async function 编译时间线(ctx, req = {}) {
         section,
         srcRel: rel,
         absPath: dst,
-        at: Number(item.at || 0),
-        in: Number(aIn.toFixed(3)),
-        out: Number(aOut.toFixed(3)),
+        at: resolvedAt,
+        in: Number(aIn.toFixed(6)),
+        out: Number(aOut.toFixed(6)),
         duration: effDur,
         speed: aSpeed,
+        sourceSpeed,
+        ...(anchorId ? { anchorShotId: anchorId } : {}),
         volume: Number(item.volume ?? 1),
       });
     }
   }
 
-  // Resolve shot-relative HUD bindings (`shot.hud` shorthand + `shotId`/`offsetAt` in `overlays`)
-  const shotById = new Map(solvedShots.map(s => [s.id, s]));
-  const resolveCueWindow = (cue, fallbackShotId) => {
-    const startShotId = cue.startShot ?? cue.shotId ?? fallbackShotId;
-    const endShotId = cue.endShot ?? cue.shotId ?? fallbackShotId;
-    const startShot = startShotId ? shotById.get(startShotId) : null;
-    const endShot = endShotId ? shotById.get(endShotId) : null;
+  // Resolve shot-relative HUD bindings (`shot.hud` + `anchorShotId`/`offsetSec` + legacy `shotId`/`offsetAt`)
+  const resolveCueWindow = (cue, fallbackShotId, overlayType = '', fallbackUsesAnchor = false, ovLabel = 'overlay') => {
+    const explicitAnchorStart = cue.anchorShotId ?? (fallbackUsesAnchor ? fallbackShotId : null);
+    const explicitAnchorEnd = cue.endAnchorShotId ?? null;
+    const startShotId = explicitAnchorStart ?? cue.startShot ?? cue.shotId ?? fallbackShotId;
+    const endShotId = explicitAnchorEnd ?? cue.endShot ?? explicitAnchorStart ?? cue.shotId ?? fallbackShotId;
+    const startShot = explicitAnchorStart
+      ? lookupAnchorShot(explicitAnchorStart, `${ovLabel}`)
+      : (startShotId ? shotById.get(startShotId) : null);
+    const endShot = explicitAnchorEnd
+      ? lookupAnchorShot(explicitAnchorEnd, `${ovLabel} (endAnchor)`)
+      : (endShotId ? shotById.get(endShotId) : null);
 
-    let start = Number(cue.start);
-    if (!Number.isFinite(start) && startShot) {
-      start = Number((startShot.at + Number(cue.offsetStart ?? cue.offsetIn ?? 0)).toFixed(3));
+    const rawStart = toFiniteOpt(cue.start);
+    let start = rawStart;
+    if ((explicitAnchorStart || !Number.isFinite(rawStart)) && startShot) {
+      const startOff = Number(cue.offsetSec ?? cue.offsetStart ?? cue.offsetIn ?? 0);
+      start = Math.max(0, Number((startShot.at + startOff).toFixed(6)));
     }
-    let end = Number(cue.end);
-    if (!Number.isFinite(end) && endShot) {
-      end = Number((endShot.endAt + Number(cue.offsetEnd ?? cue.offsetOut ?? 0)).toFixed(3));
+
+    const rawEnd = toFiniteOpt(cue.end);
+    const cueDur = toFiniteOpt(cue.duration ?? cue.durationSec);
+    const hasOffsetEnd = cue.offsetEnd !== undefined || cue.offsetOut !== undefined;
+    const clampToEnd = cue.clampToShotEnd === true
+      || cue.followShotEnd === true
+      || (overlayType === 'loc_badge' && Boolean(explicitAnchorStart || explicitAnchorEnd) && cue.clampToShotEnd !== false);
+
+    let end = rawEnd;
+    if (explicitAnchorEnd || (!Number.isFinite(rawEnd) && (cue.endShot || hasOffsetEnd))) {
+      if (endShot) {
+        end = Math.max(0, Number((endShot.endAt + Number(cue.offsetEnd ?? cue.offsetOut ?? 0)).toFixed(6)));
+      }
+    } else if ((explicitAnchorStart || !Number.isFinite(rawEnd)) && Number.isFinite(cueDur) && cueDur > 0 && Number.isFinite(start)) {
+      const durEnd = Number((start + cueDur).toFixed(6));
+      end = clampToEnd && endShot ? Math.min(durEnd, endShot.endAt) : durEnd;
+    } else if (explicitAnchorStart && !Number.isFinite(rawEnd) && endShot) {
+      end = endShot.endAt;
+    } else if (!Number.isFinite(rawEnd) && endShot) {
+      end = Math.max(0, Number((endShot.endAt + Number(cue.offsetEnd ?? cue.offsetOut ?? 0)).toFixed(6)));
+    } else if (Number.isFinite(rawEnd) && clampToEnd && endShot) {
+      end = Math.min(rawEnd, endShot.endAt);
     }
+
     const resolved = { ...cue };
     if (Number.isFinite(start)) resolved.start = start;
     if (Number.isFinite(end)) resolved.end = end;
@@ -635,18 +739,28 @@ export async function 编译时间线(ctx, req = {}) {
 
   const rawOverlays = [...(timeline.overlays || []), ...inlineOverlays];
   const overlaysInput = rawOverlays.map(ov => {
+    const ovFallbackId = ov.anchorShotId ?? ov._boundShotId ?? null;
+    const ovUsesAnchor = Boolean(ov.anchorShotId);
+    const ovLabel = `overlay ${ov.id || ov.type || 'unknown'}`;
     if (ov.type === 'live_hud') {
       return {
         ...ov,
         windows: (ov.windows || []).map(w => {
-          const rw = resolveCueWindow(w, ov._boundShotId);
-          const wShot = (w.shotId || ov._boundShotId) ? shotById.get(w.shotId || ov._boundShotId) : null;
+          const rw = resolveCueWindow(w, ovFallbackId, 'live_hud', ovUsesAnchor, ovLabel);
+          const wShotId = w.anchorShotId || w.shotId || ovFallbackId;
+          const wShot = wShotId ? shotById.get(wShotId) : null;
           const comments = (w.comments || []).map(c => {
-            if (Number.isFinite(Number(c.at))) return { ...c, at: Number(c.at) };
+            if (c.anchorShotId) {
+              const cShot = lookupAnchorShot(c.anchorShotId, `${ovLabel} comment`);
+              const relAt = Number(c.offsetSec ?? c.offsetAt ?? 0);
+              return { ...c, at: Math.max(0, Number((cShot.at + relAt).toFixed(6))) };
+            }
+            const rawCommentAt = toFiniteOpt(c.at);
+            if (Number.isFinite(rawCommentAt)) return { ...c, at: rawCommentAt };
             const cShot = c.shotId ? shotById.get(c.shotId) : wShot;
             const anchor = Number.isFinite(rw.start) ? rw.start : (cShot?.at ?? 0);
-            const relAt = Number(c.offsetAt ?? 0);
-            return { ...c, at: Number((anchor + relAt).toFixed(3)) };
+            const relAt = Number(c.offsetSec ?? c.offsetAt ?? 0);
+            return { ...c, at: Math.max(0, Number((anchor + relAt).toFixed(6))) };
           });
           return { ...rw, comments };
         }),
@@ -655,11 +769,36 @@ export async function 编译时间线(ctx, req = {}) {
     if (ov.type === 'sys_bar' || ov.type === 'loc_badge') {
       return {
         ...ov,
-        cues: (ov.cues || []).map(c => resolveCueWindow(c, ov._boundShotId)),
+        cues: (ov.cues || []).map(c => resolveCueWindow(c, ovFallbackId, ov.type, ovUsesAnchor, ovLabel)),
       };
+    }
+    if (ov.type === 'legacy_reference' && ov.anchorShotId) {
+      const rw = resolveCueWindow(ov, ov.anchorShotId, 'legacy_reference', true, ovLabel);
+      return { ...rw, at: Number.isFinite(rw.start) ? rw.start : Number(ov.at || 0) };
     }
     return ov;
   });
+
+  const locBadgeCues = [];
+  for (const ov of overlaysInput) {
+    if (ov.type !== 'loc_badge') continue;
+    for (let cIdx = 0; cIdx < (ov.cues || []).length; cIdx++) {
+      const c = ov.cues[cIdx];
+      const sVal = toFiniteOpt(c.start);
+      const eVal = toFiniteOpt(c.end);
+      if (!Number.isFinite(sVal) || !Number.isFinite(eVal)) continue;
+      locBadgeCues.push({
+        overlayId: ov.id || 'loc_badge',
+        id: c.id || `${ov.id || 'loc'}_${cIdx + 1}`,
+        text: String(c.text || ''),
+        start: sVal,
+        end: eVal,
+        anchorShotId: c.anchorShotId ?? c.startShot ?? c.shotId ?? ov.anchorShotId ?? ov._boundShotId ?? null,
+        endAnchorShotId: c.endAnchorShotId ?? c.endShot ?? null,
+        allowCrossShot: Boolean(c.allowCrossShot),
+      });
+    }
+  }
 
   if (parallaxCues.length > 0) {
     overlaysInput.push({ id: 'ov_parallax_25d', type: 'parallax_25d', cues: parallaxCues });
@@ -856,7 +995,8 @@ export async function 编译时间线(ctx, req = {}) {
     ...solvedShots.map(s => {
       const spdAttr = Math.abs(s.speed - 1) > 0.001 ? ` speed="${s.speed}"` : '';
       const audAttr = s.muted ? ' muted' : ` volume="${s.volume}"`;
-      return `  <video id="${s.id}" src="${s.assetRel}#t=${s.clipIn.toFixed(3)},${s.clipOut.toFixed(3)}" at="${s.at.toFixed(3)}"${spdAttr}${audAttr}></video>`;
+      const silentAttr = s.silentOk ? ' data-silent-ok="true"' : '';
+      return `  <video id="${s.id}" src="${s.assetRel}#t=${s.clipIn.toFixed(3)},${s.clipOut.toFixed(3)}" at="${s.at.toFixed(3)}"${spdAttr}${audAttr}${silentAttr}></video>`;
     }),
     '</section>',
   ].join('\n');
@@ -980,6 +1120,7 @@ ${audioSectionsHtml}
     audioEvents,
     overlayPages,
     overlayRenderSpecs,
+    locBadgeCues,
     subtitleCount: finalSubs.length,
   };
   const compiledPlanPath = path.join(projDir, '.pipeline-cache', 'compiled_plan.json');

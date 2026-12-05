@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { 本地路径 } from './存储.mjs';
+import { spawnSync } from 'node:child_process';
+import { 本地路径, 文件摘要 } from './存储.mjs';
 import { wavDurationSeconds } from './verify_all_sync.mjs';
 import { probeMedia, resolveMediaBinaries } from './后期/环境与锁.mjs';
 
@@ -53,11 +54,241 @@ function stripHtmlComments(html) {
   return String(html || '').replace(/<!--[\s\S]*?-->/gu, '');
 }
 
+function toFiniteOpt(v) {
+  return (v === undefined || v === null || v === '') ? NaN : Number(v);
+}
+
+function readJsonSafe(filePath) {
+  if (!fs.existsSync(filePath)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function mergeIntervals(intervals) {
+  const valid = intervals
+    .filter(([s, e]) => Number.isFinite(s) && Number.isFinite(e) && e > s)
+    .sort((a, b) => a[0] - b[0]);
+  if (!valid.length) return [];
+  const merged = [[valid[0][0], valid[0][1]]];
+  for (let i = 1; i < valid.length; i++) {
+    const prev = merged[merged.length - 1];
+    const [s, e] = valid[i];
+    if (s <= prev[1] + 1e-6) prev[1] = Math.max(prev[1], e);
+    else merged.push([s, e]);
+  }
+  return merged;
+}
+
+function findUncoveredGaps(winStart, winEnd, mergedCovered, minGapSec) {
+  if (!(winEnd > winStart)) return [];
+  const gaps = [];
+  let cur = winStart;
+  for (const [cs, ce] of mergedCovered) {
+    if (ce <= cur) continue;
+    if (cs >= winEnd) break;
+    if (cs - cur >= minGapSec - 1e-6) gaps.push([cur, cs]);
+    cur = Math.max(cur, ce);
+  }
+  if (winEnd - cur >= minGapSec - 1e-6) gaps.push([cur, winEnd]);
+  return gaps;
+}
+
+function extractLocBadgeCuesFromPage(pageHtml, pageRel) {
+  if (!pageHtml || !pageHtml.includes('id="locBadge"')) return [];
+  const m = pageHtml.match(/const\s+TIMELINE_CFG\s*=\s*(\{[\s\S]*?\});\s*\r?\n\s*const\s+T\s*=/u);
+  if (!m) return [];
+  try {
+    const parsed = JSON.parse(m[1]);
+    return (parsed.cues || [])
+      .map((c, idx) => ({
+        overlayId: path.basename(pageRel, '.html'),
+        id: c.id || `${path.basename(pageRel, '.html')}_${idx + 1}`,
+        text: String(c.text || ''),
+        start: toFiniteOpt(c.start),
+        end: toFiniteOpt(c.end),
+        anchorShotId: c.anchorShotId ?? c.startShot ?? c.shotId ?? null,
+        endAnchorShotId: c.endAnchorShotId ?? c.endShot ?? null,
+        allowCrossShot: Boolean(c.allowCrossShot),
+      }))
+      .filter(c => Number.isFinite(c.start) && Number.isFinite(c.end) && c.end > c.start);
+  } catch {
+    return [];
+  }
+}
+
+function collectLocBadgeCues({ projDir, timeline, timelinePath, compiledPlan, videoById, referencedPages }) {
+  const planFresh = Boolean(
+    compiledPlan
+    && Array.isArray(compiledPlan.locBadgeCues)
+    && (!timeline || !compiledPlan.timelineSha256 || (fs.existsSync(timelinePath) && 文件摘要(timelinePath).sha256 === compiledPlan.timelineSha256)),
+  );
+  if (planFresh) return compiledPlan.locBadgeCues;
+
+  if (timeline) {
+    const cues = [];
+    const resolveRawCue = (cue, fallbackShotId, overlayId, idx, fallbackUsesAnchor) => {
+      const explicitAnchor = cue.anchorShotId ?? (fallbackUsesAnchor ? fallbackShotId : null);
+      const startShotId = explicitAnchor ?? cue.startShot ?? cue.shotId ?? fallbackShotId;
+      const endShotId = cue.endAnchorShotId ?? cue.endShot ?? explicitAnchor ?? cue.shotId ?? fallbackShotId;
+      const startShot = startShotId ? videoById.get(startShotId) : null;
+      const endShot = endShotId ? videoById.get(endShotId) : null;
+      let start = toFiniteOpt(cue.start);
+      if ((explicitAnchor || !Number.isFinite(start)) && startShot) {
+        start = Math.max(0, startShot.start + Number(cue.offsetSec ?? cue.offsetStart ?? cue.offsetIn ?? 0));
+      }
+      let end = toFiniteOpt(cue.end);
+      const dur = toFiniteOpt(cue.duration ?? cue.durationSec);
+      const hasOffEnd = cue.offsetEnd !== undefined || cue.offsetOut !== undefined;
+      if (cue.endAnchorShotId || (!Number.isFinite(end) && (cue.endShot || hasOffEnd))) {
+        if (endShot) end = Math.max(0, endShot.end + Number(cue.offsetEnd ?? cue.offsetOut ?? 0));
+      } else if ((explicitAnchor || !Number.isFinite(end)) && Number.isFinite(dur) && dur > 0 && Number.isFinite(start)) {
+        end = start + dur;
+        if (cue.clampToShotEnd === true || cue.followShotEnd === true || (Boolean(explicitAnchor) && cue.clampToShotEnd !== false)) {
+          if (endShot) end = Math.min(end, endShot.end);
+        }
+      } else if (!Number.isFinite(end) && endShot) {
+        end = endShot.end;
+      }
+      if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return;
+      cues.push({
+        overlayId,
+        id: cue.id || `${overlayId}_${idx + 1}`,
+        text: String(cue.text || ''),
+        start,
+        end,
+        anchorShotId: startShotId || null,
+        endAnchorShotId: cue.endAnchorShotId ?? cue.endShot ?? null,
+        allowCrossShot: Boolean(cue.allowCrossShot),
+      });
+    };
+
+    for (const ov of timeline.overlays || []) {
+      if (ov?.type !== 'loc_badge') continue;
+      const ovId = ov.id || 'loc_badge';
+      (ov.cues || []).forEach((c, idx) => resolveRawCue(c, ov.anchorShotId ?? null, ovId, idx, Boolean(ov.anchorShotId)));
+    }
+    for (const shot of timeline.shots || []) {
+      if (!shot?.hud) continue;
+      const specs = Array.isArray(shot.hud) ? shot.hud : [shot.hud];
+      specs.forEach((h, hIdx) => {
+        if (h?.type !== 'loc_badge') return;
+        const ovId = h.id || `ov_inline_${shot.id}_${hIdx + 1}`;
+        const list = Array.isArray(h.cues) ? h.cues : [h];
+        list.forEach((c, cIdx) => resolveRawCue(c, shot.id, ovId, cIdx, false));
+      });
+    }
+    return cues;
+  }
+
+  const pageCues = [];
+  for (const pageRel of referencedPages) {
+    const pageAbs = path.resolve(projDir, pageRel);
+    if (!fs.existsSync(pageAbs)) continue;
+    pageCues.push(...extractLocBadgeCuesFromPage(fs.readFileSync(pageAbs, 'utf8'), pageRel));
+  }
+  return pageCues;
+}
+
+function findPrimaryAudioTarget(projDir) {
+  const mixedAbs = path.join(projDir, '.pipeline-cache', 'mixed_master.wav');
+  if (fs.existsSync(mixedAbs) && fs.statSync(mixedAbs).size > 4096) {
+    return { abs: mixedAbs, rel: '.pipeline-cache/mixed_master.wav' };
+  }
+  const exportsDir = path.join(projDir, 'exports');
+  if (!fs.existsSync(exportsDir)) return null;
+  const mp4s = fs.readdirSync(exportsDir, { withFileTypes: true })
+    .filter(d => d.isFile() && /\.mp4$/iu.test(d.name))
+    .map(d => {
+      const abs = path.join(exportsDir, d.name);
+      const st = fs.statSync(abs);
+      return { name: d.name, abs, size: st.size, mtimeMs: st.mtimeMs, isClean: /纯净母版/u.test(d.name) };
+    })
+    .filter(f => f.size > 4096)
+    .sort((a, b) => (Number(b.isClean) - Number(a.isClean)) || (b.mtimeMs - a.mtimeMs));
+  if (!mp4s.length) return null;
+  return { abs: mp4s[0].abs, rel: `exports/${mp4s[0].name}` };
+}
+
+function detectDigitalSilenceGaps(bins, targetAbs, { noiseDb, minSec, headExemptSec, tailExemptSec, mergedExempt }) {
+  let totalDur = 0;
+  try {
+    const p = probeMedia(bins.ffprobe, targetAbs, bins.env);
+    if (!p.hasAudio || !Number.isFinite(p.duration) || p.duration <= 0) return [];
+    totalDur = p.duration;
+  } catch {
+    return [];
+  }
+  const winStart = Math.max(0, headExemptSec);
+  const winEnd = totalDur - Math.max(0, tailExemptSec);
+  if (winEnd - winStart < minSec) return [];
+
+  const res = spawnSync(
+    bins.ffmpeg,
+    [
+      '-hide_banner', '-nostats',
+      '-i', targetAbs,
+      '-vn',
+      '-af', `silencedetect=n=${noiseDb}dB:d=${minSec}`,
+      '-f', 'null', '-',
+    ],
+    { encoding: 'utf8', env: bins.env, maxBuffer: 8 * 1024 * 1024, timeout: 60000, windowsHide: true },
+  );
+  if (res.error || res.status !== 0) return [];
+  const stderr = String(res.stderr || '');
+  const rawSilences = [];
+  let curStart = null;
+  for (const line of stderr.split(/\r?\n/u)) {
+    const sm = line.match(/silence_start:\s*([+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?)/iu);
+    if (sm) {
+      curStart = Math.max(0, Number(sm[1]));
+      continue;
+    }
+    const em = line.match(/silence_end:\s*([+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?)/iu);
+    if (em && curStart !== null) {
+      const endVal = Number(em[1]);
+      if (Number.isFinite(endVal) && endVal > curStart) rawSilences.push([curStart, endVal]);
+      curStart = null;
+    }
+  }
+  if (curStart !== null && totalDur > curStart) {
+    rawSilences.push([curStart, totalDur]);
+  }
+
+  const hits = [];
+  for (const [rs, re] of rawSilences) {
+    const cs = Math.max(rs, winStart);
+    const ce = Math.min(re, winEnd);
+    if (ce - cs < minSec - 1e-6) continue;
+    for (const [gs, ge] of findUncoveredGaps(cs, ce, mergedExempt, minSec)) {
+      hits.push([gs, ge]);
+    }
+  }
+  return hits;
+}
+
 /**
  * Audit a single OpenFilm project directory (`film.html`, `assets/`, `pages/`, `fonts/`).
- * Detects missing references, orphan unlinked assets/pages, voice overlaps, slowdowns, and cache residue.
+ * Detects missing references, orphan unlinked assets/pages, voice overlaps, slowdowns,
+ * loc_badge scene-cut spill, dialogue speed > 1.05, silence gaps, digital dead-silence holes, and cache residue.
  */
-export function auditOpenFilmProjectDir(projDir, { slowVideoThreshold = 0.80, voiceOverlapToleranceSec = 0.08 } = {}) {
+export function auditOpenFilmProjectDir(
+  projDir,
+  {
+    slowVideoThreshold = 0.80,
+    voiceOverlapToleranceSec = 0.08,
+    maxDialogueSpeed = 1.05,
+    locBadgeSpillToleranceSec = 0.05,
+    silenceGapThresholdSec = 1.2,
+    checkDigitalSilence = true,
+    digitalSilenceNoiseDb = -60,
+    digitalSilenceMinSec = 0.45,
+    digitalSilenceHeadExemptSec = 0.5,
+    digitalSilenceTailExemptSec = 1.5,
+  } = {},
+) {
   const errors = [];
   const warnings = [];
   const filmPath = path.join(projDir, 'film.html');
@@ -121,10 +352,30 @@ export function auditOpenFilmProjectDir(projDir, { slowVideoThreshold = 0.80, vo
     }
   }
 
+  let cachedBins = null;
+  const getBins = () => {
+    if (!cachedBins) cachedBins = resolveMediaBinaries();
+    return cachedBins;
+  };
+  const timelinePath = path.join(projDir, 'timeline.json');
+  const timeline = readJsonSafe(timelinePath);
+  const compiledPlan = readJsonSafe(path.join(projDir, '.pipeline-cache', 'compiled_plan.json'));
+  const shotMetaById = new Map();
+  for (const sh of timeline?.shots || []) {
+    if (!sh?.id) continue;
+    shotMetaById.set(sh.id, {
+      scene: sh.scene ?? sh.sceneId ?? sh.location ?? null,
+      silentOk: Boolean(sh.silentOk),
+    });
+  }
+
   // Check video slowdowns (< 0.80), unmuted video audio streams, and muted shots needing sound coverage
   let videoCount = 0;
+  const videoTimeline = [];
   const unmutedVideoItems = [];
+  const unmutedNoAudioItems = [];
   const mutedVideoItems = [];
+  const silentExemptIntervals = [];
   for (const m of html.matchAll(/<video\b([^>]*)>/giu)) {
     videoCount++;
     const attrs = parseAttrs(m[1]);
@@ -135,57 +386,62 @@ export function auditOpenFilmProjectDir(projDir, { slowVideoThreshold = 0.80, vo
     const { rel, start, end } = splitSrcFragment(attrs.src || '');
     const effSpd = Number.isFinite(speed) && speed > 0 ? speed : 1;
     const at = Number(attrs.at ?? 0);
-    if (attrs.muted !== 'true') {
-      if (rel) {
-        const abs = path.resolve(projDir, rel);
-        if (fs.existsSync(abs) && fs.statSync(abs).size > 4096) {
-          try {
-            const bins = resolveMediaBinaries();
-            const p = probeMedia(bins.ffprobe, abs, bins.env);
-            if (p.hasAudio && p.duration > 0) {
-              const clipStart = start ?? 0;
-              const clipEnd = end ?? p.duration;
-              const effectiveDur = Math.max(0, (clipEnd - clipStart) / effSpd);
-              unmutedVideoItems.push({
-                id: attrs.id || path.basename(rel),
-                start: at,
-                end: at + effectiveDur,
-              });
-            }
-          } catch {
-            // ignore probe error on invalid video stub
+    const vidId = attrs.id || path.basename(rel || 'video');
+    const shotMeta = shotMetaById.get(vidId) || { scene: null, silentOk: false };
+    const isSilentExempt = attrs['data-silent-ok'] === 'true' || shotMeta.silentOk || SILENT_EXEMPT_VIDEO_RE.test(`${vidId} ${rel}`);
+    let resolvedDur = (start !== null && end !== null && end > start) ? (end - start) / effSpd : 0;
+    let probed = null;
+    if (rel && (attrs.muted !== 'true' || resolvedDur <= 0)) {
+      const abs = path.resolve(projDir, rel);
+      if (fs.existsSync(abs) && fs.statSync(abs).size > 4096) {
+        try {
+          const bins = getBins();
+          probed = probeMedia(bins.ffprobe, abs, bins.env);
+          if (resolvedDur <= 0 && probed.duration > 0) {
+            resolvedDur = Math.max(0, ((end ?? probed.duration) - (start ?? 0)) / effSpd);
           }
-        }
-      }
-    } else if (attrs['data-silent-ok'] !== 'true' && rel) {
-      const vidId = attrs.id || path.basename(rel);
-      if (!SILENT_EXEMPT_VIDEO_RE.test(`${vidId} ${rel}`)) {
-        let effectiveDur = 0;
-        if (start !== null && end !== null && end > start) {
-          effectiveDur = (end - start) / effSpd;
-        } else {
-          const abs = path.resolve(projDir, rel);
-          if (fs.existsSync(abs) && fs.statSync(abs).size > 4096) {
-            try {
-              const bins = resolveMediaBinaries();
-              const p = probeMedia(bins.ffprobe, abs, bins.env);
-              if (p.duration > 0) {
-                effectiveDur = Math.max(0, ((end ?? p.duration) - (start ?? 0)) / effSpd);
-              }
-            } catch {
-              // ignore probe error on invalid video stub
-            }
-          }
-        }
-        if (effectiveDur >= 0.8) {
-          mutedVideoItems.push({ id: vidId, start: at, end: at + effectiveDur, dur: effectiveDur });
+        } catch {
+          // ignore probe error on invalid video stub
         }
       }
     }
+    if (resolvedDur > 0) {
+      videoTimeline.push({
+        id: vidId,
+        start: at,
+        end: at + resolvedDur,
+        dur: resolvedDur,
+        scene: shotMeta.scene,
+        silentExempt: isSilentExempt,
+      });
+      if (isSilentExempt) silentExemptIntervals.push([at, at + resolvedDur]);
+    }
+
+    if (attrs.muted !== 'true') {
+      if (probed && probed.duration > 0) {
+        if (probed.hasAudio) {
+          unmutedVideoItems.push({
+            id: vidId,
+            start: at,
+            end: at + resolvedDur,
+          });
+          if (Number.isFinite(speed) && speed > maxDialogueSpeed) {
+            warnings.push(`对白加速预警: video/${vidId} speed=${speed.toFixed(3)} > ${maxDialogueSpeed}（易导致语速失真与口型漂移）`);
+          }
+        } else if (!isSilentExempt && resolvedDur >= 0.8) {
+          unmutedNoAudioItems.push({ id: vidId, start: at, end: at + resolvedDur, dur: resolvedDur });
+        }
+      }
+    } else if (!isSilentExempt && rel && resolvedDur >= 0.8) {
+      mutedVideoItems.push({ id: vidId, start: at, end: at + resolvedDur, dur: resolvedDur });
+    }
   }
+  videoTimeline.sort((a, b) => a.start - b.start);
+  const videoById = new Map(videoTimeline.map(v => [v.id, v]));
 
   const voiceItems = [];
   const coverageAudioItems = [];
+  const warnedSpeedIds = new Set();
   for (const sm of html.matchAll(/<section\b([^>]*)>([\s\S]*?)<\/section>/giu)) {
     const secAttrs = parseAttrs(sm[1]);
     const secId = secAttrs.id || '';
@@ -209,7 +465,7 @@ export function auditOpenFilmProjectDir(projDir, { slowVideoThreshold = 0.80, vo
         }
       } else {
         try {
-          const bins = resolveMediaBinaries();
+          const bins = getBins();
           rawDur = probeMedia(bins.ffprobe, abs, bins.env).duration;
           if (!Number.isFinite(rawDur) || rawDur <= 0) continue;
         } catch {
@@ -229,6 +485,10 @@ export function auditOpenFilmProjectDir(projDir, { slowVideoThreshold = 0.80, vo
       if (isVoiceSec) {
         sameTrackItems.push(item);
         voiceItems.push(item);
+        if (Number.isFinite(speed) && speed > maxDialogueSpeed) {
+          warnedSpeedIds.add(item.id);
+          warnings.push(`对白加速预警: ${secId}/${item.id} speed=${speed.toFixed(3)} > ${maxDialogueSpeed}（易导致语速失真与口型漂移）`);
+        }
       }
       if (!BGM_AUDIO_RE.test(secId) && !BGM_AUDIO_RE.test(path.basename(rel)) && !MASTER_AMB_RE.test(rel) && !MASTER_AMB_RE.test(item.id)) {
         coverageAudioItems.push(item);
@@ -287,7 +547,92 @@ export function auditOpenFilmProjectDir(projDir, { slowVideoThreshold = 0.80, vo
     }
   }
 
-  // Check muted video shots that lack any non-BGM local native/VO/SFX audio coverage
+  // Check timeline.json voice speeds (catches atempo baked into normalized .wav where film.html omits speed)
+  if (timeline) {
+    for (const sh of timeline.shots || []) {
+      const vo = sh?.voice;
+      if (!vo?.src) continue;
+      const voId = vo.id || `vo_${sh.id}`;
+      const spd = Number(vo.speed ?? 1);
+      if (!warnedSpeedIds.has(voId) && Number.isFinite(spd) && spd > maxDialogueSpeed) {
+        warnedSpeedIds.add(voId);
+        const trk = vo.track || 'vo_main';
+        warnings.push(`对白加速预警: ${trk}/${voId} speed=${spd.toFixed(3)} > ${maxDialogueSpeed}（易导致语速失真与口型漂移）`);
+      }
+    }
+    for (const [bucket, items] of Object.entries(timeline.audioTracks || {})) {
+      for (const it of items || []) {
+        if (!it?.src) continue;
+        const trk = it.track || bucket;
+        if (!VOICE_SECTION_RE.test(trk)) continue;
+        const itId = it.id || path.basename(it.src, path.extname(it.src));
+        const spd = Number(it.speed ?? 1);
+        if (!warnedSpeedIds.has(itId) && Number.isFinite(spd) && spd > maxDialogueSpeed) {
+          warnedSpeedIds.add(itId);
+          warnings.push(`对白加速预警: ${trk}/${itId} speed=${spd.toFixed(3)} > ${maxDialogueSpeed}（易导致语速失真与口型漂移）`);
+        }
+      }
+    }
+  }
+
+  // Check loc_badge cues spilling past their bound shot / contiguous scene cut point
+  if (videoTimeline.length > 0) {
+    const locCues = collectLocBadgeCues({ projDir, timeline, timelinePath, compiledPlan, videoById, referencedPages });
+    for (const cue of locCues) {
+      if (cue.allowCrossShot) continue;
+      let boundaryEnd = null;
+      let boundaryLabel = '';
+      if (cue.endAnchorShotId && videoById.has(cue.endAnchorShotId)) {
+        const endV = videoById.get(cue.endAnchorShotId);
+        boundaryEnd = endV.end;
+        boundaryLabel = endV.id;
+      } else {
+        let startIdx = cue.anchorShotId ? videoTimeline.findIndex(v => v.id === cue.anchorShotId) : -1;
+        if (startIdx === -1) {
+          startIdx = videoTimeline.findIndex(v => cue.start >= v.start - 0.05 && cue.start < v.end - 0.02);
+        }
+        if (startIdx >= 0) {
+          const startV = videoTimeline[startIdx];
+          let endIdx = startIdx;
+          if (startV.scene) {
+            while (endIdx + 1 < videoTimeline.length && videoTimeline[endIdx + 1].scene === startV.scene) {
+              endIdx++;
+            }
+          }
+          const endV = videoTimeline[endIdx];
+          boundaryEnd = endV.end;
+          boundaryLabel = startV.scene ? `${startV.scene}(${endV.id})` : endV.id;
+        }
+      }
+      if (boundaryEnd !== null && cue.end > boundaryEnd + locBadgeSpillToleranceSec) {
+        const spill = cue.end - boundaryEnd;
+        warnings.push(
+          `地点角标跨切点溢出预警 (loc_badge): "${cue.text || cue.id}" [${cue.start.toFixed(3)}–${cue.end.toFixed(3)}s] 越过所属镜头/场景 ${boundaryLabel} 切点 ${boundaryEnd.toFixed(3)}s，溢出 ${spill.toFixed(3)}s`,
+        );
+      }
+    }
+  }
+
+  // Check muted video shots that lack any non-BGM local native/VO/SFX audio coverage or have internal silence gaps
+  const mergedCoverage = mergeIntervals([
+    ...coverageAudioItems.map(a => [a.start, a.end]),
+    ...unmutedVideoItems.map(v => [v.start, v.end]),
+  ]);
+  for (const v of unmutedNoAudioItems) {
+    const minOverlap = Math.min(0.25, v.dur * 0.25);
+    const covered = coverageAudioItems.some(a => Math.min(v.end, a.end) - Math.max(v.start, a.start) >= minOverlap);
+    if (!covered) {
+      warnings.push(
+        `非计划静音断层预警: video/${v.id} [${v.start.toFixed(3)}–${v.end.toFixed(3)}s] 未设 muted 但源视频无音轨流（疑似超分或转码丢失原声，若有意留白请加 data-silent-ok="true"）`,
+      );
+    } else if (silenceGapThresholdSec > 0) {
+      for (const [gs, ge] of findUncoveredGaps(v.start, v.end, mergedCoverage, silenceGapThresholdSec)) {
+        warnings.push(
+          `非计划静音断层预警: video/${v.id} [${gs.toFixed(3)}–${ge.toFixed(3)}s] 未设 muted 但源视频无音轨流，且存在 ${(ge - gs).toFixed(3)}s 连续无局部声音覆盖（若有意留白请加 data-silent-ok="true" 或 shot.silentOk=true）`,
+        );
+      }
+    }
+  }
   for (const v of mutedVideoItems) {
     const minOverlap = Math.min(0.25, v.dur * 0.25);
     const covered = coverageAudioItems.some(a => Math.min(v.end, a.end) - Math.max(v.start, a.start) >= minOverlap);
@@ -295,6 +640,32 @@ export function auditOpenFilmProjectDir(projDir, { slowVideoThreshold = 0.80, vo
       warnings.push(
         `静音镜头缺失原声覆盖预警: video/${v.id} [${v.start.toFixed(3)}–${v.end.toFixed(3)}s] 无局部原声/配音/音效覆盖（若有意留白请加 data-silent-ok="true"）`,
       );
+    } else if (silenceGapThresholdSec > 0) {
+      for (const [gs, ge] of findUncoveredGaps(v.start, v.end, mergedCoverage, silenceGapThresholdSec)) {
+        warnings.push(
+          `非计划静音断层预警: video/${v.id} [${gs.toFixed(3)}–${ge.toFixed(3)}s] 存在 ${(ge - gs).toFixed(3)}s 连续无局部声音覆盖（若有意留白请加 data-silent-ok="true" 或 shot.silentOk=true）`,
+        );
+      }
+    }
+  }
+
+  // Check true digital dead-silence holes (<= -60dB, >= 0.45s, excluding head 0.5s / tail 1.5s) on rendered master / mixed stem
+  if (checkDigitalSilence) {
+    const audioTarget = findPrimaryAudioTarget(projDir);
+    if (audioTarget) {
+      const mergedExempt = mergeIntervals(silentExemptIntervals);
+      const holes = detectDigitalSilenceGaps(getBins(), audioTarget.abs, {
+        noiseDb: digitalSilenceNoiseDb,
+        minSec: digitalSilenceMinSec,
+        headExemptSec: digitalSilenceHeadExemptSec,
+        tailExemptSec: digitalSilenceTailExemptSec,
+        mergedExempt,
+      });
+      for (const [hs, he] of holes) {
+        warnings.push(
+          `数字死寂黑洞预警 (${audioTarget.rel}): [${hs.toFixed(3)}–${he.toFixed(3)}s] 持续 ${(he - hs).toFixed(3)}s（≤ ${digitalSilenceNoiseDb}dB，已排除首 ${digitalSilenceHeadExemptSec}s / 尾 ${digitalSilenceTailExemptSec}s）`,
+        );
+      }
     }
   }
 
