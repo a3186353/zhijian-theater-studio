@@ -1109,6 +1109,10 @@ test('24fps 整数帧网格零累计漂移与 audioTracks/overlays 相对锚点 
           cues: [
             // duration 5.0s exceeds S02 (1.208333s) -> must clamp to S02.endAt automatically
             { id: 'loc_s2', anchorShotId: 'S02', offsetSec: 0.1, duration: 5.0, text: '冻林营地' },
+            // Migrated from legacy absolute {start:1.0, end:1.6} with stale end left behind -> must inherit 0.6s span instead of stalling at 1.6s
+            { id: 'loc_migrated_span', anchorShotId: 'S04', offsetSec: 0.1, start: 1.0, end: 1.6, text: '迁移继承时长' },
+            // Migrated with only stale absolute end (no start/duration) -> must ignore stale end and close at S05.endAt
+            { id: 'loc_migrated_end_only', anchorShotId: 'S05', offsetSec: 0.1, end: 0.5, text: '迁移忽略旧尾' },
             { id: 'loc_abs', start: 0.2, end: 0.8, text: '绝对时间角标' },
           ],
         },
@@ -1124,6 +1128,11 @@ test('24fps 整数帧网格零累计漂移与 audioTracks/overlays 相对锚点 
           { id: 'sfx_legacy_abs', src: 'raw/sfx_abs.wav', at: 0.5, volume: 0.8 },
         ],
       },
+      subtitles: [
+        { start: 0.1, end: 0.7, text: '绝对字幕' },
+        { anchorShotId: 'S03', offsetSec: 0.1, duration: 0.8, text: '锚点时长字幕' },
+        { anchorShotId: 'S04', offsetSec: 0.05, endAnchorShotId: 'S05', offsetEnd: -0.05, text: '跨镜锚点字幕' },
+      ],
     });
 
     const ctx = { id: 'TEST_GRID', dir: temp };
@@ -1153,28 +1162,68 @@ test('24fps 整数帧网格零累计漂移与 audioTracks/overlays 相对锚点 
     const loc1 = plan1.locBadgeCues.find(c => c.id === 'loc_s2');
     assert.ok(Math.abs(loc1.start - (plan1.solvedShots[1].at + 0.1)) < 1e-5);
     assert.ok(Math.abs(loc1.end - s2End1) < 1e-5, 'loc_badge 相对锚点默认应跟随所属镜头切点收尾');
+    const locSpan1 = plan1.locBadgeCues.find(c => c.id === 'loc_migrated_span');
+    assert.ok(Math.abs(locSpan1.start - (plan1.solvedShots[3].at + 0.1)) < 1e-5);
+    assert.ok(Math.abs((locSpan1.end - locSpan1.start) - 0.6) < 1e-5, 'anchorShotId 残留旧 start/end 应继承原跨度 0.6s');
+    const locEndOnly1 = plan1.locBadgeCues.find(c => c.id === 'loc_migrated_end_only');
+    assert.ok(Math.abs(locEndOnly1.start - (plan1.solvedShots[4].at + 0.1)) < 1e-5);
+    assert.ok(Math.abs(locEndOnly1.end - plan1.solvedShots[4].endAt) < 1e-5, 'anchorShotId 仅残留旧 end 应忽略旧值收齐所属镜头切点');
     const sfxRel1 = plan1.audioEvents.find(a => a.id === 'sfx_anchored');
     assert.ok(Math.abs(sfxRel1.at - (s3At1 + 0.2)) < 1e-5);
     assert.ok(Math.abs((sfxRel1.at + sfxRel1.duration) - s3End1) < 1e-5, 'clampToShotEnd 应将外挂音轨裁齐镜头切点');
 
-    // Extend S01 by +1.5s (+36 frames) -> relative anchors shift +1.5s, absolute entries stay fixed
+    const parseVttWindow = (vttText, lineText) => {
+      const blocks = vttText.split(/\r?\n\r?\n/);
+      const b = blocks.find(x => x.includes(lineText));
+      assert.ok(b, `VTT 应包含 ${lineText}`);
+      const m = b.match(/(\d+):(\d+):(\d+)\.(\d+)\s*-->\s*(\d+):(\d+):(\d+)\.(\d+)/);
+      assert.ok(m);
+      const toS = (h, min, s, ms) => Number(h) * 3600 + Number(min) * 60 + Number(s) + Number(ms) / 1000;
+      return { start: toS(m[1], m[2], m[3], m[4]), end: toS(m[5], m[6], m[7], m[8]) };
+    };
+    const vtt1 = fs.readFileSync(path.join(proj, plan1.vttRel), 'utf8');
+    const subAbs1 = parseVttWindow(vtt1, '绝对字幕');
+    const subDur1 = parseVttWindow(vtt1, '锚点时长字幕');
+    const subSpan1 = parseVttWindow(vtt1, '跨镜锚点字幕');
+    assert.ok(Math.abs(subDur1.start - (s3At1 + 0.1)) < 0.002);
+    assert.ok(Math.abs(subDur1.end - (s3At1 + 0.9)) < 0.002);
+    assert.ok(Math.abs(subSpan1.start - (plan1.solvedShots[3].at + 0.05)) < 0.002);
+    assert.ok(Math.abs(subSpan1.end - (plan1.solvedShots[4].endAt - 0.05)) < 0.002);
+
+    // Extend S01 by +1.5s (+36 frames) -> relative anchors (audio, overlays, subtitles) shift +1.5s, absolute entries stay fixed
     fs.writeFileSync(path.join(proj, 'timeline.json'), JSON.stringify(makeTimeline((29 + 36) / 24), null, 2));
     await 编译时间线(ctx, { 工程: proj });
     const plan2 = 读JSON(path.join(proj, '.pipeline-cache', 'compiled_plan.json'));
     assert.equal(plan2.totalFrames, 210);
     const loc2 = plan2.locBadgeCues.find(c => c.id === 'loc_s2');
+    const locSpan2 = plan2.locBadgeCues.find(c => c.id === 'loc_migrated_span');
+    const locEndOnly2 = plan2.locBadgeCues.find(c => c.id === 'loc_migrated_end_only');
     const locAbs2 = plan2.locBadgeCues.find(c => c.id === 'loc_abs');
     assert.ok(Math.abs((loc2.start - loc1.start) - 1.5) < 1e-5);
     assert.ok(Math.abs((loc2.end - loc1.end) - 1.5) < 1e-5);
+    assert.ok(Math.abs((locSpan2.start - locSpan1.start) - 1.5) < 1e-5);
+    assert.ok(Math.abs((locSpan2.end - locSpan1.end) - 1.5) < 1e-5, '继承跨度角标改前镜时长后应整体平移不卡死');
+    assert.ok(Math.abs((locEndOnly2.start - locEndOnly1.start) - 1.5) < 1e-5);
+    assert.ok(Math.abs((locEndOnly2.end - locEndOnly1.end) - 1.5) < 1e-5);
     assert.equal(locAbs2.start, 0.2);
     const sfxRel2 = plan2.audioEvents.find(a => a.id === 'sfx_anchored');
     const sfxAbs2 = plan2.audioEvents.find(a => a.id === 'sfx_legacy_abs');
     assert.ok(Math.abs((sfxRel2.at - sfxRel1.at) - 1.5) < 1e-5);
     assert.equal(sfxAbs2.at, 0.5);
+    const vtt2 = fs.readFileSync(path.join(proj, plan2.vttRel), 'utf8');
+    const subAbs2 = parseVttWindow(vtt2, '绝对字幕');
+    const subDur2 = parseVttWindow(vtt2, '锚点时长字幕');
+    const subSpan2 = parseVttWindow(vtt2, '跨镜锚点字幕');
+    assert.equal(subAbs2.start, subAbs1.start);
+    assert.ok(Math.abs((subDur2.start - subDur1.start) - 1.5) < 0.002);
+    assert.ok(Math.abs((subDur2.end - subDur1.end) - 1.5) < 0.002);
+    assert.ok(Math.abs((subSpan2.start - subSpan1.start) - 1.5) < 0.002);
+    assert.ok(Math.abs((subSpan2.end - subSpan1.end) - 1.5) < 0.002);
 
     // Shrinking anchor shot below offsetSec with clampToShotEnd must skip 0s clip cleanly (no orphan asset, no unclipped full playback)
     const zeroClipTl = makeTimeline(1.0);
     zeroClipTl.overlays = [];
+    zeroClipTl.subtitles = [];
     zeroClipTl.shots = [{ id: 'S01', mode: 'direct', duration: 0.4, video: { src: 'raw/base.mp4', in: 0, out: 1.0, muted: true } }];
     zeroClipTl.audioTracks = {
       sfx: [{ id: 'sfx_zeroed', src: 'raw/sfx_rel.wav', anchorShotId: 'S01', offsetSec: 0.5, clampToShotEnd: true, volume: 0.8 }],

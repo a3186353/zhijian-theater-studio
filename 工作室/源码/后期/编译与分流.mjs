@@ -693,11 +693,24 @@ export async function 编译时间线(ctx, req = {}) {
       if (endShot) {
         end = Math.max(0, Number((endShot.endAt + Number(cue.offsetEnd ?? cue.offsetOut ?? 0)).toFixed(6)));
       }
-    } else if ((explicitAnchorStart || !Number.isFinite(rawEnd)) && Number.isFinite(cueDur) && cueDur > 0 && Number.isFinite(start)) {
+    } else if (explicitAnchorStart) {
+      // Explicit anchorShotId without endAnchorShotId: ignore stale absolute `end`
+      if (Number.isFinite(cueDur) && cueDur > 0 && Number.isFinite(start)) {
+        const durEnd = Number((start + cueDur).toFixed(6));
+        end = clampToEnd && endShot ? Math.min(durEnd, endShot.endAt) : durEnd;
+      } else if (cue.endShot || hasOffsetEnd) {
+        if (endShot) {
+          end = Math.max(0, Number((endShot.endAt + Number(cue.offsetEnd ?? cue.offsetOut ?? 0)).toFixed(6)));
+        }
+      } else if (Number.isFinite(rawStart) && Number.isFinite(rawEnd) && rawEnd > rawStart && Number.isFinite(start)) {
+        const inheritedEnd = Number((start + (rawEnd - rawStart)).toFixed(6));
+        end = clampToEnd && endShot ? Math.min(inheritedEnd, endShot.endAt) : inheritedEnd;
+      } else if (endShot) {
+        end = endShot.endAt;
+      }
+    } else if (!Number.isFinite(rawEnd) && Number.isFinite(cueDur) && cueDur > 0 && Number.isFinite(start)) {
       const durEnd = Number((start + cueDur).toFixed(6));
       end = clampToEnd && endShot ? Math.min(durEnd, endShot.endAt) : durEnd;
-    } else if (explicitAnchorStart && !Number.isFinite(rawEnd) && endShot) {
-      end = endShot.endAt;
     } else if (!Number.isFinite(rawEnd) && endShot) {
       end = Math.max(0, Number((endShot.endAt + Number(cue.offsetEnd ?? cue.offsetOut ?? 0)).toFixed(6)));
     } else if (Number.isFinite(rawEnd) && clampToEnd && endShot) {
@@ -1024,8 +1037,11 @@ ${audioSectionsHtml}
 `;
   fs.writeFileSync(path.join(projDir, 'film.html'), filmHtml, 'utf8');
 
-  // Subtitles (.ass + .vtt)
-  const finalSubs = (timeline.subtitles?.length ? timeline.subtitles : autoSubs)
+  // Subtitles (.ass + .vtt) — support both absolute start/end and shot-relative anchorShotId + offsetSec
+  const resolvedManualSubs = (timeline.subtitles || []).map((sub, idx) =>
+    resolveCueWindow(sub, null, 'subtitle', false, `字幕 #${idx + 1}`),
+  );
+  const finalSubs = (resolvedManualSubs.length ? resolvedManualSubs : autoSubs)
     .slice()
     .sort((a, b) => a.start - b.start);
   const exportsDir = path.join(projDir, 'exports');

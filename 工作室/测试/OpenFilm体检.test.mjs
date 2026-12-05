@@ -423,7 +423,7 @@ test('OpenFilm体检对混音主干真数字死寂黑洞 (≤-60dB, ≥0.45s) �
     assert.equal(holeRep.状态, 'passed');
     assert.ok(holeRep.警告.some(w => w.includes('数字死寂黑洞预警') && w.includes('mixed_master.wav')), JSON.stringify(holeRep.警告));
 
-    // 2. Same wav with data-silent-ok="true" covering the hole -> warning cleared
+    // 2. Same wav (refreshed mtime so it is not treated as stale) with data-silent-ok="true" covering the hole -> warning cleared
     fs.writeFileSync(filmPath, [
       '<film>',
       '<section id="track_main_picture">',
@@ -434,8 +434,26 @@ test('OpenFilm体检对混音主干真数字死寂黑洞 (≤-60dB, ≥0.45s) �
       '</section>',
       '</film>',
     ].join('\n'), 'utf8');
+    const nowSec = Date.now() / 1000 + 2;
+    fs.utimesSync(masterWav, nowSec, nowSec);
     const exemptRep = auditOpenFilmProjectDir(temp);
     assert.equal(exemptRep.警告.filter(w => w.includes('数字死寂黑洞预警')).length, 0, JSON.stringify(exemptRep.警告));
+
+    // 2b. Stale mixed_master.wav older than latest film.html/timeline.json edits -> skip dead-silence scan (no false alarm before re-render)
+    fs.writeFileSync(filmPath, [
+      '<film>',
+      '<section id="track_main_picture">',
+      '  <video id="S01" src="assets/c1.mp4#t=0.000,4.500" at="0.000" muted></video>',
+      '</section>',
+      '<section id="track_vo_main">',
+      '  <audio id="vo1" src="assets/vo.wav" at="0.000"></audio>',
+      '</section>',
+      '</film>',
+    ].join('\n'), 'utf8');
+    const staleSec = (fs.statSync(filmPath).mtimeMs - 5000) / 1000;
+    fs.utimesSync(masterWav, staleSec, staleSec);
+    const staleRep = auditOpenFilmProjectDir(temp);
+    assert.equal(staleRep.警告.filter(w => w.includes('数字死寂黑洞预警')).length, 0, '旧渲染音频比最新 film.html 旧时应跳过死寂扫描');
 
     // 3. Head 0.45s silence + soft ~-42dBFS ambience in middle (ffmpeg sine defaults to -18dBFS, -18-24=-42dBFS) + tail 1.3s silence -> 0 warnings
     fs.writeFileSync(filmPath, [

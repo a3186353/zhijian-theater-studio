@@ -140,16 +140,31 @@ function collectLocBadgeCues({ projDir, timeline, timelinePath, compiledPlan, vi
         start = Math.max(0, startShot.start + Number(cue.offsetSec ?? cue.offsetStart ?? cue.offsetIn ?? 0));
       }
       let end = toFiniteOpt(cue.end);
+      const rawStart = toFiniteOpt(cue.start);
+      const rawEnd = end;
       const dur = toFiniteOpt(cue.duration ?? cue.durationSec);
       const hasOffEnd = cue.offsetEnd !== undefined || cue.offsetOut !== undefined;
-      if (cue.endAnchorShotId || (!Number.isFinite(end) && (cue.endShot || hasOffEnd))) {
+      const clampToEnd = cue.clampToShotEnd === true
+        || cue.followShotEnd === true
+        || (Boolean(explicitAnchor || cue.endAnchorShotId) && cue.clampToShotEnd !== false);
+      if (cue.endAnchorShotId || (!Number.isFinite(rawEnd) && (cue.endShot || hasOffEnd))) {
         if (endShot) end = Math.max(0, endShot.end + Number(cue.offsetEnd ?? cue.offsetOut ?? 0));
-      } else if ((explicitAnchor || !Number.isFinite(end)) && Number.isFinite(dur) && dur > 0 && Number.isFinite(start)) {
-        end = start + dur;
-        if (cue.clampToShotEnd === true || cue.followShotEnd === true || (Boolean(explicitAnchor) && cue.clampToShotEnd !== false)) {
-          if (endShot) end = Math.min(end, endShot.end);
+      } else if (explicitAnchor) {
+        if (Number.isFinite(dur) && dur > 0 && Number.isFinite(start)) {
+          end = start + dur;
+          if (clampToEnd && endShot) end = Math.min(end, endShot.end);
+        } else if (cue.endShot || hasOffEnd) {
+          if (endShot) end = Math.max(0, endShot.end + Number(cue.offsetEnd ?? cue.offsetOut ?? 0));
+        } else if (Number.isFinite(rawStart) && Number.isFinite(rawEnd) && rawEnd > rawStart && Number.isFinite(start)) {
+          end = start + (rawEnd - rawStart);
+          if (clampToEnd && endShot) end = Math.min(end, endShot.end);
+        } else if (endShot) {
+          end = endShot.end;
         }
-      } else if (!Number.isFinite(end) && endShot) {
+      } else if (!Number.isFinite(rawEnd) && Number.isFinite(dur) && dur > 0 && Number.isFinite(start)) {
+        end = start + dur;
+        if (clampToEnd && endShot) end = Math.min(end, endShot.end);
+      } else if (!Number.isFinite(rawEnd) && endShot) {
         end = endShot.end;
       }
       if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return;
@@ -193,9 +208,23 @@ function collectLocBadgeCues({ projDir, timeline, timelinePath, compiledPlan, vi
 }
 
 function findPrimaryAudioTarget(projDir) {
+  // Skip stale audio/video renders that predate the latest timeline.json or film.html edits
+  let latestSpecMtimeMs = 0;
+  for (const rel of ['film.html', 'timeline.json']) {
+    const abs = path.join(projDir, rel);
+    if (fs.existsSync(abs)) {
+      const m = fs.statSync(abs).mtimeMs;
+      if (m > latestSpecMtimeMs) latestSpecMtimeMs = m;
+    }
+  }
+  const isFresh = (mtimeMs) => latestSpecMtimeMs === 0 || (mtimeMs + 50 >= latestSpecMtimeMs);
+
   const mixedAbs = path.join(projDir, '.pipeline-cache', 'mixed_master.wav');
-  if (fs.existsSync(mixedAbs) && fs.statSync(mixedAbs).size > 4096) {
-    return { abs: mixedAbs, rel: '.pipeline-cache/mixed_master.wav' };
+  if (fs.existsSync(mixedAbs)) {
+    const st = fs.statSync(mixedAbs);
+    if (st.size > 4096 && isFresh(st.mtimeMs)) {
+      return { abs: mixedAbs, rel: '.pipeline-cache/mixed_master.wav' };
+    }
   }
   const exportsDir = path.join(projDir, 'exports');
   if (!fs.existsSync(exportsDir)) return null;
@@ -206,7 +235,7 @@ function findPrimaryAudioTarget(projDir) {
       const st = fs.statSync(abs);
       return { name: d.name, abs, size: st.size, mtimeMs: st.mtimeMs, isClean: /纯净母版/u.test(d.name) };
     })
-    .filter(f => f.size > 4096)
+    .filter(f => f.size > 4096 && isFresh(f.mtimeMs))
     .sort((a, b) => (Number(b.isClean) - Number(a.isClean)) || (b.mtimeMs - a.mtimeMs));
   if (!mp4s.length) return null;
   return { abs: mp4s[0].abs, rel: `exports/${mp4s[0].name}` };
