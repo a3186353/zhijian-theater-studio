@@ -1,12 +1,12 @@
 ﻿[CmdletBinding()]
 param(
     [string]$Workspace,
-    [string]$InstallRoot = 'D:\stable'
+    [string]$InstallRoot = $(if ($env:TOONFLOW_INSTALL_ROOT) { $env:TOONFLOW_INSTALL_ROOT } else { 'D:\stable' })
 )
 
 $ErrorActionPreference = 'Stop'
 if (-not $Workspace) {
-    $Workspace = Join-Path $PSScriptRoot '..\..\..\项目\IP004\生产过程\制作准备\2026-11-21_Toonflow整理副本'
+    throw "请通过 -Workspace 传入当前剧目的 Toonflow 工作区目录，例如：-Workspace '项目\<编号>\生产过程\制作准备\Toonflow工作区'"
 }
 $workspacePath = (Resolve-Path -LiteralPath $Workspace).ProviderPath
 $installPath = (Resolve-Path -LiteralPath $InstallRoot).ProviderPath

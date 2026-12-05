@@ -1,6 +1,6 @@
 # 纸间剧场 Studio 执行规则
 
-[项目入口](README.md)按交付物路由工作流、命令与专业 Skill；[SKILL-INDEX](.agents/skills/SKILL-INDEX.md) 为技能调度唯一索引；各剧目专属进度、画风锁与特有规则归各自项目文档（如 `IP004` 见 [IP004 专属补充](项目/IP004/制作资料/IP004专属制作补充.md)）。
+[项目入口](README.md)按交付物路由工作流、命令与专业 Skill（新剧从零开拍见 [新剧接入指南](docs/新剧接入指南.md)）；[SKILL-INDEX](.agents/skills/SKILL-INDEX.md) 为技能调度唯一索引；各剧目专属进度、画风锁与特有规则归各自项目文档（`项目/<编号>/制作资料/<编号>专属制作补充.md`）。
 
 ## 成果优先原则
 

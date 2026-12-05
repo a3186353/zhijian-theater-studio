@@ -29,6 +29,16 @@ test('显式项目从 TXT 和参考附件到登记与采用版本', async () => 
       return cli(cmd, ['--请求', req], fail);
     };
     cli('接入 初始化', ['--名称', '钟楼夜班']);
+    for (const sub of ['制作资料/剧本', '制作资料/剧情与设定/角色', '制作资料/视觉底座', '制作资料/声音', '交付/OpenFilm工程', '交付/定稿成片', '任务记录']) {
+      assert.ok(fs.existsSync(path.join(project, sub)), `初始化应创建标准子目录: ${sub}`);
+    }
+    const readmeFile = path.join(project, 'README.md');
+    const supplementFile = path.join(project, `制作资料/${id}专属制作补充.md`);
+    assert.ok(fs.readFileSync(readmeFile, 'utf8').includes('钟楼夜班'));
+    assert.ok(fs.readFileSync(supplementFile, 'utf8').includes(`${id}《钟楼夜班》专属制作补充`));
+    fs.appendFileSync(readmeFile, '\n<!-- custom-keep -->\n');
+    cli('接入 初始化', ['--名称', '钟楼夜班']);
+    assert.ok(fs.readFileSync(readmeFile, 'utf8').includes('<!-- custom-keep -->'), '重复初始化不得覆盖已有项目首页');
     fs.writeFileSync(path.join(project, '来源/待接入/钟.txt'), '题记\r\n第一章 夜班\r\n修钟人按住铃锤，听见隔壁的报时。\r\n第二章 天亮\r\n街灯熄了。');
     const input = { 来源相对路径: '来源/待接入/钟.txt', 幂等键: 'input' };
     const scan = request('接入 原文预演', input);
