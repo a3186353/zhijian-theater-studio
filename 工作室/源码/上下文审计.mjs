@@ -298,7 +298,10 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
   );
   const configDocs = listMdInDir(join(rootDir, '配置'));
   const sourceDocsDir = join(rootDir, '工作室', '资料来源');
-  const sourceDocs = listMdInDir(sourceDocsDir);
+  const sourceDocs = [
+    ...listMdInDir(sourceDocsDir),
+    ...listMdInDir(join(sourceDocsDir, '电影视听分册')),
+  ];
   const knowledgeDir = join(sourceDocsDir, '知识库');
   const knowledgeDocs = [
     ...listMdInDir(knowledgeDir),
