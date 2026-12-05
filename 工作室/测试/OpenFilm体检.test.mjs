@@ -169,3 +169,105 @@ test('检查OpenFilm工程 自动发现 EP05_正式工程 与 *3.1.0* 目录并�
     fs.rmSync(temp, { recursive: true, force: true });
   }
 });
+
+test('OpenFilm体检拦截主对白与弹幕叠音以及跨镜弹幕溢入下一镜原生音轨', () => {
+  const temp = fs.mkdtempSync(path.join(BASE, '.openfilm-dm-overlap-'));
+  try {
+    const assetsDir = path.join(temp, 'assets');
+    fs.mkdirSync(assetsDir, { recursive: true });
+    fs.writeFileSync(path.join(assetsDir, 'clip01.mp4'), Buffer.from('mp4-stub'));
+    fs.writeFileSync(path.join(assetsDir, 'vo_main.wav'), makeWav(2.0));
+    fs.writeFileSync(path.join(assetsDir, 'aud_s2_native.wav'), makeWav(2.0));
+    fs.writeFileSync(path.join(assetsDir, 'dm1.wav'), makeWav(1.5));
+
+    const filmPath = path.join(temp, 'film.html');
+    fs.writeFileSync(
+      filmPath,
+      [
+        '<film>',
+        '<section id="track_main_picture"><video id="v1" src="assets/clip01.mp4" at="0.000" muted></video></section>',
+        '<section id="track_vo_main">',
+        '  <audio id="vo1" src="assets/vo_main.wav" at="0.000"></audio>',
+        '  <audio id="vo_s2_native" src="assets/aud_s2_native.wav" at="4.000"></audio>',
+        '</section>',
+        '<section id="track_vo_danmaku">',
+        '  <audio id="dm1" src="assets/dm1.wav" at="1.000"></audio>',
+        '  <audio id="dm2" src="assets/dm1.wav" at="3.000"></audio>',
+        '</section>',
+        '</film>',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const rep = auditOpenFilmProjectDir(temp);
+    assert.equal(rep.状态, 'passed');
+    assert.ok(rep.警告.some(w => w.includes('跨轨语音叠音') && w.includes('dm1')), JSON.stringify(rep.警告));
+    assert.ok(rep.警告.some(w => w.includes('跨镜弹幕溢音预警') && w.includes('vo_s2_native')), JSON.stringify(rep.警告));
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+test('OpenFilm体检对静音镜头缺失局部原声覆盖发出预警并在补回原声或标注data-silent-ok后消除', () => {
+  const temp = fs.mkdtempSync(path.join(BASE, '.openfilm-muted-gap-'));
+  try {
+    const assetsDir = path.join(temp, 'assets');
+    fs.mkdirSync(assetsDir, { recursive: true });
+    fs.writeFileSync(path.join(assetsDir, 'clip_s10.mp4'), Buffer.from('mp4-stub'));
+    fs.writeFileSync(path.join(assetsDir, 'amb_3110_master.wav'), makeWav(5.0));
+    fs.writeFileSync(path.join(assetsDir, 'bgm_3110_master.wav'), makeWav(5.0));
+    fs.writeFileSync(path.join(assetsDir, 'sfx_s10_native.wav'), makeWav(1.25));
+
+    const filmPath = path.join(temp, 'film.html');
+    // 1. Only global master ambience & BGM, no local sound covering muted clip_s10 -> must warn!
+    fs.writeFileSync(
+      filmPath,
+      [
+        '<film>',
+        '<section id="track_main_picture"><video id="s10" src="assets/clip_s10.mp4#t=0,1.25" at="2.000" muted></video></section>',
+        '<section id="track_ambience"><audio id="amb_3110_master" src="assets/amb_3110_master.wav" at="0"></audio></section>',
+        '<section id="track_bgm"><audio id="bgm_3110_master" src="assets/bgm_3110_master.wav" at="0"></audio></section>',
+        '<section id="track_sfx"><audio id="sfx_other" src="assets/sfx_s10_native.wav" at="0.000"></audio></section>',
+        '</film>',
+      ].join('\n'),
+      'utf8',
+    );
+    const warnRep = auditOpenFilmProjectDir(temp);
+    assert.equal(warnRep.状态, 'passed');
+    assert.ok(warnRep.警告.some(w => w.includes('静音镜头缺失原声覆盖预警') && w.includes('video/s10')), JSON.stringify(warnRep.警告));
+
+    // 2. Restore local native SFX covering s10 -> warning clears
+    fs.writeFileSync(
+      filmPath,
+      [
+        '<film>',
+        '<section id="track_main_picture"><video id="s10" src="assets/clip_s10.mp4#t=0,1.25" at="2.000" muted></video></section>',
+        '<section id="track_ambience"><audio id="amb_3110_master" src="assets/amb_3110_master.wav" at="0"></audio></section>',
+        '<section id="track_bgm"><audio id="bgm_3110_master" src="assets/bgm_3110_master.wav" at="0"></audio></section>',
+        '<section id="track_sfx"><audio id="sfx_s10_native" src="assets/sfx_s10_native.wav" at="2.000"></audio></section>',
+        '</film>',
+      ].join('\n'),
+      'utf8',
+    );
+    const fixedRep = auditOpenFilmProjectDir(temp);
+    assert.equal(fixedRep.警告.length, 0, JSON.stringify(fixedRep.警告));
+
+    // 3. Explicit data-silent-ok="true" also clears warning
+    fs.writeFileSync(
+      filmPath,
+      [
+        '<film>',
+        '<section id="track_main_picture"><video id="s10" src="assets/clip_s10.mp4#t=0,1.25" at="2.000" muted data-silent-ok="true"></video></section>',
+        '<section id="track_ambience"><audio id="amb_3110_master" src="assets/amb_3110_master.wav" at="0"></audio></section>',
+        '<section id="track_bgm"><audio id="bgm_3110_master" src="assets/bgm_3110_master.wav" at="0"></audio></section>',
+        '<section id="track_sfx"><audio id="sfx_other" src="assets/sfx_s10_native.wav" at="0.000"></audio></section>',
+        '</film>',
+      ].join('\n'),
+      'utf8',
+    );
+    const exemptRep = auditOpenFilmProjectDir(temp);
+    assert.equal(exemptRep.警告.length, 0, JSON.stringify(exemptRep.警告));
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});

@@ -101,6 +101,13 @@ openfilm render <ui_only_film.html> <start-end> --alpha --scale 1.5 --fps <24|30
     - 字体文件：静态 `NotoSansSC-Bold.ttf`（由 `NotoSansSC-VF.ttf` 经 `fontTools.varLib.instancer wght=700` 派生，SIL OFL 1.1 免费商用），建议存放在通用 `素材库/字体/` 或项目 `交付/OpenFilm工程/<UI模板工程>/fonts/`；禁止仅给 `libass` 喂 VF 文件（`libass 0.17.5` 经 `fontsdir` 或 DirectWrite 加载 VF 均会回落到 `NotoSansSC-Thin`，2026-11-27 实测）。`fontsdir` 建议在工作目录下使用相对路径（如 `fonts`）以避开 Windows 盘符冒号转义；首次压制加 `-loglevel verbose` 确认 `fontselect` 命中 `NotoSansSC-Bold`（2026-11-27 1 帧 `1920×1080` 实测通过：字重扎实无粘连、无缺字、描边与阴影锐利）。
   - 使用 `-vf "ass=<subs_1080p.ass>:fontsdir=fonts"` 烧录并压制 `-c:v libx264 -crf 15 -preset medium -pix_fmt yuv420p -c:a copy`。
 
+<a id="upscale-pitfalls"></a>
+### 3.4 批量超分防坑检查（实测必过）
+
+1. **真伪 `1080p` 原生底片核验**：对工程目录中已显示 `1920×1080` 的片段，超分前须回查原始回片分辨率与编码时间，严防曾被普通 FFmpeg Lanczos 预放大的 `720p` 片段骗过管线 `isLowRes` 检测而静默跳过 Topaz。
+2. **精确帧裁切与尾帧丢帧校验**：从长原片裁段送入 Topaz 时，优先用滤镜级 `trim=start_frame=S:end_frame=E,setpts=PTS-STARTPTS` 锁死起止帧号（替代关键帧模糊 `-ss`）；出片后必跑 `ffprobe -count_packets` 核对 `nb_read_packets`，若 `tvai_up` 末尾冲刷少 `1` 帧，须做单帧尾帧克隆补齐（`tpad=stop_mode=clone` 配合 `-frames:v`），防止多镜累计造成后半集口型与配音漂移。
+3. **派生镜先超分后变速/推镜**：含慢放、定格或 `zoompan` 微推镜的 `720p` 镜头，必须先对未变速原生片段完成 Topaz `prob-4` ProRes HQ 超分，再基于无损 `1080p` 母带执行变速与推镜。
+
 ---
 
 ## 4. 1080p 成片硬性验收标准

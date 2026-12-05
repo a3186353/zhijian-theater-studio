@@ -1,5 +1,5 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { dirname, join, relative, resolve } from 'node:path';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const REQUIRED_SKILLS = [
@@ -66,6 +66,23 @@ function normalizeSentence(raw) {
   return raw
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
     .replace(/[`*_>#|\-—–·：:，,。；;、（）()「」『』【】\s]/g, '');
+}
+
+function expandBracePattern(str) {
+  const m = str.match(/\{([^{}]+)\}/u);
+  if (!m || !m[1].includes(',')) return [str];
+  const prefix = str.slice(0, m.index);
+  const suffix = str.slice(m.index + m[0].length);
+  return m[1].split(',').flatMap(part => expandBracePattern(prefix + part.trim() + suffix));
+}
+
+function walkDirs(dir) {
+  if (!existsSync(dir)) return [];
+  const out = [dir];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.isDirectory()) out.push(...walkDirs(join(dir, entry.name)));
+  }
+  return out;
 }
 
 /**
@@ -281,17 +298,52 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
       .filter(e => e.isDirectory())
       .flatMap(e => {
         const projRoot = join(projectsDir, e.name);
+        const activeScripts = walkFiles(join(projRoot, '制作资料', '剧本'))
+          .filter(p => p.endsWith('.md'))
+          .filter(p => {
+            const rel = relative(join(projRoot, '制作资料', '剧本'), p).replace(/\\/g, '/');
+            return !/(?:历史归档\/|旧第6集_|_(?:1\.\d|2\.\d|3\.0\.0定稿)|第一二集衔接)/u.test(rel);
+          });
         return [
           join(projRoot, 'README.md'),
           ...listMdInDir(join(projRoot, '制作资料', '剧情与设定')),
           ...listMdInDir(join(projRoot, '制作资料', '剧情与设定', '角色')),
           ...listMdInDir(join(projRoot, '制作资料', '视觉底座')),
           ...listMdInDir(join(projRoot, '制作资料', '声音')),
+          ...activeScripts,
         ].filter(p => existsSync(p));
       })
     : [];
 
-  const docCandidates = [
+  const toonflowActiveDocs = [];
+  if (existsSync(projectsDir)) {
+    for (const projEntry of readdirSync(projectsDir, { withFileTypes: true })) {
+      if (!projEntry.isDirectory()) continue;
+      const prepDir = join(projectsDir, projEntry.name, '生产过程', '制作准备');
+      if (!existsSync(prepDir)) continue;
+      for (const prepSub of readdirSync(prepDir, { withFileTypes: true })) {
+        if (!prepSub.isDirectory() || !/toonflow/iu.test(prepSub.name)) continue;
+        const tfDir = join(prepDir, prepSub.name);
+        toonflowActiveDocs.push(...listMdInDir(tfDir));
+        for (const jsonAbs of walkFiles(tfDir).filter(p => p.endsWith('.json'))) {
+          const relTf = relative(tfDir, jsonAbs).replace(/\\/g, '/');
+          if (relTf.startsWith('已完结画布/')) continue;
+          let canvas;
+          try { canvas = JSON.parse(readFileSync(jsonAbs, 'utf8')); } catch { continue; }
+          if (!canvas || canvas.toonflowCanvas !== true || !Array.isArray(canvas.nodes)) continue;
+          for (const node of canvas.nodes) {
+            const tp = node?.data?.textPath;
+            if (typeof tp === 'string' && tp && !/^(https?:|data:|blob:)/iu.test(tp)) {
+              const tpAbs = resolve(tfDir, tp);
+              if (existsSync(tpAbs) && tpAbs.endsWith('.md')) toonflowActiveDocs.push(tpAbs);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const docCandidates = [...new Set([
     ...allSkillFiles.filter(p => p.endsWith('.md')),
     join(rootDir, 'AGENTS.md'),
     join(rootDir, 'README.md'),
@@ -307,10 +359,11 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
     ...exampleDocs,
     ...activeRecords,
     ...projectActiveDocs,
+    ...toonflowActiveDocs,
     join(retiredRoot, 'DO-NOT-LOAD', 'SKILL.md'),
     join(retiredRoot, 'DO-NOT-LOAD', 'assets', '取用表.md'),
     join(retiredRoot, '校验脚本退役说明.md'),
-  ].filter(p => existsSync(p));
+  ])].filter(p => existsSync(p));
 
   const anchorCache = new Map();
   const getAnchors = absPath => {
@@ -361,7 +414,18 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
       } else {
         let decoded = filePartRaw;
         try { decoded = decodeURIComponent(filePartRaw); } catch { /* keep raw */ }
-        targetFile = resolve(dirname(absDoc), decoded);
+        if (/^[a-z]:[\\/]/iu.test(decoded)) {
+          targetFile = resolve(decoded);
+          const normRoot = resolve(rootDir).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+          const normTarget = targetFile.replace(/\\/g, '/').toLowerCase();
+          const alreadyInsideRoot = normTarget === normRoot || normTarget.startsWith(`${normRoot}/`);
+          const canonicalMatch = !alreadyInsideRoot && decoded.match(/^[a-z]:[\\/]+纸间剧场Studio(?:[\\/](.*))?$/iu);
+          if (canonicalMatch) {
+            targetFile = canonicalMatch[1] ? resolve(rootDir, canonicalMatch[1]) : resolve(rootDir);
+          }
+        } else {
+          targetFile = resolve(dirname(absDoc), decoded);
+        }
       }
       if (!existsSync(targetFile)) {
         const relTarget = relative(rootDir, targetFile).replace(/\\/g, '/');
@@ -419,6 +483,109 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
     }
   }
   for (const d of duplicates) issues.push(d);
+
+  // 8. Toonflow 预览画布零漏挂与活动说明卡旧工程残留门禁
+  if (existsSync(projectsDir)) {
+    const openFilmRefRe = /OpenFilm工程[\\/]([^\s`"'()>\]]+)/gu;
+    const mediaExtRe = /\.(mp4|mov|mkv|webm|wav|mp3|m4a|flac|ogg)$/iu;
+    for (const projEntry of readdirSync(projectsDir, { withFileTypes: true })) {
+      if (!projEntry.isDirectory()) continue;
+      const projRoot = join(projectsDir, projEntry.name);
+      const prepDir = join(projRoot, '生产过程', '制作准备');
+      if (!existsSync(prepDir)) continue;
+      const openFilmRoot = join(projRoot, '交付', 'OpenFilm工程');
+      const hasOpenFilmRoot = existsSync(openFilmRoot);
+
+      for (const prepSub of readdirSync(prepDir, { withFileTypes: true })) {
+        if (!prepSub.isDirectory() || !/toonflow/iu.test(prepSub.name)) continue;
+        const tfDir = join(prepDir, prepSub.name);
+        const relProjTf = relative(rootDir, tfDir).replace(/\\/g, '/');
+        const scannedTextPaths = new Set();
+
+        for (const jsonAbs of walkFiles(tfDir).filter(p => p.endsWith('.json'))) {
+          const relTf = relative(tfDir, jsonAbs).replace(/\\/g, '/');
+          if (relTf.startsWith('已完结画布/')) continue;
+          let canvas;
+          try {
+            canvas = JSON.parse(readFileSync(jsonAbs, 'utf8'));
+          } catch {
+            issues.push(`Toonflow JSON 文件语法损坏 (${relProjTf}/${relTf})`);
+            continue;
+          }
+          if (!canvas || canvas.toonflowCanvas !== true || !Array.isArray(canvas.nodes)) continue;
+
+          for (const node of canvas.nodes) {
+            const tp = node?.data?.textPath;
+            if (typeof tp === 'string' && tp && !/^(https?:|data:|blob:)/iu.test(tp)) {
+              const tpAbs = resolve(tfDir, tp);
+              if (!existsSync(tpAbs)) {
+                issues.push(`Toonflow 活动画布文本节点缺失 (${relProjTf}/${relTf} -> ${tp})`);
+              } else if (hasOpenFilmRoot && !scannedTextPaths.has(tpAbs)) {
+                scannedTextPaths.add(tpAbs);
+                const rawMd = readFileSync(tpAbs, 'utf8');
+                for (const m of rawMd.matchAll(openFilmRefRe)) {
+                  let decodedSeg = m[1];
+                  try { decodedSeg = decodeURIComponent(m[1]); } catch { /* keep raw */ }
+                  const rawSeg = decodedSeg.replace(/[.,;，。；]+$/u, '').split(/[\\/]/)[0];
+                  if (!rawSeg || rawSeg.includes('*') || rawSeg.includes('<') || /^\{[^{},]+\}$/u.test(rawSeg)) continue;
+                  for (const seg of expandBracePattern(rawSeg)) {
+                    if (!existsSync(join(openFilmRoot, seg))) {
+                      issues.push(`Toonflow 活动说明卡仍引用不存在的 OpenFilm 工程 (${relProjTf}/${tp} -> OpenFilm工程/${seg})`);
+                    }
+                  }
+                }
+              }
+            }
+            for (const outItem of Object.values(node?.data?.outputs || {})) {
+              const u = outItem?.value?.url;
+              if (typeof u === 'string' && u && !/^(https?:|data:|blob:)/iu.test(u)) {
+                if (!existsSync(resolve(tfDir, u))) {
+                  issues.push(`Toonflow 活动画布节点挂载文件缺失 (${relProjTf}/${relTf} -> ${u})`);
+                }
+              }
+            }
+          }
+        }
+
+        for (const mediaDir of walkDirs(tfDir)) {
+          const relDirInTf = relative(tfDir, mediaDir).replace(/\\/g, '/');
+          if (
+            relDirInTf === 'assets' || relDirInTf.startsWith('assets/')
+            || relDirInTf === '已完结画布' || relDirInTf.startsWith('已完结画布/')
+          ) continue;
+          const entries = readdirSync(mediaDir, { withFileTypes: true });
+          const mediaFiles = entries.filter(e => e.isFile() && mediaExtRe.test(e.name)).map(e => e.name);
+          if (mediaFiles.length === 0) continue;
+          const previewJsons = entries.filter(e => e.isFile() && /^00.*\.json$/u.test(e.name)).map(e => join(mediaDir, e.name));
+          const relMediaDir = relative(rootDir, mediaDir).replace(/\\/g, '/');
+          if (previewJsons.length === 0) {
+            issues.push(`Toonflow 媒体目录缺少 00*.json 预览画布 (${relMediaDir}, 共 ${mediaFiles.length} 个媒体文件)`);
+            continue;
+          }
+          const mounted = new Set();
+          for (const pj of previewJsons) {
+            try {
+              const pjObj = JSON.parse(readFileSync(pj, 'utf8'));
+              for (const node of (pjObj?.nodes || [])) {
+                for (const outItem of Object.values(node?.data?.outputs || {})) {
+                  const u = outItem?.value?.url;
+                  if (typeof u === 'string' && u) {
+                    mounted.add(relative(tfDir, resolve(tfDir, u)).replace(/\\/g, '/'));
+                  }
+                }
+              }
+            } catch { /* reported in JSON syntax check above */ }
+          }
+          for (const mf of mediaFiles) {
+            const relMf = relative(tfDir, join(mediaDir, mf)).replace(/\\/g, '/');
+            if (!mounted.has(relMf)) {
+              issues.push(`Toonflow 媒体文件未挂载到目录 00 预览画布 (${relProjTf}/${relMf})`);
+            }
+          }
+        }
+      }
+    }
+  }
 
   return {
     ok: issues.length === 0,

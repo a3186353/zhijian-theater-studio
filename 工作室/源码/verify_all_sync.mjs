@@ -40,7 +40,7 @@ export function buildLeakedMetaRegex(baseRegex = DEFAULT_LEAKED_META_RE, extraPa
 export function isClear4ViewPath(filePath, patterns = DEFAULT_CLEAR_4VIEW_PATTERNS) {
   const s = String(filePath || '');
   if (!s) return false;
-  if (DEFAULT_CLEAR_4VIEW_REGEX.test(s) && !s.includes('送模四视图')) return true;
+  if (DEFAULT_CLEAR_4VIEW_REGEX.test(s) && !s.includes('送模四视图') && !s.includes('单图送模')) return true;
   return (patterns || []).some(p => p && s.includes(p));
 }
 

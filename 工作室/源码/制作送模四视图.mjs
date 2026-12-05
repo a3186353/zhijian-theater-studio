@@ -369,6 +369,76 @@ function defaultOutputPath(inputPath) {
   return path.join(dir, `${base}_送模四视图.png`);
 }
 
+/** Strip clear/blur 4-view tokens and stray edge delimiters from a name or path stem. */
+function stripFourViewTokens(raw) {
+  return String(raw || '')
+    .replace(/(?:[_\-\s]*(?:清晰四视图|送模四视图|四视图))+/gu, '')
+    .replace(/^[_\-\s]+|[_\-\s]+$/gu, '');
+}
+
+/** Strip clear/blur 4-view markers so split single-view outputs never trigger clear4ViewPatterns. */
+export function cleanSplitPrefix(inputPath) {
+  const base = path.basename(String(inputPath || ''), path.extname(String(inputPath || '')));
+  return stripFourViewTokens(base) || '角色';
+}
+
+/** Compute 4 non-overlapping column crop rectangles spanning the full canvas width [0..W). */
+export function computeSplitCrops(cols, W, H) {
+  if (!Array.isArray(cols) || cols.length !== 4) {
+    throw new Error('需要 4 栏边界才能拆出单图。');
+  }
+  const cuts = [];
+  for (let i = 0; i < 3; i++) {
+    const minCut = Math.max(i + 1, cols[i].x2 + 1);
+    const maxCut = Math.min(W - (3 - i), cols[i + 1].x1);
+    let cut = Math.round((cols[i].x2 + 1 + cols[i + 1].x1) / 2);
+    if (minCut <= maxCut) {
+      cut = Math.max(minCut, Math.min(maxCut, cut));
+    } else {
+      const prev = i > 0 ? cuts[i - 1] + 1 : 1;
+      cut = Math.max(prev, Math.min(W - (3 - i), cut));
+    }
+    cuts.push(cut);
+  }
+  const bounds = [0, ...cuts, W];
+  const keys = ['face', 'front', 'side', 'back'];
+  const crops = {};
+  for (let i = 0; i < 4; i++) {
+    crops[keys[i]] = { x: bounds[i], y: 0, w: bounds[i + 1] - bounds[i], h: H };
+  }
+  return crops;
+}
+
+function splitFourViewOutputs({ origPath, blurPath, outDir, prefix, cols, W, H, ffmpeg, ffprobe }) {
+  const crops = computeSplitCrops(cols, W, H);
+  fs.mkdirSync(outDir, { recursive: true });
+  const specs = [
+    { key: 'face', src: origPath, file: path.join(outDir, `${prefix}_脸部特写.png`), crop: crops.face },
+    { key: 'front', src: blurPath, file: path.join(outDir, `${prefix}_正面全身_面部模糊.png`), crop: crops.front },
+    { key: 'side', src: blurPath, file: path.join(outDir, `${prefix}_侧面全身_面部模糊.png`), crop: crops.side },
+    { key: 'back', src: origPath, file: path.join(outDir, `${prefix}_背面全身.png`), crop: crops.back },
+  ];
+  const files = {};
+  const sizes = {};
+  for (const s of specs) {
+    execFileSync(ffmpeg, [
+      '-y', '-v', 'error',
+      '-i', s.src,
+      '-vf', `crop=${s.crop.w}:${s.crop.h}:${s.crop.x}:${s.crop.y}`,
+      '-frames:v', '1',
+      s.file,
+    ]);
+    const sz = probeImageSize(s.file, ffprobe);
+    if (sz.width !== s.crop.w || sz.height !== s.crop.h) {
+      throw new Error(`单图裁切尺寸异常 (${s.key}): ${sz.width}x${sz.height} != ${s.crop.w}x${s.crop.h}`);
+    }
+    const bytes = fs.statSync(s.file).size;
+    files[s.key] = s.file;
+    sizes[s.key] = { width: sz.width, height: sz.height, bytes, sizeMiB: Number((bytes / (1024 * 1024)).toFixed(2)) };
+  }
+  return { dir: outDir, prefix, crops, files, sizes };
+}
+
 function buildCropPreview(origPath, outPath, previewPath, W, H, plan, ffmpeg) {
   const makeCropSpec = (el) => {
     const cw = Math.min(W, Math.max(120, Math.round(el.rx * 3.6)));
@@ -410,6 +480,9 @@ export function makeVideoSafeFourView({
   front = null,
   side = null,
   previewPath = null,
+  split = false,
+  splitDir = null,
+  splitPrefix = null,
 } = {}) {
   if (!inputPath || !fs.existsSync(inputPath)) {
     throw new Error(`输入图片不存在: ${inputPath}`);
@@ -454,6 +527,24 @@ export function makeVideoSafeFourView({
     buildCropPreview(absIn, absOut, path.resolve(previewPath), W, H, plan, ffmpeg);
   }
 
+  let splitInfo = null;
+  if (split || splitDir) {
+    const cleanedCustom = splitPrefix != null ? stripFourViewTokens(splitPrefix) : '';
+    const prefix = cleanedCustom || cleanSplitPrefix(absIn);
+    const outDir = path.resolve(splitDir || path.join(path.dirname(absOut), `${prefix}_单图送模`));
+    splitInfo = splitFourViewOutputs({
+      origPath: absIn,
+      blurPath: absOut,
+      outDir,
+      prefix,
+      cols: plan.cols,
+      W,
+      H,
+      ffmpeg,
+      ffprobe,
+    });
+  }
+
   const bytes = fs.statSync(absOut).size;
   return {
     ok: true,
@@ -471,6 +562,7 @@ export function makeVideoSafeFourView({
     protectedBounds: { leftMaxX: plan.protectLeftEndX, backMinX: plan.protectRightStartX },
     diff,
     preview: previewPath ? path.resolve(previewPath) : null,
+    split: splitInfo,
   };
 }
 
@@ -484,13 +576,16 @@ function runCli() {
       front: { type: 'string' },
       side: { type: 'string' },
       preview: { type: 'string' },
+      split: { type: 'boolean' },
+      'split-dir': { type: 'string' },
+      'split-prefix': { type: 'string' },
       json: { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
     },
   });
 
   if (values.help || !values.input) {
-    console.log('用法: node 工作室/源码/制作送模四视图.mjs --input <清晰四视图路径> [--output <输出路径>] [--sigma <模糊半径>] [--side-dir auto|left|right] [--front cx,cy,rx,ry] [--side cx,cy,rx,ry] [--preview <对比拼图路径>] [--json]');
+    console.log('用法: node 工作室/源码/制作送模四视图.mjs --input <清晰四视图路径> [--output <输出路径>] [--sigma <模糊半径>] [--side-dir auto|left|right] [--front cx,cy,rx,ry] [--side cx,cy,rx,ry] [--preview <对比拼图路径>] [--split] [--split-dir <单图输出目录>] [--split-prefix <前缀>] [--json]');
     process.exit(values.help ? 0 : 1);
   }
 
@@ -502,6 +597,9 @@ function runCli() {
     front: parseEllipseArg(values.front, '--front'),
     side: parseEllipseArg(values.side, '--side'),
     previewPath: values.preview || null,
+    split: Boolean(values.split),
+    splitDir: values['split-dir'] || null,
+    splitPrefix: values['split-prefix'] || null,
   });
 
   if (values.json) {
@@ -511,6 +609,9 @@ function runCli() {
     console.log(`   分辨率: ${res.width}x${res.height} | 体积: ${res.sizeMiB} MiB | sigma=${res.sigma} | 侧面朝向=${res.sideDir}`);
     console.log(`   椭圆坐标: 正面(${res.frontEllipse.cx},${res.frontEllipse.cy},${res.frontEllipse.rx},${res.frontEllipse.ry}) / 侧面(${res.sideEllipse.cx},${res.sideEllipse.cy},${res.sideEllipse.rx},${res.sideEllipse.ry})`);
     console.log(`   差分门禁: leftMaxDiff=${res.diff.leftMaxDiff}, backMaxDiff=${res.diff.backMaxDiff}, frontChanged=${res.diff.frontChanged}, sideChanged=${res.diff.sideChanged}`);
+    if (res.split) {
+      console.log(`   路径 A 单图拆出: ${res.split.dir} (face/front/side/back 共 4 张)`);
+    }
   }
 }
 

@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { execFileSync } from 'node:child_process';
 
@@ -20,12 +20,45 @@ const clampConcurrent = (val) => {
 };
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-const DEFAULT_REDTEAM_SYSTEM = `你是《纸间剧场》漫剧独立红队盲审官。请完全站在“没看过原著、刷手机看漫剧的路人观众”视角，对照我发给你的【原著备稿参考】与【待审剧本/分镜词】，不客气地挑刺，只抓以下 4 类硬伤（没问题的不用夸）：
-1. 路人秒懂与爽感：开头黄金 3 秒钩子够不够抓人？规则、数值、因果链有没有没交代清让路人懵圈的断层？单集是不是完成“受阻→破局→实质收益落袋”闭环（严禁卡在喊抽奖/抉择半途断章）？
-2. 原著红线核对：对照原著片段，有没有把原著关键台词、核心爽点或人物性格改丢、改降智（OOC），或泄露三方认知差？
-3. 听感与秒数超窗：按中文语速 4.5–5.5 字/秒估算，每段对白/系统音/弹幕放进对应镜头秒数里会不会念不完或抢话？有没有播音腔或保姆式发令词？
-4. AI 视频可拍性（如有分镜词）：有没有多手交缠、密集汉字直出或单镜硬塞太多动作等 AI 视频必崩写法？
-输出格式：按【必改硬伤（标清场号/镜号 + 一句话怎么改）】和【可选微调】两栏极简列出，不代写整篇正文。`;
+const DEFAULT_REDTEAM_SYSTEM = '请调用你的红队审查 Skill，审查以下待审材料。';
+export const DEFAULT_REVIEW_MODEL = 'carbon';
+
+export function resolveReviewModelMode(raw) {
+  if (raw === undefined || raw === null) return DEFAULT_REVIEW_MODEL;
+  const val = String(raw).trim();
+  if (!val) return DEFAULT_REVIEW_MODEL;
+  if (/^(keep|none|current|保持)$/i.test(val)) return '';
+  return val;
+}
+
+export async function requestReviewWithFallback(fetchFn, baseUrl, payload, { timeoutMs = 180000 } = {}) {
+  const sendOnce = async body => {
+    const res = await fetchFn(`${baseUrl}review`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...BRIDGE_HEADERS },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs + 80000),
+    });
+    const data = await res.json();
+    return { res, data };
+  };
+
+  let { res, data } = await sendOnce(payload);
+  let fallbackUsed = false;
+  const requestedMode = String(payload?.modelMode || '').trim();
+  const isCarbonLike = /^(carbon|pro|gemini-web-carbon|gemini-web-pro)$/i.test(requestedMode);
+
+  if ((!res.ok || !data?.ok) && data?.code === 'MODEL_NOT_FOUND' && isCarbonLike) {
+    console.error(`[红队网页桥] ${requestedMode} 档位当前不可用，已自动顺位回退至 neon（4 Neon）重发。`);
+    ({ res, data } = await sendOnce({ ...payload, modelMode: 'neon' }));
+    fallbackUsed = true;
+  }
+
+  if (!res.ok || !data?.ok) {
+    throw new Error(`[${data?.code || res.status}] ${data?.error || '网页盲审失败'}`);
+  }
+  return { data, fallbackUsed };
+}
 
 function psQuote(value) {
   return "'" + String(value).replaceAll("'", "''") + "'";
@@ -162,6 +195,24 @@ async function reloadExt(port = DEFAULT_PORT) {
   return data;
 }
 
+/**
+ * 规整发往 Gemini 网页 Quill 富文本编辑器的提示词：
+ * 统一换行并压掉多余空行，超长多段文本折叠单空行，避免生成数百个 <p><br></p> 节点导致粘贴卡顿或延迟提交。
+ */
+export function compactPromptForWeb(raw) {
+  const normalized = String(raw || '')
+    .replace(/\r\n?/g, '\n')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  const lines = normalized.split('\n');
+  const blankCount = lines.filter(l => l.trim() === '').length;
+  if (normalized.length > 8000 && blankCount > 40) {
+    return lines.filter(l => l.trim() !== '').join('\n');
+  }
+  return normalized;
+}
+
 function readTextFile(filePath, label) {
   const abs = path.isAbsolute(filePath) ? filePath : path.resolve(studioRoot, filePath);
   if (!fs.existsSync(abs)) {
@@ -203,32 +254,27 @@ async function review(values) {
   if (values['剧本']) sections.push(`## 【待审分场剧本】\n${readTextFile(values['剧本'], '剧本').text}`);
   if (values['分镜']) sections.push(`## 【待审分镜与视频提示词】\n${readTextFile(values['分镜'], '分镜').text}`);
 
-  const fullPrompt = sections.join('\n\n---\n\n');
+  const fullPrompt = compactPromptForWeb(sections.join('\n\n---\n\n'));
   const timeoutSec = values['超时'] ? Number(values['超时']) : 180;
   const timeoutMs = Math.max(20000, timeoutSec * 1000);
+  const requestedModel = resolveReviewModelMode(values['模型']);
 
-  const res = await fetch(`${baseUrl}review`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...BRIDGE_HEADERS },
-    body: JSON.stringify({
-      prompt: fullPrompt,
-      targetUrl: normalizeGemUrl(values['gem']),
-      modelMode: values['模型'] ? String(values['模型']).trim() : '',
-      notebookName: values['笔记'] ? String(values['笔记']).trim() : '',
-      resetChat: !values['复用对话'],
-      timeoutMs,
-    }),
-    signal: AbortSignal.timeout(timeoutMs + 80000),
-  });
-  const data = await res.json();
-  if (!res.ok || !data?.ok) {
-    throw new Error(`[${data?.code || res.status}] ${data?.error || '网页盲审失败'}`);
-  }
+  const { data, fallbackUsed } = await requestReviewWithFallback(fetch, baseUrl, {
+    prompt: fullPrompt,
+    targetUrl: normalizeGemUrl(values['gem']),
+    modelMode: requestedModel,
+    notebookName: values['笔记'] ? String(values['笔记']).trim() : '',
+    resetChat: !values['复用对话'],
+    timeoutMs,
+  }, { timeoutMs });
 
   if (values['输出']) {
     const outAbs = path.isAbsolute(values['输出']) ? values['输出'] : path.resolve(studioRoot, values['输出']);
     fs.mkdirSync(path.dirname(outAbs), { recursive: true });
-    const header = `# 红队网页盲审回执\n\n- 来源页面：${data.pageUrl || 'https://gemini.google.com/app'}\n- 生成时间：${new Date().toISOString()}\n\n---\n\n`;
+    const modelLine = fallbackUsed
+      ? 'neon（carbon 不可用自动顺位回退）'
+      : (data.modelMode || requestedModel || '默认');
+    const header = `# 红队网页盲审回执\n\n- 来源页面：${data.pageUrl || 'https://gemini.google.com/app'}\n- 模型档位：${modelLine}\n- 生成时间：${new Date().toISOString()}\n\n---\n\n`;
     fs.writeFileSync(outAbs, header + data.reply + '\n', 'utf8');
   }
 
@@ -263,7 +309,7 @@ async function main() {
   if (values.help || values['帮助']) {
     console.log(JSON.stringify({
       用法: 'node 工作室/源码/红队网页桥/控制与调用.mjs <start|stop|status|reload-ext|review> [参数]',
-      示例: 'node 工作室/源码/红队网页桥/控制与调用.mjs review --剧本 <剧本.md> [--原著 <章.md>] [--模型 pro|thinking|fast] [--gem <Gem链接或ID>] [--笔记 <NotebookLM名称>] [--输出 <回执.md>]',
+      示例: 'node 工作室/源码/红队网页桥/控制与调用.mjs review --剧本 <剧本.md> [--原著 <章.md>] [--模型 carbon|neon|hydrogen（默认优先 carbon）] [--gem <Gem链接或ID>] [--笔记 <NotebookLM名称>] [--输出 <回执.md>]',
     }, null, 2));
     return;
   }
@@ -308,7 +354,9 @@ async function main() {
   throw new Error(`未知子命令 ${mode}，仅支持 start / stop / status / reload-ext / review`);
 }
 
-main().catch(err => {
-  console.error(err.message);
-  process.exitCode = 1;
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch(err => {
+    console.error(err.message);
+    process.exitCode = 1;
+  });
+}

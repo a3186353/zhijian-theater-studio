@@ -1,5 +1,5 @@
 const BRIDGE_BASE = 'http://127.0.0.1:18765';
-const EXT_VERSION = '1.2.3';
+const EXT_VERSION = '1.2.5';
 const MAX_CONCURRENT = 2;
 const POLL_TIMEOUT_MS = 22000;
 const RETRY_IDLE_MS = 100;
@@ -101,7 +101,19 @@ async function ensureGeminiTabForSlot(slotIndex, { targetUrl, resetChat }) {
   }
 
   slotTabs.set(idx, tab.id);
-  if (resetChat !== false || (targetUrl && !String(tab.url || '').startsWith(targetUrl))) {
+  const currentUrl = String(tab.url || '');
+  const onCleanAppHome = /^https:\/\/gemini\.google\.com\/app\/?(?:\?.*)?$/i.test(currentUrl);
+  if (resetChat !== false && !targetUrl && !onCleanAppHome) {
+    // 若旧标签页停留在 /app/<会话ID> 等历史会话，直接新开干净 /app 标签页并关闭旧页，彻底杜绝 SPA 跳转期误读旧响应块
+    const created = await chrome.tabs.create({ url: desiredUrl, active: true });
+    slotTabs.set(idx, created.id);
+    chrome.tabs.update(created.id, { autoDiscardable: false }).catch(() => {});
+    chrome.tabs.remove(tab.id).catch(() => {});
+    await waitForTabComplete(created.id);
+    await sleep(1400);
+    return created.id;
+  }
+  if (resetChat !== false || (targetUrl && !currentUrl.startsWith(targetUrl))) {
     await chrome.tabs.update(tab.id, { url: desiredUrl, active: true });
     chrome.tabs.update(tab.id, { autoDiscardable: false }).catch(() => {});
     await waitForTabComplete(tab.id);
@@ -462,6 +474,7 @@ function pageProbeEditor() {
     ready: true,
     prevCount: blocks.length,
     prevUserQueries,
+    prevPath: location.pathname,
   };
 }
 
@@ -614,7 +627,7 @@ function pageClickSend() {
   return { clicked: true, clickedLabel };
 }
 
-function pageCheckSubmission(prevCount, prevUserQueries) {
+function pageCheckSubmission(prevCount, prevUserQueries, prevPath = '', initialEditorLen = 0) {
   const isVisible = el => {
     if (!el || !el.isConnected) return false;
     const style = window.getComputedStyle(el);
@@ -628,17 +641,19 @@ function pageCheckSubmission(prevCount, prevUserQueries) {
     '[role="textbox"][contenteditable="true"]',
     'textarea',
   ];
+  let editorFound = false;
   let editorTextLen = 0;
   for (const sel of editorSelectors) {
     for (const el of document.querySelectorAll(sel)) {
       if (isVisible(el)) {
+        editorFound = true;
         editorTextLen = el.tagName === 'TEXTAREA'
           ? (el.value || '').trim().length
           : (((el.innerText || '').trim()) || ((el.textContent || '').trim())).length;
         break;
       }
     }
-    if (editorTextLen > 0) break;
+    if (editorFound) break;
   }
 
   const primaryBlocks = document.querySelectorAll('model-response');
@@ -658,17 +673,22 @@ function pageCheckSubmission(prevCount, prevUserQueries) {
     if (stopVisible) break;
   }
 
+  const pathChanged = Boolean(prevPath && location.pathname !== prevPath && (location.pathname.startsWith('/app/') || location.pathname.startsWith('/gem/')));
+  const editorCleared = Boolean(editorFound && initialEditorLen >= 20 && editorTextLen === 0);
+
   return {
-    submitted: blocksLen > prevCount || userQueriesLen > prevUserQueries || stopVisible,
+    submitted: blocksLen > prevCount || userQueriesLen > prevUserQueries || stopVisible || pathChanged || editorCleared,
     editorTextLen,
     blocksLen,
     userQueriesLen,
     stopVisible,
+    pathChanged,
+    editorCleared,
     pathname: location.pathname,
   };
 }
 
-function pageRetrySubmit() {
+function pageReadEditorLen() {
   const isVisible = el => {
     if (!el || !el.isConnected) return false;
     const style = window.getComputedStyle(el);
@@ -679,28 +699,13 @@ function pageRetrySubmit() {
   for (const sel of ['rich-textarea .ql-editor[contenteditable="true"]', 'div.ql-editor[contenteditable="true"]', '[role="textbox"][contenteditable="true"]', 'textarea']) {
     for (const el of document.querySelectorAll(sel)) {
       if (isVisible(el)) {
-        el.focus();
-        el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
-        el.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
-        break;
+        return el.tagName === 'TEXTAREA'
+          ? (el.value || '').trim().length
+          : (((el.innerText || '').trim()) || ((el.textContent || '').trim())).length;
       }
     }
   }
-  const sendSelectors = [
-    'button.send-button:not(.stop):not([disabled]):not([aria-disabled="true"])',
-    'button[aria-label*="Send" i]:not([aria-label*="Stop" i]):not([disabled]):not([aria-disabled="true"])',
-    'button[aria-label*="发送"]:not([aria-label*="停止"]):not([disabled]):not([aria-disabled="true"])',
-    'button[data-test-id="send-button"]:not([disabled]):not([aria-disabled="true"])',
-  ];
-  for (const sel of sendSelectors) {
-    for (const btn of document.querySelectorAll(sel)) {
-      if (isVisible(btn)) {
-        btn.click();
-        return true;
-      }
-    }
-  }
-  return false;
+  return -1;
 }
 
 function pageReadState(prevCount) {
@@ -907,10 +912,18 @@ async function prepareAndSubmitTask(task) {
   if (reProbe?.blocked) {
     return { ok: false, code: reProbe.code, error: reProbe.error };
   }
+  if (task.resetChat !== false && !task.targetUrl && (Number(reProbe?.prevCount) || 0) > 0) {
+    return {
+      ok: false,
+      code: 'STALE_CHAT_TAB',
+      error: `新对话页面仍残留旧对话块 (prevCount=${reProbe.prevCount})，已终止发送防串页读取旧回复。`,
+    };
+  }
   const prevCount = Number(reProbe?.prevCount ?? probe.prevCount) || 0;
   const prevUserQueries = Number(reProbe?.prevUserQueries ?? probe.prevUserQueries) || 0;
+  const prevPath = String(reProbe?.prevPath ?? probe.prevPath ?? '');
 
-  // 4) 填入提示词
+  // 4) 填入提示词，并等待 Quill 异步拆段稳定后再点发送（防万字多段重排未完就抢点）
   const written = await execInTab(tabId, pageWritePrompt, [String(task.prompt || '')]);
   if (!written?.ok) {
     return {
@@ -919,9 +932,25 @@ async function prepareAndSubmitTask(task) {
       error: written?.error || '未能向 Gemini 输入框填入文本',
     };
   }
-  await sleep(450);
+  await sleep(500);
+  let stableEditorLen = Number(written.writtenLen) || 0;
+  let sameLenTicks = 0;
+  const settleDeadline = Date.now() + 2500;
+  while (Date.now() < settleDeadline) {
+    const curLen = await execInTab(tabId, pageReadEditorLen);
+    if (typeof curLen === 'number' && curLen > 0) {
+      if (curLen === stableEditorLen) {
+        sameLenTicks += 1;
+        if (sameLenTicks >= 2) break;
+      } else {
+        stableEditorLen = curLen;
+        sameLenTicks = 0;
+      }
+    }
+    await sleep(250);
+  }
 
-  // 5) 点击发送并确认上屏（最长 3.5s）
+  // 5) 单次点击发送并耐心确认上屏（先等 6s；仅确认输入框文本完好未发出时才安全补点 1 次并再等 4.5s，绝不 Enter+点击双连击）
   let clickRes = null;
   const btnDeadline = Date.now() + 3500;
   while (Date.now() < btnDeadline) {
@@ -938,22 +967,32 @@ async function prepareAndSubmitTask(task) {
   }
 
   let submitted = false;
-  const confirmDeadline = Date.now() + 2000;
+  let lastChk = null;
+  const confirmDeadline = Date.now() + 6000;
   while (Date.now() < confirmDeadline) {
-    const chk = await execInTab(tabId, pageCheckSubmission, [prevCount, prevUserQueries]);
-    if (chk?.submitted) {
+    await sleep(300);
+    lastChk = await execInTab(tabId, pageCheckSubmission, [prevCount, prevUserQueries, prevPath, stableEditorLen]);
+    if (lastChk?.submitted) {
       submitted = true;
       break;
     }
-    await sleep(250);
   }
   if (!submitted) {
-    await execInTab(tabId, pageRetrySubmit);
-    const retryDeadline = Date.now() + 2500;
-    let lastChk = null;
+    // 仅当输入框仍完好保留原文、URL 未跳出且非生成中，才允许补点一次发送按钮（绝不连发 Enter+click 防重复建对话）
+    const safeToRetryClick = Boolean(
+      lastChk
+      && !lastChk.stopVisible
+      && !lastChk.pathChanged
+      && !lastChk.editorCleared
+      && lastChk.editorTextLen >= Math.min(stableEditorLen, 20),
+    );
+    if (safeToRetryClick) {
+      await execInTab(tabId, pageClickSend);
+    }
+    const retryDeadline = Date.now() + 4500;
     while (Date.now() < retryDeadline) {
       await sleep(300);
-      lastChk = await execInTab(tabId, pageCheckSubmission, [prevCount, prevUserQueries]);
+      lastChk = await execInTab(tabId, pageCheckSubmission, [prevCount, prevUserQueries, prevPath, stableEditorLen]);
       if (lastChk?.submitted) {
         submitted = true;
         break;
@@ -963,7 +1002,7 @@ async function prepareAndSubmitTask(task) {
       return {
         ok: false,
         code: 'SEND_NOT_CONFIRMED',
-        error: `已写入(${written.writtenLen}字)并点击(${clickRes.clickedLabel || ''})但 5 秒内未见消息上屏，请确认 Edge 窗口未最小化且未卡在弹窗。diag[editorLen=${lastChk?.editorTextLen ?? -1};blocks=${lastChk?.blocksLen ?? 0};userQ=${lastChk?.userQueriesLen ?? 0};stop=${Boolean(lastChk?.stopVisible)};path=${lastChk?.pathname || ''}]`,
+        error: `已写入(${stableEditorLen}字)并点击(${clickRes.clickedLabel || ''})但 10.5 秒内未见消息上屏，已停止补发以防重复建对话，请检查 Edge 当前标签页。diag[editorLen=${lastChk?.editorTextLen ?? -1};blocks=${lastChk?.blocksLen ?? 0};userQ=${lastChk?.userQueriesLen ?? 0};stop=${Boolean(lastChk?.stopVisible)};path=${lastChk?.pathname || ''}]`,
       };
     }
   }

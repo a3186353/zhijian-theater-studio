@@ -211,6 +211,102 @@ test('上下文审计阻断未登记 Skill、超限文件、断链、重复规�
     assert.ok(rPj2.issues.some(x => x.includes('项目/PJ002/README.md -> 不存在的设定.md')));
     fs.rmSync(pj2Dir, { recursive: true, force: true });
 
+    // 10b. Toonflow 媒体目录 00 预览漏挂与活动说明卡旧 OpenFilm 工程残留拦截
+    const tfTestDir = path.join(tmp, '项目', 'IP004', '生产过程', '制作准备', '2026-11-21_Toonflow整理副本');
+    const ofRoot = path.join(tmp, '项目', 'IP004', '交付', 'OpenFilm工程');
+    fs.mkdirSync(path.join(ofRoot, 'IP004_正剧第1集_1080p定稿工程'), { recursive: true });
+    fs.mkdirSync(path.join(ofRoot, 'IP004_正剧第2集_1080p定稿工程'), { recursive: true });
+    fs.mkdirSync(path.join(tfTestDir, 'assets', 'card-1'), { recursive: true });
+    fs.mkdirSync(path.join(tfTestDir, 'assets', 'card-arch'), { recursive: true });
+    fs.mkdirSync(path.join(tfTestDir, '已完结画布'), { recursive: true });
+    fs.mkdirSync(path.join(tfTestDir, '回片审看_EP1'), { recursive: true });
+    fs.writeFileSync(path.join(tfTestDir, '回片审看_EP1', 'clip1.mp4'), 'stub-mp4');
+    fs.writeFileSync(
+      path.join(tfTestDir, 'assets', 'card-1', 'content.md'),
+      '定稿工程位于 `项目/IP004/交付/OpenFilm工程/IP004_正剧第{1,2}集_1080p定稿工程/`。\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(tfTestDir, 'assets', 'card-arch', 'content.md'),
+      '历史工程 `OpenFilm工程/IP004_历史已删工程/film.html`。\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(tfTestDir, '已完结画布', '41 历史画布.json'),
+      JSON.stringify({ toonflowCanvas: true, nodes: [{ id: 'a1', data: { textPath: 'assets/card-arch/content.md' } }], edges: [] }),
+      'utf8',
+    );
+    const ep1PreviewPath = path.join(tfTestDir, '回片审看_EP1', '00 EP1回片预览.json');
+    fs.writeFileSync(
+      ep1PreviewPath,
+      JSON.stringify({
+        toonflowCanvas: true,
+        nodes: [
+          { id: 't1', data: { textPath: 'assets/card-1/content.md' } },
+          { id: 'v1', data: { outputs: { video: { value: { url: '回片审看_EP1/clip1.mp4' } } } } },
+        ],
+        edges: [],
+      }),
+      'utf8',
+    );
+    let rTfOk = auditContextGovernance(tmp);
+    assert.equal(rTfOk.ok, true, '完整挂载且花括号工程均存在时应通过:\n' + rTfOk.issues.join('\n'));
+
+    // 漏挂新回片拦截
+    fs.writeFileSync(path.join(tfTestDir, '回片审看_EP1', 'clip2_unmounted.mp4'), 'stub-mp4');
+    let rTfUnmounted = auditContextGovernance(tmp);
+    assert.equal(rTfUnmounted.ok, false);
+    assert.ok(rTfUnmounted.issues.some(x => x.includes('未挂载到目录 00 预览画布') && x.includes('clip2_unmounted.mp4')));
+    fs.rmSync(path.join(tfTestDir, '回片审看_EP1', 'clip2_unmounted.mp4'));
+
+    // 缺少 00*.json 预览画布拦截
+    const noPrevDir = path.join(tfTestDir, '声音取用', '新补音包');
+    fs.mkdirSync(noPrevDir, { recursive: true });
+    fs.writeFileSync(path.join(noPrevDir, 'line1.wav'), 'stub-wav');
+    let rTfNoPrev = auditContextGovernance(tmp);
+    assert.equal(rTfNoPrev.ok, false);
+    assert.ok(rTfNoPrev.issues.some(x => x.includes('缺少 00*.json 预览画布') && x.includes('新补音包')));
+    fs.rmSync(path.join(tfTestDir, '声音取用'), { recursive: true, force: true });
+
+    // 活动说明卡残留已删除 OpenFilm 工程拦截（含代码块内残留）、缺失 textPath、缺失挂载 url 与损坏 JSON 拦截
+    fs.writeFileSync(
+      path.join(tfTestDir, 'assets', 'card-1', 'content.md'),
+      '```text\nOpenFilm工程/IP004_正剧第1集_3.1.13旧试剪/film.html\n```\n',
+      'utf8',
+    );
+    let rTfStaleOf = auditContextGovernance(tmp);
+    assert.equal(rTfStaleOf.ok, false);
+    assert.ok(rTfStaleOf.issues.some(x => x.includes('不存在的 OpenFilm 工程') && x.includes('3.1.13旧试剪')));
+    fs.writeFileSync(path.join(tfTestDir, 'assets', 'card-1', 'content.md'), '# ok\n', 'utf8');
+
+    // 缺失 textPath 与缺失节点挂载 url 拦截
+    const brokenCanvas = path.join(tfTestDir, '11 测试活动画布.json');
+    fs.writeFileSync(
+      brokenCanvas,
+      JSON.stringify({
+        toonflowCanvas: true,
+        nodes: [
+          { id: 'bt1', data: { textPath: 'assets/missing-card/content.md' } },
+          { id: 'bi1', data: { outputs: { image: { value: { url: '视觉参考/不存在的图.png' } } } } },
+        ],
+        edges: [],
+      }),
+      'utf8',
+    );
+    let rTfBrokenNodes = auditContextGovernance(tmp);
+    assert.equal(rTfBrokenNodes.ok, false);
+    assert.ok(rTfBrokenNodes.issues.some(x => x.includes('文本节点缺失') && x.includes('missing-card')));
+    assert.ok(rTfBrokenNodes.issues.some(x => x.includes('挂载文件缺失') && x.includes('不存在的图.png')));
+
+    // 损坏 JSON 语法拦截
+    fs.writeFileSync(brokenCanvas, '{ broken json', 'utf8');
+    let rTfBadJson = auditContextGovernance(tmp);
+    assert.equal(rTfBadJson.ok, false);
+    assert.ok(rTfBadJson.issues.some(x => x.includes('JSON 文件语法损坏')));
+
+    fs.rmSync(path.join(tmp, '项目', 'IP004', '生产过程'), { recursive: true, force: true });
+    fs.rmSync(path.join(tmp, '项目', 'IP004', '交付'), { recursive: true, force: true });
+
     // 11. P0-5: 干净检出态（删除未跟踪目录 任务记录/ 项目/ dot收件/ 素材库/）应豁免未跟踪目录断链
     for (const ignoredDir of ['任务记录', '项目', 'dot收件', '素材库']) {
       fs.rmSync(path.join(tmp, ignoredDir), { recursive: true, force: true });

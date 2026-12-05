@@ -32,17 +32,24 @@ function hasUsableCache(projDir, entry) {
   return 文件摘要(abs).sha256 === entry.outputSha256;
 }
 
-function buildVideoScaleFilter({ width, height, targetFps, srcFps, muted, retime }) {
+function buildVideoScaleFilter({ width, height, targetFps, srcFps, muted, retime, preTrim = null, srcTailPadSec = 0 }) {
   const filters = [];
+  if (preTrim) {
+    filters.push(`trim=start=${preTrim.start}:end=${preTrim.end}`, 'setpts=PTS-STARTPTS');
+  }
+  if (srcTailPadSec > 0) {
+    filters.push(`tpad=stop_mode=clone:stop_duration=${srcTailPadSec.toFixed(6)}`);
+  }
   if (muted && retime === 'smooth' && srcFps > 0 && Math.abs(srcFps - targetFps) > 0.05) {
     const ratio = (srcFps / targetFps).toFixed(6);
     filters.push(`setpts=PTS*${ratio}`);
   }
   filters.push(`fps=${targetFps}`);
-  filters.push(`scale=${width}:${height}:flags=lanczos:force_original_aspect_ratio=decrease`);
+  filters.push(`scale=${width}:${height}:flags=lanczos:force_original_aspect_ratio=decrease:out_color_matrix=bt709:out_range=tv`);
   filters.push(`pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black`);
   filters.push('setsar=1');
   filters.push('format=yuv420p');
+  filters.push('setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709');
   return filters.join(',');
 }
 
@@ -75,18 +82,23 @@ async function normalizeSingleVideo({
   const inSec = Math.max(0, Number(v.in ?? 0));
   const outSec = Math.min(probe.duration, Number(v.out ?? probe.duration));
   const needWindowTrim = probe.duration - (outSec - inSec) > 4.0 && outSec > inSec;
-  const trimStart = needWindowTrim ? Math.max(0, Number((inSec - 0.5).toFixed(3))) : 0;
-  const trimEnd = needWindowTrim ? Math.min(probe.duration, Number((outSec + 0.5).toFixed(3))) : probe.duration;
+  const trimStart = needWindowTrim
+    ? Math.max(0, Number((Math.floor(Math.max(0, inSec - 0.5) * targetFps) / targetFps).toFixed(6)))
+    : 0;
+  const trimEnd = needWindowTrim
+    ? Math.min(probe.duration, Number((Math.ceil(Math.min(probe.duration, outSec + 0.5) * targetFps) / targetFps).toFixed(6)))
+    : probe.duration;
   const isLowRes = probe.width < targetW || probe.height < targetH;
   const effectiveTier = isLowRes ? tier : 'passthrough_norm';
   const isSmoothRetime = Boolean(v.muted) && v.retime === 'smooth' && probe.fps > 0 && Math.abs(probe.fps - targetFps) > 0.05;
   const timeScale = isSmoothRetime ? Number((probe.fps / targetFps).toFixed(6)) : 1;
 
   const keyPayload = {
-    kind: 'video_v1',
+    kind: 'video_v3_filter_trim_bt709_tv',
     srcSha256: srcMeta.sha256,
     trimStart,
     trimEnd,
+    trimMode: needWindowTrim ? 'filter_exact' : 'full',
     targetW,
     targetH,
     targetFps,
@@ -107,36 +119,49 @@ async function normalizeSingleVideo({
   let sourceForNorm = srcAbs;
   let tempUpscaledMov = null;
   let trimAppliedBeforeTopaz = false;
+  let topazDroppedTailSec = 0;
 
   if (isLowRes && tier === 'master') {
     if (!bins.topazFfmpeg || !fs.existsSync(bins.topazFfmpeg)) {
       throw new Error(`--档位 master 需要本机 Topaz Video AI ffmpeg.exe，但未找到: ${bins.topazFfmpeg || 'null'}`);
     }
     tempUpscaledMov = path.join(cacheDir, `tmp_tvai_${cacheKey}.mov`);
+    const startFrame = needWindowTrim && probe.fps > 0 ? Math.round(trimStart * probe.fps) : 0;
+    const endFrame = needWindowTrim && probe.fps > 0 ? Math.round(trimEnd * probe.fps) : 0;
+    const expectedSrcFrames = needWindowTrim && probe.fps > 0
+      ? Math.max(0, endFrame - startFrame)
+      : (probe.videoFrames || 0);
     await withGpuSerialLock(gpuLockPath, `topaz:${shot.id}`, async () => {
-      const topazArgs = ['-y', '-hide_banner'];
-      if (needWindowTrim) {
-        topazArgs.push('-ss', String(trimStart), '-to', String(trimEnd));
-        trimAppliedBeforeTopaz = true;
-      }
-      topazArgs.push(
+      const topazPreTrim = needWindowTrim
+        ? (probe.fps > 0
+          ? `trim=start_frame=${startFrame}:end_frame=${endFrame},setpts=PTS-STARTPTS,`
+          : `trim=start=${trimStart}:end=${trimEnd},setpts=PTS-STARTPTS,`)
+        : '';
+      trimAppliedBeforeTopaz = needWindowTrim;
+      const topazArgs = [
+        '-y', '-hide_banner',
         '-i', srcAbs,
-        '-vf', `tvai_up=model=prob-4:scale=2:device=0:vram=0.9:download=0:estimate=0,scale=${targetW}:${targetH}:flags=lanczos`,
+        '-vf', `${topazPreTrim}tvai_up=model=prob-4:scale=2:device=0:vram=0.9:download=0:estimate=0,scale=${targetW}:${targetH}:flags=lanczos`,
         '-c:v', 'prores_ks', '-profile:v', '3', '-pix_fmt', 'yuv422p10le',
         '-an',
         tempUpscaledMov,
-      );
+      ];
       await runExec(bins.topazFfmpeg, topazArgs, { env: bins.env });
     });
+    const movProbe = probeMedia(bins.ffprobe, tempUpscaledMov, bins.env);
+    if (expectedSrcFrames > 0 && movProbe.videoFrames > 0) {
+      const diffFrames = expectedSrcFrames - movProbe.videoFrames;
+      if (diffFrames >= 1 && diffFrames <= 2) {
+        topazDroppedTailSec = diffFrames / (probe.fps || targetFps);
+      }
+    }
     sourceForNorm = tempUpscaledMov;
   }
 
   try {
     const ffArgs = ['-y', '-hide_banner'];
-    if (needWindowTrim && !trimAppliedBeforeTopaz) {
-      ffArgs.push('-ss', String(trimStart), '-to', String(trimEnd));
-    }
     ffArgs.push('-i', sourceForNorm);
+    const applyFilterTrim = needWindowTrim && !trimAppliedBeforeTopaz;
 
     const vf = buildVideoScaleFilter({
       width: targetW,
@@ -145,18 +170,23 @@ async function normalizeSingleVideo({
       srcFps: probe.fps,
       muted: Boolean(v.muted),
       retime: v.retime || 'preserve_sync',
+      preTrim: applyFilterTrim ? { start: trimStart, end: trimEnd } : null,
+      srcTailPadSec: topazDroppedTailSec,
     });
     ffArgs.push(
       '-vf', vf,
       '-c:v', 'libx264', '-profile:v', 'high', '-crf', '14', '-preset', 'fast',
       '-g', String(targetFps), '-keyint_min', String(targetFps),
       '-pix_fmt', 'yuv420p',
-      '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709',
+      '-color_range', 'tv', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709',
     );
 
     if (v.muted || !probe.hasAudio || tempUpscaledMov) {
       ffArgs.push('-an');
     } else {
+      if (applyFilterTrim) {
+        ffArgs.push('-af', `atrim=start=${trimStart}:end=${trimEnd},asetpts=PTS-STARTPTS`);
+      }
       ffArgs.push('-ar', '48000', '-ac', '2', '-c:a', 'aac', '-b:a', '192k');
     }
     ffArgs.push(outAbs);

@@ -4,6 +4,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createBridgeServer } from '../源码/红队网页桥/服务.mjs';
+import { compactPromptForWeb, resolveReviewModelMode, requestReviewWithFallback } from '../源码/红队网页桥/控制与调用.mjs';
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const BRIDGE_HDR = { 'X-Studio-Bridge': '1' };
@@ -384,6 +385,98 @@ test('[C1] 红队网页桥安全加固：拦截非法 Host / 网页 Origin / 缺
     const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
     assert.ok(!manifest.permissions.includes('storage'), 'manifest.json 应移除未使用的 storage 权限');
   } finally {
+    await bridge.close();
+  }
+});
+
+test('红队网页桥防重发与长文空行规整：压实超长多空行文本，扩展取消 Enter+点击双连击并拉齐版本', () => {
+  // 1) 短文保留正常段间空行，仅压 3 个以上连续空行
+  const shortText = '第一段\n\n\n\n第二段  \r\n\r\n第三段';
+  assert.equal(compactPromptForWeb(shortText), '第一段\n\n第二段\n\n第三段');
+
+  // 2) 超 8000 字且含 >40 空行的长文自动折叠空行，防止 Quill 生成数百个空段落卡顿
+  const longWithBlanks = Array.from({ length: 120 }, (_, i) => `第${i + 1}段正文内容，用来模拟未压实的长篇原著与剧本文本块，长度足够超过八千字阈值。`.repeat(2)).join('\n\n');
+  assert.ok(longWithBlanks.length > 8000);
+  const compacted = compactPromptForWeb(longWithBlanks);
+  assert.ok(!compacted.includes('\n\n'), '超长多空行文本应折叠空行以防 Quill 重排卡顿');
+  assert.equal(compacted.split('\n').length, 120);
+
+  // 3) 扩展版本一致，已移除 Enter+click 双连击 pageRetrySubmit，并补齐 editorCleared / pathChanged 判据
+  const manifestPath = fileURLToPath(new URL('../源码/红队网页桥/extension/manifest.json', import.meta.url));
+  const bgPath = fileURLToPath(new URL('../源码/红队网页桥/extension/background.js', import.meta.url));
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  const bgCode = fs.readFileSync(bgPath, 'utf8');
+  assert.match(bgCode, new RegExp(`const EXT_VERSION = '${manifest.version.replace(/\./g, '\\.')}';`));
+  assert.ok(!bgCode.includes('function pageRetrySubmit'), '应移除易触发双重发送的 pageRetrySubmit');
+  assert.ok(bgCode.includes('editorCleared') && bgCode.includes('pathChanged'), '发送确认需包含输入框清空与路径跳转判据');
+});
+
+test('红队网页桥默认优先 carbon，支持 keep 显式保留与不可用自动顺位回退 neon', async () => {
+  assert.equal(resolveReviewModelMode(undefined), 'carbon');
+  assert.equal(resolveReviewModelMode(''), 'carbon');
+  assert.equal(resolveReviewModelMode('keep'), '');
+  assert.equal(resolveReviewModelMode('neon'), 'neon');
+
+  const bridge = createBridgeServer({
+    port: 0,
+    maxConcurrent: 2,
+    minIntervalMs: 30,
+    minStartGapMs: 5,
+    pollTimeoutMs: 400,
+    waitConnectMs: 1000,
+  });
+  const addr = await bridge.listen();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  const seenModes = [];
+  const stopExt = startMockExtension(baseUrl, async task => {
+    seenModes.push(task.modelMode);
+    if (seenModes.length === 3 && task.modelMode === 'carbon') {
+      return { ok: false, code: 'MODEL_NOT_FOUND', error: '网页模型菜单中未匹配到 carbon 档位' };
+    }
+    return {
+      ok: true,
+      pageUrl: 'https://gemini.google.com/app/carbon-test',
+      reply: `实选模型:${task.modelMode ?? 'keep'}`,
+    };
+  });
+
+  try {
+    await sleep(60);
+
+    // 1. /review 未传 modelMode 时默认下发 carbon
+    const defRes = await fetch(`${baseUrl}/review`, {
+      method: 'POST',
+      headers: JSON_BRIDGE_HDR,
+      body: JSON.stringify({ prompt: '未指定模型的默认盲审' }),
+    });
+    assert.equal(defRes.status, 200);
+    const defBody = await defRes.json();
+    assert.equal(defBody.modelMode, 'carbon');
+    assert.equal(defBody.reply, '实选模型:carbon');
+
+    // 2. 显式传 modelMode: 'keep' 时保留浏览器当前模型 (null)
+    const keepRes = await fetch(`${baseUrl}/review`, {
+      method: 'POST',
+      headers: JSON_BRIDGE_HDR,
+      body: JSON.stringify({ prompt: '显式保留当前页模型', modelMode: 'keep' }),
+    });
+    assert.equal(keepRes.status, 200);
+    const keepBody = await keepRes.json();
+    assert.equal(keepBody.modelMode, null);
+    assert.equal(keepBody.reply, '实选模型:keep');
+
+    // 3. CLI 客户端遇到 carbon 返回 MODEL_NOT_FOUND 时自动顺位回退至 neon
+    const { data: fbData, fallbackUsed } = await requestReviewWithFallback(fetch, `${baseUrl}/`, {
+      prompt: 'carbon 不可用自动回退测试',
+      modelMode: resolveReviewModelMode(undefined),
+    });
+    assert.equal(fallbackUsed, true);
+    assert.equal(fbData.modelMode, 'neon');
+    assert.equal(fbData.reply, '实选模型:neon');
+    assert.deepEqual(seenModes, ['carbon', null, 'carbon', 'neon']);
+  } finally {
+    await stopExt();
     await bridge.close();
   }
 });

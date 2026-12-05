@@ -517,16 +517,48 @@ test('HUD 模板光学精修保持确定性 frame(t)、零 rAF、双通道标记
   });
   assert.ok(liveDefaultHtml.includes(HUD_THEMES.glacial.accentHex));
   assert.ok(liveDefaultHtml.includes('id="tempSep"') && liveDefaultHtml.includes('nationBadgeEl.style.display'));
+  assert.ok(liveDefaultHtml.includes('蓝星联播 · 田啸频道'));
+  assert.ok(!liveDefaultHtml.includes('CH-04') && !liveDefaultHtml.includes('CH-01'));
   assert.ok(liveHtml.includes(HUD_THEMES.gold.accentHex));
   assert.ok(liveHtml.includes('"tiltYDeg": 3.5'));
   assert.ok(liveHtml.includes('likesDock'));
-  assert.ok(liveHtml.includes('lensGaugeL') && liveHtml.includes('lensGaugeR'));
-  assert.ok(liveHtml.includes('syncBroadcastFrame'));
-  assert.ok(!liveHtml.includes('cornerTL') && !liveHtml.includes('CAM.01 // LIVE.FEED'));
+  assert.ok(liveHtml.includes('cornerTL') && liveHtml.includes('cornerBR'));
+  assert.ok(liveHtml.includes('syncOctPlateFrame'));
+  assert.ok(!liveHtml.includes('updateRimSweep(liveFrameSvg'));
+  assert.ok(liveHtml.includes('globeBaseMat') && liveHtml.includes('sphereArc'));
+  assert.ok(liveHtml.includes('livePulseRing') && liveHtml.includes('#ff2644'));
+  assert.ok(liveHtml.includes('globeRig') && liveHtml.includes('heartRig'));
+  assert.ok(liveHtml.includes('soloDimWindows') && liveHtml.includes('GOLD_RIM_MOTES'));
+  assert.ok(!liveHtml.includes('lensGaugeL') && !liveHtml.includes('globalScanHairline'));
+  const liveBilingualHtml = renderLiveHudPage({
+    duration: 5,
+    tempText: '',
+    windows: [{ start: 0.2, end: 3.0, comments: [{ at: 0.4, nation: '海东区', msg: 'テスト', sub: '测试译文', voiceVip: true, dur: 1.5 }] }],
+  });
+  assert.ok(liveBilingualHtml.includes('b-sub'));
   assert.ok(sysHtml.includes(HUD_THEMES.cyan.accentHex));
   assert.ok(sysHtml.includes('warnLockBrackets'));
+  assert.ok(sysHtml.includes('font-size: 30px') && sysHtml.includes('font-size: 46px'));
+  assert.ok(sysHtml.includes('sysEmblemFrag') && sysHtml.includes('toWorld(ix, iy, 0)'));
+  assert.ok(!sysHtml.includes('-45deg') && !sysHtml.includes('updateRimSweep(frameSvg'));
   assert.ok(locHtml.includes('syncOpenCinemaFrame'));
   assert.ok(locHtml.includes('reticleOuter'));
+  assert.ok(locHtml.includes('locEmblemFrag') && locHtml.includes('toWorld(rx, ry, 0)'));
+  assert.ok(!locHtml.includes('IcosahedronGeometry') && !locHtml.includes('N64.'));
+  assert.ok(locHtml.includes('场景定位') && locHtml.includes('时间推进') && locHtml.includes('人物档案'));
+  assert.ok(locHtml.includes('安置区'), '地名含“选手家属安置区”等后缀时应优先识别为 location');
+
+  const legacyLocHtml = renderLocBadgePage({
+    duration: 5,
+    subLabel: 'LOC.PIN // TELEMETRY',
+    cues: [
+      { start: 0.2, end: 1.5, text: '约一小时后' },
+      { start: 2.0, end: 3.5, text: '龙国选手 · 孔敏', subLabel: '' },
+    ],
+  });
+  assert.ok(!legacyLocHtml.includes('LOC.PIN // TELEMETRY'), '应自动清洗遗留英文默认 subLabel');
+  assert.ok(legacyLocHtml.includes('"subLabel": null'), '遗留英文 subLabel 应归一化为 null 自动中文');
+  assert.ok(legacyLocHtml.includes('"subLabel": ""'), '显式传空 subLabel 应保留空字符串以支持单行隐藏');
 
   // Verify muteDefaultSfx switch
   const mutedRes = deriveHudUiSfx([
@@ -687,6 +719,111 @@ test('[P0-4 & C3] 双通道毛玻璃与发光合成在蒙版外零色偏/零亮�
     const plan30 = 读JSON(path.join(proj30, '.pipeline-cache', 'compiled_plan.json'));
     assert.equal(plan30.overlayRenderSpecs[0].pageId, 'ov_live_30');
     assert.equal(plan30.overlayRenderSpecs[0].backdropBlurPx, 20);
+
+    // 4. 多窗口累计点赞防回退逻辑验证
+    const multiWinHtml = renderLiveHudPage({
+      duration: 20,
+      fps: 24,
+      baseLikesWan: 100.0,
+      windows: [
+        { id: 'W1', start: 1, end: 6, comments: [] },
+        { id: 'W2', start: 10, end: 15, baseLikesWan: 130.0, comments: [] },
+      ],
+    });
+    assert.ok(multiWinHtml.includes('priorActiveSec'), 'HUD 模板应累加前序窗口时长防止点赞数跨窗回退');
+    assert.ok(multiWinHtml.includes('w.baseLikesWan'), 'HUD 模板应支持窗口级 baseLikesWan 覆盖');
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+test('[回归] 混剪 yuvj420p(pc) 静帧占位片与 yuv420p(tv) 视频在双通道叠层后零重配丢帧', async () => {
+  const temp = fs.mkdtempSync(path.join(TEST_BASE, '.post-range-norm-'));
+  try {
+    const projDir = path.join(temp, 'ep_mixed_range');
+    fs.mkdirSync(path.join(projDir, 'raw'), { recursive: true });
+    const vTv1 = path.join(projDir, 'raw', 'tv1.mp4');
+    const vPc = path.join(projDir, 'raw', 'pc_still.mp4');
+    const vTv2 = path.join(projDir, 'raw', 'tv2.mp4');
+    const wavPath = path.join(projDir, 'raw', 'vo.wav');
+
+    makeTestVideo(vTv1, { width: 1920, height: 1080, fps: 24, dur: 1.5 });
+    execFileSync(BINS.ffmpeg, [
+      '-y', '-v', 'error',
+      '-f', 'lavfi', '-i', 'testsrc2=s=1920x1080:r=24:d=1.5',
+      '-vf', 'scale=out_color_matrix=bt709:out_range=pc,format=yuvj420p',
+      '-c:v', 'libx264', '-crf', '18', '-color_range', 'pc', '-colorspace', 'bt709',
+      vPc,
+    ], { env: BINS.env });
+    makeTestVideo(vTv2, { width: 1920, height: 1080, fps: 24, dur: 1.5 });
+    makeToneWav(wavPath, 4.0, 440, 48000);
+
+    fs.writeFileSync(path.join(projDir, 'timeline.json'), JSON.stringify({
+      schemaVersion: '1.0',
+      episodeId: 'EP_MIXED_RANGE',
+      fps: 24,
+      width: 1920,
+      height: 1080,
+      shots: [
+        { id: 'S01', mode: 'direct', video: { src: 'raw/tv1.mp4', in: 0, out: 1.5, muted: true } },
+        { id: 'S02', mode: 'direct', video: { src: 'raw/pc_still.mp4', in: 0, out: 1.5, muted: true } },
+        { id: 'S03', mode: 'direct', video: { src: 'raw/tv2.mp4', in: 0, out: 1.5, muted: true } },
+      ],
+      audioTracks: {
+        vo: [{ id: 'v0', src: 'raw/vo.wav', at: 0.1, volume: 1 }],
+      },
+      overlays: [],
+      subtitles: [],
+    }, null, 2));
+
+    await 标准化媒体({ id: 'TEST_RANGE', dir: temp }, { 工程: projDir, 档位: 'preview' });
+    await 编译时间线({ id: 'TEST_RANGE', dir: temp }, { 工程: projDir });
+    const normPlan = 读JSON(path.join(projDir, '.pipeline-cache', 'compiled_plan.json'));
+    for (const s of normPlan.solvedShots) {
+      const p = probeMedia(BINS.ffprobe, s.absVideoPath, BINS.env);
+      assert.equal(p.colorRange, 'tv', `${s.id} 标准化后必须统一为 tv range，实际 ${p.colorRange} (${p.pixFmt})`);
+      assert.equal(p.pixFmt, 'yuv420p', `${s.id} 标准化后必须为 yuv420p，实际 ${p.pixFmt}`);
+    }
+
+    // 真实拼接并叠加晚启动 dualPass 窗口（第 3 段 3.2s-4.2s），验证零丢帧且视频从 0.000s 起播
+    const res = await 渲染时间线({ id: 'TEST_RANGE', dir: temp }, { 工程: projDir, 档位: 'preview', 跳过验收: true });
+    const baseProbe = probeMedia(BINS.ffprobe, path.join(projDir, '.pipeline-cache', 'base_video_only.mp4'), BINS.env);
+    assert.equal(baseProbe.colorRange, 'tv');
+    const hudPath = path.join(temp, 'hud_late.mov');
+    const glowPath = path.join(temp, 'glow_late.mp4');
+    const compPath = path.join(temp, 'comp_late.mp4');
+    execFileSync(BINS.ffmpeg, [
+      '-y', '-v', 'error',
+      '-f', 'lavfi', '-i', 'color=c=black@0.0:s=1920x1080:r=24:d=1.0,format=rgba,drawbox=x=40:y=40:w=200:h=80:color=0x104080@0.8:t=fill',
+      '-c:v', 'png',
+      hudPath,
+    ], { env: BINS.env });
+    execFileSync(BINS.ffmpeg, [
+      '-y', '-v', 'error',
+      '-f', 'lavfi', '-i', 'color=c=black:s=1920x1080:r=24:d=1.0,drawbox=x=40:y=40:w=200:h=80:color=0x2080ff:t=fill',
+      '-pix_fmt', 'yuv420p', '-color_range', 'tv', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709',
+      '-c:v', 'libx264', '-crf', '18',
+      glowPath,
+    ], { env: BINS.env });
+    const fg = buildOverlayCompositeFilterGraph({
+      ovInputMap: [{ ov: { start: 3.2, end: 4.2, dualPass: true, backdropBlurPx: 14 }, baseIdx: 1, glowIdx: 2 }],
+      fps: 24,
+    }).join(';');
+    execFileSync(BINS.ffmpeg, [
+      '-y', '-v', 'error',
+      '-i', path.join(projDir, '.pipeline-cache', 'base_video_only.mp4'),
+      '-i', hudPath,
+      '-i', glowPath,
+      '-filter_complex', fg,
+      '-map', '[vfinal]',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '23',
+      '-pix_fmt', 'yuv420p', '-color_range', 'tv',
+      compPath,
+    ], { env: BINS.env });
+    const compProbe = probeMedia(BINS.ffprobe, compPath, BINS.env);
+    assert.ok(compProbe.videoStartTime <= 0.1, `混剪合成视频流应从 0s 起播，实际 ${compProbe.videoStartTime}s`);
+    assert.ok(compProbe.videoDuration >= 4.2, `混剪合成视频流时长应 >= 4.2s（不得丢弃前段），实际 ${compProbe.videoDuration}s`);
+    assert.equal(res.状态, 'passed');
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
   }

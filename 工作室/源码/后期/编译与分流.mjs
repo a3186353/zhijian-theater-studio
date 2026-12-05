@@ -78,7 +78,17 @@ function formatSmpte(sec, fps) {
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}:${String(f).padStart(2, '0')}`;
 }
 
-function buildAssContent(title, subs) {
+function buildAssContent(title, subs, styleCfg = {}) {
+  const mainSize = Number(styleCfg.mainFontSize ?? 72);
+  const innerSize = Number(styleCfg.innerFontSize ?? 69);
+  const spacing = Number(styleCfg.spacing ?? 3);
+  const mainOutline = Number(styleCfg.mainOutline ?? 5.7);
+  const innerOutline = Number(styleCfg.innerOutline ?? 5.4);
+  const mainShadow = Number(styleCfg.mainShadow ?? 2.7);
+  const innerShadow = Number(styleCfg.innerShadow ?? 2.4);
+  const marginL = Number(styleCfg.marginL ?? 72);
+  const marginR = Number(styleCfg.marginR ?? 72);
+  const marginV = Number(styleCfg.marginV ?? 54);
   const header = [
     '[Script Info]',
     `Title: ${title}`,
@@ -90,8 +100,8 @@ function buildAssContent(title, subs) {
     '',
     '[V4+ Styles]',
     'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
-    'Style: MobileMain,Noto Sans SC,72,&H00FFFFFF,&H000000FF,&H00140B07,&H80000000,-1,0,0,0,100,100,3,0,1,5.7,2.7,2,72,72,54,1',
-    'Style: MobileInner,Noto Sans SC,69,&H00FFE6B8,&H000000FF,&H00140B07,&H80000000,-1,0,0,0,100,100,3,0,1,5.4,2.4,2,72,72,54,1',
+    `Style: MobileMain,Noto Sans SC,${mainSize},&H00FFFFFF,&H000000FF,&H00140B07,&H80000000,-1,0,0,0,100,100,${spacing},0,1,${mainOutline},${mainShadow},2,${marginL},${marginR},${marginV},1`,
+    `Style: MobileInner,Noto Sans SC,${innerSize},&H00FFE6B8,&H000000FF,&H00140B07,&H80000000,-1,0,0,0,100,100,${spacing},0,1,${innerOutline},${innerShadow},2,${marginL},${marginR},${marginV},1`,
     '',
     '[Events]',
     'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
@@ -883,7 +893,7 @@ ${audioSectionsHtml}
   const epBase = timeline.episodeId || path.basename(projDir);
   const assRel = `exports/${epBase}_1080p_手机字幕.ass`;
   const vttRel = `exports/${epBase}_1080p_手机字幕.vtt`;
-  fs.writeFileSync(path.join(projDir, assRel), buildAssContent(timeline.title || epBase, finalSubs), 'utf8');
+  fs.writeFileSync(path.join(projDir, assRel), buildAssContent(timeline.title || epBase, finalSubs, timeline.subtitleStyle || {}), 'utf8');
   fs.writeFileSync(path.join(projDir, vttRel), buildVttContent(finalSubs), 'utf8');
 
   // Defect handoff pack (Markdown + CSV + JSON + clips + FCP7 XML + EDL)

@@ -67,10 +67,19 @@ function messagesToPrompt(messages) {
   return parts.join('\n\n');
 }
 
+export const DEFAULT_WEB_MODEL_MODE = 'carbon';
+
+export function isKeepCurrentModel(raw) {
+  if (typeof raw !== 'string') return false;
+  const val = raw.trim();
+  return val === '' || /^(keep|none|current|保持)$/i.test(val);
+}
+
 export function normalizeModelMode(raw) {
   if (typeof raw !== 'string') return null;
   const val = raw.trim();
-  if (!val || val.startsWith('https://') || val === 'gemini-web-bridge') return null;
+  if (!val || val.startsWith('https://') || isKeepCurrentModel(val)) return null;
+  if (val === 'gemini-web-bridge') return DEFAULT_WEB_MODEL_MODE;
   const low = val.toLowerCase();
   if (low === 'auto' || val.includes('自动')) return 'auto';
   if (low.includes('carbon') || low === 'pro' || low === 'gemini-web-pro' || /\bpro\b/i.test(val) || val.includes('复杂工作')) return 'carbon';
@@ -431,6 +440,9 @@ export function createBridgeServer({
         object: 'list',
         data: [
           { id: 'gemini-web-bridge', object: 'model', created: 0, owned_by: 'studio-redteam-bridge' },
+          { id: 'gemini-web-carbon', object: 'model', created: 0, owned_by: 'studio-redteam-bridge' },
+          { id: 'gemini-web-neon', object: 'model', created: 0, owned_by: 'studio-redteam-bridge' },
+          { id: 'gemini-web-hydrogen', object: 'model', created: 0, owned_by: 'studio-redteam-bridge' },
           { id: 'gemini-web-pro', object: 'model', created: 0, owned_by: 'studio-redteam-bridge' },
           { id: 'gemini-web-thinking', object: 'model', created: 0, owned_by: 'studio-redteam-bridge' },
           { id: 'gemini-web-fast', object: 'model', created: 0, owned_by: 'studio-redteam-bridge' },
@@ -561,10 +573,14 @@ export function createBridgeServer({
         sendJson(res, 400, { ok: false, code: 'INVALID_TARGET_URL', error: 'targetUrl 仅允许 https://gemini.google.com/ 前缀链接' });
         return;
       }
+      const rawModelMode = body.modelMode !== undefined ? body.modelMode : body.model;
+      const effectiveModelMode = rawModelMode === undefined
+        ? DEFAULT_WEB_MODEL_MODE
+        : (isKeepCurrentModel(rawModelMode) ? null : rawModelMode);
       const outcome = await executeSerialTask({
         prompt,
         targetUrl,
-        modelMode: body.modelMode ?? body.model ?? null,
+        modelMode: effectiveModelMode,
         notebookName: body.notebookName ?? body.notebook ?? null,
         resetChat: body.resetChat !== false,
         timeoutMs: body.timeoutMs,
@@ -590,10 +606,17 @@ export function createBridgeServer({
         ? body.gem_url.trim()
         : (typeof body.model === 'string' && body.model.startsWith('https://gemini.google.com/') ? body.model.trim() : '');
 
+      const rawChatModel = body.modelMode !== undefined ? body.modelMode : body.model;
+      const effectiveChatMode = rawChatModel === undefined
+        ? DEFAULT_WEB_MODEL_MODE
+        : (isKeepCurrentModel(rawChatModel)
+          ? null
+          : (normalizeModelMode(rawChatModel) ?? (typeof rawChatModel === 'string' && rawChatModel.startsWith('https://') ? DEFAULT_WEB_MODEL_MODE : null)));
+
       const outcome = await executeSerialTask({
         prompt,
         targetUrl,
-        modelMode: body.modelMode ?? normalizeModelMode(body.model),
+        modelMode: effectiveChatMode,
         notebookName: body.notebookName ?? body.notebook ?? null,
         resetChat: body.resetChat !== false,
         timeoutMs: body.timeoutMs,

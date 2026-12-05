@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { makeVideoSafeFourView, resolveMediaTools } from '../源码/制作送模四视图.mjs';
+import { cleanSplitPrefix, computeSplitCrops, decodeRgb24, makeVideoSafeFourView, resolveMediaTools } from '../源码/制作送模四视图.mjs';
+import { isClear4ViewPath } from '../源码/verify_all_sync.mjs';
 
 /** Synthesize a clean white-background 4-column character sheet via ffmpeg drawbox. */
 function makeSyntheticFourView(outPath, { sideFacing = 'right', width = 1024, height = 576 } = {}) {
@@ -86,6 +87,81 @@ test('制作送模四视图：支持手动坐标覆盖且保持原分辨率', ()
     assert.equal(res.sigma, 14);
     assert.equal(res.diff.leftMaxDiff, 0);
     assert.equal(res.diff.backMaxDiff, 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('制作送模四视图：--split 一键拆出路径 A 四张单图且像素与防误拦校验通过', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), '4v-split-'));
+  try {
+    const { ffmpeg } = resolveMediaTools();
+    const inImg = path.join(tmp, '田啸_征召冬装_对脸返修四视图.png');
+    makeSyntheticFourView(inImg, { sideFacing: 'right', width: 1024, height: 576 });
+
+    assert.equal(cleanSplitPrefix(inImg), '田啸_征召冬装_对脸返修');
+    assert.equal(cleanSplitPrefix('菲儿_清晰四视图.jpg'), '菲儿');
+
+    const res = makeVideoSafeFourView({ inputPath: inImg, split: true });
+    assert.ok(res.split);
+    assert.equal(res.split.prefix, '田啸_征召冬装_对脸返修');
+
+    const { crops, files, sizes } = res.split;
+    const sumW = sizes.face.width + sizes.front.width + sizes.side.width + sizes.back.width;
+    assert.equal(sumW, 1024);
+    for (const key of ['face', 'front', 'side', 'back']) {
+      assert.ok(fs.existsSync(files[key]), `缺少单图: ${files[key]}`);
+      assert.equal(sizes[key].height, 576);
+      assert.equal(isClear4ViewPath(files[key], ['田啸_征召冬装_对脸返修四视图', '菲儿_清晰四视图']), false);
+    }
+
+    const origRgb = decodeRgb24(inImg, ffmpeg);
+    const compareRegion = (filePath, crop) => {
+      const subRgb = decodeRgb24(filePath, ffmpeg);
+      let maxDiff = 0;
+      let changedPx = 0;
+      for (let y = 0; y < crop.h; y++) {
+        for (let x = 0; x < crop.w; x++) {
+          const oi = ((crop.y + y) * 1024 + (crop.x + x)) * 3;
+          const si = (y * crop.w + x) * 3;
+          const d = Math.max(
+            Math.abs(origRgb[oi] - subRgb[si]),
+            Math.abs(origRgb[oi + 1] - subRgb[si + 1]),
+            Math.abs(origRgb[oi + 2] - subRgb[si + 2]),
+          );
+          if (d > maxDiff) maxDiff = d;
+          if (d > 0) changedPx++;
+        }
+      }
+      return { maxDiff, changedPx };
+    };
+
+    assert.equal(compareRegion(files.face, crops.face).maxDiff, 0);
+    assert.equal(compareRegion(files.back, crops.back).maxDiff, 0);
+    assert.ok(compareRegion(files.front, crops.front).changedPx > 100);
+    assert.ok(compareRegion(files.side, crops.side).changedPx > 100);
+
+    // 边界：空白 splitPrefix 回退文件名清洗结果，含清晰四视图的自定义前缀自动剥离，且清晰四视图目录下的单图送模目录不误拦
+    const clearDir = path.join(tmp, '清晰四视图');
+    fs.mkdirSync(clearDir, { recursive: true });
+    const inInClearDir = path.join(clearDir, '菲儿_清晰四视图.png');
+    fs.copyFileSync(inImg, inInClearDir);
+
+    const resBlank = makeVideoSafeFourView({ inputPath: inInClearDir, split: true, splitPrefix: '   ' });
+    assert.equal(resBlank.split.prefix, '菲儿');
+    assert.equal(path.dirname(resBlank.split.dir), clearDir);
+    assert.equal(isClear4ViewPath(resBlank.split.files.face), false);
+
+    const customOutDir = path.join(tmp, 'custom_split_out');
+    const resDirtyPrefix = makeVideoSafeFourView({
+      inputPath: inImg,
+      split: true,
+      splitDir: customOutDir,
+      splitPrefix: '菲儿_清晰四视图',
+    });
+    assert.equal(resDirtyPrefix.split.prefix, '菲儿');
+    assert.equal(path.basename(resDirtyPrefix.split.files.face), '菲儿_脸部特写.png');
+    assert.equal(isClear4ViewPath(resDirtyPrefix.split.files.face), false);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

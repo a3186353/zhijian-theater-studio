@@ -15,7 +15,7 @@ import { 编译时间线 } from './编译与分流.mjs';
 import { HUD_OPTICAL_TUNING } from './HUD模板.mjs';
 
 const HUD_DUAL_PASS_MARKER = '<!-- HUD_DUAL_PASS_V2 -->';
-const OPTICAL_COMPOSITE_REV = 'optical_v5_three3d';
+const OPTICAL_COMPOSITE_REV = 'optical_v6_2_sysbar_clean';
 
 export function mergeOverlayWindows(specs, opts = 0.5) {
   const gapSec = typeof opts === 'number' ? opts : Number(opts?.gapSec ?? 0.5);
@@ -184,8 +184,16 @@ async function renderOverlayAlphaWindows({ projDir, plan, bins, gpuLockPath }) {
   }
 
   const cacheAlphaDir = path.join(projDir, '.pipeline-cache', 'alpha');
-  const stageDir = path.join(projDir, '.pipeline-cache', 'ui-stage');
+  const stageRootDir = path.join(projDir, '.pipeline-cache', 'ui-stage');
   fs.mkdirSync(cacheAlphaDir, { recursive: true });
+
+  const rmSafe = (target) => {
+    try {
+      fs.rmSync(target, { recursive: true, force: true, maxRetries: 8, retryDelay: 250 });
+    } catch {
+      // Best-effort cleanup on Windows when Chromium releases handles asynchronously
+    }
+  };
 
   const fontAbs = path.join(projDir, 'fonts', 'NotoSansSC-Bold.ttf');
   const fontSha = fs.existsSync(fontAbs) ? 文件摘要(fontAbs).sha256 : 'no-font';
@@ -248,26 +256,26 @@ async function renderOverlayAlphaWindows({ projDir, plan, bins, gpuLockPath }) {
         return;
       }
 
-      fs.rmSync(stageDir, { recursive: true, force: true });
-      fs.mkdirSync(path.join(stageDir, 'pages'), { recursive: true });
-      fs.mkdirSync(path.join(stageDir, 'fonts'), { recursive: true });
-      if (fs.existsSync(fontAbs)) {
-        fs.copyFileSync(fontAbs, path.join(stageDir, 'fonts', 'NotoSansSC-Bold.ttf'));
-      }
-      const vendorSrcDir = path.join(projDir, 'pages', 'vendor');
-      if (fs.existsSync(vendorSrcDir)) {
-        const vendorDstDir = path.join(stageDir, 'pages', 'vendor');
-        fs.mkdirSync(vendorDstDir, { recursive: true });
-        for (const vf of fs.readdirSync(vendorSrcDir)) {
-          if (/\.(?:m?js)$/iu.test(vf)) {
-            fs.copyFileSync(path.join(vendorSrcDir, vf), path.join(vendorDstDir, vf));
+      const prepareStageDir = (targetDir, passMode) => {
+        rmSafe(targetDir);
+        fs.mkdirSync(path.join(targetDir, 'pages'), { recursive: true });
+        fs.mkdirSync(path.join(targetDir, 'fonts'), { recursive: true });
+        if (fs.existsSync(fontAbs)) {
+          fs.copyFileSync(fontAbs, path.join(targetDir, 'fonts', 'NotoSansSC-Bold.ttf'));
+        }
+        const vendorSrcDir = path.join(projDir, 'pages', 'vendor');
+        if (fs.existsSync(vendorSrcDir)) {
+          const vendorDstDir = path.join(targetDir, 'pages', 'vendor');
+          fs.mkdirSync(vendorDstDir, { recursive: true });
+          for (const vf of fs.readdirSync(vendorSrcDir)) {
+            if (/\.(?:m?js)$/iu.test(vf)) {
+              fs.copyFileSync(path.join(vendorSrcDir, vf), path.join(vendorDstDir, vf));
+            }
           }
         }
-      }
-      const writeStagedPages = (passMode) => {
         for (const p of winPages) {
           const srcAbs = path.join(projDir, p.src);
-          const dstAbs = path.join(stageDir, p.src);
+          const dstAbs = path.join(targetDir, p.src);
           if (p.dualPass && passMode) {
             const rawHtml = fs.readFileSync(srcAbs, 'utf8');
             const stamped = rawHtml.replace(/<html\b([^>]*)>/iu, `<html$1 data-pass="${passMode}">`);
@@ -276,24 +284,25 @@ async function renderOverlayAlphaWindows({ projDir, plan, bins, gpuLockPath }) {
             fs.copyFileSync(srcAbs, dstAbs);
           }
         }
-      };
-
-      // Copy static image/assets referenced by parallax pages if present
-      const assetsSrc = path.join(projDir, 'assets');
-      if (fs.existsSync(assetsSrc)) {
-        const stageAssets = path.join(stageDir, 'assets');
-        fs.mkdirSync(stageAssets, { recursive: true });
-        for (const f of fs.readdirSync(assetsSrc)) {
-          if (/\.(png|jpe?g|webp|svg)$/iu.test(f)) {
-            fs.copyFileSync(path.join(assetsSrc, f), path.join(stageAssets, f));
+        const assetsSrc = path.join(projDir, 'assets');
+        if (fs.existsSync(assetsSrc)) {
+          const stageAssets = path.join(targetDir, 'assets');
+          fs.mkdirSync(stageAssets, { recursive: true });
+          for (const f of fs.readdirSync(assetsSrc)) {
+            if (/\.(png|jpe?g|webp|svg)$/iu.test(f)) {
+              fs.copyFileSync(path.join(assetsSrc, f), path.join(stageAssets, f));
+            }
           }
         }
-      }
+      };
 
       const rangeArg = `${w.start.toFixed(3)}-${w.end.toFixed(3)}`;
+      const runTag = Date.now().toString(36);
+      const stageBaseDir = path.join(stageRootDir, `${winKey}_${runTag}_base`);
+      const stageGlowDir = path.join(stageRootDir, `${winKey}_${runTag}_glow`);
 
       // Pass 1: Alpha glass plate & crisp typography (dual-pass pages stamped with data-pass="base")
-      writeStagedPages('base');
+      prepareStageDir(stageBaseDir, 'base');
       const baseStageHtml = `<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=${plan.width}, height=${plan.height}"></head>
 <body>
@@ -302,7 +311,7 @@ ${winPages.map(p => `  <iframe id="${p.id}" src="${p.src}" at="0.000"></iframe>`
 </section>
 </body></html>
 `;
-      fs.writeFileSync(path.join(stageDir, 'film.html'), baseStageHtml, 'utf8');
+      fs.writeFileSync(path.join(stageBaseDir, 'film.html'), baseStageHtml, 'utf8');
       await runExec(
         bins.openfilmCmd,
         [
@@ -311,12 +320,13 @@ ${winPages.map(p => `  <iframe id="${p.id}" src="${p.src}" at="0.000"></iframe>`
           '--alpha', '--fps', String(plan.fps), '--workers', '1',
           '--out', outMov,
         ],
-        { cwd: stageDir, env: bins.env },
+        { cwd: stageBaseDir, env: bins.env },
       );
+      rmSafe(stageBaseDir);
 
       // Pass 2: Pure #000000 black-bg additive double-layer optical bloom + deterministic particles
       if (glowMov) {
-        writeStagedPages('glow');
+        prepareStageDir(stageGlowDir, 'glow');
         const glowPages = winPages.filter(p => p.dualPass);
         const glowStageHtml = `<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=${plan.width}, height=${plan.height}"><style>html,body{margin:0;padding:0;background:#000000;overflow:hidden;}iframe{mix-blend-mode:screen;}</style></head>
@@ -326,8 +336,7 @@ ${glowPages.map(p => `  <iframe id="${p.id}_glow" src="${p.src}" at="0.000"></if
 </section>
 </body></html>
 `;
-        fs.rmSync(path.join(stageDir, '.openfilm'), { recursive: true, force: true });
-        fs.writeFileSync(path.join(stageDir, 'film.html'), glowStageHtml, 'utf8');
+        fs.writeFileSync(path.join(stageGlowDir, 'film.html'), glowStageHtml, 'utf8');
         await runExec(
           bins.openfilmCmd,
           [
@@ -336,11 +345,10 @@ ${glowPages.map(p => `  <iframe id="${p.id}_glow" src="${p.src}" at="0.000"></if
             '--fps', String(plan.fps), '--workers', '1',
             '--out', glowMov,
           ],
-          { cwd: stageDir, env: bins.env },
+          { cwd: stageGlowDir, env: bins.env },
         );
+        rmSafe(stageGlowDir);
       }
-
-      fs.rmSync(path.join(stageDir, '.openfilm'), { recursive: true, force: true });
       renderedCount++;
       renderedMovs.push({
         ...w,
@@ -353,6 +361,7 @@ ${glowPages.map(p => `  <iframe id="${p.id}_glow" src="${p.src}" at="0.000"></if
     });
   }
 
+  rmSafe(stageRootDir);
   return { renderedMovs, cacheHits, renderedCount };
 }
 
@@ -371,13 +380,14 @@ async function buildConcatVideoBase({ projDir, plan, bins }) {
       duration: s.duration,
       speed: s.speed,
       fps: plan.fps,
+      colorNorm: 'bt709_tv_v1',
     })).slice(0, 16);
     const stampedName = `${segPrefix}${segKey}.mp4`;
     const stampedPath = path.join(segDir, stampedName);
 
     if (!fs.existsSync(stampedPath) || fs.statSync(stampedPath).size === 0) {
       const ptsSpeed = Math.abs(s.speed - 1) > 0.001 ? `setpts=PTS/${s.speed},` : '';
-      const vf = `${ptsSpeed}fps=${plan.fps},scale=${plan.width}:${plan.height}:flags=lanczos,setsar=1,format=yuv420p`;
+      const vf = `${ptsSpeed}fps=${plan.fps},scale=${plan.width}:${plan.height}:flags=lanczos:out_color_matrix=bt709:out_range=tv,setsar=1,format=yuv420p,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709`;
       await runExec(bins.ffmpeg, [
         '-y', '-hide_banner',
         '-ss', s.clipIn.toFixed(3),
@@ -387,7 +397,7 @@ async function buildConcatVideoBase({ projDir, plan, bins }) {
         '-vf', vf,
         '-c:v', 'libx264', '-profile:v', 'high', '-crf', '13', '-preset', 'fast',
         '-g', String(plan.fps), '-pix_fmt', 'yuv420p',
-        '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709',
+        '-color_range', 'tv', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709',
         '-an',
         stampedPath,
       ], { env: bins.env });
@@ -474,7 +484,7 @@ async function buildMixedAudioMaster({ projDir, plan, bins }) {
   }
 
   filterParts.push(
-    `${mixLabels.join('')}amix=inputs=${mixLabels.length}:duration=first:dropout_transition=0:normalize=0,atrim=0:${plan.totalDuration.toFixed(3)},alimiter=limit=0.891:level=disabled[aout]`
+    `${mixLabels.join('')}amix=inputs=${mixLabels.length}:duration=first:dropout_transition=0:normalize=0,atrim=0:${plan.totalDuration.toFixed(3)},aresample=192000,alimiter=limit=0.841:attack=3:release=40:level=disabled,aresample=48000[aout]`
   );
   args.push('-filter_complex', filterParts.join(';'), '-map', '[aout]', '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s24le', outAudioWav);
   await runExec(bins.ffmpeg, args, { env: bins.env });
@@ -497,7 +507,7 @@ async function buildMixedAudioMaster({ projDir, plan, bins }) {
       await runExec(bins.ffmpeg, [
         '-y', '-hide_banner',
         '-i', outAudioWav,
-        '-af', `volume=${clampedGain.toFixed(2)}dB,alimiter=limit=0.891:level=disabled`,
+        '-af', `volume=${clampedGain.toFixed(2)}dB,aresample=192000,alimiter=limit=0.841:attack=3:release=40:level=disabled,aresample=48000`,
         '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s24le',
         leveledWav,
       ], { env: bins.env });
@@ -573,7 +583,7 @@ export async function 渲染时间线(ctx, req = {}) {
     compArgs.push(
       '-map', '0:v:0', '-map', `${audioInputIdx}:a:0`,
       '-c:v', 'libx264', '-profile:v', 'high', '-crf', '15', '-preset', 'medium',
-      '-pix_fmt', 'yuv420p', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709',
+      '-pix_fmt', 'yuv420p', '-color_range', 'tv', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709',
       '-movflags', '+faststart',
       '-c:a', 'aac', '-b:a', '192k',
       cleanMasterPath,
@@ -584,7 +594,7 @@ export async function 渲染时间线(ctx, req = {}) {
       '-filter_complex', filters.join(';'),
       '-map', '[vfinal]', '-map', `${audioInputIdx}:a:0`,
       '-c:v', 'libx264', '-profile:v', 'high', '-crf', '15', '-preset', 'medium',
-      '-pix_fmt', 'yuv420p', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709',
+      '-pix_fmt', 'yuv420p', '-color_range', 'tv', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709',
       '-movflags', '+faststart',
       '-c:a', 'aac', '-b:a', '192k',
       cleanMasterPath,
@@ -600,7 +610,7 @@ export async function 渲染时间线(ctx, req = {}) {
     '-i', path.relative(projDir, cleanMasterPath).replace(/\\/g, '/'),
     '-vf', assFilter,
     '-c:v', 'libx264', '-profile:v', 'high', '-crf', '15', '-preset', 'medium',
-    '-pix_fmt', 'yuv420p', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709',
+    '-pix_fmt', 'yuv420p', '-color_range', 'tv', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709',
     '-movflags', '+faststart',
     '-c:a', 'copy',
     path.relative(projDir, subReleasePath).replace(/\\/g, '/'),
@@ -612,18 +622,29 @@ export async function 渲染时间线(ctx, req = {}) {
     await withGpuSerialLock(gpuLockPath, 'openfilm_look_full', async () => {
       await runExec(
         bins.openfilmCmd,
-        [...bins.openfilmArgsPrefix, 'look', '--full', cleanMasterPath],
+        [...bins.openfilmArgsPrefix, 'look', cleanMasterPath, '--full'],
         { cwd: projDir, env: bins.env },
       );
       lookChecked = true;
     });
   }
 
-  // Clean .openfilm cache residue
-  fs.rmSync(path.join(projDir, '.openfilm', 'cache'), { recursive: true, force: true });
+  // Clean .openfilm cache/logs/chat residue
+  for (const sub of ['cache', 'logs', 'chat']) {
+    fs.rmSync(path.join(projDir, '.openfilm', sub), { recursive: true, force: true });
+  }
 
   const masterProbe = probeMedia(bins.ffprobe, cleanMasterPath, bins.env);
   const subProbe = probeMedia(bins.ffprobe, subReleasePath, bins.env);
+
+  if (
+    masterProbe.videoStartTime > 0.5
+    || (plan.totalDuration > 2 && masterProbe.videoDuration > 0 && masterProbe.videoDuration < plan.totalDuration - 1.5)
+  ) {
+    throw new Error(
+      `纯净母版视频流时间轴异常（疑为中段色彩/参数跳变触发 FFmpeg 滤镜重配丢帧）：videoStartTime=${masterProbe.videoStartTime.toFixed(3)}s, videoDuration=${masterProbe.videoDuration.toFixed(3)}s, 预期总长=${plan.totalDuration.toFixed(3)}s`
+    );
+  }
 
   return {
     状态: 'passed',
