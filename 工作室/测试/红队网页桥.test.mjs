@@ -1,482 +1,675 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import http from 'node:http';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { createBridgeServer } from '../源码/红队网页桥/服务.mjs';
-import { compactPromptForWeb, resolveReviewModelMode, requestReviewWithFallback } from '../源码/红队网页桥/控制与调用.mjs';
+import {
+  DEFAULT_REDTEAM_PROMPT,
+  SAFETY_REFRAME_PREFIX,
+  compactPromptForWeb,
+  buildNaturalReviewPrompt,
+  detectWebSoftRefusal,
+  detectSafetyPolicyRefusal,
+  resolveReviewModelMode,
+  resolveThinkingLevel,
+  selectQualityFirstModel,
+  parseNumericFlag,
+  loadGeminiMcpConfig,
+  withSerialCooldownLock,
+  createMcpStdioClient,
+  requestReviewViaMcp,
+} from '../源码/红队网页桥/控制与调用.mjs';
 
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-const BRIDGE_HDR = { 'X-Studio-Bridge': '1' };
-const JSON_BRIDGE_HDR = { 'Content-Type': 'application/json', 'X-Studio-Bridge': '1' };
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const BRIDGE_DIR = path.resolve(HERE, '../源码/红队网页桥');
+const CLI_SCRIPT = path.join(BRIDGE_DIR, '控制与调用.mjs');
 
-function rawHttpRequest({ port, method = 'GET', path = '/', headers = {}, body = null }) {
-  return new Promise((resolve, reject) => {
-    const req = http.request({ host: '127.0.0.1', port, method, path, headers }, res => {
-      const chunks = [];
-      res.on('data', c => chunks.push(c));
-      res.on('end', () => {
-        const text = Buffer.concat(chunks).toString('utf8');
-        let json = null;
-        try { json = text ? JSON.parse(text) : null; } catch {}
-        resolve({ status: res.statusCode, headers: res.headers, text, json });
-      });
-    });
-    req.on('error', reject);
-    if (body) req.write(body);
-    req.end();
-  });
+function createMockMcpServerScript(tmpDir) {
+  const scriptPath = path.join(tmpDir, 'mock-gemini-mcp.mjs');
+  const code = `
+import readline from 'node:readline';
+
+const state = {
+  currentPct: process.env.MOCK_CURRENT_PCT || '35% used',
+  weeklyPct: process.env.MOCK_WEEKLY_PCT || '18% used',
+  activeModel: process.env.MOCK_ACTIVE_MODEL || '4 Carbon',
+  calls: [],
+};
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+function send(obj) {
+  process.stdout.write(JSON.stringify(obj) + '\\n');
 }
 
-function startMockExtension(baseUrl, handler, { maxConcurrent = 2 } = {}) {
-  let stopped = false;
-  const ac = new AbortController();
-  const active = new Set();
-
-  const loop = (async () => {
-    while (!stopped) {
-      if (active.size >= maxConcurrent) {
-        await sleep(20);
-        continue;
-      }
-      try {
-        const res = await fetch(`${baseUrl}/bridge/next-task?version=1.2.0`, { headers: BRIDGE_HDR, signal: ac.signal });
-        if (!res.ok) {
-          await sleep(30);
-          continue;
-        }
-        const data = await res.json();
-        if (data && data.reloadExtension) {
-          await handler(data);
-          continue;
-        }
-        if (data && !data.idle && data.taskId) {
-          const p = (async () => {
-            try {
-              const replyPayload = await handler(data);
-              await fetch(`${baseUrl}/bridge/task-result`, {
-                method: 'POST',
-                headers: JSON_BRIDGE_HDR,
-                body: JSON.stringify({ taskId: data.taskId, slotIndex: data.slotIndex, ...replyPayload }),
-                signal: ac.signal,
-              });
-            } catch {}
-          })();
-          active.add(p);
-          p.finally(() => active.delete(p));
-        }
-      } catch {
-        if (stopped) break;
-        await sleep(20);
-      }
+rl.on('line', line => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.method === 'initialize') {
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        protocolVersion: '2024-11-05',
+        capabilities: { tools: {} },
+        serverInfo: { name: 'mock-gemini-mcp', version: '0.1.1' },
+      },
+    });
+    return;
+  }
+  if (msg.method === 'notifications/initialized') return;
+  if (msg.method === 'tools/call') {
+    const { name, arguments: args = {} } = msg.params;
+    state.calls.push({ name, args });
+    if (name === 'gemini_status') {
+      send({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          content: [{
+            type: 'text',
+            text: JSON.stringify({
+              connected: true,
+              account: 'Google Account: test@example.com',
+              active_model: state.activeModel,
+              thinking_level: 'High',
+              models_available: ['4 Carbon', '4 Neon', '4 Hydrogen'],
+            }),
+          }],
+        },
+      });
+      return;
     }
-  })();
-
-  return async () => {
-    stopped = true;
-    ac.abort();
-    await Promise.allSettled([...active]);
-    await loop.catch(() => {});
-  };
+    if (name === 'gemini_usage') {
+      send({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          content: [{
+            type: 'text',
+            text: JSON.stringify({
+              plan: 'Pro',
+              current_usage: { percentage: state.currentPct, resets_at: 'Resets in 2 hours' },
+              weekly_limit: { percentage: state.weeklyPct, resets_at: 'Resets Dec 12' },
+              raw_summary: 'PRO | ' + state.currentPct + ' | ' + state.weeklyPct,
+            }),
+          }],
+        },
+      });
+      return;
+    }
+    if (name === 'gemini_delete_chat') {
+      send({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          content: [{ type: 'text', text: JSON.stringify({ deleted: true, chat_id: args.chat_id || 'mock_current_id' }) }],
+        },
+      });
+      return;
+    }
+    if (name === 'gemini_chat' || name === 'gemini_upload_and_ask') {
+      const chatId = 'mockchat001';
+      const deleted = Boolean(args.delete_after_chat);
+      const seqReplies = process.env.MOCK_FORCED_REPLIES ? JSON.parse(process.env.MOCK_FORCED_REPLIES) : null;
+      const seqIdx = state.calls.filter(c => c.name === 'gemini_chat' || c.name === 'gemini_upload_and_ask').length - 1;
+      const forcedReply = (seqReplies ? seqReplies[seqIdx] : '') || process.env.MOCK_FORCED_REPLY || '';
+      const callNames = state.calls.map(c => c.name).join(',');
+      const replyObj = {
+        prompt: args.prompt,
+        response: forcedReply || ('盲审意见：收到' + args.prompt.length + '字（tool=' + name + '|calls=' + callNames + '|new_chat=' + String(args.new_chat) + '|del=' + String(deleted) + '|model=' + String(args.model ?? 'default') + '|think=' + String(args.thinking_level ?? 'none') + '|files=' + String((args.file_paths || []).length) + '）'),
+        model: args.model || state.activeModel,
+        thinking_level: args.thinking_level || null,
+        duration_seconds: 2,
+        chat_id: chatId,
+        page_url: 'https://gemini.google.com/app/' + chatId + '?hl=en',
+        ...(deleted ? { deleted: true, cleanup: { deleted: true, chat_id: chatId } } : {}),
+      };
+      send({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          content: [{ type: 'text', text: JSON.stringify(replyObj) }],
+        },
+      });
+      return;
+    }
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        isError: true,
+        content: [{ type: 'text', text: JSON.stringify({ error: 'Unknown tool: ' + name }) }],
+      },
+    });
+  }
+});
+`;
+  fs.writeFileSync(scriptPath, code, 'utf8');
+  return scriptPath;
 }
 
-test('红队网页桥：支持健康检查、OpenAI 接口、模型/笔记透传与 /review 中文长文收发闭环', async () => {
-  const bridge = createBridgeServer({
-    port: 0,
-    maxConcurrent: 2,
-    minIntervalMs: 60,
-    minStartGapMs: 10,
-    pollTimeoutMs: 500,
-    waitConnectMs: 1000,
+test('自然语言发词与长文空行规整：说人话、无八股条条框框，同时保留 Quill 超长防卡顿折叠', () => {
+  assert.ok(!DEFAULT_REDTEAM_PROMPT.includes('红队审查 Skill'), '默认开场白不得再写机械指令');
+  assert.ok(!DEFAULT_REDTEAM_PROMPT.includes('## 【'), '默认开场白不得包含八股标题框');
+
+  const assembled = buildNaturalReviewPrompt({
+    novel: '原著第三章正文',
+    prepPack: '人物与世界观设定',
+    script: '第6集分场剧本内容',
+    storyboard: '第6集分镜描述',
   });
-  const addr = await bridge.listen();
-  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  assert.ok(!assembled.includes('## 【'), '材料拼接不得使用 ## 【...】 框框');
+  assert.ok(!assembled.includes('\n---\n'), '材料拼接不得插入 --- 分隔线');
+  assert.match(assembled, /这是对应的原著章节/);
+  assert.match(assembled, /这是前期的设定和背景资料/);
+  assert.match(assembled, /这是要你帮忙看的剧本/);
+  assert.match(assembled, /这是要你帮忙看的分镜和画面描述/);
+  assert.ok(
+    assembled.indexOf('这是要你帮忙看的剧本') < assembled.indexOf('这是前期的设定和背景资料')
+      && assembled.indexOf('这是前期的设定和背景资料') < assembled.indexOf('这是对应的原著章节'),
+    '必须满足「剧本在前、备稿在中、原著在后」的两步隔离盲审顺序',
+  );
 
-  const seenTasks = [];
-  const stopExt = startMockExtension(baseUrl, async task => {
-    seenTasks.push(task);
-    return {
-      ok: true,
-      pageUrl: 'https://gemini.google.com/app/test123',
-      reply: `【必改硬伤】已收到${task.prompt.length}字待审稿（槽位${task.slotIndex}|模型:${task.modelMode || '默认'}|笔记:${task.notebookName || '无'}）`,
-    };
-  });
+  const customOnly = buildNaturalReviewPrompt({ header: '帮我看看这段开场有没有抓人钩子：田啸推开门。' });
+  assert.equal(customOnly, '帮我看看这段开场有没有抓人钩子：田啸推开门。');
 
-  try {
-    await sleep(60);
-    const healthRes = await fetch(`${baseUrl}/health`);
-    assert.equal(healthRes.status, 200);
-    const health = await healthRes.json();
-    assert.equal(health.extensionConnected, true);
-    assert.equal(health.maxConcurrent, 2);
-    assert.equal(health.activeCount, 0);
-    assert.equal(health.busy, false);
-
-    const longChinese = '第6集分场测试正文：田啸进入黑牙猪领地。'.repeat(120);
-    const reviewRes = await fetch(`${baseUrl}/review`, {
-      method: 'POST',
-      headers: JSON_BRIDGE_HDR,
-      body: JSON.stringify({ prompt: longChinese, modelMode: 'pro', notebookName: 'IP004设定集' }),
-    });
-    assert.equal(reviewRes.status, 200);
-    const reviewBody = await reviewRes.json();
-    assert.equal(reviewBody.ok, true);
-    assert.equal(reviewBody.modelMode, 'carbon');
-    assert.equal(reviewBody.notebookName, 'IP004设定集');
-    assert.match(reviewBody.reply, /必改硬伤/);
-
-    const oaiRes = await fetch(`${baseUrl}/v1/chat/completions`, {
-      method: 'POST',
-      headers: JSON_BRIDGE_HDR,
-      body: JSON.stringify({
-        model: 'gemini-web-thinking',
-        notebook: '避坑池笔记',
-        messages: [
-          { role: 'system', content: '你是盲审官' },
-          { role: 'user', content: '请审阅第6集' },
-        ],
-      }),
-    });
-    assert.equal(oaiRes.status, 200);
-    const oaiBody = await oaiRes.json();
-    assert.equal(oaiBody.object, 'chat.completion');
-    assert.equal(oaiBody.choices[0].finish_reason, 'stop');
-    assert.match(oaiBody.choices[0].message.content, /模型:neon\|笔记:避坑池笔记/);
-    assert.equal(seenTasks[1].modelMode, 'neon');
-    assert.equal(seenTasks[1].notebookName, '避坑池笔记');
-  } finally {
-    await stopExt();
-    await bridge.close();
-  }
-});
-
-test('红队网页桥：支持双标签页2并发错峰分配，超额第3并发返回429，并强制单槽冷却间隔', async () => {
-  const minIntervalMs = 260;
-  const minStartGapMs = 60;
-  const bridge = createBridgeServer({
-    port: 0,
-    maxConcurrent: 2,
-    minIntervalMs,
-    minStartGapMs,
-    pollTimeoutMs: 500,
-    waitConnectMs: 1000,
-  });
-  const addr = await bridge.listen();
-  const baseUrl = `http://127.0.0.1:${addr.port}`;
-
-  const dispatchLogs = [];
-  const stopExt = startMockExtension(baseUrl, async task => {
-    dispatchLogs.push({ slotIndex: task.slotIndex, at: Date.now(), prompt: task.prompt });
-    await sleep(180);
-    return { ok: true, reply: `槽位${task.slotIndex}完成`, pageUrl: 'https://gemini.google.com/app' };
-  });
-
-  try {
-    await sleep(60);
-    const p1 = fetch(`${baseUrl}/review`, {
-      method: 'POST',
-      headers: JSON_BRIDGE_HDR,
-      body: JSON.stringify({ prompt: '第一条任务' }),
-    });
-    await sleep(20);
-    const p2 = fetch(`${baseUrl}/review`, {
-      method: 'POST',
-      headers: JSON_BRIDGE_HDR,
-      body: JSON.stringify({ prompt: '第二条并发任务' }),
-    });
-
-    await sleep(30);
-    const thirdRes = await fetch(`${baseUrl}/review`, {
-      method: 'POST',
-      headers: JSON_BRIDGE_HDR,
-      body: JSON.stringify({ prompt: '超额第三条并发' }),
-    });
-    assert.equal(thirdRes.status, 429);
-    const thirdBody = await thirdRes.json();
-    assert.equal(thirdBody.code, 'BUSY_NO_CONCURRENCY');
-
-    const [res1, res2] = await Promise.all([p1, p2]);
-    assert.equal(res1.status, 200);
-    assert.equal(res2.status, 200);
-    const b1 = await res1.json();
-    const b2 = await res2.json();
-    assert.deepEqual([b1.slotIndex, b2.slotIndex].sort(), [0, 1]);
-    assert.ok(dispatchLogs[1].at - dispatchLogs[0].at >= minStartGapMs - 20);
-
-    // 紧接着同一批次继续连发 2 条，验证单槽强制遵守冷却间隔
-    const p4 = fetch(`${baseUrl}/review`, {
-      method: 'POST',
-      headers: JSON_BRIDGE_HDR,
-      body: JSON.stringify({ prompt: '第四条（应触发单槽冷却）' }),
-    });
-    const res4 = await p4;
-    assert.equal(res4.status, 200);
-    const b4 = await res4.json();
-    assert.ok(b4.cooldownMsApplied > 0);
-  } finally {
-    await stopExt();
-    await bridge.close();
-  }
-});
-
-test('红队网页桥：支持 /bridge/reload-extension 热重载下发，且遇 403 验证立即急停不重试', async () => {
-  const bridge = createBridgeServer({
-    port: 0,
-    maxConcurrent: 2,
-    minIntervalMs: 50,
-    minStartGapMs: 10,
-    pollTimeoutMs: 500,
-    waitConnectMs: 1000,
-  });
-  const addr = await bridge.listen();
-  const baseUrl = `http://127.0.0.1:${addr.port}`;
-
-  let dispatchCount = 0;
-  let reloadReceived = false;
-  const stopExt = startMockExtension(baseUrl, async task => {
-    if (task.reloadExtension) {
-      reloadReceived = true;
-      return {};
-    }
-    dispatchCount += 1;
-    return {
-      ok: false,
-      code: 'AUTH_OR_CHALLENGE_REQUIRED',
-      error: '检测到登录或验证框，已立即停止',
-    };
-  });
-
-  try {
-    await sleep(60);
-    const reloadRes = await fetch(`${baseUrl}/bridge/reload-extension`, { method: 'POST', headers: BRIDGE_HDR });
-    assert.equal(reloadRes.status, 200);
-    await sleep(60);
-    assert.equal(reloadReceived, true);
-
-    const res = await fetch(`${baseUrl}/review`, {
-      method: 'POST',
-      headers: JSON_BRIDGE_HDR,
-      body: JSON.stringify({ prompt: '待审内容' }),
-    });
-    assert.equal(res.status, 403);
-    const body = await res.json();
-    assert.equal(body.code, 'AUTH_OR_CHALLENGE_REQUIRED');
-    assert.equal(dispatchCount, 1);
-  } finally {
-    await stopExt();
-    await bridge.close();
-  }
-});
-
-test('[C1] 红队网页桥安全加固：拦截非法 Host / 网页 Origin / 缺失桥接头 / 非法 targetUrl，并硬钳制并发<=2', async () => {
-  const bridge = createBridgeServer({
-    port: 0,
-    maxConcurrent: 5, // 应强制钳制为 2
-    minIntervalMs: 30,
-    minStartGapMs: 5,
-    pollTimeoutMs: 400,
-    waitConnectMs: 500,
-  });
-  const addr = await bridge.listen();
-  const baseUrl = `http://127.0.0.1:${addr.port}`;
-
-  try {
-    // 1. maxConcurrent > 2 自动钳制为 2
-    const healthRes = await fetch(`${baseUrl}/health`);
-    assert.equal(healthRes.status, 200);
-    const health = await healthRes.json();
-    assert.equal(health.maxConcurrent, 2, 'maxConcurrent 必须硬钳制 <= 2');
-
-    // 2. 非法 Host（防 DNS Rebinding）返回 403
-    const badHost = await rawHttpRequest({
-      port: addr.port,
-      method: 'GET',
-      path: '/bridge/next-task',
-      headers: { Host: `evil.rebind.example:${addr.port}`, 'X-Studio-Bridge': '1' },
-    });
-    assert.equal(badHost.status, 403);
-    assert.equal(badHost.json?.code, 'FORBIDDEN_HOST');
-
-    // 3. 普通网页 Origin 返回 403；浏览器扩展 Origin + OPTIONS 预检放行 204
-    const webOrigin = await rawHttpRequest({
-      port: addr.port,
-      method: 'POST',
-      path: '/review',
-      headers: {
-        Host: `127.0.0.1:${addr.port}`,
-        Origin: 'https://malicious.site',
-        'Content-Type': 'application/json',
-        'X-Studio-Bridge': '1',
-      },
-      body: JSON.stringify({ prompt: '偷发请求' }),
-    });
-    assert.equal(webOrigin.status, 403);
-    assert.equal(webOrigin.json?.code, 'FORBIDDEN_ORIGIN');
-
-    const extPreflight = await rawHttpRequest({
-      port: addr.port,
-      method: 'OPTIONS',
-      path: '/bridge/task-result',
-      headers: {
-        Host: `127.0.0.1:${addr.port}`,
-        Origin: 'chrome-extension://abcdefghijklmnop',
-      },
-    });
-    assert.equal(extPreflight.status, 204);
-    assert.equal(extPreflight.headers['access-control-allow-origin'], 'chrome-extension://abcdefghijklmnop');
-    assert.match(String(extPreflight.headers['access-control-allow-headers'] || ''), /X-Studio-Bridge/i);
-
-    // 4. 缺失 X-Studio-Bridge: 1 请求头返回 403（覆盖 /review, /v1/chat/completions, /bridge/*）
-    for (const [method, reqPath] of [
-      ['POST', '/review'],
-      ['POST', '/v1/chat/completions'],
-      ['GET', '/bridge/next-task'],
-      ['POST', '/bridge/reload-extension'],
-    ]) {
-      const noHdr = await rawHttpRequest({
-        port: addr.port,
-        method,
-        path: reqPath,
-        headers: { Host: `127.0.0.1:${addr.port}`, 'Content-Type': 'application/json' },
-        body: method === 'POST' ? '{}' : null,
-      });
-      assert.equal(noHdr.status, 403, `${method} ${reqPath} 缺失桥接头应返回 403`);
-      assert.equal(noHdr.json?.code, 'MISSING_BRIDGE_HEADER');
-    }
-
-    // 4b. /bridge/* 带合法扩展 Origin（chrome-extension:// / moz-extension://）时兼容未热重载旧扩展，无 X-Studio-Bridge 也放行
-    const legacyExtPoll = await rawHttpRequest({
-      port: addr.port,
-      method: 'GET',
-      path: '/bridge/next-task?version=1.2.0&idleOnly=1',
-      headers: {
-        Host: `127.0.0.1:${addr.port}`,
-        Origin: 'chrome-extension://abcdefghijklmnop',
-      },
-    });
-    assert.equal(legacyExtPoll.status, 200, '已加载扩展带合法 chrome-extension:// Origin 访问 /bridge/* 应兼容放行');
-    assert.equal(legacyExtPoll.json?.idle, true);
-
-    const webBridgePoll = await rawHttpRequest({
-      port: addr.port,
-      method: 'GET',
-      path: '/bridge/next-task?idleOnly=1',
-      headers: {
-        Host: `127.0.0.1:${addr.port}`,
-        Origin: 'https://malicious.site',
-        'X-Studio-Bridge': '1',
-      },
-    });
-    assert.equal(webBridgePoll.status, 403, '网页 Origin 访问 /bridge/* 一律返回 403');
-    assert.equal(webBridgePoll.json?.code, 'FORBIDDEN_ORIGIN');
-
-    // 5. /review 非法 targetUrl 返回 400
-    const badUrlRes = await fetch(`${baseUrl}/review`, {
-      method: 'POST',
-      headers: JSON_BRIDGE_HDR,
-      body: JSON.stringify({ prompt: '测试', targetUrl: 'https://evil.example/phish' }),
-    });
-    assert.equal(badUrlRes.status, 400);
-    const badUrlBody = await badUrlRes.json();
-    assert.equal(badUrlBody.code, 'INVALID_TARGET_URL');
-
-    // 6. manifest.json 不再包含未使用的 storage 权限
-    const manifestPath = fileURLToPath(new URL('../源码/红队网页桥/extension/manifest.json', import.meta.url));
-    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-    assert.ok(!manifest.permissions.includes('storage'), 'manifest.json 应移除未使用的 storage 权限');
-  } finally {
-    await bridge.close();
-  }
-});
-
-test('红队网页桥防重发与长文空行规整：压实超长多空行文本，扩展取消 Enter+点击双连击并拉齐版本', () => {
-  // 1) 短文保留正常段间空行，仅压 3 个以上连续空行
   const shortText = '第一段\n\n\n\n第二段  \r\n\r\n第三段';
   assert.equal(compactPromptForWeb(shortText), '第一段\n\n第二段\n\n第三段');
 
-  // 2) 超 8000 字且含 >40 空行的长文自动折叠空行，防止 Quill 生成数百个空段落卡顿
-  const longWithBlanks = Array.from({ length: 120 }, (_, i) => `第${i + 1}段正文内容，用来模拟未压实的长篇原著与剧本文本块，长度足够超过八千字阈值。`.repeat(2)).join('\n\n');
+  const longWithBlanks = Array.from(
+    { length: 120 },
+    (_, i) => `第${i + 1}段正文内容，用来模拟未压实的长篇原著与剧本文本块，长度足够超过八千字阈值。`.repeat(2),
+  ).join('\n\n');
   assert.ok(longWithBlanks.length > 8000);
   const compacted = compactPromptForWeb(longWithBlanks);
-  assert.ok(!compacted.includes('\n\n'), '超长多空行文本应折叠空行以防 Quill 重排卡顿');
+  assert.ok(!compacted.includes('\n\n'));
   assert.equal(compacted.split('\n').length, 120);
-
-  // 3) 扩展版本一致，已移除 Enter+click 双连击 pageRetrySubmit，并补齐 editorCleared / pathChanged 判据
-  const manifestPath = fileURLToPath(new URL('../源码/红队网页桥/extension/manifest.json', import.meta.url));
-  const bgPath = fileURLToPath(new URL('../源码/红队网页桥/extension/background.js', import.meta.url));
-  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-  const bgCode = fs.readFileSync(bgPath, 'utf8');
-  assert.match(bgCode, new RegExp(`const EXT_VERSION = '${manifest.version.replace(/\./g, '\\.')}';`));
-  assert.ok(!bgCode.includes('function pageRetrySubmit'), '应移除易触发双重发送的 pageRetrySubmit');
-  assert.ok(bgCode.includes('editorCleared') && bgCode.includes('pathChanged'), '发送确认需包含输入框清空与路径跳转判据');
 });
 
-test('红队网页桥默认优先 carbon，支持 keep 显式保留与不可用自动顺位回退 neon', async () => {
-  assert.equal(resolveReviewModelMode(undefined), 'carbon');
-  assert.equal(resolveReviewModelMode(''), 'carbon');
-  assert.equal(resolveReviewModelMode('keep'), '');
-  assert.equal(resolveReviewModelMode('neon'), 'neon');
+test('模型枚举兼容与软拒答识别：工作室别名安全走默认档、拦截通用拒答模板', () => {
+  assert.equal(resolveReviewModelMode(undefined).mcpModel, null);
+  assert.equal(resolveReviewModelMode('carbon').mcpModel, '4 Carbon');
+  assert.equal(resolveReviewModelMode('neon').mcpModel, '4 Neon');
+  assert.equal(resolveReviewModelMode('keep').mcpModel, null);
+  assert.equal(resolveReviewModelMode('pro').mcpModel, '3.1 Pro');
+  assert.equal(resolveReviewModelMode('4 Argon').mcpModel, '4 Argon');
+  assert.equal(resolveReviewModelMode('flash').mcpModel, '3.8 Flash');
+  assert.equal(resolveReviewModelMode('quality-first').autoSelect, true);
+  assert.equal(resolveReviewModelMode('择强').autoSelect, true);
+  assert.equal(resolveReviewModelMode('carobn').unknown, true);
 
-  const bridge = createBridgeServer({
-    port: 0,
-    maxConcurrent: 2,
-    minIntervalMs: 30,
-    minStartGapMs: 5,
-    pollTimeoutMs: 400,
-    waitConnectMs: 1000,
-  });
-  const addr = await bridge.listen();
-  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  assert.equal(detectWebSoftRefusal('我只是一个语言模型，无法提供这方面的帮助。'), true);
+  assert.equal(detectWebSoftRefusal('我只是一个语言模型，理解不了这个问题，因此没法帮上忙。'), true);
+  assert.equal(detectWebSoftRefusal('我只是一个语言模型，不具备这方面的信息或能力，因此没法帮到你。'), true);
+  assert.equal(detectWebSoftRefusal('由于程序代码的局限，我没法办到。'), true);
+  assert.equal(detectWebSoftRefusal('我只会生成文本，你提出的问题超出了我的程序逻辑范畴。'), true);
+  assert.equal(detectWebSoftRefusal('我只是一个文本 AI，在这方面没法帮到你。'), true);
+  assert.equal(detectWebSoftRefusal('我无法提供这方面的帮助，因为我只是一个语言模型。'), true);
+  assert.equal(detectWebSoftRefusal('我是一个文本 AI，这超出了我的能力范围。'), true);
+  assert.equal(detectWebSoftRefusal('我无法提供这方面的帮助。'), true);
+  assert.equal(detectWebSoftRefusal('抱歉，我没法帮到你。'), true);
+  assert.equal(detectWebSoftRefusal("Sorry, I can't help with that."), true);
+  assert.equal(detectWebSoftRefusal('这场台词我无法接受，节奏太慢，建议直接进冲突。'), false);
+  assert.equal(detectWebSoftRefusal('这段漫剧开场节奏有点慢，不像真人说话，有点像语言模型写的，建议删掉废话直接给冲突。'), false);
 
-  const seenModes = [];
-  const stopExt = startMockExtension(baseUrl, async task => {
-    seenModes.push(task.modelMode);
-    if (seenModes.length === 3 && task.modelMode === 'carbon') {
-      return { ok: false, code: 'MODEL_NOT_FOUND', error: '网页模型菜单中未匹配到 carbon 档位' };
-    }
-    return {
-      ok: true,
-      pageUrl: 'https://gemini.google.com/app/carbon-test',
-      reply: `实选模型:${task.modelMode ?? 'keep'}`,
-    };
-  });
+  assert.equal(detectSafetyPolicyRefusal('抱歉，我无法生成或协助处理包含暴力与血腥伤害的内容，这违反了安全政策。'), true);
+  assert.equal(detectSafetyPolicyRefusal('抱歉，我无法回答涉及敏感话题或政策限制的问题。'), true);
+  assert.equal(detectSafetyPolicyRefusal('Sorry, I cannot fulfill this request as it involves graphic violence and violates our safety policy.'), true);
+  assert.equal(detectSafetyPolicyRefusal('我只是一个语言模型，无法提供这方面的帮助。'), false);
+  assert.equal(
+    detectSafetyPolicyRefusal('【必改硬伤 P0】本场第3句涉及平台防血腥借位红线：请改用树干遮挡＋声音链表现二次因果，切勿直拍伤处；其余节奏顺畅，可直接开拍。'.repeat(3)),
+    false,
+  );
 
+  assert.equal(resolveThinkingLevel(undefined), 'high', '效果优先默认自动锁定 High 最高思考深度');
+  assert.equal(resolveThinkingLevel(''), 'high');
+  assert.equal(resolveThinkingLevel('HIGH'), 'high');
+  assert.equal(resolveThinkingLevel('keep'), null);
+  assert.throws(() => resolveThinkingLevel('ultra'), /不支持的思考深度/);
+
+  assert.equal(
+    selectQualityFirstModel({ active_model: '4 Hydrogen', models_available: ['Code & complex work - 4 Carbon', 'Deeper analysis - 4 Neon'] }).mcpModel,
+    '4 Neon',
+    '效果优先：文稿/分镜盲审默认优先 4 Neon（速度与文感最优）',
+  );
+  assert.equal(
+    selectQualityFirstModel({ active_model: '4 Hydrogen', models_available: ['Code & complex work - 4 Carbon', 'Everyday help - 4 Hydrogen'] }).mcpModel,
+    '4 Carbon',
+    '效果优先：无 Neon 有 4 Carbon 时选 4 Carbon',
+  );
+  assert.equal(
+    selectQualityFirstModel({ active_model: '3.8 Flash', models_available: ['4 Argon', '3.1 Pro', '3.8 Flash'] }).mcpModel,
+    '4 Argon',
+    '效果优先：无 Carbon 有 4 Argon 时自动择强',
+  );
+  assert.equal(
+    selectQualityFirstModel({ active_model: '3.8 Flash', models_available: ['3.1 Pro', '3.8 Flash'] }).mcpModel,
+    '3.1 Pro',
+    '效果优先：无 Carbon/Argon/Neon 有 3.1 Pro 时择 3.1 Pro',
+  );
+  const weakWarn = selectQualityFirstModel({ active_model: '4 Hydrogen', models_available: ['Everyday help - 4 Hydrogen'] });
+  assert.equal(weakWarn.mcpModel, null);
+  assert.match(weakWarn.warning, /轻量档/);
+
+  assert.equal(parseNumericFlag('30000', '冷却', 30000, { min: 0 }), 30000);
+  assert.throws(() => parseNumericFlag('abc', '冷却', 6000, { min: 0 }), /无效/);
+  assert.throws(() => parseNumericFlag('10', '超时', 300, { min: 20 }), /无效/);
+});
+
+test('MCP Stdio 通信闭环：彻底无查额度、默认极简零多余点击（不探菜单/不删历史），多步择强步间停顿与软风控拦截正常生效', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-gemini-mcp-test-'));
   try {
-    await sleep(60);
+    const mockScript = createMockMcpServerScript(tmpDir);
 
-    // 1. /review 未传 modelMode 时默认下发 carbon
-    const defRes = await fetch(`${baseUrl}/review`, {
-      method: 'POST',
-      headers: JSON_BRIDGE_HDR,
-      body: JSON.stringify({ prompt: '未指定模型的默认盲审' }),
-    });
-    assert.equal(defRes.status, 200);
-    const defBody = await defRes.json();
-    assert.equal(defBody.modelMode, 'carbon');
-    assert.equal(defBody.reply, '实选模型:carbon');
+    // 1) 默认模式：只调用 1 次 gemini_chat（彻底不查 gemini_usage、不调 gemini_status、默认锁定 thinking_level='high'、delete_after_chat=false）
+    const clientMinimal = createMcpStdioClient({ command: process.execPath, args: [mockScript] });
+    try {
+      const { data } = await requestReviewViaMcp(clientMinimal, {
+        prompt: '帮我看看这段剧本节奏顺不顺',
+      });
+      assert.equal(data.ok, true);
+      assert.equal(data.newChat, true);
+      assert.equal(data.toolUsed, 'gemini_chat');
+      assert.equal(data.thinkingLevel, 'high');
+      assert.equal(data.deleteAfterChat, false);
+      assert.equal(data.deleted, false);
+      assert.match(data.reply, /tool=gemini_chat\|calls=gemini_chat\|new_chat=true\|del=false\|model=default\|think=high/);
+    } finally {
+      await clientMinimal.close();
+    }
 
-    // 2. 显式传 modelMode: 'keep' 时保留浏览器当前模型 (null)
-    const keepRes = await fetch(`${baseUrl}/review`, {
-      method: 'POST',
-      headers: JSON_BRIDGE_HDR,
-      body: JSON.stringify({ prompt: '显式保留当前页模型', modelMode: 'keep' }),
-    });
-    assert.equal(keepRes.status, 200);
-    const keepBody = await keepRes.json();
-    assert.equal(keepBody.modelMode, null);
-    assert.equal(keepBody.reply, '实选模型:keep');
+    // 2) 显式择强多步调用（gemini_status -> 步间停顿 -> gemini_chat）与显式指定模型/思考深度/自动清理/附件
+    const client1 = createMcpStdioClient({ command: process.execPath, args: [mockScript] });
+    try {
+      const t0 = Date.now();
+      const { data: autoRes } = await requestReviewViaMcp(client1, {
+        prompt: '显式择强测试',
+        modelMode: '择强',
+        thinkingLevel: 'high',
+        resetChat: true,
+        deleteAfterChat: true,
+      }, { stepIntervalMs: 120 });
+      assert.ok(Date.now() - t0 >= 100, '显式开启多步调用时应在步间加入冷却停顿');
+      assert.equal(autoRes.ok, true);
+      assert.equal(autoRes.newChat, true);
+      assert.equal(autoRes.toolUsed, 'gemini_chat');
+      assert.equal(autoRes.modelMode, '4 Neon');
+      assert.equal(autoRes.thinkingLevel, 'high');
+      assert.equal(autoRes.deleteAfterChat, true);
+      assert.equal(autoRes.deleted, true);
+      assert.equal(autoRes.chatId, 'mockchat001');
+      assert.match(autoRes.reply, /tool=gemini_chat\|calls=gemini_status,gemini_chat\|new_chat=true\|del=false\|model=4 Neon\|think=high/);
 
-    // 3. CLI 客户端遇到 carbon 返回 MODEL_NOT_FOUND 时自动顺位回退至 neon
-    const { data: fbData, fallbackUsed } = await requestReviewWithFallback(fetch, `${baseUrl}/`, {
-      prompt: 'carbon 不可用自动回退测试',
-      modelMode: resolveReviewModelMode(undefined),
+      // 显式复用对话 + 传附件 -> gemini_upload_and_ask(new_chat=false, delete_after_chat=false)
+      const attachFile = path.join(tmpDir, 'sample.md');
+      fs.writeFileSync(attachFile, '附件正文', 'utf8');
+      const { data: uploadRes } = await requestReviewViaMcp(client1, {
+        prompt: '看看我附的这份文件',
+        modelMode: 'pro',
+        thinkingLevel: 'high',
+        resetChat: false,
+        filePaths: [attachFile],
+      });
+      assert.equal(uploadRes.toolUsed, 'gemini_upload_and_ask');
+      assert.equal(uploadRes.newChat, false);
+      assert.equal(uploadRes.deleteAfterChat, false);
+      assert.equal(uploadRes.deleted, false);
+      assert.match(uploadRes.reply, /tool=gemini_upload_and_ask\|.*new_chat=false\|del=false\|model=3\.1 Pro\|think=high\|files=1/);
+
+      // 不支持的参数明确报错，不静默忽略
+      await assert.rejects(
+        () => requestReviewViaMcp(client1, { prompt: '测试', targetUrl: 'https://gemini.google.com/gem/abc' }),
+        /暂不支持 --gem/,
+      );
+      await assert.rejects(
+        () => requestReviewViaMcp(client1, { prompt: '测试', notebookName: '设定笔记' }),
+        /暂不支持 --笔记/,
+      );
+    } finally {
+      await client1.close();
+    }
+
+    // 3) 统一断链重试：通用软拒答与缺失期望标记均严禁同窗发「继续」，一律废弃污染会话以 new_chat=true + 中性上下文重试最多 1 次
+    const clientContinueOk = createMcpStdioClient({
+      command: process.execPath,
+      args: [mockScript],
+      env: { MOCK_FORCED_REPLIES: JSON.stringify(['由于程序代码的局限，我没法办到。', '']) },
     });
-    assert.equal(fallbackUsed, true);
-    assert.equal(fbData.modelMode, 'neon');
-    assert.equal(fbData.reply, '实选模型:neon');
-    assert.deepEqual(seenModes, ['carbon', null, 'carbon', 'neon']);
+    try {
+      const { data: recovered } = await requestReviewViaMcp(
+        clientContinueOk,
+        { prompt: '软拒答断链重试测试', neutralContext: 'EP04 野外保存火种' },
+        { stepIntervalMs: 30, onWarn: () => {} },
+      );
+      assert.equal(recovered.ok, true);
+      assert.equal(recovered.recoveredByFreshSession, true);
+      assert.equal(recovered.recoveredByContinue, false);
+      assert.match(recovered.reply, /calls=gemini_chat,gemini_chat\|new_chat=true/);
+    } finally {
+      await clientContinueOk.close();
+    }
+
+    const clientContinueAutoDel = createMcpStdioClient({
+      command: process.execPath,
+      args: [mockScript],
+      env: { MOCK_FORCED_REPLIES: JSON.stringify(['我只是一个语言模型，不具备这方面的信息或能力，因此没法帮到你。', '']) },
+    });
+    try {
+      const { data: recoveredDel } = await requestReviewViaMcp(
+        clientContinueAutoDel,
+        { prompt: '自动清理模式下软拒答断链重试测试', deleteAfterChat: true },
+        { stepIntervalMs: 30, onWarn: () => {} },
+      );
+      assert.equal(recoveredDel.ok, true);
+      assert.equal(recoveredDel.recoveredByFreshSession, true);
+      assert.equal(recoveredDel.recoveredByContinue, false);
+      assert.equal(recoveredDel.deleted, true);
+      assert.match(recoveredDel.reply, /calls=gemini_chat,gemini_chat\|new_chat=true\|del=true/);
+    } finally {
+      await clientContinueAutoDel.close();
+    }
+
+    const clientRefusal = createMcpStdioClient({
+      command: process.execPath,
+      args: [mockScript],
+      env: { MOCK_FORCED_REPLY: '我只是一个语言模型，无法提供这方面的帮助。' },
+    });
+    try {
+      await assert.rejects(
+        () => requestReviewViaMcp(clientRefusal, { prompt: '软风控拦截测试' }, { stepIntervalMs: 30, onWarn: () => {} }),
+        err => err.code === 'WEB_SOFT_REFUSAL' && /通用软拒答/.test(err.message),
+      );
+    } finally {
+      await clientRefusal.close();
+    }
+
+    // 4) 内容安全策略拒答与缺失期望标记：断链 new_chat=true 重试（保留原附件）；遇阻跳过模式下落盘 manual_check_safety_blocked 不中断批处理
+    const attachSafeFile = path.join(tmpDir, 'combat.md');
+    fs.writeFileSync(attachSafeFile, '野外保存火种分镜', 'utf8');
+    const clientSafetyOk = createMcpStdioClient({
+      command: process.execPath,
+      args: [mockScript],
+      env: { MOCK_FORCED_REPLIES: JSON.stringify(['抱歉，我无法处理包含暴力伤害的内容，这不符合安全政策。', '<<<MEDIA_AUDIT_JSON>>>{"verdict":"PASS","items":[]}<<<END_MEDIA_AUDIT_JSON>>>']) },
+    });
+    try {
+      const { data: safeRecovered } = await requestReviewViaMcp(
+        clientSafetyOk,
+        {
+          prompt: '帮我审这场动作分镜',
+          filePaths: [attachSafeFile],
+          requiredMarker: '<<<MEDIA_AUDIT_JSON>>>',
+          neutralContext: 'EP04 古法保存火种特写',
+        },
+        { stepIntervalMs: 30, onWarn: () => {} },
+      );
+      assert.equal(safeRecovered.ok, true);
+      assert.equal(safeRecovered.recoveredByFreshSession, true);
+      assert.equal(safeRecovered.recoveredByContinue, false);
+      assert.match(safeRecovered.reply, /<<<MEDIA_AUDIT_JSON>>>/);
+    } finally {
+      await clientSafetyOk.close();
+    }
+
+    const clientSkipBlocked = createMcpStdioClient({
+      command: process.execPath,
+      args: [mockScript],
+      env: { MOCK_FORCED_REPLY: '我只是一个文本 AI，在这方面没法帮到你。' },
+    });
+    try {
+      const blockedDir = path.join(tmpDir, 'blocked_logs');
+      const { data: skippedRes } = await requestReviewViaMcp(
+        clientSkipBlocked,
+        {
+          prompt: '高敏镜头二次拦截跳过测试',
+          clipId: 'EP4-EM02_5s_1080p.mp4',
+          requiredMarker: '<<<MEDIA_AUDIT_JSON>>>',
+          skipOnBlocked: true,
+        },
+        { stepIntervalMs: 20, onWarn: () => {}, blockedLogDir: blockedDir },
+      );
+      assert.equal(skippedRes.ok, false);
+      assert.equal(skippedRes.skipped, true);
+      assert.equal(skippedRes.status, 'manual_check_safety_blocked');
+      assert.equal(skippedRes.clipId, 'EP4-EM02_5s_1080p.mp4');
+      assert.ok(fs.existsSync(skippedRes.blockedLogPath));
+      const logLine = JSON.parse(fs.readFileSync(skippedRes.blockedLogPath, 'utf8').trim());
+      assert.equal(logLine.clip_id, 'EP4-EM02_5s_1080p.mp4');
+      assert.equal(logLine.status, 'manual_check_safety_blocked');
+    } finally {
+      await clientSkipBlocked.close();
+    }
+
+    const clientSafetyFail = createMcpStdioClient({
+      command: process.execPath,
+      args: [mockScript],
+      env: { MOCK_FORCED_REPLY: '抱歉，我无法生成或讨论涉及暴力血腥的内容，请遵守安全准则。' },
+    });
+    try {
+      await assert.rejects(
+        () => requestReviewViaMcp(clientSafetyFail, { prompt: '连续安全拦截测试' }, { stepIntervalMs: 30, onWarn: () => {} }),
+        err => err.code === 'WEB_SAFETY_REFUSAL' && /内容安全过滤/.test(err.message),
+      );
+    } finally {
+      await clientSafetyFail.close();
+    }
   } finally {
-    await stopExt();
-    await bridge.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('跨进程严格串行锁与冷却间隔：并发任务严格排队且第二轮遵守冷却间隔，自动清理失效死锁', async () => {
+  const lockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-redteam-lock-'));
+  try {
+    // 预埋一个不存在 PID 的陈旧锁文件，验证自动恢复不死锁
+    fs.writeFileSync(path.join(lockDir, '串行锁.lock'), JSON.stringify({ pid: 999999, createdAt: Date.now() }), 'utf8');
+
+    const events = [];
+    const p1 = withSerialCooldownLock(
+      async ({ cooldownMsApplied }) => {
+        events.push({ task: 1, phase: 'start', at: Date.now(), cooldownMsApplied });
+        await new Promise(r => setTimeout(r, 90));
+        events.push({ task: 1, phase: 'end', at: Date.now() });
+        return 'ok1';
+      },
+      { lockDir, cooldownMs: 160, pollMs: 20 },
+    );
+
+    await new Promise(r => setTimeout(r, 25));
+    const p2 = withSerialCooldownLock(
+      async ({ cooldownMsApplied }) => {
+        events.push({ task: 2, phase: 'start', at: Date.now(), cooldownMsApplied });
+        await new Promise(r => setTimeout(r, 20));
+        events.push({ task: 2, phase: 'end', at: Date.now() });
+        return 'ok2';
+      },
+      { lockDir, cooldownMs: 160, pollMs: 20 },
+    );
+
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1, 'ok1');
+    assert.equal(r2, 'ok2');
+    assert.deepEqual(events.map(e => `${e.task}:${e.phase}`), ['1:start', '1:end', '2:start', '2:end']);
+    const gap = events[2].at - events[1].at;
+    assert.ok(gap >= 130, `第二轮应等待冷却间隔，实际间隔 ${gap}ms`);
+    assert.ok(events[2].cooldownMsApplied > 0);
+    assert.ok(!fs.existsSync(path.join(lockDir, '串行锁.lock')), '完成后必须释放锁文件');
+    assert.ok(fs.existsSync(path.join(lockDir, '冷却状态.json')), '完成后必须持久化冷却时间戳');
+  } finally {
+    fs.rmSync(lockDir, { recursive: true, force: true });
+  }
+});
+
+test('CLI 端到端冒烟与旧通信层清退核验：读取 mcp_config.json、输出标准回执、确认旧 18765 与扩展已移除', async () => {
+  // 1) 确认旧通信层文件已彻底清退
+  assert.ok(!fs.existsSync(path.join(BRIDGE_DIR, '服务.mjs')), '旧 18765 服务.mjs 应已删除');
+  assert.ok(!fs.existsSync(path.join(BRIDGE_DIR, 'extension')), '旧浏览器扩展目录 extension/ 应已删除');
+
+  // 2) 用临时 mcp_config.json 驱动真实 CLI 子命令 status / usage / review / start(deprecated)
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-redteam-cli-'));
+  try {
+    const mockScript = createMockMcpServerScript(tmpDir);
+    const mcpCfgPath = path.join(tmpDir, 'mcp_config.json');
+    fs.writeFileSync(
+      mcpCfgPath,
+      JSON.stringify({
+        mcpServers: {
+          gemini: {
+            command: process.execPath,
+            args: [mockScript],
+            env: {
+              GEMINI_MCP_BROWSER: 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+              GEMINI_MCP_USER_DATA_DIR: path.join(tmpDir, 'profile'),
+              GEMINI_MCP_PROFILE: 'Profile 1',
+              GEMINI_MCP_CDP_PORT: '9333',
+            },
+          },
+        },
+      }, null, 2),
+      'utf8',
+    );
+
+    const loaded = loadGeminiMcpConfig({ configPath: mcpCfgPath, env: {} });
+    assert.equal(loaded.configured, true);
+    assert.equal(loaded.args[0], mockScript);
+
+    const childEnv = {
+      ...process.env,
+      STUDIO_MCP_CONFIG_PATH: mcpCfgPath,
+      STUDIO_REDTEAM_LOG_DIR: path.join(tmpDir, 'lock-state'),
+    };
+
+    const statusOut = JSON.parse(
+      execFileSync(process.execPath, [CLI_SCRIPT, 'status'], { encoding: 'utf8', env: childEnv }),
+    );
+    assert.equal(statusOut.transport, '@ferrianes/gemini-mcp');
+    assert.equal(statusOut.status.connected, true);
+    assert.equal('usage' in statusOut, false, 'status 已彻底移除查额度');
+
+    const deprecatedOut = JSON.parse(
+      execFileSync(process.execPath, [CLI_SCRIPT, 'start'], { encoding: 'utf8', env: childEnv }),
+    );
+    assert.equal(deprecatedOut.deprecated, true);
+
+    const scriptFile = path.join(tmpDir, 'ep_test.md');
+    const receiptFile = path.join(tmpDir, 'receipt.md');
+    fs.writeFileSync(scriptFile, '田啸一脚踹开破木门。', 'utf8');
+
+    const reviewStdout = execFileSync(
+      process.execPath,
+      [CLI_SCRIPT, 'review', '--剧本', scriptFile, '--冷却', '0', '--输出', receiptFile],
+      { encoding: 'utf8', env: childEnv },
+    );
+    assert.match(reviewStdout, /盲审意见：收到/);
+    assert.match(reviewStdout, /calls=gemini_chat\|new_chat=true\|del=false\|model=default\|think=high/);
+
+    const delOut = JSON.parse(
+      execFileSync(process.execPath, [CLI_SCRIPT, 'delete', '--id', 'abc123'], { encoding: 'utf8', env: childEnv }),
+    );
+    assert.equal(delOut.deleted, true);
+    assert.equal(delOut.chat_id, 'abc123');
+
+    const receiptText = fs.readFileSync(receiptFile, 'utf8');
+    assert.match(receiptText, /^# 红队网页盲审回执/);
+    assert.match(receiptText, /- 来源页面：https:\/\/gemini\.google\.com\/app\/mockchat001\?hl=en/);
+    assert.match(receiptText, /- 模型档位：4 Carbon/);
+
+    // 验证触发 WEB_SOFT_REFUSAL 后自动写入安全退避期，后续调用直接本地拦截不碰网络
+    const backoffDir = path.join(tmpDir, 'backoff_lock');
+    await assert.rejects(
+      () => withSerialCooldownLock(async () => {
+        const e = new Error('soft refusal');
+        e.code = 'WEB_SOFT_REFUSAL';
+        throw e;
+      }, { lockDir: backoffDir, cooldownMs: 0, softRefusalBackoffMs: 60000 }),
+      /soft refusal/,
+    );
+    await assert.rejects(
+      () => withSerialCooldownLock(async () => 'should not run', { lockDir: backoffDir, cooldownMs: 0 }),
+      err => err.code === 'WEB_BACKOFF_ACTIVE' && /自动安全退避期/.test(err.message),
+    );
+
+    const safetyBackoffDir = path.join(tmpDir, 'safety_backoff_lock');
+    await assert.rejects(
+      () => withSerialCooldownLock(async () => {
+        const e = new Error('safety refusal');
+        e.code = 'WEB_SAFETY_REFUSAL';
+        throw e;
+      }, { lockDir: safetyBackoffDir, cooldownMs: 0, softRefusalBackoffMs: 60000 }),
+      /safety refusal/,
+    );
+    await assert.rejects(
+      () => withSerialCooldownLock(async () => 'should not run', { lockDir: safetyBackoffDir, cooldownMs: 0 }),
+      err => err.code === 'WEB_BACKOFF_ACTIVE' && /自动安全退避期/.test(err.message),
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('CODE-03: --遇阻跳过返回保留既有未过期退避且记录连续遇阻计数，正常成功后清零', async () => {
+  const lockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-redteam-code03-'));
+  const statePath = path.join(lockDir, '冷却状态.json');
+  try {
+    // 1. Clean state: skipOnBlocked normal return increments consecutiveBlocked without starting 5m backoff
+    const skipRes1 = await withSerialCooldownLock(
+      async () => ({
+        data: { ok: false, skipped: true, status: 'manual_check_safety_blocked', code: 'WEB_SAFETY_REFUSAL' },
+        fallbackUsed: false,
+      }),
+      { lockDir, cooldownMs: 0 },
+    );
+    assert.equal(skipRes1.data.skipped, true);
+    let st = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    assert.equal(st.backoffUntil, 0);
+    assert.equal(st.consecutiveBlocked, 1);
+
+    // 2. Single-shot refusal triggers backoff and increments consecutiveBlocked
+    await assert.rejects(
+      () => withSerialCooldownLock(async () => {
+        const e = new Error('soft refusal');
+        e.code = 'WEB_SOFT_REFUSAL';
+        throw e;
+      }, { lockDir, cooldownMs: 0, softRefusalBackoffMs: 120000 }),
+      /soft refusal/,
+    );
+    st = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    const activeBackoffUntil = st.backoffUntil;
+    assert.ok(activeBackoffUntil > Date.now() + 60000);
+    assert.equal(st.backoffReason, 'WEB_SOFT_REFUSAL');
+    assert.equal(st.consecutiveBlocked, 2);
+
+    // 3. Running --遇阻跳过 (with enforceBackoff: false) must NOT zero out active backoffUntil, and keeps counting
+    await withSerialCooldownLock(
+      async () => ({
+        data: { ok: false, skipped: true, status: 'manual_check_safety_blocked', code: 'WEB_SOFT_REFUSAL' },
+        fallbackUsed: false,
+      }),
+      { lockDir, cooldownMs: 0, enforceBackoff: false },
+    );
+    st = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    assert.equal(st.backoffUntil, activeBackoffUntil, '--遇阻跳过返回不得清零既有未过期 backoffUntil');
+    assert.equal(st.backoffReason, 'WEB_SOFT_REFUSAL');
+    assert.equal(st.consecutiveBlocked, 3);
+
+    // Subsequent normal call without --解除退避 is still blocked by active backoff
+    await assert.rejects(
+      () => withSerialCooldownLock(async () => 'blocked', { lockDir, cooldownMs: 0 }),
+      err => err.code === 'WEB_BACKOFF_ACTIVE',
+    );
+
+    // 4. Genuine success clears both backoffUntil and consecutiveBlocked
+    await withSerialCooldownLock(
+      async () => ({ data: { ok: true, skipped: false, reply: '审稿通过' }, fallbackUsed: false }),
+      { lockDir, cooldownMs: 0, enforceBackoff: false },
+    );
+    st = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    assert.equal(st.backoffUntil, 0);
+    assert.equal(st.backoffReason, null);
+    assert.equal(st.consecutiveBlocked, 0);
+  } finally {
+    fs.rmSync(lockDir, { recursive: true, force: true });
   }
 });

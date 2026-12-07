@@ -9,7 +9,8 @@ function loadPromptPolicyFallback() {
     }
   } catch { /* fallback to built-in defaults */ }
   return {
-    创作三档推荐预算: [1800, 2600, 3600],
+    短镜推荐甜区: [350, 800],
+    长镜推荐甜区: [900, 1600],
     创作硬顶: 4000,
     目标长度上限: 4500,
     本地长度上限: 5000,
@@ -121,11 +122,13 @@ export function 统计提示词分段预算(text, policy = {}) {
       超出均分硬限: 字数 - 均分上限,
     };
   });
+  const 短镜上沿 = (policy.短镜推荐甜区 ?? DEFAULT_PROMPT_POLICY.短镜推荐甜区 ?? [350, 800])[1];
+  const 长镜上沿 = (policy.长镜推荐甜区 ?? DEFAULT_PROMPT_POLICY.长镜推荐甜区 ?? [900, 1600])[1];
   const 优化建议 = [];
   if (mode !== 'weighted_8') {
-    if (Number.isFinite(durationSec) && durationSec > 0 && durationSec <= 15 && 正文UTF16 > 1000) {
-      优化建议.push(`短镜自然导演段（${durationSec}s）当前 ${正文UTF16} 字，建议精简至 1000 字内以保焦点与动作张力。`);
-    } else if ((!Number.isFinite(durationSec) || durationSec > 15) && 段数 === 1 && 正文UTF16 > 1600) {
+    if (Number.isFinite(durationSec) && durationSec > 0 && durationSec < 20 && 正文UTF16 > 短镜上沿) {
+      优化建议.push(`短镜自然导演段（${durationSec}s）当前 ${正文UTF16} 字，建议精简至 ${短镜上沿} 字内以保焦点与动作张力（I2V 勿复述首帧静态外貌）。`);
+    } else if ((!Number.isFinite(durationSec) || durationSec >= 20) && 段数 === 1 && 正文UTF16 > 长镜上沿) {
       优化建议.push(`长镜无分段单块当前 ${正文UTF16} 字，建议拆为「参考职责 + 按秒段动作流」简洁结构。`);
     }
   }
@@ -150,7 +153,7 @@ export function 格式化分段超限明细(report, 前缀 = '正文') {
     ? '按 8 段权重配额分配（头2段 15% / 时间线与动作 55% / 尾5段 30%）'
     : `单段均分目标 ≤ ${分段明细[0]?.建议上限 ?? 长度.目标上限} 字 / 均分硬线 ≤ ${分段明细[0]?.均分上限 ?? 长度.上限} 字`;
   const lines = [
-    `${前缀}超出本地上限 ${长度.上限} 字（正文 ${长度.正文UTF16} 字 / JSON字段 ${长度.JSON字段UTF16} 字，共超 ${超出上限} 字；整段展开目标 ≤ ${长度.目标上限} 字（创作硬顶 ≤ 4000 字））。`,
+    `${前缀}超出本地上限 ${长度.上限} 字（正文 ${长度.正文UTF16} 字 / JSON字段 ${长度.JSON字段UTF16} 字，共超 ${超出上限} 字；整段展开目标 ≤ ${长度.目标上限} 字（创作硬顶 ≤ ${DEFAULT_PROMPT_POLICY.创作硬顶 ?? 4000} 字））。`,
     `逐段明细（共 ${分段数} 段，${modeDesc}）：`,
   ];
   const hardLabel = 分配模式 === 'weighted_8' ? '加权硬线' : '均分硬线';

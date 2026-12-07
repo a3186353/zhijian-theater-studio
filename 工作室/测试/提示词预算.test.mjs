@@ -63,11 +63,14 @@ test('标准 8 段结构按权重配额评估超限（不误伤正常长动作�
 });
 
 test('自然导演段按时长分级给出非阻断优化建议且状态仍为 ready', () => {
-  const shortNatural = '电影级 UE5 半写实质感。'.repeat(85); // > 1000 字
+  const shortNatural = '电影级 UE5 半写实质感。'.repeat(70); // > 800 字（短镜甜区上沿）
   const shortRep = 统计提示词分段预算(shortNatural, { durationSec: 12 });
   assert.equal(shortRep.状态, 'ready');
   assert.equal(shortRep.优化建议.length, 1);
-  assert.match(shortRep.优化建议[0], /建议精简至 1000 字内/);
+  assert.match(shortRep.优化建议[0], /建议精简至 800 字内/);
+
+  const shortInBand = '电影级 UE5 半写实质感。'.repeat(50); // 700 字，处于 350–800 甜区
+  assert.equal(统计提示词分段预算(shortInBand, { durationSec: 8 }).优化建议.length, 0, '甜区内短镜不应提示精简');
 
   const longSingleBlock = '长镜单段无分段连续动作描写。'.repeat(130); // > 1600 字
   const longRep = 统计提示词分段预算(longSingleBlock, { durationSec: 22 });

@@ -10,6 +10,6 @@
   "scripts": {
     "start": "node 工作室/入口/工作室.mjs",
     "studio": "node 工作室/入口/工作室.mjs",
-    "test": "node --test \"工作室/测试/*.test.mjs\""
+    "test": "node --test --test-concurrency=1 \"工作室/测试/*.test.mjs\""
   }
 }

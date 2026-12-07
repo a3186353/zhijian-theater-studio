@@ -1,10 +1,32 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { 文件摘要, 本地路径 } from './存储.mjs';
 import { 精确版本 } from './资产.mjs';
-import { isClear4ViewPath, validateModelResolution, validatePromptLength, verifyAllSync } from './verify_all_sync.mjs';
+import { resolveMediaTools } from './制作送模四视图.mjs';
+import {
+  findFragmentSecondRanges,
+  isClear4ViewPath,
+  MAX_REF_AUDIO_SECONDS,
+  validateModelResolution,
+  validatePromptLength,
+  verifyAllSync,
+  wavDurationSeconds,
+} from './verify_all_sync.mjs';
 import { runNewApiVideoPreflight } from './verify_newapivideo_preflight.mjs';
+
+/** 探测参考音频时长（秒）：.wav 用纯 JS 解析，.mp3/.m4a 调用本机 ffprobe。 */
+export function probeAudioDurationSeconds(absPath) {
+  if (/\.wav$/iu.test(absPath)) return wavDurationSeconds(absPath);
+  const { ffprobe } = resolveMediaTools();
+  const out = execFileSync(ffprobe, [
+    '-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', absPath,
+  ], { encoding: 'utf8', windowsHide: true });
+  const sec = Number(String(out).trim());
+  if (!Number.isFinite(sec)) throw new Error(`ffprobe 未返回有效时长: ${absPath}`);
+  return sec;
+}
 
 function loadProjectSyncPolicy(projectDir) {
   const policyPath = path.join(projectDir, '配置', '同步规则.json');
@@ -32,7 +54,7 @@ function walkHandoffMarkdowns(dir) {
   return out.sort();
 }
 
-function checkHandoffSheets(ctx, errors, warnings, passes, syncPolicy = {}) {
+export function checkHandoffSheets(ctx, errors, warnings, passes, syncPolicy = {}, audioDurationReader = probeAudioDurationSeconds) {
   const scriptDir = path.join(ctx.dir, '制作资料', '剧本');
   const sheets = walkHandoffMarkdowns(scriptDir);
   if (!sheets.length) return;
@@ -81,6 +103,21 @@ function checkHandoffSheets(ctx, errors, warnings, passes, syncPolicy = {}) {
         );
         if (resErr) errors.push(resErr);
         validatePromptLength(`${relSheet} -> ${path.basename(absTarget)}`, txtContent, errors, warnings);
+        const fragHits = findFragmentSecondRanges(txtContent);
+        if (fragHits.length) {
+          warnings.push(`${relSheet} -> ${path.basename(absTarget)} 含跨度 < 1s 的碎秒表时间段（重送前按动作节拍合并）: ${fragHits.join(',')}`);
+        }
+      } else if (['.wav', '.mp3', '.m4a'].includes(ext)) {
+        let sec;
+        try {
+          sec = audioDurationReader(absTarget);
+        } catch (err) {
+          errors.push(`手点交接单参考音频无法探测时长 (${relSheet} -> ${target}): ${err.message}`);
+          continue;
+        }
+        if (sec > MAX_REF_AUDIO_SECONDS) {
+          errors.push(`手点交接单参考音频超长 (${relSheet} -> ${target}): ${sec.toFixed(3)}s > ${MAX_REF_AUDIO_SECONDS}s`);
+        }
       }
     }
   }
@@ -157,7 +194,7 @@ export async function 同步检查(ctx, options = {}) {
   const syncPolicy = loadProjectSyncPolicy(ctx.dir);
 
   // 1b. Independent handoff checklists & standalone Magi-2 clean prompts
-  checkHandoffSheets(ctx, errors, warnings, ssotPasses, syncPolicy);
+  checkHandoffSheets(ctx, errors, warnings, ssotPasses, syncPolicy, options.audioDurationReader);
 
   // 2. Discover Toonflow + OiiOii compilation workspace
   const toonsDir = discoverToonflowWorkspace(ctx.dir, options.工作区);

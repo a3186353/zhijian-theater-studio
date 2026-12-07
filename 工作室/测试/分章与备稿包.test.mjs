@@ -18,7 +18,7 @@ test('分章导出、批量建章、编剧备稿包防剧透切片与设定同�
   try {
     fs.cpSync(path.join(root, '工作室/源码'), path.join(temp, '工作室/源码'), { recursive: true });
     fs.cpSync(path.join(root, '.agents/skills/comic-studio'), path.join(temp, '.agents/skills/comic-studio'), { recursive: true });
-    for (const file of ['工作室/入口/工作室.mjs', '配置/提示词策略.json']) {
+    for (const file of ['工作室/入口/工作室.mjs', '配置/提示词策略.json', '工作室/资料来源/快节奏漫剧改编与提示词正反样板.md']) {
       fs.mkdirSync(path.dirname(path.join(temp, file)), { recursive: true });
       fs.copyFileSync(path.join(root, file), path.join(temp, file));
     }
@@ -139,7 +139,7 @@ test('分章导出、批量建章、编剧备稿包防剧透切片与设定同�
       'utf8',
     );
 
-    fs.writeFileSync(path.join(roleDir, '01_林野.md'), '---\nname: "林野"\n---\n# 林野｜静态卡\n> 统一归口 [STATE-001](../STATE-001.md)\n\n男主。', 'utf8');
+    fs.writeFileSync(path.join(roleDir, '01_林野.md'), '---\nname: "林野"\n---\n# 林野｜静态卡\n> 统一归口 [STATE-001](../STATE-001.md)\n\n| 字段 | 内容 |\n| --- | --- |\n| **身份定位** | 男主；Ch31获得折叠堡垒绝密能力。 |\n', 'utf8');
     fs.writeFileSync(path.join(roleDir, '02_阿青.md'), '# 阿青｜静态卡\n女二。', 'utf8');
     fs.writeFileSync(path.join(roleDir, '03_反派大妖.md'), '# 反派大妖｜静态卡\n第10章出场。', 'utf8');
 
@@ -164,15 +164,20 @@ test('分章导出、批量建章、编剧备稿包防剧透切片与设定同�
     assert.doesNotMatch(packMd, /第十章后期大湖木屋/);
     assert.match(packMd, /已自动屏蔽未出场后期场景\/营地阶段（>2章）：共 1 项（自第10章起）/);
     assert.doesNotMatch(packMd, /反派大妖｜静态卡/);
-    // 卷卡窗口裁剪（maxCh=2 => 仅保留至第5章，第6章应被折叠）
-    assert.match(packMd, /### 第5章 破局/);
+    // 卷卡窗口裁剪（maxCh=2 => 仅保留至第4章含2章防撞车前瞻，第5/6章应被折叠）
+    assert.match(packMd, /### 第4章 遇险（L8–L9）【下集衔接防撞车预警：严禁提前写出或透支道具】/);
     assert.doesNotMatch(packMd, /不可剧透的远期巨兽绝密内容/);
-    assert.match(packMd, /已自动折叠远期章节索引（>第 5 章）：共 1 章/);
+    assert.match(packMd, /已自动折叠远期章节索引（>第 4 章）：共 2 章/);
     // 目标章正文带真实原著行号，角色卡无 frontmatter/双层加粗破损
     assert.match(packMd, /\[L4\] 第2章 入洞/);
     assert.match(packMd, /\[L5\] 林野与阿青在山洞里生起火堆。/);
     assert.doesNotMatch(packMd, /\*\*\[\*\*1\*\*/);
     assert.doesNotMatch(packMd, /STATE-001\)\r?\n/);
+    assert.doesNotMatch(packMd, /折叠堡垒绝密能力/, '角色卡内超过maxCh的后期剧透必须被屏蔽');
+    assert.match(packMd, /仅供下集衔接防撞车/);
+    // 未命中 --上集 时严禁静默兜底最后一行
+    const packMissState = cli('编剧 备稿包', ['--章', '2', '--上集', 'EP99']);
+    assert.match(packMissState.备稿正文, /已拒绝静默兜底最后一行/);
 
     // 5. 验证 PLOT-001 多版本去重、第 3 列章节高潮识别，以及 WORLD-001 表格/样例 [第N章] 防剧透
     fs.writeFileSync(
@@ -240,8 +245,12 @@ test('分章导出、批量建章、编剧备稿包防剧透切片与设定同�
       选段: '制作资料/原著分章/正文/Ch001.md',
     });
     assert.equal(trialDefault.模型, 'gemini-4-carbon');
-    assert.match(trialDefault.编剧指令, /S1–S3/);
+    assert.match(trialDefault.编剧指令, /S1–S3|S1\s*纯水[\s\S]*S3/u);
+    assert.match(trialDefault.编剧指令, /快节奏漫剧改编/);
+    assert.match(trialDefault.编剧指令, /PACK01《分章备稿测试》专属制作补充/);
     assert.doesNotMatch(trialDefault.编剧指令, /遮蔽上帝视角核知情/);
+    assert.doesNotMatch(trialDefault.创作输入, /ORIGINAL_BODY_START|^---/u);
+    assert.match(trialDefault.创作输入, /林野拿着旧铁勺站在风雪里/);
 
     const trialDeep = request('编剧 试写输入', {
       模型: 'gemini-4-carbon',

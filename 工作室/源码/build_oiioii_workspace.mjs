@@ -5,17 +5,127 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 
 const DEFAULT_CLI_JS = process.env.OIIOII_CLI_JS || String.raw`F:\oiioii-cli\npm\node_modules\@oiioii\cli\dist\cli.js`;
-// 注：以下默认值仅作早期首剧历史兼容回退，新剧调用须通过参数显式传入工作区名称与集数清单
-const DEFAULT_TARGET_WS_NAME = process.env.OIIOII_WORKSPACE_NAME || 'IP004｜正剧第1至5集(<20s短中段·OiiOii手点台)';
+const DEFAULT_TARGET_WS_NAME = process.env.OIIOII_WORKSPACE_NAME || '';
 const MAX_REFERENCES = 50;
 
-export const DEFAULT_EPISODE_FILES = [
-  { ep: 'ep1', title: '第1集(1.2.2)｜≤15s OiiOii 短段 (3段·29s)', file: '已完结画布/41 制作｜正剧第1集(1.2.2)分镜与回片.json' },
-  { ep: 'ep2', title: '第2集(2.0.0)｜≤15s OiiOii 短段 (5段·51s)', file: '已完结画布/42 制作｜正剧第2集(2.0.0)_丢掉果肉的人.json' },
-  { ep: 'ep3', title: '第3集(2.0.0)｜≤15s OiiOii 短段 (5段·45s)', file: '已完结画布/43 制作｜正剧第3集(2.0.0)_仓库有粮他挨冻.json' },
-  { ep: 'ep4', title: '第4集(2.0.0)｜≤15s OiiOii 短段 (5段·56s)', file: '已完结画布/44 制作｜正剧第4集(2.0.0)_黄果与旧洞.json' },
-  { ep: 'ep5', title: '第5集(2.0.0)｜≤15s OiiOii 短段 (2段·22s)', file: '45 制作｜正剧第5集(2.0.0)_代价与八十万倍.json' },
-];
+// 兼容旧引用保留导出；具体剧目分集清单须通过 --episode / files 参数或项目 配置/同步规则.json 的 oiioiiDefaults.episodeFiles 提供
+export const DEFAULT_EPISODE_FILES = Object.freeze([]);
+
+/** Walk up from `toonsDir` to load `配置/同步规则.json` -> `oiioiiDefaults` without hardcoding show metadata. */
+export function loadProjectOiioiiDefaults(toonsDir) {
+  if (!toonsDir) return {};
+  let cur = path.resolve(toonsDir);
+  for (let i = 0; i < 6; i++) {
+    const candidate = path.join(cur, '配置', '同步规则.json');
+    if (fs.existsSync(candidate)) {
+      let parsed;
+      try {
+        parsed = JSON.parse(fs.readFileSync(candidate, 'utf8').replace(/^\uFEFF/u, ''));
+      } catch (err) {
+        throw new Error(`项目同步规则 JSON 解析失败 (${candidate}): ${err.message}`);
+      }
+      const defaults = parsed?.oiioiiDefaults;
+      return defaults && typeof defaults === 'object' ? defaults : {};
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return {};
+}
+
+function deriveEpisodeTag(fileStr, idx) {
+  const base = path.basename(fileStr, path.extname(fileStr));
+  const mEp = base.match(/\b(ep\d+)\b/iu);
+  if (mEp) return mEp[1].toLowerCase();
+  const mZh = base.match(/第\s*0*(\d+)\s*集/u);
+  if (mZh) return `ep${Number(mZh[1])}`;
+  const mNum = base.match(/^0*(\d{1,2})[\s_｜|-]/u);
+  if (mNum) return `ep${Number(mNum[1])}`;
+  return `ep${idx + 1}`;
+}
+
+export function resolveEpisodeFiles({ files, episode, defaults = {} } = {}) {
+  const configured = Array.isArray(defaults?.episodeFiles) ? defaults.episodeFiles : [];
+
+  const filterByToken = (pool, token) => {
+    const norm = /^\d+$/u.test(token) ? `ep${Number(token)}` : token.toLowerCase();
+    return pool.filter(item => {
+      const epVal = String(item?.ep || '').toLowerCase();
+      const fileVal = String(item?.file || '').toLowerCase();
+      return epVal === norm || fileVal === token.toLowerCase() || path.basename(fileVal) === token.toLowerCase();
+    });
+  };
+
+  if (files !== undefined && files !== null) {
+    if (!Array.isArray(files) || files.length === 0) {
+      throw new Error('缺少目标分集画布清单（files / --episode）：请至少提供 1 个分集画布，或在项目 配置/同步规则.json 的 oiioiiDefaults.episodeFiles 中配置。');
+    }
+    if (!episode || (Array.isArray(episode) && episode.length === 0)) return files;
+    const tokens = (Array.isArray(episode) ? episode : [episode])
+      .flatMap(v => String(v || '').split(/[,，]/u))
+      .map(s => s.trim())
+      .filter(Boolean);
+    const matched = tokens.flatMap(tk => filterByToken(files, tk));
+    if (!matched.length) {
+      throw new Error(`未在分集画布清单中匹配到 --episode "${tokens.join(',')}"。`);
+    }
+    return matched;
+  }
+
+  if (episode !== undefined && episode !== null && (!Array.isArray(episode) || episode.length > 0)) {
+    const rawEntries = Array.isArray(episode) ? episode : [episode];
+    const parsedList = [];
+    for (const rawEntry of rawEntries) {
+      const trimmed = String(rawEntry ?? '').trim();
+      if (!trimmed) continue;
+      if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+        let jsonVal;
+        try {
+          jsonVal = JSON.parse(trimmed);
+        } catch (err) {
+          throw new Error(`--episode JSON 解析失败: ${err.message}`);
+        }
+        const arr = Array.isArray(jsonVal) ? jsonVal : [jsonVal];
+        for (const item of arr) {
+          if (!item?.file) throw new Error('--episode JSON 项缺少 file 字段。');
+          parsedList.push({
+            ep: String(item.ep || deriveEpisodeTag(item.file, parsedList.length)),
+            title: String(item.title || item.ep || path.basename(item.file, '.json')),
+            file: String(item.file),
+          });
+        }
+        continue;
+      }
+      for (const token of trimmed.split(/[,，]/u).map(s => s.trim()).filter(Boolean)) {
+        const kv = token.match(/^([A-Za-z0-9_-]+)\s*[:=]\s*(.+)$/u);
+        if (kv && !(kv[1].length === 1 && /^[\\/]/.test(kv[2]))) {
+          const ep = kv[1].trim();
+          const file = kv[2].trim();
+          parsedList.push({ ep, title: ep.toUpperCase(), file });
+        } else if (/\.json$/iu.test(token)) {
+          const ep = deriveEpisodeTag(token, parsedList.length);
+          parsedList.push({ ep, title: path.basename(token, '.json'), file: token });
+        } else {
+          const hits = filterByToken(configured, token);
+          if (!hits.length) {
+            throw new Error(
+              `未找到分集 "${token}" 的画布配置：请按 "--episode ep1:画布文件.json" 显式指定画布路径，或在项目 配置/同步规则.json 的 oiioiiDefaults.episodeFiles 中配置。`,
+            );
+          }
+          parsedList.push(...hits);
+        }
+      }
+    }
+    if (parsedList.length > 0) return parsedList;
+  }
+
+  if (configured.length > 0) return configured;
+
+  throw new Error(
+    '缺少目标分集画布清单（--episode / files）：请显式传入 --episode <ep:画布.json>（或 files 参数），或在项目 配置/同步规则.json 的 oiioiiDefaults.episodeFiles 中配置。',
+  );
+}
 
 const MEDIA_PREFIX = {
   image: 'hogi://image/',
@@ -466,16 +576,19 @@ function matchExistingAsset(plannedNode, lookup) {
 /** Scan Toonflow canvases and collect ordered media slots, prompt mappings, and unique media files. */
 export function collectCompositionPlan({
   toonsDir,
-  files = DEFAULT_EPISODE_FILES,
+  files = undefined,
+  episode = undefined,
   cache = {},
   dryRun = false,
   maxDurationSeconds = 19,
 } = {}) {
   if (!toonsDir) throw new Error('collectCompositionPlan requires toonsDir');
+  const oiioiiDefaults = loadProjectOiioiiDefaults(toonsDir);
+  const resolvedFiles = resolveEpisodeFiles({ files, episode, defaults: oiioiiDefaults });
   const uniqueMedia = new Map();
   const episodes = [];
 
-  for (const epInfo of files) {
+  for (const epInfo of resolvedFiles) {
     const canvasPath = path.join(toonsDir, epInfo.file);
     if (!fs.existsSync(canvasPath)) continue;
     const canvas = JSON.parse(fs.readFileSync(canvasPath, 'utf8'));
@@ -690,14 +803,16 @@ export function stripMigratedVgNodes({ toonsDir, mapping = [] } = {}) {
 /** Run the full dry-run, guarded create, or safe in-place update pipeline. */
 export function runBuildPipeline({
   toonsDir,
-  files = DEFAULT_EPISODE_FILES,
+  files = undefined,
+  episode = undefined,
   cachePath,
   resultPath,
   compositionPath,
   existingAssetsFile = null,
   workspaceId: explicitWorkspaceId = null,
-  targetWsName = DEFAULT_TARGET_WS_NAME,
-  idempotencyKey = 'ip004-ep1-5-short-drafts-v2-audio',
+  targetWsName = undefined,
+  search = undefined,
+  idempotencyKey = undefined,
   maxDurationSeconds = 19,
   stripToonflowVg = null,
   dryRun = false,
@@ -707,6 +822,12 @@ export function runBuildPipeline({
   oiioii = runOiioii,
 } = {}) {
   if (!toonsDir) throw new Error('runBuildPipeline requires toonsDir');
+  const oiioiiDefaults = loadProjectOiioiiDefaults(toonsDir);
+  const resolvedFiles = resolveEpisodeFiles({ files, episode, defaults: oiioiiDefaults });
+  const resolvedTargetWsName = String(targetWsName ?? (DEFAULT_TARGET_WS_NAME || oiioiiDefaults.targetWsName || '')).trim();
+  const resolvedSearch = String(search ?? (process.env.OIIOII_SEARCH || oiioiiDefaults.search || '')).trim();
+  const resolvedIdempotencyKey = String(idempotencyKey ?? (process.env.OIIOII_IDEMPOTENCY_KEY || oiioiiDefaults.idempotencyKey || '')).trim();
+
   const resolvedEntryDir = path.join(toonsDir, 'OiiOii短段手点入口');
   const actualCachePath = cachePath || path.join(resolvedEntryDir, 'oiioii_upload_cache.json');
   const actualResultPath = resultPath || path.join(resolvedEntryDir, 'oiioii_drafts_result.json');
@@ -716,7 +837,7 @@ export function runBuildPipeline({
   const existingResult = loadDraftsResult(actualResultPath);
 
   if (dryRun) {
-    const plan = collectCompositionPlan({ toonsDir, files, cache, dryRun: true, maxDurationSeconds });
+    const plan = collectCompositionPlan({ toonsDir, files: resolvedFiles, cache, dryRun: true, maxDurationSeconds });
     const existingAssets = existingAssetsFile
       ? JSON.parse(fs.readFileSync(existingAssetsFile, 'utf8'))
       : null;
@@ -747,12 +868,30 @@ export function runBuildPipeline({
     };
   }
 
-  const ptsBefore = oiioii(['points', 'balance', '--json']);
-
   let workspaceId = explicitWorkspaceId || existingResult?.workspaceId || null;
   if (!workspaceId) {
-    const wsList = oiioii(['workspaces', 'list', '--limit', '20', '--search', '前五集', '--json']);
-    const ws = (wsList.data?.workspaces || []).find(w => w.name === targetWsName);
+    if (!resolvedSearch) {
+      throw new Error(
+        '缺少 OiiOii 工作区搜索关键词（--search）：请显式传入 --search <关键词>（或提供 --workspace-id），或在项目 配置/同步规则.json 的 oiioiiDefaults.search 中配置。',
+      );
+    }
+    if (!resolvedTargetWsName) {
+      throw new Error(
+        '缺少目标 OiiOii 工作区名称（--target-ws-name）：请显式传入 --target-ws-name <名称>（或提供 --workspace-id），或在项目 配置/同步规则.json 的 oiioiiDefaults.targetWsName 中配置。',
+      );
+    }
+  }
+  if (!updateExisting && !resolvedIdempotencyKey) {
+    throw new Error(
+      '缺少幂等键（--idempotency-key）：创建 OiiOii 画布须显式传入 --idempotency-key <key>，或在项目 配置/同步规则.json 的 oiioiiDefaults.idempotencyKey 中配置。',
+    );
+  }
+
+  const ptsBefore = oiioii(['points', 'balance', '--json']);
+
+  if (!workspaceId) {
+    const wsList = oiioii(['workspaces', 'list', '--limit', '20', '--search', resolvedSearch, '--json']);
+    const ws = (wsList.data?.workspaces || []).find(w => w.name === resolvedTargetWsName);
     if (ws) workspaceId = ws.workspace_id;
   }
 
@@ -773,7 +912,7 @@ export function runBuildPipeline({
     throw new Error('Cannot run --update-existing: no existing workspace ID found via --workspace-id, drafts result, or remote search.');
   }
 
-  const preScan = collectCompositionPlan({ toonsDir, files, cache, dryRun: true, maxDurationSeconds });
+  const preScan = collectCompositionPlan({ toonsDir, files: resolvedFiles, cache, dryRun: true, maxDurationSeconds });
   if (preScan.nodes.length === 0 && hasExistingWorkspace) {
     throw new Error(
       `Deduplication lock: 0 local <=${maxDurationSeconds}s VG nodes found while OiiOii workspace ${workspaceId} already exists. `
@@ -793,7 +932,7 @@ export function runBuildPipeline({
     sleepMs(350);
   }
 
-  const plan = collectCompositionPlan({ toonsDir, files, cache, dryRun: false, maxDurationSeconds });
+  const plan = collectCompositionPlan({ toonsDir, files: resolvedFiles, cache, dryRun: false, maxDurationSeconds });
   const shouldStripToonflowVg = stripToonflowVg === null ? !dryRun : Boolean(stripToonflowVg);
 
   if (updateExisting) {
@@ -831,7 +970,7 @@ export function runBuildPipeline({
   }
 
   if (!workspaceId) {
-    const created = oiioii(['workspace', 'create', '--name', targetWsName, '--language', 'zh', '--json']);
+    const created = oiioii(['workspace', 'create', '--name', resolvedTargetWsName, '--language', 'zh', '--json']);
     if (!created.ok) throw new Error(`Workspace create failed: ${JSON.stringify(created)}`);
     workspaceId = created.data.workspace_id;
   }
@@ -843,7 +982,7 @@ export function runBuildPipeline({
   const compRes = oiioii([
     'workspace', 'canvas', 'create', workspaceId,
     '--input', actualCompositionPath,
-    '--idempotency-key', idempotencyKey,
+    '--idempotency-key', resolvedIdempotencyKey,
     '--json',
   ]);
   if (!compRes.ok) throw new Error(`Canvas create failed: ${JSON.stringify(compRes)}`);
@@ -865,7 +1004,7 @@ export function runBuildPipeline({
 
   const finalResult = {
     workspaceId,
-    workspaceName: targetWsName,
+    workspaceName: resolvedTargetWsName || existingResult?.workspaceName || '',
     workspaceUrl: openRes.data?.url || `https://oiioii.ai/space/${workspaceId}`,
     pointsBefore: ptsBefore.data.points,
     pointsAfter: ptsAfter.data.points,
@@ -892,6 +1031,8 @@ if (isMain) {
       'replace-empty': { type: 'boolean', default: false },
       'workspace-id': { type: 'string' },
       'target-ws-name': { type: 'string' },
+      search: { type: 'string' },
+      episode: { type: 'string', multiple: true },
       'idempotency-key': { type: 'string' },
       'max-duration': { type: 'string' },
       'strip-toonflow-vg': { type: 'boolean', default: false },
@@ -905,8 +1046,11 @@ if (isMain) {
     },
   });
   if (values.help || !values['toons-dir']) {
+    if (!values.help && !values['toons-dir']) {
+      console.error('缺少必需参数 --toons-dir <工作区目录>。');
+    }
     console.log(
-      'Usage: node 工作室/源码/build_oiioii_workspace.mjs --toons-dir <dir> [--dry-run] [--update-existing] [--sync-prompt] [--strip-toonflow-vg] [--keep-toonflow-vg] [--max-duration <sec>] [--workspace-id <id>] [--target-ws-name <name>] [--idempotency-key <key>] [--cache <file>] [--result <file>] [--composition <file>] [--existing-assets-file <file>]',
+      'Usage: node 工作室/源码/build_oiioii_workspace.mjs --toons-dir <dir> [--episode <ep:file>] [--search <keyword>] [--target-ws-name <name>] [--idempotency-key <key>] [--dry-run] [--update-existing] [--sync-prompt] [--strip-toonflow-vg] [--keep-toonflow-vg] [--max-duration <sec>] [--workspace-id <id>] [--cache <file>] [--result <file>] [--composition <file>] [--existing-assets-file <file>]',
     );
     process.exit(values.help ? 0 : 1);
   }
@@ -919,8 +1063,10 @@ if (isMain) {
       stripToonflowVg: values['keep-toonflow-vg'] ? false : (values['strip-toonflow-vg'] ? true : null),
       maxDurationSeconds: values['max-duration'] ? Number(values['max-duration']) : 19,
       workspaceId: values['workspace-id'] || null,
-      targetWsName: values['target-ws-name'] || DEFAULT_TARGET_WS_NAME,
-      idempotencyKey: values['idempotency-key'] || 'ip004-ep1-5-short-drafts-v2-audio',
+      targetWsName: values['target-ws-name'],
+      search: values.search,
+      episode: values.episode,
+      idempotencyKey: values['idempotency-key'],
       toonsDir: path.resolve(values['toons-dir']),
       cachePath: values.cache,
       resultPath: values.result,

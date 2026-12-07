@@ -481,3 +481,203 @@ test('OpenFilm体检对混音主干真数字死寂黑洞 (≤-60dB, ≥0.45s) �
     fs.rmSync(temp, { recursive: true, force: true });
   }
 });
+
+test('OpenFilm体检自动抓出单句人声前导超长静音与裁切吞尾字，并支持收紧/留尾/trimOk消除', () => {
+  const temp = fs.mkdtempSync(path.join(BASE, '.openfilm-voice-trim-'));
+  const bins = resolveMediaBinaries();
+  try {
+    const assetsDir = path.join(temp, 'assets');
+    const rawDir = path.join(temp, 'raw');
+    fs.mkdirSync(assetsDir, { recursive: true });
+    fs.mkdirSync(rawDir, { recursive: true });
+    fs.writeFileSync(path.join(assetsDir, 'c1.mp4'), Buffer.from('mp4-stub'));
+
+    // Build vo_lead.wav: 0.65s digital silence + 1.0s 440Hz speech + 0.15s tail silence (total 1.80s)
+    const voLead = path.join(assetsDir, 'vo_lead.wav');
+    execFileSync(bins.ffmpeg, [
+      '-y', '-v', 'error',
+      '-f', 'lavfi', '-i', 'anullsrc=channel_layout=mono:sample_rate=48000:duration=0.65',
+      '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=1.00',
+      '-f', 'lavfi', '-i', 'anullsrc=channel_layout=mono:sample_rate=48000:duration=0.15',
+      '-filter_complex', '[0:a][1:a][2:a]concat=n=3:v=0:a=1[out]',
+      '-map', '[out]', '-ar', '48000', '-ac', '1', '-c:a', 'pcm_s16le',
+      voLead,
+    ], { env: bins.env });
+
+    // Build raw/orig_tail.wav: 0.05s head silence + 1.10s speech (clipped at 0.90s -> swallows 0.25s tail!) + 0.15s tail silence
+    const origTail = path.join(rawDir, 'orig_tail.wav');
+    execFileSync(bins.ffmpeg, [
+      '-y', '-v', 'error',
+      '-f', 'lavfi', '-i', 'anullsrc=channel_layout=mono:sample_rate=48000:duration=0.05',
+      '-f', 'lavfi', '-i', 'sine=frequency=520:sample_rate=48000:duration=1.10',
+      '-f', 'lavfi', '-i', 'anullsrc=channel_layout=mono:sample_rate=48000:duration=0.15',
+      '-filter_complex', '[0:a][1:a][2:a]concat=n=3:v=0:a=1[out]',
+      '-map', '[out]', '-ar', '48000', '-ac', '1', '-c:a', 'pcm_s16le',
+      origTail,
+    ], { env: bins.env });
+
+    // Compiled normalized copy in assets/aud_S02_vo.wav (representing timeline.json S02 voice trimmed out=0.90)
+    const normTail = path.join(assetsDir, 'aud_S02_vo.wav');
+    execFileSync(bins.ffmpeg, [
+      '-y', '-v', 'error',
+      '-ss', '0', '-to', '0.90', '-i', origTail,
+      '-ar', '48000', '-ac', '1', '-c:a', 'pcm_s16le',
+      normTail,
+    ], { env: bins.env });
+
+    const filmPath = path.join(temp, 'film.html');
+    fs.writeFileSync(filmPath, [
+      '<film>',
+      '<section id="track_main_picture">',
+      '  <video id="S01" src="assets/c1.mp4#t=0.000,1.800" at="0.000" muted data-silent-ok="true"></video>',
+      '  <video id="S02" src="assets/c1.mp4#t=0.000,0.900" at="1.800" muted data-silent-ok="true"></video>',
+      '</section>',
+      '<section id="track_vo_main">',
+      '  <audio id="vo_lead" src="assets/vo_lead.wav" at="0.000"></audio>',
+      '  <audio id="vo_S02" src="assets/aud_S02_vo.wav" at="1.800"></audio>',
+      '</section>',
+      '</film>',
+    ].join('\n'), 'utf8');
+    fs.writeFileSync(path.join(temp, 'timeline.json'), JSON.stringify({
+      fps: 24,
+      shots: [
+        { id: 'S01', silentOk: true, video: { src: 'assets/c1.mp4', muted: true } },
+        { id: 'S02', silentOk: true, video: { src: 'assets/c1.mp4', muted: true }, voice: { id: 'vo_S02', src: 'raw/orig_tail.wav', in: 0, out: 0.90 } },
+      ],
+    }, null, 2), 'utf8');
+
+    const badRep = auditOpenFilmProjectDir(temp);
+    assert.equal(badRep.状态, 'passed');
+    assert.ok(badRep.警告.some(w => w.includes('人声前导静音过长预警') && w.includes('vo_lead')), JSON.stringify(badRep.警告));
+    assert.ok(badRep.警告.some(w => w.includes('人声切吞尾字预警') && w.includes('vo_S02')), JSON.stringify(badRep.警告));
+
+    // Fix 1: tighten in to 0.55s (lead silence becomes 0.10s < 0.45s) & relax out to 1.25s (0.10s into tail silence)
+    fs.writeFileSync(filmPath, [
+      '<film>',
+      '<section id="track_main_picture">',
+      '  <video id="S01" src="assets/c1.mp4#t=0.000,1.250" at="0.000" muted data-silent-ok="true"></video>',
+      '  <video id="S02" src="assets/c1.mp4#t=0.000,1.250" at="1.250" muted data-silent-ok="true"></video>',
+      '</section>',
+      '<section id="track_vo_main">',
+      '  <audio id="vo_lead" src="assets/vo_lead.wav#t=0.550,1.800" at="0.000"></audio>',
+      '  <audio id="vo_S02" src="assets/aud_S02_vo.wav" at="1.250"></audio>',
+      '</section>',
+      '</film>',
+    ].join('\n'), 'utf8');
+    fs.writeFileSync(path.join(temp, 'timeline.json'), JSON.stringify({
+      fps: 24,
+      shots: [
+        { id: 'S01', silentOk: true, video: { src: 'assets/c1.mp4', muted: true } },
+        { id: 'S02', silentOk: true, video: { src: 'assets/c1.mp4', muted: true }, voice: { id: 'vo_S02', src: 'raw/orig_tail.wav', in: 0, out: 1.25 } },
+      ],
+    }, null, 2), 'utf8');
+    const fixedRep = auditOpenFilmProjectDir(temp);
+    assert.equal(fixedRep.警告.filter(w => w.includes('人声前导静音') || w.includes('人声切吞尾字')).length, 0, JSON.stringify(fixedRep.警告));
+
+    // Fix 2: explicit data-trim-ok / trimOk exemption clears warnings even with untrimmed lead/tail
+    fs.writeFileSync(filmPath, [
+      '<film>',
+      '<section id="track_main_picture">',
+      '  <video id="S01" src="assets/c1.mp4#t=0.000,1.800" at="0.000" muted data-silent-ok="true"></video>',
+      '  <video id="S02" src="assets/c1.mp4#t=0.000,0.900" at="1.800" muted data-silent-ok="true"></video>',
+      '</section>',
+      '<section id="track_vo_main">',
+      '  <audio id="vo_lead" src="assets/vo_lead.wav" at="0.000" data-trim-ok="true"></audio>',
+      '  <audio id="vo_S02" src="assets/aud_S02_vo.wav" at="1.800"></audio>',
+      '</section>',
+      '</film>',
+    ].join('\n'), 'utf8');
+    fs.writeFileSync(path.join(temp, 'timeline.json'), JSON.stringify({
+      fps: 24,
+      shots: [
+        { id: 'S01', silentOk: true, video: { src: 'assets/c1.mp4', muted: true } },
+        { id: 'S02', silentOk: true, video: { src: 'assets/c1.mp4', muted: true }, voice: { id: 'vo_S02', src: 'raw/orig_tail.wav', in: 0, out: 0.90, trimOk: true } },
+      ],
+    }, null, 2), 'utf8');
+    const exemptRep = auditOpenFilmProjectDir(temp);
+    assert.equal(exemptRep.警告.filter(w => w.includes('人声前导静音') || w.includes('人声切吞尾字')).length, 0, JSON.stringify(exemptRep.警告));
+
+    // Pre-trimmed loud clip with no internal pause at all: hard truncation must still be flagged; a faded tail must not
+    const hardCut = path.join(assetsDir, 'vo_hardcut.wav');
+    const fadedTail = path.join(assetsDir, 'vo_faded.wav');
+    execFileSync(bins.ffmpeg, [
+      '-y', '-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=300:sample_rate=48000:duration=1.0',
+      '-af', 'volume=12dB', '-ar', '48000', '-ac', '1', '-c:a', 'pcm_s16le', hardCut,
+    ], { env: bins.env });
+    execFileSync(bins.ffmpeg, [
+      '-y', '-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=300:sample_rate=48000:duration=1.0',
+      '-af', 'volume=12dB,afade=t=out:st=0.7:d=0.3', '-ar', '48000', '-ac', '1', '-c:a', 'pcm_s16le', fadedTail,
+    ], { env: bins.env });
+    fs.rmSync(path.join(temp, 'timeline.json'));
+    fs.writeFileSync(filmPath, [
+      '<film>',
+      '<section id="track_main_picture">',
+      '  <video id="S01" src="assets/c1.mp4#t=0.000,1.000" at="0.000" muted data-silent-ok="true"></video>',
+      '  <video id="S02" src="assets/c1.mp4#t=0.000,1.000" at="1.000" muted data-silent-ok="true"></video>',
+      '</section>',
+      '<section id="track_vo_main">',
+      '  <audio id="vo_hardcut" src="assets/vo_hardcut.wav" at="0.000"></audio>',
+      '  <audio id="vo_faded" src="assets/vo_faded.wav" at="1.000"></audio>',
+      '</section>',
+      '</film>',
+    ].join('\n'), 'utf8');
+    for (const stale of ['vo_lead.wav', 'aud_S02_vo.wav']) fs.rmSync(path.join(assetsDir, stale));
+    const hardRep = auditOpenFilmProjectDir(temp);
+    assert.ok(hardRep.警告.some(w => w.includes('人声尾字疑似硬截断预警') && w.includes('vo_hardcut')), JSON.stringify(hardRep.警告));
+    assert.equal(hardRep.警告.some(w => w.includes('vo_faded')), false, JSON.stringify(hardRep.警告));
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+test('DOC-16 OpenFilm体检拦截 timeline.json 引用仓库 素材库/音乐/ 下的未核版权曲目', () => {
+  const temp = fs.mkdtempSync(path.join(BASE, '.openfilm-unlicensed-music-'));
+  try {
+    const assetsDir = path.join(temp, 'assets');
+    fs.mkdirSync(assetsDir, { recursive: true });
+    fs.writeFileSync(path.join(assetsDir, 'clip01.mp4'), Buffer.from('mp4-stub'));
+    fs.writeFileSync(path.join(assetsDir, 'bgm_track.wav'), makeWav(2.0));
+    fs.writeFileSync(
+      path.join(temp, 'film.html'),
+      [
+        '<film>',
+        '<section id="track_main_picture"><video id="S01" src="assets/clip01.mp4" at="0" muted data-silent-ok="true"></video></section>',
+        '<section id="track_bgm"><audio id="bgm" src="assets/bgm_track.wav" at="0"></audio></section>',
+        '</film>',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const relToMusic = path.relative(temp, path.join(ROOT, '素材库', '音乐', '待核样曲.mp3')).replace(/\\/g, '/');
+    const absToMusic = path.join(ROOT, '素材库', '音乐', '子目录', '另一首待核.wav');
+    fs.writeFileSync(
+      path.join(temp, 'timeline.json'),
+      JSON.stringify({
+        fps: 24,
+        shots: [{ id: 'S01', silentOk: true, video: { src: 'assets/clip01.mp4', muted: true }, voice: { src: absToMusic } }],
+        audioTracks: { bgm: [{ id: 'bgm', src: `${relToMusic}#t=0,2` }] },
+      }, null, 2),
+      'utf8',
+    );
+
+    const badRep = auditOpenFilmProjectDir(temp);
+    assert.equal(badRep.状态, 'blocked');
+    assert.ok(badRep.错误.some(e => e.includes('素材库/音乐/') && e.includes('$.audioTracks.bgm[0].src')), JSON.stringify(badRep.错误));
+    assert.ok(badRep.错误.some(e => e.includes('素材库/音乐/') && e.includes('$.shots[0].voice.src')), JSON.stringify(badRep.错误));
+
+    // Replace with project-local licensed source -> passes
+    fs.writeFileSync(
+      path.join(temp, 'timeline.json'),
+      JSON.stringify({
+        fps: 24,
+        shots: [{ id: 'S01', silentOk: true, video: { src: 'assets/clip01.mp4', muted: true } }],
+        audioTracks: { bgm: [{ id: 'bgm', src: 'assets/bgm_track.wav' }] },
+      }, null, 2),
+      'utf8',
+    );
+    const okRep = auditOpenFilmProjectDir(temp);
+    assert.equal(okRep.状态, 'passed', JSON.stringify(okRep.错误));
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});

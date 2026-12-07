@@ -37,10 +37,19 @@ export function mergeOverlayWindows(specs, opts = 0.5) {
       const dualPass = dualPassByPageId
         ? (pageIds.length > 0 ? pageIds.some(id => Boolean(dualPassByPageId.get(id))) : fallbackDualPass)
         : Boolean(w.dualPass);
+      const windowHashes = {};
+      if (w.windowHashes && typeof w.windowHashes === 'object') {
+        for (const [pid, hashes] of Object.entries(w.windowHashes)) {
+          windowHashes[pid] = Array.isArray(hashes) ? [...hashes] : [hashes];
+        }
+      } else if (w.pageId && w.windowHash) {
+        windowHashes[w.pageId] = [w.windowHash];
+      }
       return {
         start: Math.max(0, Number(w.start)),
         end: Number(w.end),
         pageIds,
+        windowHashes,
         backdropBlurPx,
         dualPass,
       };
@@ -50,7 +59,10 @@ export function mergeOverlayWindows(specs, opts = 0.5) {
   if (!sorted.length) return [];
 
   const defaultBlur = Number(HUD_OPTICAL_TUNING.backdropBlurPx || 0);
-  const merged = [{ ...sorted[0], pageIds: [...sorted[0].pageIds] }];
+  const cloneWindowHashes = (wh) => Object.fromEntries(
+    Object.entries(wh || {}).map(([k, arr]) => [k, [...arr]]),
+  );
+  const merged = [{ ...sorted[0], pageIds: [...sorted[0].pageIds], windowHashes: cloneWindowHashes(sorted[0].windowHashes) }];
   for (let i = 1; i < sorted.length; i++) {
     const prev = merged[merged.length - 1];
     const cur = sorted[i];
@@ -64,6 +76,12 @@ export function mergeOverlayWindows(specs, opts = 0.5) {
       for (const pid of cur.pageIds) {
         if (!prev.pageIds.includes(pid)) prev.pageIds.push(pid);
       }
+      for (const [pid, hashes] of Object.entries(cur.windowHashes || {})) {
+        if (!prev.windowHashes[pid]) prev.windowHashes[pid] = [];
+        for (const h of hashes) {
+          if (!prev.windowHashes[pid].includes(h)) prev.windowHashes[pid].push(h);
+        }
+      }
       prev.dualPass = prev.dualPass || cur.dualPass;
       if (cur.backdropBlurPx !== null) {
         prev.backdropBlurPx = prev.backdropBlurPx === null
@@ -71,17 +89,136 @@ export function mergeOverlayWindows(specs, opts = 0.5) {
           : Math.max(prev.backdropBlurPx, cur.backdropBlurPx);
       }
     } else {
-      merged.push({ ...cur, pageIds: [...cur.pageIds] });
+      merged.push({ ...cur, pageIds: [...cur.pageIds], windowHashes: cloneWindowHashes(cur.windowHashes) });
     }
   }
   return merged;
 }
 
-export function buildOverlayCompositeFilterGraph({ ovInputMap, fps, baseInputLabel = '0:v' }) {
+export function buildOverlayCompositeFilterGraph({ ovInputMap, fps, baseInputLabel = '0:v', totalFrames = 0 }) {
   const filters = [];
-  let prevLabel = baseInputLabel;
   const globalBlurPx = Number(HUD_OPTICAL_TUNING.backdropBlurPx || 0);
 
+  const emitDualPassWindowFilters = ({ bgWin, baseIdx, glowIdx, ov, idx, outLabel }) => {
+    const rawBlurPx = ov.backdropBlurPx ?? ov.tuning?.backdropBlurPx ?? globalBlurPx;
+    const blurSigma = Math.max(0, (Number.isFinite(Number(rawBlurPx)) ? Number(rawBlurPx) : globalBlurPx) * 0.85);
+    const baseOv = `bov${idx}`;
+
+    let plateTarget = bgWin;
+    if (blurSigma > 0.2) {
+      const baseMskSrc = `bms${idx}`;
+      const blurMask = `bmk${idx}`;
+      const bgClean = `bgc${idx}`;
+      const bgBlurSrc = `bgbs${idx}`;
+      const bgBlurred = `bgb${idx}`;
+      const blurAlpha = `ba${idx}`;
+      const frosted = `frst${idx}`;
+      filters.push(`[${baseIdx}:v]setpts=PTS-STARTPTS,split[${baseOv}][${baseMskSrc}]`);
+      filters.push(`[${baseMskSrc}]format=yuva420p,alphaextract,lut=y='clip((val-22)*2.8,0,255)',gblur=sigma=1.5[${blurMask}]`);
+      filters.push(`[${bgWin}]split[${bgClean}][${bgBlurSrc}]`);
+      filters.push(`[${bgBlurSrc}]gblur=sigma=${blurSigma.toFixed(2)}:steps=2[${bgBlurred}]`);
+      filters.push(`[${bgBlurred}][${blurMask}]alphamerge=eof_action=endall[${blurAlpha}]`);
+      filters.push(`[${bgClean}][${blurAlpha}]overlay=0:0:eof_action=pass:format=yuv420[${frosted}]`);
+      plateTarget = frosted;
+    } else {
+      filters.push(`[${baseIdx}:v]setpts=PTS-STARTPTS[${baseOv}]`);
+    }
+
+    const plated = `plt${idx}`;
+    const pltClean = `pltc${idx}`;
+    const pltRgbSrc = `pltrs${idx}`;
+    const plRgb = `plrgb${idx}`;
+    const glRgb = `glrgb${idx}`;
+    const glMskSrc = `glms${idx}`;
+    const glG = `glg${idx}`;
+    const glB = `glb${idx}`;
+    const glR = `glr${idx}`;
+    const glGB = `glgb${idx}`;
+    const glMask = `glm${idx}`;
+    const scrRgb = `scrrgb${idx}`;
+    const scrYuv = `scryuv${idx}`;
+    const scrAlpha = `scra${idx}`;
+
+    filters.push(`[${plateTarget}][${baseOv}]overlay=0:0:eof_action=pass[${plated}]`);
+    filters.push(`[${plated}]split[${pltClean}][${pltRgbSrc}]`);
+    filters.push(`[${pltRgbSrc}]scale=in_color_matrix=bt709:in_range=tv:out_range=full,format=gbrp[${plRgb}]`);
+    filters.push(`[${glowIdx}:v]setpts=PTS-STARTPTS,scale=in_color_matrix=bt709:in_range=tv:out_range=full,format=gbrp,split[${glRgb}][${glMskSrc}]`);
+    filters.push(`[${glMskSrc}]extractplanes=g+b+r[${glG}][${glB}][${glR}]`);
+    filters.push(`[${glG}][${glB}]blend=all_mode=lighten[${glGB}]`);
+    filters.push(`[${glGB}][${glR}]blend=all_mode=lighten,lut=y='clip((val-2)*12,0,255)'[${glMask}]`);
+    filters.push(`[${plRgb}][${glRgb}]blend=all_mode=screen:eof_action=pass:shortest=0[${scrRgb}]`);
+    filters.push(`[${scrRgb}]scale=out_color_matrix=bt709:out_range=tv,format=yuv420p[${scrYuv}]`);
+    filters.push(`[${scrYuv}][${glMask}]alphamerge=eof_action=endall[${scrAlpha}]`);
+    filters.push(`[${pltClean}][${scrAlpha}]overlay=0:0:eof_action=pass:format=yuv420,format=yuv420p[${outLabel}]`);
+  };
+
+  // Fast O(1)-RAM chronological segmented concat path for sorted non-overlapping windows:
+  // eliminates cascading multi-GB split->overlay FIFO buffering across late windows.
+  const frameWins = ovInputMap.map((item) => {
+    const startFrame = Math.max(0, Math.round(item.ov.start * fps));
+    const endFrame = Math.max(startFrame, Math.round(item.ov.end * fps));
+    return { ...item, startFrame, endFrame };
+  });
+  const canUseChronologicalConcat = frameWins.length > 0
+    && frameWins.every((w, i) => w.endFrame > w.startFrame && (i === 0 || w.startFrame >= frameWins[i - 1].endFrame));
+
+  if (canUseChronologicalConcat) {
+    const segments = [];
+    let prevEndFrame = 0;
+    frameWins.forEach((w, idx) => {
+      if (w.startFrame > prevEndFrame) {
+        segments.push({ kind: 'gap', idx, startFrame: prevEndFrame, endFrame: w.startFrame });
+      }
+      segments.push({ kind: 'win', idx, ...w });
+      prevEndFrame = w.endFrame;
+    });
+    if (!(Number.isInteger(totalFrames) && totalFrames > 0 && prevEndFrame >= totalFrames)) {
+      segments.push({ kind: 'tail', startFrame: prevEndFrame });
+    }
+
+    const segSources = segments.length === 1
+      ? [baseInputLabel]
+      : segments.map((_, k) => `sp${k}`);
+    if (segments.length > 1) {
+      filters.push(`[${baseInputLabel}]split=${segments.length}${segSources.map(s => `[${s}]`).join('')}`);
+    }
+
+    const concatInputs = [];
+    segments.forEach((seg, k) => {
+      const src = segSources[k];
+      if (seg.kind === 'gap') {
+        const lbl = `gap${seg.idx}`;
+        filters.push(`[${src}]trim=start_frame=${seg.startFrame}:end_frame=${seg.endFrame},setpts=PTS-STARTPTS[${lbl}]`);
+        concatInputs.push(`[${lbl}]`);
+      } else if (seg.kind === 'tail') {
+        filters.push(`[${src}]trim=start_frame=${seg.startFrame},setpts=PTS-STARTPTS[tail]`);
+        concatInputs.push('[tail]');
+      } else {
+        const { ov, baseIdx, glowIdx, idx, startFrame, endFrame } = seg;
+        const bgWin = `bgw${idx}`;
+        const winOut = `wout${idx}`;
+        filters.push(`[${src}]trim=start_frame=${startFrame}:end_frame=${endFrame},setpts=PTS-STARTPTS[${bgWin}]`);
+        if (ov.dualPass && glowIdx !== null) {
+          emitDualPassWindowFilters({ bgWin, baseIdx, glowIdx, ov, idx, outLabel: winOut });
+        } else {
+          const prepLabel = `ovp${idx}`;
+          filters.push(`[${baseIdx}:v]setpts=PTS-STARTPTS[${prepLabel}]`);
+          filters.push(`[${bgWin}][${prepLabel}]overlay=0:0:eof_action=pass,format=yuv420p[${winOut}]`);
+        }
+        concatInputs.push(`[${winOut}]`);
+      }
+    });
+
+    if (concatInputs.length === 1) {
+      filters.push(`${concatInputs[0]}format=yuv420p[vfinal]`);
+    } else {
+      filters.push(`${concatInputs.join('')}concat=n=${concatInputs.length}:v=1:a=0,format=yuv420p[vfinal]`);
+    }
+    return filters;
+  }
+
+  // Fallback for direct callers passing overlapping windows without mergeOverlayWindows
+  let prevLabel = baseInputLabel;
   ovInputMap.forEach(({ ov, baseIdx, glowIdx }, idx) => {
     const startStr = ov.start.toFixed(3);
     const endStr = ov.end.toFixed(3);
@@ -93,64 +230,15 @@ export function buildOverlayCompositeFilterGraph({ ovInputMap, fps, baseInputLab
       const alignedStart = (startFrames / fps).toFixed(6);
       const alignedEnd = ov.end.toFixed(6);
       const alignedCond = `between(t,${alignedStart},${alignedEnd})`;
-      const rawBlurPx = ov.backdropBlurPx ?? ov.tuning?.backdropBlurPx ?? globalBlurPx;
-      const blurSigma = Math.max(0, (Number.isFinite(Number(rawBlurPx)) ? Number(rawBlurPx) : globalBlurPx) * 0.85);
 
       const bgMain = `bgm${idx}`;
       const bgWinSrc = `bgws${idx}`;
       const bgWin = `bgw${idx}`;
-      const baseOv = `bov${idx}`;
-      filters.push(`[${prevLabel}]split[${bgMain}][${bgWinSrc}]`);
-      filters.push(`[${bgWinSrc}]trim=start=${alignedStart}:end=${alignedEnd},setpts=PTS-STARTPTS[${bgWin}]`);
-
-      let plateTarget = bgWin;
-      if (blurSigma > 0.2) {
-        const baseMskSrc = `bms${idx}`;
-        const blurMask = `bmk${idx}`;
-        const bgClean = `bgc${idx}`;
-        const bgBlurSrc = `bgbs${idx}`;
-        const bgBlurred = `bgb${idx}`;
-        const blurAlpha = `ba${idx}`;
-        const frosted = `frst${idx}`;
-        filters.push(`[${baseIdx}:v]setpts=PTS-STARTPTS,split[${baseOv}][${baseMskSrc}]`);
-        filters.push(`[${baseMskSrc}]format=yuva420p,alphaextract,lut=y='clip((val-22)*2.8,0,255)',gblur=sigma=1.5[${blurMask}]`);
-        filters.push(`[${bgWin}]split[${bgClean}][${bgBlurSrc}]`);
-        filters.push(`[${bgBlurSrc}]gblur=sigma=${blurSigma.toFixed(2)}:steps=2[${bgBlurred}]`);
-        filters.push(`[${bgBlurred}][${blurMask}]alphamerge=eof_action=endall[${blurAlpha}]`);
-        filters.push(`[${bgClean}][${blurAlpha}]overlay=0:0:eof_action=pass:format=auto[${frosted}]`);
-        plateTarget = frosted;
-      } else {
-        filters.push(`[${baseIdx}:v]setpts=PTS-STARTPTS[${baseOv}]`);
-      }
-
-      const plated = `plt${idx}`;
-      const pltClean = `pltc${idx}`;
-      const pltRgbSrc = `pltrs${idx}`;
-      const plRgb = `plrgb${idx}`;
-      const glRgb = `glrgb${idx}`;
-      const glMskSrc = `glms${idx}`;
-      const glG = `glg${idx}`;
-      const glB = `glb${idx}`;
-      const glR = `glr${idx}`;
-      const glGB = `glgb${idx}`;
-      const glMask = `glm${idx}`;
-      const scrRgb = `scrrgb${idx}`;
-      const scrYuv = `scryuv${idx}`;
-      const scrAlpha = `scra${idx}`;
       const winOut = `wout${idx}`;
       const winShifted = `wsh${idx}`;
-
-      filters.push(`[${plateTarget}][${baseOv}]overlay=0:0:eof_action=pass[${plated}]`);
-      filters.push(`[${plated}]split[${pltClean}][${pltRgbSrc}]`);
-      filters.push(`[${pltRgbSrc}]scale=in_color_matrix=bt709:in_range=tv:out_range=full,format=gbrp[${plRgb}]`);
-      filters.push(`[${glowIdx}:v]setpts=PTS-STARTPTS,scale=in_color_matrix=bt709:in_range=tv:out_range=full,format=gbrp,split[${glRgb}][${glMskSrc}]`);
-      filters.push(`[${glMskSrc}]extractplanes=g+b+r[${glG}][${glB}][${glR}]`);
-      filters.push(`[${glG}][${glB}]blend=all_mode=lighten[${glGB}]`);
-      filters.push(`[${glGB}][${glR}]blend=all_mode=lighten,lut=y='clip((val-2)*12,0,255)'[${glMask}]`);
-      filters.push(`[${plRgb}][${glRgb}]blend=all_mode=screen:eof_action=pass:shortest=0[${scrRgb}]`);
-      filters.push(`[${scrRgb}]scale=out_color_matrix=bt709:out_range=tv,format=yuv420p[${scrYuv}]`);
-      filters.push(`[${scrYuv}][${glMask}]alphamerge=eof_action=endall[${scrAlpha}]`);
-      filters.push(`[${pltClean}][${scrAlpha}]overlay=0:0:eof_action=pass:format=auto[${winOut}]`);
+      filters.push(`[${prevLabel}]split[${bgMain}][${bgWinSrc}]`);
+      filters.push(`[${bgWinSrc}]trim=start=${alignedStart}:end=${alignedEnd},setpts=PTS-STARTPTS[${bgWin}]`);
+      emitDualPassWindowFilters({ bgWin, baseIdx, glowIdx, ov, idx, outLabel: winOut });
       filters.push(`[${winOut}]setpts=PTS-STARTPTS+${alignedStart}/TB[${winShifted}]`);
       filters.push(`[${bgMain}][${winShifted}]overlay=0:0:eof_action=pass:enable='${alignedCond}'[${outLabel}]`);
     } else {
@@ -211,7 +299,13 @@ async function renderOverlayAlphaWindows({ projDir, plan, bins, gpuLockPath }) {
     const winBlurPx = w.backdropBlurPx !== null && Number.isFinite(w.backdropBlurPx)
       ? w.backdropBlurPx
       : Number(HUD_OPTICAL_TUNING.backdropBlurPx || 0);
-    const winPagesKey = winPages.map(p => `${p.id}:${p.pageHash}:${p.dualPass ? 'dp' : 'sp'}`).join('|');
+    const winPagesKey = winPages.map(p => {
+      const perWinHashes = w.windowHashes?.[p.id];
+      const effHash = Array.isArray(perWinHashes) && perWinHashes.length > 0
+        ? SHA(perWinHashes.join('+'))
+        : p.pageHash;
+      return `${p.id}:${effHash}:${p.dualPass ? 'dp' : 'sp'}`;
+    }).join('|');
 
     const winKey = SHA(JSON.stringify({
       rev: OPTICAL_COMPOSITE_REV,
@@ -369,13 +463,13 @@ async function buildConcatVideoBase({ projDir, plan, bins }) {
   const segDir = path.join(projDir, '.pipeline-cache', 'concat_segs');
   fs.mkdirSync(segDir, { recursive: true });
   const concatLines = [];
+  const usedSegNames = new Set();
 
   for (let i = 0; i < plan.solvedShots.length; i++) {
     const s = plan.solvedShots[i];
     const durationFrames = Number.isInteger(s.durationFrames) && s.durationFrames > 0
       ? s.durationFrames
       : Math.max(1, Math.round(s.duration * plan.fps));
-    const segPrefix = `seg_${String(i).padStart(3, '0')}_`;
     const segKey = SHA(JSON.stringify({
       sha: 文件摘要(s.absVideoPath).sha256,
       clipIn: s.clipIn,
@@ -386,8 +480,9 @@ async function buildConcatVideoBase({ projDir, plan, bins }) {
       fps: plan.fps,
       colorNorm: 'bt709_tv_v2_frame_exact',
     })).slice(0, 16);
-    const stampedName = `${segPrefix}${segKey}.mp4`;
+    const stampedName = `seg_${segKey}.mp4`;
     const stampedPath = path.join(segDir, stampedName);
+    usedSegNames.add(stampedName);
 
     if (!fs.existsSync(stampedPath) || fs.statSync(stampedPath).size === 0) {
       const ptsSpeed = Math.abs(s.speed - 1) > 0.001 ? `setpts=PTS/${s.speed},` : '';
@@ -407,13 +502,13 @@ async function buildConcatVideoBase({ projDir, plan, bins }) {
         stampedPath,
       ], { env: bins.env });
     }
-    for (const f of fs.readdirSync(segDir)) {
-      if (f.startsWith(segPrefix) && f !== stampedName) {
-        fs.rmSync(path.join(segDir, f), { force: true });
-      }
-    }
     const normSlash = stampedPath.replace(/\\/g, '/').replace(/'/g, "'\\''");
     concatLines.push(`file '${normSlash}'`);
+  }
+  for (const f of fs.readdirSync(segDir)) {
+    if (f.startsWith('seg_') && f.endsWith('.mp4') && !usedSegNames.has(f)) {
+      fs.rmSync(path.join(segDir, f), { force: true });
+    }
   }
 
   const listPath = path.join(segDir, 'concat_list.txt');
@@ -599,7 +694,7 @@ export async function 渲染时间线(ctx, req = {}) {
       cleanMasterPath,
     );
   } else {
-    const filters = buildOverlayCompositeFilterGraph({ ovInputMap, fps: plan.fps });
+    const filters = buildOverlayCompositeFilterGraph({ ovInputMap, fps: plan.fps, totalFrames: plan.totalFrames });
     compArgs.push(
       '-filter_complex', filters.join(';'),
       '-map', '[vfinal]', '-map', `${audioInputIdx}:a:0`,

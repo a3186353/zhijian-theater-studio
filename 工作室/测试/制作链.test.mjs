@@ -73,6 +73,8 @@ test('显式项目从 TXT 和参考附件到登记与采用版本', async () => 
     assert.equal(readback.资产正文对象.asset_id, media);
     assert.ok(readback.文件['钟.png']?.sha256);
     assert.match(cli('接入 保存版本', ['--请求', '../别的项目.json'], true), /相对路径/u);
+    assert.match(cli('接入 导入原文', [], true), /需要 --请求/u);
+    assert.match(request('后期 编译', { 工程: '交付/OpenFilm工程/x', 幂等键: 'unused' }, true), /该动作不接受请求字段：幂等键/u);
   } finally {
     if (path.dirname(temp) === base && path.basename(temp).startsWith('.制作链-')) fs.rmSync(temp, { recursive: true, force: true });
   }

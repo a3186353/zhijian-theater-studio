@@ -513,25 +513,31 @@ export function makeVideoSafeFourView({
   const filterComplex = `split[a][b];[b]gblur=sigma=${usedSigma}[blur];color=c=black:s=${W}x${H}:r=1,format=gray,geq=lum='${lumExpr}'[mask];[blur][mask]alphamerge[bmask];[a][bmask]overlay=shortest=1:format=rgb`;
 
   fs.mkdirSync(path.dirname(absOut), { recursive: true });
-  execFileSync(ffmpeg, [
-    '-y', '-v', 'error',
-    '-i', absIn,
-    '-filter_complex', filterComplex,
-    '-frames:v', '1',
-    absOut,
-  ]);
+  let diff;
+  try {
+    execFileSync(ffmpeg, [
+      '-y', '-v', 'error',
+      '-i', absIn,
+      '-filter_complex', filterComplex,
+      '-frames:v', '1',
+      absOut,
+    ]);
 
-  const outSizeInfo = probeImageSize(absOut, ffprobe);
-  if (outSizeInfo.width !== W || outSizeInfo.height !== H) {
-    throw new Error(`分辨率漂移: ${W}x${H} -> ${outSizeInfo.width}x${outSizeInfo.height}`);
-  }
-  const outRgb = decodeRgb24(absOut, ffmpeg);
-  const diff = verifyPixelDiff(origRgb, outRgb, W, H, plan);
-  if (diff.leftMaxDiff !== 0 || diff.backMaxDiff !== 0) {
-    throw new Error(`保护区像素受损! leftMaxDiff=${diff.leftMaxDiff}, backMaxDiff=${diff.backMaxDiff}`);
-  }
-  if (diff.frontChanged === 0 || diff.sideChanged === 0) {
-    throw new Error(`目标小脸未生效! frontChanged=${diff.frontChanged}, sideChanged=${diff.sideChanged}`);
+    const outSizeInfo = probeImageSize(absOut, ffprobe);
+    if (outSizeInfo.width !== W || outSizeInfo.height !== H) {
+      throw new Error(`分辨率漂移: ${W}x${H} -> ${outSizeInfo.width}x${outSizeInfo.height}`);
+    }
+    const outRgb = decodeRgb24(absOut, ffmpeg);
+    diff = verifyPixelDiff(origRgb, outRgb, W, H, plan);
+    if (diff.leftMaxDiff !== 0 || diff.backMaxDiff !== 0) {
+      throw new Error(`保护区像素受损! leftMaxDiff=${diff.leftMaxDiff}, backMaxDiff=${diff.backMaxDiff}`);
+    }
+    if (diff.frontChanged === 0 || diff.sideChanged === 0) {
+      throw new Error(`目标小脸未生效! frontChanged=${diff.frontChanged}, sideChanged=${diff.sideChanged}`);
+    }
+  } catch (err) {
+    fs.rmSync(absOut, { force: true });
+    throw err;
   }
 
   if (previewPath) {

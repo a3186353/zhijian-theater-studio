@@ -55,26 +55,53 @@ function buildVideoScaleFilter({ width, height, targetFps, srcFps, muted, retime
 
 const VIDEO_CACHE_KIND = 'video_v4_topaz_keep_audio_bt709_tv';
 
-function findReusableUpscaledCache({ projDir, manifest, srcSha256, trimStart, trimEnd, targetW, targetH, targetFps, muted, retime }) {
+function findReusableUpscaledCache({
+  projDir,
+  manifest,
+  srcSha256,
+  trimStart,
+  trimEnd,
+  targetW,
+  targetH,
+  targetFps,
+  muted,
+  retime,
+  expectedTimeScale = 1,
+  allowMutedDiff = false,
+}) {
+  const normRetime = retime || 'preserve_sync';
+  const candidates = [];
   for (const entry of Object.values(manifest.entries || {})) {
     if (
       entry?.kind === 'video'
       && entry.cacheKind === VIDEO_CACHE_KIND
       && entry.upscaledBy === 'topaz-prob4'
       && entry.srcSha256 === srcSha256
-      && entry.trimStart === trimStart
-      && entry.trimEnd === trimEnd
+      && Number.isFinite(entry.trimStart)
+      && Number.isFinite(entry.trimEnd)
+      && entry.trimStart <= trimStart + 1e-4
+      && entry.trimEnd >= trimEnd - 1e-4
       && entry.width === targetW
       && entry.height === targetH
       && entry.targetFps === targetFps
-      && Boolean(entry.muted) === Boolean(muted)
-      && (entry.retime || 'preserve_sync') === (retime || 'preserve_sync')
+      && (entry.retime || 'preserve_sync') === normRetime
+      && Math.abs(Number(entry.timeScale ?? 1) - expectedTimeScale) < 1e-4
+      && (allowMutedDiff || Boolean(entry.muted) === Boolean(muted))
       && hasUsableCache(projDir, entry)
     ) {
-      return entry;
+      const sameMuted = Boolean(entry.muted) === Boolean(muted);
+      const exactTrim = Math.abs(entry.trimStart - trimStart) < 1e-4 && Math.abs(entry.trimEnd - trimEnd) < 1e-4;
+      const span = entry.trimEnd - entry.trimStart;
+      candidates.push({ entry, sameMuted, exactTrim, span });
     }
   }
-  return null;
+  if (!candidates.length) return null;
+  candidates.sort((a, b) => (
+    Number(b.sameMuted) - Number(a.sameMuted)
+    || Number(b.exactTrim) - Number(a.exactTrim)
+    || a.span - b.span
+  ));
+  return candidates[0].entry;
 }
 
 async function normalizeSingleVideo({
@@ -124,7 +151,10 @@ async function normalizeSingleVideo({
     || (forceAll && !isNativeTrue1080p)
     || (forceUpscaleFlag && !isNativeTrue1080p && probe.bitRate > 0 && probe.bitRate < 4_500_000)
   );
-  if (!isLowRes && tier === 'master' && !shouldForceUpscale) {
+  const isSmoothRetime = Boolean(v.muted) && v.retime === 'smooth' && probe.fps > 0 && Math.abs(probe.fps - targetFps) > 0.05;
+  const timeScale = isSmoothRetime ? Number((probe.fps / targetFps).toFixed(6)) : 1;
+  let reusableTopazMutedDiff = null;
+  if (tier === 'master') {
     const reused = findReusableUpscaledCache({
       projDir,
       manifest,
@@ -136,17 +166,20 @@ async function normalizeSingleVideo({
       targetFps,
       muted: Boolean(v.muted),
       retime: v.retime || 'preserve_sync',
+      expectedTimeScale: timeScale,
+      allowMutedDiff: true,
     });
     if (reused) {
-      return { skipped: true, processed: false, cacheKey: reused.cacheKey, entry: reused };
+      if (Boolean(reused.muted) === Boolean(v.muted)) {
+        return { skipped: true, processed: false, didTopaz: false, cacheKey: reused.cacheKey, entry: reused };
+      }
+      reusableTopazMutedDiff = reused;
     }
   }
   // 720p 的 keyPayload 不掺入 forceUpscale（保护已超分缓存）
   const effectiveTier = isLowRes
     ? tier
-    : (shouldForceUpscale ? 'master_force_upscale' : 'passthrough_norm');
-  const isSmoothRetime = Boolean(v.muted) && v.retime === 'smooth' && probe.fps > 0 && Math.abs(probe.fps - targetFps) > 0.05;
-  const timeScale = isSmoothRetime ? Number((probe.fps / targetFps).toFixed(6)) : 1;
+    : ((shouldForceUpscale || reusableTopazMutedDiff) ? 'master_force_upscale' : 'passthrough_norm');
 
   const keyPayload = {
     kind: VIDEO_CACHE_KIND,
@@ -164,12 +197,72 @@ async function normalizeSingleVideo({
   const cacheKey = SHA(JSON.stringify(keyPayload)).slice(0, 24);
   const existing = manifest.entries[cacheKey];
   if (hasUsableCache(projDir, existing)) {
-    return { skipped: true, processed: false, cacheKey, entry: existing };
+    return { skipped: true, processed: false, didTopaz: false, cacheKey, entry: existing };
   }
 
   const outRel = `.pipeline-cache/media/v_${cacheKey}.mp4`;
   const outAbs = path.join(projDir, outRel);
   fs.mkdirSync(path.dirname(outAbs), { recursive: true });
+
+  // Reuse existing Topaz video stream via lossless -c:v copy when only `muted` changed (0 Topaz GPU runs)
+  if (reusableTopazMutedDiff) {
+    const reusedAbs = path.join(projDir, reusableTopazMutedDiff.outputRel);
+    const keepAudio = !v.muted && probe.hasAudio;
+    const remuxArgs = ['-y', '-hide_banner', '-i', reusedAbs];
+    if (!keepAudio) {
+      remuxArgs.push('-map', '0:v:0', '-c:v', 'copy', '-an', outAbs);
+    } else {
+      const reusedStart = Number(reusableTopazMutedDiff.sourceOffset ?? reusableTopazMutedDiff.trimStart ?? 0);
+      const reusedDur = Number(reusableTopazMutedDiff.duration || 0);
+      const afParts = [];
+      if (reusedStart > 0 || (reusedDur > 0 && reusedStart + reusedDur < probe.duration - 0.01)) {
+        const endSec = reusedDur > 0 ? Math.min(probe.duration, reusedStart + reusedDur) : probe.duration;
+        afParts.push(`atrim=start=${reusedStart.toFixed(6)}:end=${endSec.toFixed(6)}`, 'asetpts=PTS-STARTPTS');
+      } else {
+        afParts.push('asetpts=PTS-STARTPTS');
+      }
+      if (reusedDur > 0) {
+        afParts.push(`apad=pad_dur=0.25`, `atrim=0:${reusedDur.toFixed(6)}`);
+      }
+      remuxArgs.push(
+        '-i', srcAbs,
+        '-map', '0:v:0', '-map', '1:a:0',
+        '-c:v', 'copy',
+        '-af', afParts.join(','),
+        '-ar', '48000', '-ac', '2', '-c:a', 'aac', '-b:a', '192k',
+        outAbs,
+      );
+    }
+    await execFn(bins.ffmpeg, remuxArgs, { env: bins.env });
+    const outProbe = probeMedia(bins.ffprobe, outAbs, bins.env);
+    const outSha = 文件摘要(outAbs).sha256;
+    const entry = {
+      kind: 'video',
+      cacheKind: VIDEO_CACHE_KIND,
+      shotId: shot.id,
+      cacheKey,
+      srcSha256: srcMeta.sha256,
+      trimStart: reusableTopazMutedDiff.trimStart,
+      trimEnd: reusableTopazMutedDiff.trimEnd,
+      targetFps,
+      muted: Boolean(v.muted),
+      hasAudio: Boolean(outProbe.hasAudio),
+      retime: v.retime || 'preserve_sync',
+      outputRel: outRel,
+      outputSha256: outSha,
+      sourceOffset: reusableTopazMutedDiff.sourceOffset ?? reusableTopazMutedDiff.trimStart ?? 0,
+      timeScale: reusableTopazMutedDiff.timeScale ?? timeScale,
+      duration: outProbe.duration,
+      width: outProbe.width,
+      height: outProbe.height,
+      fps: outProbe.fps,
+      tier: effectiveTier,
+      upscaledBy: 'topaz-prob4',
+      upscaledFrom: reusableTopazMutedDiff.upscaledFrom ?? null,
+    };
+    manifest.entries[cacheKey] = entry;
+    return { skipped: false, processed: true, didTopaz: false, cacheKey, entry };
+  }
 
   let sourceForNorm = srcAbs;
   let tempUpscaledMov = null;
@@ -328,7 +421,7 @@ async function normalizeSingleVideo({
     upscaledFrom: usedTopaz ? `${probe.width}x${probe.height}${shouldForceUpscale ? '(soft->2/3)' : ''}` : null,
   };
   manifest.entries[cacheKey] = entry;
-  return { skipped: false, processed: true, cacheKey, entry };
+  return { skipped: false, processed: true, didTopaz: usedTopaz, cacheKey, entry };
 }
 
 async function normalizeSingleAudio({ projDir, manifest, item, role, bins }) {
@@ -476,7 +569,7 @@ export async function 标准化媒体(ctx, req = {}) {
         if (res.skipped) stats.视频跳过数++;
         if (res.processed) {
           stats.视频处理数++;
-          if (res.entry?.upscaledFrom) stats.超分片段数++;
+          if (res.didTopaz) stats.超分片段数++;
         }
         resolvedRefs.videos[shot.id] = res.entry;
       }

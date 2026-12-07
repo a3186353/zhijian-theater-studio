@@ -6,7 +6,8 @@ import { parseArgs } from 'node:util';
 import { orderIncomingEdges, resolveSourceOutput, runOiioii } from './build_oiioii_workspace.mjs';
 import { DEFAULT_PROMPT_POLICY, 统计提示词分段预算, 格式化分段超限明细 } from './镜头正文.mjs';
 
-export const MAX_REF_AUDIO_SECONDS = 15.0;
+/** 单节点参考音频（音色样音）总长上限，唯一真源：配置/提示词策略.json 「参考音频总长上限秒」。 */
+export const MAX_REF_AUDIO_SECONDS = Number(DEFAULT_PROMPT_POLICY.参考音频总长上限秒) || 15.0;
 
 export const PROMPT_LENGTH_LIMITS = Object.freeze({
   创作硬顶: DEFAULT_PROMPT_POLICY.创作硬顶 ?? 4000,
@@ -30,7 +31,50 @@ export function validatePromptLength(label, promptText, errors, warnings, limits
   }
 }
 
-export const DEFAULT_LEAKED_META_RE = /后期|剪辑|安全区|角标|2D\s*飘字|观众字幕|付费语音|画外观众|直播画外|校正|旧标题|旧版|样音|复读|不生字幕|仅取音色|左栏面特|正侧背定体态|确保字迹|严禁|绝不|切勿|防污染|干净底图|实心白块|黑条边栏|直播蓝框|眼部自发光|蜡像感|塑料蜡像|无任何(?:字幕|文字|水印|角标|台标|UI|贴片|边框|画外)|不生成(?:字幕|文字|UI|角标|音效|BGM)|起势预载|发力逼近|接触释放|余力传导|制动收势|制动接招|(?:[【\[（(]\s*(?:[^】\]）)\r\n]{0,16}[|｜\s·\-—])?(?:空当|强调)\s*[】\]）)]|[|｜]\s*(?:空当|强调)(?:\s*[|｜:：—\-】\]）)\r\n]|$)|(?:^|[\r\n;；。\s【\[（(]|(?:\d+|[①②③④⑤⑥⑦])[.)、．\s]*)(?:\*{1,2})?(?:空当|强调)(?:\*{1,2})?\s*[:：|｜])/u;
+const BUILTIN_LEAKED_META_WORDS = Object.freeze([
+  '后期', '剪辑', '安全区', '角标', '观众字幕', '付费语音', '画外观众', '直播画外', '校正', '旧标题', '旧版', '样音', '复读',
+  '不生字幕', '仅取音色', '左栏面特', '正侧背定体态', '确保字迹', '严禁', '绝不', '切勿', '防污染', '干净底图', '实心白块', '黑条边栏',
+  '直播蓝框', '眼部自发光', '蜡像感', '塑料蜡像', '起势预载', '发力逼近', '接触释放', '余力传导', '制动收势', '制动接招',
+]);
+
+const escapeRegexLiteral = s => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/** 通用泄露元词表唯一真源：配置/提示词策略.json 「通用泄露元词表」；缺失时回退内置表。 */
+export const LEAKED_META_WORDS = Object.freeze(
+  (Array.isArray(DEFAULT_PROMPT_POLICY.通用泄露元词表) && DEFAULT_PROMPT_POLICY.通用泄露元词表.length
+    ? DEFAULT_PROMPT_POLICY.通用泄露元词表
+    : BUILTIN_LEAKED_META_WORDS).map(s => String(s).trim()).filter(Boolean),
+);
+
+// 结构型元词（含上下文判定，无法用纯词表表达）：2D 飘字、无任何X、不生成X、作为段落标签的「空当/强调」。
+const STRUCTURAL_LEAKED_META_SOURCE = String.raw`2D\s*飘字|无任何(?:字幕|文字|水印|角标|台标|UI|贴片|边框|画外)|不生成(?:字幕|文字|UI|角标|音效|BGM)|(?:[【\[（(]\s*(?:[^】\]）)\r\n]{0,16}[|｜\s·\-—])?(?:空当|强调)\s*[】\]）)]|[|｜]\s*(?:空当|强调)(?:\s*[|｜:：—\-】\]）)\r\n]|$)|(?:^|[\r\n;；。\s【\[（(]|(?:\d+|[①②③④⑤⑥⑦])[.)、．\s]*)(?:\*{1,2})?(?:空当|强调)(?:\*{1,2})?\s*[:：|｜])`;
+
+export const DEFAULT_LEAKED_META_RE = new RegExp(
+  `${LEAKED_META_WORDS.map(escapeRegexLiteral).join('|')}|${STRUCTURAL_LEAKED_META_SOURCE}`,
+  'u',
+);
+
+const FRAGMENT_RANGE_SOURCE = typeof DEFAULT_PROMPT_POLICY.碎秒表正则 === 'string' && DEFAULT_PROMPT_POLICY.碎秒表正则
+  ? DEFAULT_PROMPT_POLICY.碎秒表正则
+  : String.raw`(\d+(?:\.\d+)?)\s*[–—~～\-]\s*(\d+(?:\.\d+)?)\s*(?:s|秒)`;
+const FRAGMENT_MIN_SPAN = Number(DEFAULT_PROMPT_POLICY.碎秒最小跨度秒) || 1;
+
+/**
+ * 找出提示词中跨度 < 最小跨度（默认 1s）的按秒碎时间段（如 `0–0.4s`）。
+ * 规则来自 配置/提示词策略.json 「碎秒表正则」「碎秒最小跨度秒」；返回命中原文数组。
+ */
+export function findFragmentSecondRanges(text, { source = FRAGMENT_RANGE_SOURCE, minSpan = FRAGMENT_MIN_SPAN } = {}) {
+  const hits = [];
+  const re = new RegExp(source, 'gu');
+  for (const m of String(text ?? '').matchAll(re)) {
+    const start = Number(m[1]);
+    const end = Number(m[2]);
+    if (Number.isFinite(start) && Number.isFinite(end) && end > start && end - start < minSpan) {
+      hits.push(m[0].trim());
+    }
+  }
+  return hits;
+}
 
 export const DEFAULT_CLEAR_4VIEW_REGEX = /清晰四视图/u;
 
@@ -307,12 +351,19 @@ export function checkToonflowCanvases({
           const resErr = validateModelResolution(`${jf} ${seg}`, modelId, rawResolution);
           if (resErr) errors.push(resErr);
           validatePromptLength(`${jf} ${seg}`, prompt, errors, warnings, { ...PROMPT_LENGTH_LIMITS, durationSec: dur }, tips);
+          const fragHits = findFragmentSecondRanges(prompt);
+          if (fragHits.length) {
+            errors.push(`${jf} ${seg} 包含跨度 < 1s 的碎秒表时间段（按动作节拍合并）: ${fragHits.join(',')}`);
+          }
         }
+        const allowShortInToonflow = Boolean(n.data?.allowShortSeedance || n.data?.allowShortInToonflow);
         vgDetails.push({
           canvas: jf,
           nodeId: n.id,
           seg,
           duration: dur,
+          modelId: modelId ? String(modelId) : null,
+          allowShortInToonflow,
           resolution: rawResolution || null,
           targetChannel: n.data?.targetChannel || null,
           hasGenerated,
@@ -532,6 +583,10 @@ export function checkOiioiiManifestAndRemote({
     const canonicalPrompt = compileOiiOiiPromptTags(compNode.prompt, expectedRefs);
     const expectedPromptHash = sha256Text(canonicalPrompt);
     validatePromptLength(entry.seg, canonicalPrompt, errors, warnings);
+    const fragHits = findFragmentSecondRanges(canonicalPrompt);
+    if (fragHits.length) {
+      errors.push(`${entry.seg}: 包含跨度 < 1s 的碎秒表时间段（按动作节拍合并）: ${fragHits.join(',')}`);
+    }
 
     const promptNoDlg = stripDialogueQuotes(canonicalPrompt);
     if (effectiveMetaRegex && effectiveMetaRegex.test(promptNoDlg)) {
@@ -625,6 +680,19 @@ export function checkOiioiiManifestAndRemote({
 }
 
 /** Run full sync verification across Toonflow canvases, OiiOii manifests/remote, and optional checklist Markdown. */
+/**
+ * 从 OiiOii 手点入口目录挑出真正的手点清单 .md：排除 README / 说明类文档，优先文件名含「清单」的文件。
+ * @param {string[]} names 目录内文件名
+ */
+export function pickOiioiiChecklistMarkdowns(names) {
+  const md = (names || [])
+    .filter(f => /\.md$/iu.test(f))
+    .filter(f => !/^readme(?:\.|$)/iu.test(f) && !/说明|备注|变更记录|changelog/iu.test(f))
+    .sort();
+  const preferred = md.filter(f => f.includes('清单'));
+  return preferred.length ? [...preferred, ...md.filter(f => !f.includes('清单'))] : md;
+}
+
 export function verifyAllSync({
   toonsDir,
   oiioiiDir = null,
@@ -655,7 +723,7 @@ export function verifyAllSync({
   const composition = shouldCheckOiioii && fs.existsSync(compPath) ? JSON.parse(fs.readFileSync(compPath, 'utf8')) : null;
   const uploadCache = shouldCheckOiioii && fs.existsSync(cachePath) ? JSON.parse(fs.readFileSync(cachePath, 'utf8')) : {};
   const mdFiles = shouldCheckOiioii && fs.existsSync(actualOiioiiDir)
-    ? fs.readdirSync(actualOiioiiDir).filter(f => f.endsWith('.md')).sort()
+    ? pickOiioiiChecklistMarkdowns(fs.readdirSync(actualOiioiiDir))
     : [];
   const checklistMarkdown = mdFiles.length
     ? fs.readFileSync(path.join(actualOiioiiDir, mdFiles[0]), 'utf8')
@@ -748,6 +816,10 @@ export function verifyAllSync({
     if (!vg.hasGenerated && (!Number.isFinite(vg.duration) || vg.duration < 4 || vg.duration > 30)) {
       duplicateErrors.push(
         `${vg.canvas} ${vg.seg}: duration=${vg.duration}s out of supported range [4, 30]s.`,
+      );
+    } else if (!vg.hasGenerated && shouldCheckOiioii && vg.duration < 20 && !vg.allowShortInToonflow) {
+      duplicateErrors.push(
+        `${vg.canvas} ${vg.seg}: Toonflow pending node duration=${vg.duration}s < 20s (<20s short clips must be routed to OiiOii Magi-2 1080p; set data.allowShortSeedance=true only for intentional Toonflow exceptions).`,
       );
     }
   }

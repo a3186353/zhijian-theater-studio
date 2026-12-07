@@ -182,3 +182,24 @@ test('制作送模四视图：--split 默认无损拆出全清晰四张单图，
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('CODE-12② 制作送模四视图：像素差分门禁失败时立即清理半成品输出文件', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), '4v-clean-fail-'));
+  try {
+    const inImg = path.join(tmp, 'fail_清晰四视图.png');
+    const outImg = path.join(tmp, 'fail_out.png');
+    makeSyntheticFourView(inImg, { sideFacing: 'right', width: 1024, height: 576 });
+
+    assert.throws(
+      () => makeVideoSafeFourView({
+        inputPath: inImg,
+        outputPath: outImg,
+        front: { cx: 400, cy: 15, rx: 4, ry: 4 },
+      }),
+      /目标小脸未生效/,
+    );
+    assert.equal(fs.existsSync(outImg), false, '门禁失败抛错后不得在磁盘保留半成品输出');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

@@ -1435,13 +1435,13 @@ export function renderLiveHudPage(cfg) {
   const tuning = resolveHudTuning({ ...liveBaseTuning, ...(cfg.tuning || {}) });
   const theme = resolveHudTheme(cfg.theme, 'glacial');
   const showLikes = cfg.showLikes !== undefined ? Boolean(cfg.showLikes) : tuning.showLikesDefault;
-  const player = cfg.player ?? '田啸';
-  const defaultChannel = cfg.channel ?? `蓝星联播 · ${player}频道`;
+  const player = cfg.player ?? '主角';
+  const defaultChannel = cfg.channel ?? `公播直播 · ${player}频道`;
   const data = {
     duration: Number(cfg.duration || 10),
     fps: Number(cfg.fps || 24),
     channel: defaultChannel,
-    nation: cfg.nation ?? '龙国',
+    nation: cfg.nation ?? '本区',
     player,
     tempText: cfg.tempText ?? '',
     baseLikesWan: Number(cfg.baseLikesWan ?? 842.6),
@@ -2033,7 +2033,7 @@ const winEls = TIMELINE_CFG.windows.map(w => {
     const lvl = Number(c.lvl ?? 12);
     const subTxt = c.sub || c.translation || '';
     el.className = \`bubble \${cls}\${c.voiceVip ? ' voice-vip' : ''}\`;
-    el.innerHTML = \`<div class="bubble-bg base-only"></div><div class="b-border base-only"></div><div class="b-glow-rim glow-only"></div>\${c.voiceVip ? '<div class="b-sweep-clip glow-only"><div class="b-sweep"></div></div>' : ''}<span class="b-lvl \${getLevelClass(lvl)} num-tabular base-box-hide">LV.\${String(lvl).padStart(2,'0')}</span><span class="b-nation base-text-hide">[\${esc(c.nation || '龙国')}]</span><span class="b-user base-text-hide">\${esc(c.user || '观众')}</span>\${c.voiceVip ? '<span class="post-speaker base-box-hide"><svg width="26" height="22" viewBox="0 0 22 18" fill="none"><path d="M2.5 6.5H6L10.5 2.5V15.5L6 11.5H2.5V6.5Z" fill="#ffe696" stroke="#fff9de" stroke-width="0.9" stroke-linejoin="round"/><path class="wave1" d="M13.5 5.6C14.8 6.8 14.8 11.2 13.5 12.4" stroke="#ffeba6" stroke-width="1.7" stroke-linecap="round"/><path class="wave2" d="M16.2 3.4C18.3 5.8 18.3 12.2 16.2 14.6" stroke="#ffd970" stroke-width="1.7" stroke-linecap="round"/></svg></span>' : ''}<span class="b-msg base-text-hide">\${esc(c.msg)}</span>\${subTxt ? \`<span class="b-sub base-text-hide">（译 \${esc(subTxt)}）</span>\` : ''}\`;
+    el.innerHTML = \`<div class="bubble-bg base-only"></div><div class="b-border base-only"></div><div class="b-glow-rim glow-only"></div>\${c.voiceVip ? '<div class="b-sweep-clip glow-only"><div class="b-sweep"></div></div>' : ''}<span class="b-lvl \${getLevelClass(lvl)} num-tabular base-box-hide">LV.\${String(lvl).padStart(2,'0')}</span><span class="b-nation base-text-hide">[\${esc(c.nation || TIMELINE_CFG.nation || '本区')}]</span><span class="b-user base-text-hide">\${esc(c.user || '观众')}</span>\${c.voiceVip ? '<span class="post-speaker base-box-hide"><svg width="26" height="22" viewBox="0 0 22 18" fill="none"><path d="M2.5 6.5H6L10.5 2.5V15.5L6 11.5H2.5V6.5Z" fill="#ffe696" stroke="#fff9de" stroke-width="0.9" stroke-linejoin="round"/><path class="wave1" d="M13.5 5.6C14.8 6.8 14.8 11.2 13.5 12.4" stroke="#ffeba6" stroke-width="1.7" stroke-linecap="round"/><path class="wave2" d="M16.2 3.4C18.3 5.8 18.3 12.2 16.2 14.6" stroke="#ffd970" stroke-width="1.7" stroke-linecap="round"/></svg></span>' : ''}<span class="b-msg base-text-hide">\${esc(c.msg)}</span>\${subTxt ? \`<span class="b-sub base-text-hide">（译 \${esc(subTxt)}）</span>\` : ''}\`;
     viewport.appendChild(el);
     return {
       el,
@@ -2648,7 +2648,7 @@ export function renderSysBarPage(cfg) {
     duration: Number(cfg.duration || 10),
     fps: Number(cfg.fps || 24),
     codeTag: cfg.codeTag ?? '系统状态',
-    warnCodeTag: cfg.warnCodeTag ?? '国运惩罚预警',
+    warnCodeTag: cfg.warnCodeTag ?? '系统高危预警',
     cues: Array.isArray(cfg.cues) ? cfg.cues : [],
     tuning,
     normalTheme,

@@ -519,7 +519,8 @@ test('HUD 模板光学精修保持确定性 frame(t)、零 rAF、双通道标记
   });
   assert.ok(liveDefaultHtml.includes(HUD_THEMES.glacial.accentHex));
   assert.ok(liveDefaultHtml.includes('id="tempSep"') && liveDefaultHtml.includes('nationBadgeEl.style.display'));
-  assert.ok(liveDefaultHtml.includes('蓝星联播 · 田啸频道'));
+  assert.ok(liveDefaultHtml.includes('公播直播 · 主角频道'));
+  assert.ok(!liveDefaultHtml.includes('田啸'));
   assert.ok(!liveDefaultHtml.includes('CH-04') && !liveDefaultHtml.includes('CH-01'));
   assert.ok(liveHtml.includes(HUD_THEMES.gold.accentHex));
   assert.ok(liveHtml.includes('"tiltYDeg": 3.5'));
@@ -648,7 +649,8 @@ test('[P0-4 & C3] 双通道毛玻璃与发光合成在蒙版外零色偏/零亮�
     assert.ok(!fgStr.includes('maskedmerge'), '严禁再使用会触发 gray->yuv420p 色偏的 maskedmerge');
     assert.ok(fgStr.includes('alphamerge'), '应使用 alphamerge 合成毛玻璃与发光蒙版');
     assert.ok(fgStr.includes('gblur=sigma=15.30'), '应优先应用窗口自定义 backdropBlurPx');
-    assert.ok(fgStr.includes('trim=start=0.500000:end=1.500000'), 'RGB 发光转换应仅作用于窗口活跃时段');
+    assert.ok(fgStr.includes('trim=start_frame=12:end_frame=36'), 'RGB 发光转换应仅作用于窗口活跃时段（整数帧切分）');
+    assert.ok(fgStr.includes('concat=n=3:v=1:a=0'), '不重叠窗口应走 O(1) 内存分段 concat 路径');
 
     // 真实 FFmpeg 运行 dualPass 合成（无损编码验证像素级一致性）
     execFileSync(BINS.ffmpeg, [
@@ -964,7 +966,7 @@ test('Topaz master 超分保留原片同步音轨（同区间 atrim、丢尾帧 
     const softSrc = path.join(proj, 'raw', 'soft_unmuted_1080.mp4');
     makeTestVideo(longSrc, { width: 1280, height: 720, fps: 24, dur: 6.0, audioSr: 32000 });
     makeTestVideo(dropSrc, { width: 1280, height: 720, fps: 24, dur: 1.5, audioSr: 44100 });
-    makeTestVideo(muteSrc, { width: 1280, height: 720, fps: 24, dur: 1.5, audioSr: 44100 });
+    makeTestVideo(muteSrc, { width: 1280, height: 720, fps: 24, dur: 1.5, color: 'darkgreen', audioSr: 44100 });
     makeTestVideo(softSrc, { width: 1920, height: 1080, fps: 24, dur: 1.0, audioSr: 44100 });
 
     // Pre-seed stale v3 muted upscaled cache for soft_unmuted_1080.mp4 (must NOT be reused)
@@ -1239,6 +1241,250 @@ test('24fps 整数帧网格零累计漂移与 audioTracks/overlays 相对锚点 
     badTl.audioTracks.sfx = [{ id: 'bad', src: 'raw/sfx_rel.wav', anchorShotId: 'S999', offsetSec: 0 }];
     fs.writeFileSync(path.join(proj, 'timeline.json'), JSON.stringify(badTl, null, 2));
     await assert.rejects(() => 编译时间线(ctx, { 工程: proj }), /不存在的锚点镜头.*S999/);
+
+    // Invalid subtitle windows (e.g. non-positive duration / missing bounds) must be filtered out instead of writing NaN to .vtt/.ass
+    const invalidSubTl = makeTimeline(1.5);
+    invalidSubTl.overlays = [];
+    invalidSubTl.audioTracks = { sfx: [] };
+    invalidSubTl.subtitles = [
+      { anchorShotId: 'S01', offsetSec: 0.1, duration: 0.6, text: '有效字幕' },
+      { start: 0.8, end: 0.4, text: '负跨度无效字幕' },
+      { offsetSec: 0.2, text: '缺锚点无效字幕' },
+    ];
+    fs.writeFileSync(path.join(proj, 'timeline.json'), JSON.stringify(invalidSubTl, null, 2));
+    await 编译时间线(ctx, { 工程: proj });
+    const subPlan = 读JSON(path.join(proj, '.pipeline-cache', 'compiled_plan.json'));
+    const cleanVtt = fs.readFileSync(path.join(proj, subPlan.vttRel), 'utf8');
+    assert.ok(cleanVtt.includes('有效字幕'));
+    assert.equal(cleanVtt.includes('负跨度无效字幕'), false);
+    assert.equal(cleanVtt.includes('缺锚点无效字幕'), false);
+    assert.equal(cleanVtt.includes('NaN'), false);
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+test('[性能与防重复] 多窗口分段 concat 精确帧数、720p 防重复超分、HUD 窗口级缓存与内容寻址拼接段', async () => {
+  const temp = fs.mkdtempSync(path.join(TEST_BASE, '.post-perf-dedup-'));
+  try {
+    // 1. Multi-window (5 windows incl. start=0 and end=EOF) chronological concat frame-exact & untouched-gap lossless PSNR
+    const bg5 = path.join(temp, 'bg5.mp4');
+    const hud1 = path.join(temp, 'hud1.mov');
+    const glow1 = path.join(temp, 'glow1.mp4');
+    const comp5 = path.join(temp, 'comp5.mp4');
+    execFileSync(BINS.ffmpeg, [
+      '-y', '-v', 'error',
+      '-f', 'lavfi', '-i', 'testsrc2=s=320x180:r=24:d=5.0',
+      '-pix_fmt', 'yuv420p', '-color_range', 'tv', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709',
+      '-c:v', 'libx264', '-crf', '0',
+      bg5,
+    ], { env: BINS.env });
+    execFileSync(BINS.ffmpeg, [
+      '-y', '-v', 'error',
+      '-f', 'lavfi', '-i', 'color=c=black@0.0:s=320x180:r=24:d=0.5,format=rgba,drawbox=x=10:y=10:w=80:h=40:color=0x105090@0.8:t=fill',
+      '-c:v', 'png',
+      hud1,
+    ], { env: BINS.env });
+    execFileSync(BINS.ffmpeg, [
+      '-y', '-v', 'error',
+      '-f', 'lavfi', '-i', 'color=c=black:s=320x180:r=24:d=0.5,drawbox=x=10:y=10:w=80:h=40:color=0x2080ff:t=fill',
+      '-pix_fmt', 'yuv420p', '-color_range', 'tv', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709',
+      '-c:v', 'libx264', '-crf', '15',
+      glow1,
+    ], { env: BINS.env });
+
+    const wins5 = [
+      { start: 0.0, end: 0.5, dualPass: true, backdropBlurPx: 10 },
+      { start: 1.0, end: 1.5, dualPass: false },
+      { start: 2.0, end: 2.5, dualPass: true, backdropBlurPx: 12 },
+      { start: 3.0, end: 3.5, dualPass: true, backdropBlurPx: 10 },
+      { start: 4.5, end: 5.0, dualPass: true, backdropBlurPx: 10 },
+    ];
+    const ffIn = ['-y', '-v', 'error', '-i', bg5];
+    const ovMap5 = [];
+    let inIdx = 1;
+    for (const w of wins5) {
+      const bIdx = inIdx++;
+      ffIn.push('-i', hud1);
+      let gIdx = null;
+      if (w.dualPass) {
+        gIdx = inIdx++;
+        ffIn.push('-i', glow1);
+      }
+      ovMap5.push({ ov: w, baseIdx: bIdx, glowIdx: gIdx });
+    }
+    const fg5 = buildOverlayCompositeFilterGraph({ ovInputMap: ovMap5, fps: 24, totalFrames: 120 }).join(';');
+    assert.ok(fg5.includes('concat=n=9:v=1:a=0'), `5窗含头尾贴边应切9段直连（4空窗+5活跃窗），实际: ${fg5.slice(-80)}`);
+    execFileSync(BINS.ffmpeg, [
+      ...ffIn, '-filter_complex', fg5, '-map', '[vfinal]',
+      '-pix_fmt', 'yuv420p', '-color_range', 'tv', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709',
+      '-c:v', 'libx264', '-crf', '0',
+      comp5,
+    ], { env: BINS.env });
+    const p5 = probeMedia(BINS.ffprobe, comp5, BINS.env);
+    assert.equal(p5.videoFrames, 120, `5 窗分段 concat 必须严格输出 120 帧，实际 ${p5.videoFrames}`);
+    const gapPsnr = spawnSync(BINS.ffmpeg, [
+      '-v', 'info', '-i', comp5, '-i', bg5,
+      '-filter_complex', '[0:v]trim=start_frame=12:end_frame=24,setpts=PTS-STARTPTS[a];[1:v]trim=start_frame=12:end_frame=24,setpts=PTS-STARTPTS[b];[a][b]psnr',
+      '-f', 'null', '-',
+    ], { env: BINS.env, encoding: 'utf8' });
+    assert.match(gapPsnr.stderr, /average:inf/, '空窗段落必须与原底片逐像素无损一致');
+
+    // 2. 720p master Topaz dedup across muted toggle, sub-trim, and split shots (Topaz called ONLY ONCE)
+    const projDedup = path.join(temp, 'ep_dedup');
+    const src720 = path.join(projDedup, 'raw', 'seedance_8s_720.mp4');
+    makeTestVideo(src720, { width: 1280, height: 720, fps: 24, dur: 8.0, audioSr: 44100 });
+    const fakeTopazBin = BINS.ffmpeg;
+    let topazRunCount = 0;
+    const mockRunExec = async (bin, args, opts) => {
+      if (bin === fakeTopazBin && args.some(a => String(a).includes('tvai_up='))) {
+        topazRunCount++;
+        const vfArg = args[args.indexOf('-vf') + 1];
+        const inFile = args[args.indexOf('-i') + 1];
+        const outFile = args[args.length - 1];
+        const cleanVf = vfArg.replace(/tvai_up=[^,]+,/u, 'eq=brightness=0.01,');
+        return runExec(BINS.ffmpeg, ['-y', '-v', 'error', '-i', inFile, '-vf', cleanVf, '-c:v', 'prores_ks', '-profile:v', '3', '-pix_fmt', 'yuv422p10le', '-an', outFile], opts);
+      }
+      return runExec(bin, args, opts);
+    };
+    const ctx = { id: 'TEST_DEDUP', dir: temp };
+    const binsOverride = { ...BINS, topazFfmpeg: fakeTopazBin };
+
+    // Step 2a: full clip muted: false -> Topaz runs ONCE
+    fs.writeFileSync(path.join(projDedup, 'timeline.json'), JSON.stringify({
+      schemaVersion: '1.0', episodeId: 'EP_DD', fps: 24, width: 1920, height: 1080,
+      shots: [{ id: 'S1', mode: 'direct', video: { src: 'raw/seedance_8s_720.mp4', in: 0, out: 8.0, muted: false } }],
+      overlays: [], audioTracks: {},
+    }, null, 2));
+    const rA = await 标准化媒体(ctx, { 工程: projDedup, 档位: 'master', _bins: binsOverride, _runExec: mockRunExec });
+    assert.equal(topazRunCount, 1);
+    assert.equal(rA.统计.超分片段数, 1);
+    const mfA = 读JSON(rA.缓存清单);
+    assert.equal(probeMedia(BINS.ffprobe, path.join(projDedup, mfA.resolvedRefs.videos.S1.outputRel), BINS.env).hasAudio, true);
+
+    // Step 2b: flip muted: true AND split into two trimmed sub-shots -> 0 additional Topaz runs!
+    fs.writeFileSync(path.join(projDedup, 'timeline.json'), JSON.stringify({
+      schemaVersion: '1.0', episodeId: 'EP_DD', fps: 24, width: 1920, height: 1080,
+      shots: [
+        { id: 'S1a', mode: 'direct', video: { src: 'raw/seedance_8s_720.mp4', in: 0.5, out: 2.5, muted: true } },
+        { id: 'S1b', mode: 'direct', video: { src: 'raw/seedance_8s_720.mp4', in: 4.0, out: 6.5, muted: true } },
+      ],
+      overlays: [], audioTracks: {},
+    }, null, 2));
+    const rB = await 标准化媒体(ctx, { 工程: projDedup, 档位: 'master', _bins: binsOverride, _runExec: mockRunExec });
+    assert.equal(topazRunCount, 1, '切静音或拆镜裁切不得重复触发 Topaz 超分');
+    assert.equal(rB.统计.超分片段数, 0);
+    const mfB = 读JSON(rB.缓存清单);
+    assert.equal(mfB.resolvedRefs.videos.S1a.upscaledBy, 'topaz-prob4');
+    assert.equal(mfB.resolvedRefs.videos.S1b.upscaledBy, 'topaz-prob4');
+    assert.equal(probeMedia(BINS.ffprobe, path.join(projDedup, mfB.resolvedRefs.videos.S1a.outputRel), BINS.env).hasAudio, false);
+
+    // Step 2c: flip back muted: true -> false on a new 24fps clip (re-attach original audio via -c:v copy, 0 extra Topaz runs)
+    const src720b = path.join(projDedup, 'raw', 'seedance_4s_720_muted_first.mp4');
+    makeTestVideo(src720b, { width: 1280, height: 720, fps: 24, dur: 4.0, audioSr: 44100 });
+    fs.writeFileSync(path.join(projDedup, 'timeline.json'), JSON.stringify({
+      schemaVersion: '1.0', episodeId: 'EP_DD', fps: 24, width: 1920, height: 1080,
+      shots: [{ id: 'S2', mode: 'direct', video: { src: 'raw/seedance_4s_720_muted_first.mp4', in: 0, out: 4.0, muted: true } }],
+      overlays: [], audioTracks: {},
+    }, null, 2));
+    await 标准化媒体(ctx, { 工程: projDedup, 档位: 'master', _bins: binsOverride, _runExec: mockRunExec });
+    assert.equal(topazRunCount, 2);
+    fs.writeFileSync(path.join(projDedup, 'timeline.json'), JSON.stringify({
+      schemaVersion: '1.0', episodeId: 'EP_DD', fps: 24, width: 1920, height: 1080,
+      shots: [{ id: 'S2', mode: 'direct', video: { src: 'raw/seedance_4s_720_muted_first.mp4', in: 0, out: 4.0, muted: false } }],
+      overlays: [], audioTracks: {},
+    }, null, 2));
+    const rC = await 标准化媒体(ctx, { 工程: projDedup, 档位: 'master', _bins: binsOverride, _runExec: mockRunExec });
+    assert.equal(topazRunCount, 2, 'muted: true -> false 回挂原声不得重复触发 Topaz 超分');
+    assert.equal(rC.统计.超分片段数, 0);
+    const mfC = 读JSON(rC.缓存清单);
+    assert.equal(probeMedia(BINS.ffprobe, path.join(projDedup, mfC.resolvedRefs.videos.S2.outputRel), BINS.env).hasAudio, true);
+
+    // Step 2d: non-24fps smooth retime MUST NOT reuse across muted true (timeScale!=1) vs muted false (timeScale==1)
+    const src25 = path.join(projDedup, 'raw', 'clip_25fps_720.mp4');
+    makeTestVideo(src25, { width: 1280, height: 720, fps: 25, dur: 2.0, audioSr: 44100 });
+    fs.writeFileSync(path.join(projDedup, 'timeline.json'), JSON.stringify({
+      schemaVersion: '1.0', episodeId: 'EP_DD', fps: 24, width: 1920, height: 1080,
+      shots: [{ id: 'S25', mode: 'direct', video: { src: 'raw/clip_25fps_720.mp4', in: 0, out: 2.0, muted: true, retime: 'smooth' } }],
+      overlays: [], audioTracks: {},
+    }, null, 2));
+    await 标准化媒体(ctx, { 工程: projDedup, 档位: 'master', _bins: binsOverride, _runExec: mockRunExec });
+    assert.equal(topazRunCount, 3);
+    fs.writeFileSync(path.join(projDedup, 'timeline.json'), JSON.stringify({
+      schemaVersion: '1.0', episodeId: 'EP_DD', fps: 24, width: 1920, height: 1080,
+      shots: [{ id: 'S25', mode: 'direct', video: { src: 'raw/clip_25fps_720.mp4', in: 0, out: 2.0, muted: false, retime: 'smooth' } }],
+      overlays: [], audioTracks: {},
+    }, null, 2));
+    const r25 = await 标准化媒体(ctx, { 工程: projDedup, 档位: 'master', _bins: binsOverride, _runExec: mockRunExec });
+    assert.equal(topazRunCount, 4, '非24fps smooth retime 切换 muted 导致 timeScale 变化时必须隔离缓存，禁止错误复用慢放视频流');
+    assert.equal(读JSON(r25.缓存清单).resolvedRefs.videos.S25.timeScale, 1);
+
+    // 3. Per-window HUD windowHash isolation: editing cue #2 and changing totalDuration keeps cue #1 windowHash intact
+    const projHud = path.join(temp, 'ep_hud_iso');
+    makeTestVideo(path.join(projHud, 'raw', 'v.mp4'), { width: 1920, height: 1080, fps: 24, dur: 6.0 });
+    const writeHudTl = (durSec, cue2Text) => {
+      fs.writeFileSync(path.join(projHud, 'timeline.json'), JSON.stringify({
+        schemaVersion: '1.0', episodeId: 'EP_HUD_ISO', fps: 24, width: 1920, height: 1080,
+        shots: [{ id: 'S1', mode: 'direct', duration: durSec, video: { src: 'raw/v.mp4', in: 0, out: durSec, muted: true } }],
+        overlays: [{
+          id: 'ov_loc', type: 'loc_badge', theme: 'glacial', muteDefaultSfx: true,
+          cues: [
+            { start: 0.5, end: 1.5, text: '地点一' },
+            { start: 2.5, end: 3.5, text: cue2Text },
+          ],
+        }],
+        audioTracks: {},
+      }, null, 2));
+    };
+    writeHudTl(4.0, '地点二初版');
+    await 编译时间线(ctx, { 工程: projHud });
+    const planH1 = 读JSON(path.join(projHud, '.pipeline-cache', 'compiled_plan.json'));
+    writeHudTl(5.5, '地点二改版');
+    await 编译时间线(ctx, { 工程: projHud });
+    const planH2 = 读JSON(path.join(projHud, '.pipeline-cache', 'compiled_plan.json'));
+    assert.ok(planH1.overlayRenderSpecs[0].windowHash && planH2.overlayRenderSpecs[0].windowHash);
+    assert.equal(planH1.overlayRenderSpecs[0].windowHash, planH2.overlayRenderSpecs[0].windowHash, '改总时长与第2个角标不得使第1个未变角标缓存失效');
+    assert.notEqual(planH1.overlayRenderSpecs[1].windowHash, planH2.overlayRenderSpecs[1].windowHash, '改动第2个角标文案必须刷新第2个窗口哈希');
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+test('CODE-12① 编译时间线：检索 OpenFilm工程 UI 音效时跳过 试剪/废弃/备份/模板 目录', async () => {
+  const temp = fs.mkdtempSync(path.join(TEST_BASE, '.compile-sfx-skip-'));
+  try {
+    const ctx = { dir: temp, id: 'SFX_SKIP', name: 'SFX_SKIP' };
+    const openfilmBase = path.join(temp, '交付', 'OpenFilm工程');
+    for (const dirName of ['EP99_试剪', 'EP98_废弃', 'EP97_备份', 'EP96_模板']) {
+      makeToneWav(path.join(openfilmBase, dirName, 'assets', 'sfx_hud_open.wav'), 0.25, 220, 48000);
+    }
+    const validSfxPath = path.join(openfilmBase, 'EP01_正剧定稿', 'assets', 'sfx_hud_open.wav');
+    makeToneWav(validSfxPath, 0.9, 880, 48000);
+    const validSha = 文件摘要(validSfxPath).sha256;
+
+    const projTarget = path.join(openfilmBase, 'EP02_待编译');
+    makeTestVideo(path.join(projTarget, 'raw', 'v.mp4'), { width: 1920, height: 1080, fps: 24, dur: 3.0 });
+    fs.writeFileSync(path.join(projTarget, 'timeline.json'), JSON.stringify({
+      schemaVersion: '1.0',
+      episodeId: 'EP02_SFX',
+      fps: 24,
+      width: 1920,
+      height: 1080,
+      shots: [{ id: 'S1', mode: 'direct', duration: 3.0, video: { src: 'raw/v.mp4', in: 0, out: 3.0, muted: true } }],
+      overlays: [{
+        id: 'ov_live',
+        type: 'live_hud',
+        theme: 'glacial',
+        windows: [{ id: 'W1', start: 0.5, end: 2.0, comments: [] }],
+      }],
+      audioTracks: {},
+    }, null, 2));
+
+    await 编译时间线(ctx, { 工程: '交付/OpenFilm工程/EP02_待编译' });
+    const plan = 读JSON(path.join(projTarget, '.pipeline-cache', 'compiled_plan.json'));
+    const hudOpenEv = plan.audioEvents.find(a => a.section === 'track_sfx_ui');
+    assert.ok(hudOpenEv, '应自动派生 UI 音效事件');
+    assert.equal(文件摘要(path.join(projTarget, hudOpenEv.srcRel)).sha256, validSha, '必须跳过试剪/废弃/备份/模板工程而选用正式工程音效');
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
   }

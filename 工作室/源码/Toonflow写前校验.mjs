@@ -1,4 +1,6 @@
 import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { SHA, 文件摘要, 读JSON } from './存储.mjs';
 
 const TRANSIENT_DATA_KEYS = new Set(['selected', 'dragging', 'resizing', 'measured']);
@@ -229,4 +231,34 @@ export async function guardToonflowMcpWrite({ diskPath, mcpCall, target, expecte
   } while (edgeCursor);
 
   return checkToonflowWriteGuard({ diskPath, memoryCanvas: { nodes, edges }, expectedDiskSha256 });
+}
+
+function readCliArg(argv, name) {
+  const idx = argv.indexOf(name);
+  return idx >= 0 && idx + 1 < argv.length ? argv[idx + 1] : null;
+}
+
+/**
+ * CLI: node 工作室/源码/Toonflow写前校验.mjs --磁盘 <画布.json> --内存 <MCP读回.json> [--基线 <磁盘SHA256>]
+ * `--内存` 为 getCanvasNodes 与 getCanvasEdges 读回结果合并的 { nodes, edges }。退出码 0=允许写入，1=拦截，2=参数错误。
+ */
+if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
+  const argv = process.argv.slice(2);
+  const diskPath = readCliArg(argv, '--磁盘');
+  const memoryPath = readCliArg(argv, '--内存');
+  const expected = readCliArg(argv, '--基线');
+  if (!diskPath || !memoryPath) {
+    console.error('用法: node 工作室/源码/Toonflow写前校验.mjs --磁盘 <画布.json> --内存 <MCP读回.json> [--基线 <磁盘SHA256>]');
+    process.exit(2);
+  }
+  let memoryCanvas = null;
+  try {
+    memoryCanvas = JSON.parse(fs.readFileSync(memoryPath, 'utf8').replace(/^\uFEFF/, ''));
+  } catch (err) {
+    console.error(`读取内存画布 JSON 失败: ${memoryPath} (${err.message})`);
+    process.exit(2);
+  }
+  const res = checkToonflowWriteGuard({ diskPath, memoryCanvas, expectedDiskSha256: expected });
+  console.log(JSON.stringify(res, null, 2));
+  process.exit(res.允许写入 ? 0 : 1);
 }

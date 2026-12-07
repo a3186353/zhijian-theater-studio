@@ -33,22 +33,17 @@ test('上下文审计阻断未登记 Skill、超限文件、断链、重复规�
     fs.mkdirSync(path.join(tmp, '工作室', '入口'), { recursive: true });
     fs.mkdirSync(path.join(tmp, '工作室', '测试'), { recursive: true });
     fs.writeFileSync(path.join(tmp, '工作室', '测试', '提示词预算.test.mjs'), '// stub\n');
-    for (const dir of ['任务记录/历史归档', 'dot收件', '项目/IP004/任务记录', '项目/IP004/制作资料/界面与特效']) {
+    for (const dir of ['任务记录/历史归档', '项目/IP004/任务记录', '项目/IP004/制作资料/界面与特效']) {
       fs.mkdirSync(path.join(tmp, dir), { recursive: true });
     }
     for (const doc of [
-      '任务记录/历史归档/2026-11-20_公共底座首轮建设.md',
-      '任务记录/历史归档/2026-11-20_第二轮专业创作升级.md',
-      '任务记录/2026-11-20_第三轮通用制作链.md',
-      '任务记录/2026-11-20_IP004可视化剧本对照试写.md',
-      '任务记录/2026-11-25_第147项_规则知识与制作经验迁移评估.md',
-      'dot收件/2026-11-19_原云端任务_通用交付摘录.md',
+      '任务记录/历史归档/工作室底座演进里程碑总账.md',
       '项目/IP004/制作资料/界面与特效/IP004_UI与HUD统一总库清单_v3.md',
       '项目/IP004/制作资料/IP004专属制作补充.md',
     ]) fs.writeFileSync(path.join(tmp, doc), '# stub\n');
     fs.writeFileSync(
-      path.join(tmp, '项目/IP004/任务记录/2026-11-25_第111项_IP004文档版本归并.md'),
-      '# stub\n\n## C2-02 历史缺件与可读证据\n',
+      path.join(tmp, '项目/IP004/任务记录/IP004_前四集定稿与第五集冻结里程碑总账.md'),
+      '# stub\n\n## 2026-11-23 至 11-26 主预告定版、UI 总库 v3 与首轮归并\n',
     );
     for (const rel of ['AGENTS.md', 'README.md', 'SCOPE.md', '工作室/制作工作流.md', '工作室/避坑池.md', '工作室/入口/使用.md']) {
       fs.copyFileSync(path.join(ROOT, rel), path.join(tmp, rel));
@@ -137,6 +132,15 @@ test('上下文审计阻断未登记 Skill、超限文件、断链、重复规�
     assert.equal(r5b.ok, false);
     assert.ok(r5b.issues.some(x => x.includes('提示词预算表.md') && x.includes('回流')));
     fs.rmSync(mergedStub);
+
+    for (const relImgStub of ['角色服化道设计.md', '参考选择与阶段连续.md']) {
+      const imgStub = path.join(tmp, '.agents', 'skills', 'comic-image-assets', 'references', relImgStub);
+      fs.writeFileSync(imgStub, '# retired\n');
+      const rImg = auditContextGovernance(tmp);
+      assert.equal(rImg.ok, false);
+      assert.ok(rImg.issues.some(x => x.includes(relImgStub) && x.includes('回流')));
+      fs.rmSync(imgStub);
+    }
 
     const idxPath = path.join(tmp, '.agents', 'skills', 'SKILL-INDEX.md');
     const origIdx = fs.readFileSync(idxPath, 'utf8');
@@ -340,8 +344,67 @@ test('上下文审计阻断未登记 Skill、超限文件、断链、重复规�
     fs.rmSync(path.join(tmp, '项目', 'IP004', '生产过程'), { recursive: true, force: true });
     fs.rmSync(path.join(tmp, '项目', 'IP004', '交付'), { recursive: true, force: true });
 
-    // 11. P0-5: 干净检出态（删除未跟踪目录 任务记录/ 项目/ dot收件/ 素材库/）应豁免未跟踪目录断链
-    for (const ignoredDir of ['任务记录', '项目', 'dot收件', '素材库']) {
+    // 10c. NEW-01：现役 *_1.0.0.md 剧本/分镜稿纳入断链扫描，仅 历史归档/ 豁免
+    const scriptDir = path.join(tmp, '项目', 'IP004', '制作资料', '剧本', '第9集');
+    fs.mkdirSync(path.join(scriptDir, '历史归档'), { recursive: true });
+    fs.writeFileSync(path.join(scriptDir, '新第9集_导演分镜表_1.0.0.md'), '# 分镜\n[缺图](不存在的关键帧.png)\n', 'utf8');
+    fs.writeFileSync(path.join(scriptDir, '历史归档', '旧稿_2.0.0.md'), '# 旧稿\n[旧链](早已清退.md)\n', 'utf8');
+    let rScript = auditContextGovernance(tmp);
+    assert.ok(rScript.issues.some(x => x.includes('新第9集_导演分镜表_1.0.0.md') && x.includes('不存在的关键帧.png')), '*_1.0.0.md 断链必须检出');
+    assert.ok(!rScript.issues.some(x => x.includes('早已清退.md')), '历史归档/ 内旧稿应豁免');
+    fs.rmSync(scriptDir, { recursive: true, force: true });
+
+    // 10c2. 界面与特效 / 预告 / 文档 / OpenFilm工程 说明文档纳入自动断链扫描
+    for (const [subRel, fname, deadRef] of [
+      ['制作资料/界面与特效', 'UI测试.md', '不存在的UI画布.json'],
+      ['制作资料/预告', '预告说明.md', '不存在的旧工程/film.html'],
+      ['文档', '索引测试.md', '已清退索引目标.md'],
+      ['交付/OpenFilm工程/某工程', '00_使用说明.md', '不存在的源码.mjs'],
+    ]) {
+      const subDir = path.join(tmp, '项目', 'IP004', ...subRel.split('/'));
+      fs.mkdirSync(subDir, { recursive: true });
+      fs.writeFileSync(path.join(subDir, fname), `# 测试\n[断链](${deadRef})\n`, 'utf8');
+      const rSub = auditContextGovernance(tmp);
+      assert.ok(rSub.issues.some(x => x.includes(fname) && x.includes(deadRef)), `${subRel}/${fname} 断链必须检出`);
+      fs.rmSync(path.join(subDir, fname), { force: true });
+    }
+    fs.rmSync(path.join(tmp, '项目', 'IP004', '交付'), { recursive: true, force: true });
+
+    // 10d. 嵌套 AGENTS.md 拦截
+    const nestedAgentsDir = path.join(tmp, '项目', 'IP004', '生产过程', '某工作区');
+    fs.mkdirSync(nestedAgentsDir, { recursive: true });
+    fs.writeFileSync(path.join(nestedAgentsDir, 'AGENTS.md'), '# 嵌套规则\n', 'utf8');
+    let rNested = auditContextGovernance(tmp);
+    assert.equal(rNested.ok, false);
+    assert.ok(rNested.issues.some(x => x.includes('嵌套 AGENTS.md') && x.includes('某工作区/AGENTS.md')));
+    fs.rmSync(path.join(tmp, '项目', 'IP004', '生产过程'), { recursive: true, force: true });
+
+    // 10e. DOC-17：网页助手阈值与 提示词策略.json 脱节、残留旧三档预算必须拦截
+    const shotHelper = path.join(tmp, 'docs', '漫剧分镜质检助手_SKILL.md');
+    const origShotHelper = fs.readFileSync(shotHelper, 'utf8');
+    fs.writeFileSync(shotHelper, origShotHelper.replace(/1,?600/gu, '1,700') + '\n旧档推荐 1800 字。\n', 'utf8');
+    let rHelper = auditContextGovernance(tmp);
+    assert.equal(rHelper.ok, false);
+    assert.ok(rHelper.issues.some(x => x.includes('漫剧分镜质检助手_SKILL.md') && x.includes('1600')));
+    assert.ok(rHelper.issues.some(x => x.includes('已废止的旧提示词预算口径')));
+    fs.writeFileSync(shotHelper, origShotHelper, 'utf8');
+    const scriptHelper = path.join(tmp, 'docs', '漫剧剧本审校助手_SKILL.md');
+    const origScriptHelper = fs.readFileSync(scriptHelper, 'utf8');
+    fs.writeFileSync(scriptHelper, origScriptHelper.replace(/6\.0/gu, '6.5'), 'utf8');
+    let rHelper2 = auditContextGovernance(tmp);
+    assert.ok(rHelper2.issues.some(x => x.includes('漫剧剧本审校助手_SKILL.md') && x.includes('6.0')));
+    fs.writeFileSync(scriptHelper, origScriptHelper, 'utf8');
+
+    // 10f. 改稿与送前核对.md 必须与提示词策略.json 甜区一致
+    const checklistPath = path.join(tmp, '.agents', 'skills', 'jimeng-video-prompts', 'references', '改稿与送前核对.md');
+    const origChecklist = fs.readFileSync(checklistPath, 'utf8');
+    fs.writeFileSync(checklistPath, origChecklist.replace(/(?<!\d)350(?!\d)/gu, '300'), 'utf8');
+    let rChecklist = auditContextGovernance(tmp);
+    assert.ok(rChecklist.issues.some(x => x.includes('改稿与送前核对.md') && x.includes('350')));
+    fs.writeFileSync(checklistPath, origChecklist, 'utf8');
+
+    // 11. P0-5: 干净检出态（删除未跟踪目录 任务记录/ 项目/ 素材库/）应豁免未跟踪目录断链
+    for (const ignoredDir of ['任务记录', '项目', '素材库']) {
       fs.rmSync(path.join(tmp, ignoredDir), { recursive: true, force: true });
     }
     let r12 = auditContextGovernance(tmp);

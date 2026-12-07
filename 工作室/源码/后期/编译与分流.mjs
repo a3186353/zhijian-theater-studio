@@ -819,6 +819,13 @@ export async function 编译时间线(ctx, req = {}) {
 
   const overlayPages = [];
   const overlayRenderSpecs = [];
+  const syncRulePath = ctx?.dir ? path.join(ctx.dir, '配置', '同步规则.json') : null;
+  let hudDefaults = {};
+  if (syncRulePath && fs.existsSync(syncRulePath)) {
+    try {
+      hudDefaults = 读JSON(syncRulePath)?.hudDefaults || {};
+    } catch { /* optional project defaults */ }
+  }
   for (let i = 0; i < overlaysInput.length; i++) {
     const ov = overlaysInput[i];
     if (ov.type === 'legacy_reference' && ov.sourcePage) {
@@ -866,14 +873,14 @@ export async function 编译时间线(ctx, req = {}) {
     let htmlStr = null;
     let windows = [];
     if (ov.type === 'live_hud') {
-      htmlStr = renderLiveHudPage({ ...ov, duration: totalDuration, fps });
+      htmlStr = renderLiveHudPage({ ...hudDefaults, ...ov, duration: totalDuration, fps });
       windows = (ov.windows || []).map(w => ({
         start: Number(w.start),
         end: Number(w.end),
         backdropBlurPx: w.tuning?.backdropBlurPx ?? ov.tuning?.backdropBlurPx,
       }));
     } else if (ov.type === 'sys_bar') {
-      htmlStr = renderSysBarPage({ ...ov, duration: totalDuration, fps });
+      htmlStr = renderSysBarPage({ ...hudDefaults, ...ov, duration: totalDuration, fps });
       windows = (ov.cues || []).map(c => ({
         start: Number(c.start),
         end: Number(c.end),
@@ -913,9 +920,40 @@ export async function 编译时间线(ctx, req = {}) {
       }
     }
     overlayPages.push({ id: pageId, src: pageRel, at: 0, pageHash: SHA(htmlStr) });
+    // Compute per-window content hash (template skeleton + overlay settings + only cues overlapping that window, excluding totalDuration)
+    const templateSkeleton = htmlStr.replace(/const TIMELINE_CFG = [\s\S]*?;\s*\nconst T =/u, 'const TIMELINE_CFG = __CFG__;\nconst T =');
+    const templateHash = SHA(templateSkeleton);
+    const {
+      cues: _dropCues,
+      windows: _dropWins,
+      duration: _dropDur,
+      soloDimWindows: ovDimWins,
+      ...ovBaseCfg
+    } = ov;
+    const allList = ov.type === 'live_hud' ? (ov.windows || []) : (ov.cues || []);
+    const winIntervalsOverlap = (aStart, aEnd, bStart, bEnd) => (
+      Number.isFinite(aStart) && Number.isFinite(aEnd) && aEnd > bStart - 1e-4 && aStart < bEnd + 1e-4
+    );
     for (const w of windows) {
       if (Number.isFinite(w.start) && Number.isFinite(w.end) && w.end > w.start) {
-        const spec = { start: w.start, end: w.end, pageId };
+        const overlappingItems = allList.filter(item => winIntervalsOverlap(Number(item.start), Number(item.end), w.start, w.end));
+        const extraLiveState = ov.type === 'live_hud'
+          ? {
+              priorActiveSec: Number(allList
+                .filter(item => Number.isFinite(Number(item.start)) && Number.isFinite(Number(item.end)) && Number(item.end) <= w.start + 1e-4)
+                .reduce((acc, item) => acc + Math.max(0, Number(item.end) - Number(item.start)), 0)
+                .toFixed(6)),
+              soloDimWindows: (ovDimWins || []).filter(d => winIntervalsOverlap(Number(d.start), Number(d.end), w.start, w.end)),
+            }
+          : null;
+        const windowHash = SHA(JSON.stringify({
+          templateHash,
+          fps,
+          ovBaseCfg,
+          items: overlappingItems,
+          ...(extraLiveState ? { extraLiveState } : {}),
+        }));
+        const spec = { start: w.start, end: w.end, pageId, windowHash };
         if (Number.isFinite(Number(w.backdropBlurPx))) {
           spec.backdropBlurPx = Number(w.backdropBlurPx);
         }
@@ -937,8 +975,9 @@ export async function 编译时间线(ctx, req = {}) {
     if (fs.existsSync(sharedSfxDir)) studioSfxSearchDirs.push(sharedSfxDir);
     const openfilmRoot = path.join(ctx.dir, '交付', 'OpenFilm工程');
     if (fs.existsSync(openfilmRoot)) {
+      const skipSfxProjectRe = /(?:试剪|废弃|备份|模板)/u;
       const subDirs = fs.readdirSync(openfilmRoot, { withFileTypes: true })
-        .filter(d => d.isDirectory())
+        .filter(d => d.isDirectory() && !skipSfxProjectRe.test(d.name))
         .map(d => path.join(openfilmRoot, d.name, 'assets'))
         .filter(d => fs.existsSync(d))
         .sort()
@@ -1038,9 +1077,9 @@ ${audioSectionsHtml}
   fs.writeFileSync(path.join(projDir, 'film.html'), filmHtml, 'utf8');
 
   // Subtitles (.ass + .vtt) — support both absolute start/end and shot-relative anchorShotId + offsetSec
-  const resolvedManualSubs = (timeline.subtitles || []).map((sub, idx) =>
-    resolveCueWindow(sub, null, 'subtitle', false, `字幕 #${idx + 1}`),
-  );
+  const resolvedManualSubs = (timeline.subtitles || [])
+    .map((sub, idx) => resolveCueWindow(sub, null, 'subtitle', false, `字幕 #${idx + 1}`))
+    .filter(sub => Number.isFinite(sub.start) && Number.isFinite(sub.end) && sub.end > sub.start);
   const finalSubs = (resolvedManualSubs.length ? resolvedManualSubs : autoSubs)
     .slice()
     .sort((a, b) => a.start - b.start);

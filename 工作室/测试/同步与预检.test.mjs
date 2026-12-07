@@ -473,6 +473,21 @@ test('Toonflow 写前哈希校验在磁盘与内存一致时放行，不一致�
     });
     assert.equal(staleBaseline.状态, 'blocked');
     assert.match(staleBaseline.结论, /外部修改/);
+
+    // CLI entry: exit 0 when memory matches disk, 1 on drift, 2 on missing args
+    const cliPath = path.join(ROOT, '工作室', '源码', 'Toonflow写前校验.mjs');
+    const memOkPath = path.join(temp, 'mem_ok.json');
+    const memDriftPath = path.join(temp, 'mem_drift.json');
+    fs.writeFileSync(memOkPath, JSON.stringify(memMatching), 'utf8');
+    fs.writeFileSync(memDriftPath, JSON.stringify(memDrifted), 'utf8');
+    const cliOk = spawnSync(process.execPath, [cliPath, '--磁盘', diskPath, '--内存', memOkPath], { encoding: 'utf8' });
+    assert.equal(cliOk.status, 0, cliOk.stderr);
+    assert.equal(JSON.parse(cliOk.stdout).允许写入, true);
+    const cliDrift = spawnSync(process.execPath, [cliPath, '--磁盘', diskPath, '--内存', memDriftPath], { encoding: 'utf8' });
+    assert.equal(cliDrift.status, 1);
+    assert.equal(JSON.parse(cliDrift.stdout).允许写入, false);
+    const cliBadArgs = spawnSync(process.execPath, [cliPath, '--磁盘', diskPath], { encoding: 'utf8' });
+    assert.equal(cliBadArgs.status, 2);
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
   }
@@ -536,7 +551,9 @@ test('双端互斥去重与分端时长/分辨率门禁（OiiOii 仅限 <20s、T
     fs.writeFileSync(drPath, JSON.stringify(dr, null, 2));
     fs.writeFileSync(compPath, JSON.stringify(comp, null, 2));
 
-    // 3. Model-aware resolution gates in Toonflow: <20s Seedance 720p is allowed; Magi-2 720p is blocked; Magi-2 1080p passes
+    // 3. Dual-channel routing + model-aware resolution gates in Toonflow:
+    //    - When OiiOii dual-channel routing is active, unexempted <20s Toonflow pending nodes are blocked;
+    //    - Pure Toonflow mode (enableOiioii: false) or explicit allowShortSeedance=true passes, while still enforcing model resolution gates (Seedance 720p ok; Magi-2 720p blocked; Magi-2 1080p ok).
     const c42Path = path.join(toonsDir, '42 制作｜第2集.json');
     const c42 = JSON.parse(fs.readFileSync(c42Path, 'utf8'));
     const mixNode = {
@@ -553,6 +570,15 @@ test('双端互斥去重与分端时长/分辨率门禁（OiiOii 仅限 <20s、T
       },
     };
     c42.nodes.push(mixNode);
+    fs.writeFileSync(c42Path, JSON.stringify(c42, null, 2));
+    const shortInToonflowBlocked = verifyAllSync({ toonsDir, offline: true });
+    assert.equal(shortInToonflowBlocked.允许手点, false);
+    assert.match(shortInToonflowBlocked.错误.join('\n'), /duration=12s < 20s/);
+
+    const pureToonflowOk = verifyAllSync({ toonsDir, enableOiioii: false, offline: true });
+    assert.equal(pureToonflowOk.允许手点, true, pureToonflowOk.错误.join('\n'));
+
+    mixNode.data.allowShortSeedance = true;
     fs.writeFileSync(c42Path, JSON.stringify(c42, null, 2));
     const shortSeedanceOk = verifyAllSync({ toonsDir, offline: true });
     assert.equal(shortSeedanceOk.允许手点, true, shortSeedanceOk.错误.join('\n'));

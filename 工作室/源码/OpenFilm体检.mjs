@@ -1,9 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { 本地路径, 文件摘要 } from './存储.mjs';
 import { wavDurationSeconds } from './verify_all_sync.mjs';
 import { probeMedia, resolveMediaBinaries } from './后期/环境与锁.mjs';
+
+const REPO_ROOT = fileURLToPath(new URL('../../', import.meta.url));
 
 const VOICE_SECTION_RE = /(?:vo|sys|danmaku|cosmic|crowd_lines)/i;
 const BGM_AUDIO_RE = /(?:bgm|music|score)/i;
@@ -65,6 +68,29 @@ function readJsonSafe(filePath) {
   } catch {
     return null;
   }
+}
+
+function isInsideDir(targetPath, baseDir) {
+  const norm = p => (process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p));
+  const rel = path.relative(norm(baseDir), norm(targetPath));
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
+function collectTimelineSrcRefs(node, jsonPath = '$', out = []) {
+  if (!node || typeof node !== 'object') return out;
+  if (Array.isArray(node)) {
+    node.forEach((item, idx) => collectTimelineSrcRefs(item, `${jsonPath}[${idx}]`, out));
+    return out;
+  }
+  if (typeof node.src === 'string' && node.src.trim()) {
+    out.push({ jsonPath: `${jsonPath}.src`, src: node.src.trim() });
+  }
+  for (const [k, v] of Object.entries(node)) {
+    if (k !== 'src' && v && typeof v === 'object') {
+      collectTimelineSrcRefs(v, `${jsonPath}.${k}`, out);
+    }
+  }
+  return out;
 }
 
 function mergeIntervals(intervals) {
@@ -241,6 +267,217 @@ function findPrimaryAudioTarget(projDir) {
   return { abs: mp4s[0].abs, rel: `exports/${mp4s[0].name}` };
 }
 
+function parseSilenceWindowsFromStderr(stderr, totalDur) {
+  const rawSilences = [];
+  let curStart = null;
+  for (const line of String(stderr || '').split(/\r?\n/u)) {
+    const sm = line.match(/silence_start:\s*([+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?)/iu);
+    if (sm) {
+      curStart = Math.max(0, Number(sm[1]));
+      continue;
+    }
+    const em = line.match(/silence_end:\s*([+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?)/iu);
+    if (em && curStart !== null) {
+      const endVal = Number(em[1]);
+      if (Number.isFinite(endVal) && endVal > curStart) rawSilences.push([curStart, endVal]);
+      curStart = null;
+    }
+  }
+  if (curStart !== null && totalDur > curStart) {
+    rawSilences.push([curStart, totalDur]);
+  }
+  return rawSilences;
+}
+
+function isAllZeroPcmWav(filePath) {
+  if (!String(filePath || '').toLowerCase().endsWith('.wav')) return false;
+  try {
+    const buf = fs.readFileSync(filePath);
+    if (buf.length < 44 || buf.toString('ascii', 0, 4) !== 'RIFF') return false;
+    let offset = 12;
+    while (offset + 8 <= buf.length) {
+      const id = buf.toString('ascii', offset, offset + 4);
+      const size = buf.readUInt32LE(offset + 4);
+      if (id === 'data') {
+        const start = offset + 8;
+        const end = Math.min(buf.length, start + size);
+        for (let i = start; i < end; i++) {
+          if (buf[i] !== 0) return false;
+        }
+        return true;
+      }
+      offset += 8 + size + (size % 2);
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function parseAllRmsDbValues(stderr) {
+  const vals = [];
+  for (const m of String(stderr || '').matchAll(/RMS level dB:\s*([-\d.]+|-inf)/giu)) {
+    vals.push(m[1] === '-inf' ? -120 : Number(m[1]));
+  }
+  return vals;
+}
+
+function measureAudioRmsDb(bins, targetAbs, startSec, endSec) {
+  if (!(endSec > startSec + 0.005)) return NaN;
+  const res = spawnSync(
+    bins.ffmpeg,
+    [
+      '-hide_banner', '-nostats',
+      '-ss', String(startSec),
+      '-to', String(endSec),
+      '-i', targetAbs,
+      '-af', 'astats=metadata=0:reset=0',
+      '-f', 'null', '-',
+    ],
+    { encoding: 'utf8', env: bins.env, maxBuffer: 4 * 1024 * 1024, timeout: 15000, windowsHide: true },
+  );
+  if (res.error || res.status !== 0) return NaN;
+  const vals = parseAllRmsDbValues(res.stderr);
+  return vals.length ? vals[vals.length - 1] : NaN;
+}
+
+function measureExplicitCutTailRms(bins, targetAbs, cutIn, cutOut, srcDur) {
+  const preStart = Math.max(cutIn, cutOut - 0.08);
+  const postEnd = Math.min(srcDur, cutOut + 0.10);
+  if (!(postEnd > cutOut + 0.01)) return null;
+  const overall = measureAudioRmsDb(bins, targetAbs, cutIn, cutOut);
+  const preCut = measureAudioRmsDb(bins, targetAbs, preStart, cutOut);
+  const postCut = measureAudioRmsDb(bins, targetAbs, cutOut, postEnd);
+  return { overall, preCut, postCut };
+}
+
+function collectVoiceTrimWarnings({ projDir, timeline, voiceItems, getBins, leadSilenceThresholdSec, silenceNoiseDb }) {
+  const warnings = [];
+  if (!voiceItems.length) return warnings;
+
+  const tlMetaByKey = new Map();
+  if (timeline) {
+    for (const sh of timeline.shots || []) {
+      const v = sh?.voice;
+      if (!v?.src) continue;
+      const meta = {
+        origAbs: path.resolve(projDir, v.src),
+        origIn: Math.max(0, Number(v.in ?? 0)),
+        origOut: v.out !== undefined && v.out !== null ? Number(v.out) : null,
+        trimOk: Boolean(v.trimOk),
+      };
+      if (v.id) tlMetaByKey.set(`id:${v.id}`, meta);
+      tlMetaByKey.set(`id:vo_${sh.id}`, meta);
+      tlMetaByKey.set(`src:assets/aud_${sh.id}_vo.wav`, meta);
+    }
+    for (const [bucket, items] of Object.entries(timeline.audioTracks || {})) {
+      for (const it of items || []) {
+        if (!it?.src) continue;
+        const trk = it.track || bucket;
+        if (!VOICE_SECTION_RE.test(trk)) continue;
+        const safeId = (it.id || path.basename(it.src, path.extname(it.src))).replace(/[^a-zA-Z0-9_-]/g, '_');
+        const meta = {
+          origAbs: path.resolve(projDir, it.src),
+          origIn: Math.max(0, Number(it.in ?? 0)),
+          origOut: it.out !== undefined && it.out !== null ? Number(it.out) : null,
+          trimOk: Boolean(it.trimOk),
+        };
+        tlMetaByKey.set(`id:${it.id || safeId}`, meta);
+        tlMetaByKey.set(`src:assets/${bucket}_${safeId}.wav`, meta);
+      }
+    }
+  }
+
+  for (const item of voiceItems) {
+    const tlMeta = tlMetaByKey.get(`id:${item.id}`) || tlMetaByKey.get(`src:${item.src}`) || null;
+    if (item.trimOk || tlMeta?.trimOk) continue;
+    const origBase = tlMeta?.origAbs ? path.basename(tlMeta.origAbs) : '';
+    if (/(?:_native|^aud_seg\d+|^crowd_|_crowd)/iu.test(`${item.src} ${item.id} ${origBase}`)) continue;
+
+    const itemDur = item.clipEnd - item.clipStart;
+    if (!(itemDur >= 0.35)) continue;
+
+    const useOrigFromTimeline = Boolean(
+      tlMeta?.origAbs
+      && fs.existsSync(tlMeta.origAbs)
+      && item.clipStart <= 0.001
+      && item.clipEnd >= item.rawDur - 0.015,
+    );
+    const targetAbs = useOrigFromTimeline ? tlMeta.origAbs : item.absPath;
+    if (!fs.existsSync(targetAbs) || isAllZeroPcmWav(targetAbs)) continue;
+
+    let bins;
+    let targetProbe;
+    try {
+      bins = getBins();
+      targetProbe = probeMedia(bins.ffprobe, targetAbs, bins.env);
+    } catch {
+      continue;
+    }
+    if (!targetProbe.hasAudio || !(targetProbe.duration >= 0.35)) continue;
+
+    const srcDur = targetProbe.duration;
+    const cutIn = useOrigFromTimeline ? Math.min(srcDur, tlMeta.origIn) : Math.min(srcDur, item.clipStart);
+    const cutOut = useOrigFromTimeline
+      ? (tlMeta.origOut !== null ? Math.min(srcDur, tlMeta.origOut) : srcDur)
+      : Math.min(srcDur, item.clipEnd);
+    const clipDur = cutOut - cutIn;
+    if (!(clipDur >= 0.35)) continue;
+
+    const silRes = spawnSync(
+      bins.ffmpeg,
+      [
+        '-hide_banner', '-nostats',
+        '-ss', String(cutIn),
+        '-to', String(cutOut),
+        '-i', targetAbs,
+        '-af', `silencedetect=n=${silenceNoiseDb}dB:d=0.03`,
+        '-f', 'null', '-',
+      ],
+      { encoding: 'utf8', env: bins.env, maxBuffer: 4 * 1024 * 1024, timeout: 15000, windowsHide: true },
+    );
+    if (silRes.error || silRes.status !== 0) continue;
+    const silences = parseSilenceWindowsFromStderr(silRes.stderr, clipDur);
+
+    if (silences.length > 0 && silences[0][0] <= 0.03) {
+      const leadSec = silences[0][1];
+      if (leadSec < clipDur - 0.05 && leadSec >= leadSilenceThresholdSec) {
+        warnings.push(
+          `人声前导静音过长预警: ${item.section}/${item.id} 开头连续静音 ${leadSec.toFixed(3)}s ≥ ${leadSilenceThresholdSec}s（易致人物张嘴半天没声，建议收紧 in 裁点或校准 offsetSec）`,
+        );
+      }
+    }
+
+    const hasExplicitTailTrim = cutOut < srcDur - 0.04;
+    if (hasExplicitTailTrim) {
+      const m = measureExplicitCutTailRms(bins, targetAbs, cutIn, cutOut, srcDur);
+      if (
+        m
+        && Number.isFinite(m.overall) && m.overall > -45
+        && Number.isFinite(m.preCut) && m.preCut > -34 && m.preCut >= m.overall - 10
+        && Number.isFinite(m.postCut) && m.postCut > -35
+      ) {
+        warnings.push(
+          `人声切吞尾字预警: ${item.section}/${item.id} 裁切尾点 out=${cutOut.toFixed(3)}s（源长 ${srcDur.toFixed(3)}s）切在有声字尾上（切前80ms=${m.preCut.toFixed(1)}dB / 切后100ms=${m.postCut.toFixed(1)}dB，建议放宽 out 留 0.12–0.15s 护尾）`,
+        );
+      }
+    } else {
+      // Pre-trimmed file: check hard truncation even when the clip has no internal pause at all
+      const hasTailSilence = silences.length > 0 && silences[silences.length - 1][1] >= clipDur - 0.015;
+      if (!hasTailSilence) {
+        const overall = measureAudioRmsDb(bins, targetAbs, cutIn, cutOut);
+        const last20 = measureAudioRmsDb(bins, targetAbs, Math.max(cutIn, cutOut - 0.02), cutOut);
+        if (Number.isFinite(overall) && overall > -45 && Number.isFinite(last20) && last20 > -18 && last20 >= overall) {
+          warnings.push(
+            `人声尾字疑似硬截断预警: ${item.section}/${item.id} 末尾 20ms 仍保持高声压 (${last20.toFixed(1)}dB ≥ 整句均值 ${overall.toFixed(1)}dB)，疑似预裁切吞尾字，建议核听并留足 0.12–0.15s 护尾余量`,
+          );
+        }
+      }
+    }
+  }
+  return warnings;
+}
+
 function detectDigitalSilenceGaps(bins, targetAbs, { noiseDb, minSec, headExemptSec, tailExemptSec, mergedExempt }) {
   let totalDur = 0;
   try {
@@ -266,25 +503,7 @@ function detectDigitalSilenceGaps(bins, targetAbs, { noiseDb, minSec, headExempt
     { encoding: 'utf8', env: bins.env, maxBuffer: 8 * 1024 * 1024, timeout: 60000, windowsHide: true },
   );
   if (res.error || res.status !== 0) return [];
-  const stderr = String(res.stderr || '');
-  const rawSilences = [];
-  let curStart = null;
-  for (const line of stderr.split(/\r?\n/u)) {
-    const sm = line.match(/silence_start:\s*([+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?)/iu);
-    if (sm) {
-      curStart = Math.max(0, Number(sm[1]));
-      continue;
-    }
-    const em = line.match(/silence_end:\s*([+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?)/iu);
-    if (em && curStart !== null) {
-      const endVal = Number(em[1]);
-      if (Number.isFinite(endVal) && endVal > curStart) rawSilences.push([curStart, endVal]);
-      curStart = null;
-    }
-  }
-  if (curStart !== null && totalDur > curStart) {
-    rawSilences.push([curStart, totalDur]);
-  }
+  const rawSilences = parseSilenceWindowsFromStderr(res.stderr, totalDur);
 
   const hits = [];
   for (const [rs, re] of rawSilences) {
@@ -311,11 +530,15 @@ export function auditOpenFilmProjectDir(
     maxDialogueSpeed = 1.05,
     locBadgeSpillToleranceSec = 0.05,
     silenceGapThresholdSec = 1.2,
+    checkVoiceTrim = true,
+    voiceLeadSilenceThresholdSec = 0.45,
+    voiceSilenceNoiseDb = -38,
     checkDigitalSilence = true,
     digitalSilenceNoiseDb = -60,
     digitalSilenceMinSec = 0.45,
     digitalSilenceHeadExemptSec = 0.5,
     digitalSilenceTailExemptSec = 1.5,
+    studioRoot = REPO_ROOT,
   } = {},
 ) {
   const errors = [];
@@ -388,6 +611,36 @@ export function auditOpenFilmProjectDir(
   };
   const timelinePath = path.join(projDir, 'timeline.json');
   const timeline = readJsonSafe(timelinePath);
+  if (timeline) {
+    const unlicensedMusicDir = path.resolve(studioRoot, '素材库', '音乐');
+    let realMusicDir = unlicensedMusicDir;
+    try {
+      if (fs.existsSync(unlicensedMusicDir)) realMusicDir = fs.realpathSync(unlicensedMusicDir);
+    } catch {}
+    for (const ref of collectTimelineSrcRefs(timeline)) {
+      const cleanRel = splitSrcFragment(ref.src).rel.split('?')[0].trim();
+      if (!cleanRel || /^(?:https?:|data:|javascript:|mailto:)/i.test(cleanRel)) continue;
+      let resolved;
+      if (cleanRel.startsWith('file://')) {
+        try {
+          resolved = fileURLToPath(cleanRel);
+        } catch {
+          continue;
+        }
+      } else {
+        resolved = path.resolve(projDir, cleanRel);
+      }
+      let realResolved = resolved;
+      try {
+        if (fs.existsSync(resolved)) realResolved = fs.realpathSync(resolved);
+      } catch {}
+      if (isInsideDir(resolved, unlicensedMusicDir) || isInsideDir(realResolved, realMusicDir)) {
+        errors.push(
+          `timeline.json (${ref.jsonPath}) 引用了未核版权曲目库文件 "${ref.src}"（位于仓库 素材库/音乐/ 下，未核版权曲禁混入成片，请替换为已核授权或自制配乐）`,
+        );
+      }
+    }
+  }
   const compiledPlan = readJsonSafe(path.join(projDir, '.pipeline-cache', 'compiled_plan.json'));
   const shotMetaById = new Map();
   for (const sh of timeline?.shots || []) {
@@ -508,6 +761,11 @@ export function auditOpenFilmProjectDir(
         section: secId,
         id: attrs.id || path.basename(rel),
         src: rel,
+        absPath: abs,
+        rawDur,
+        clipStart,
+        clipEnd,
+        trimOk: attrs['data-trim-ok'] === 'true',
         start: at,
         end: at + effectiveDur,
       };
@@ -676,6 +934,20 @@ export function auditOpenFilmProjectDir(
         );
       }
     }
+  }
+
+  // Check single-line voice head lead-silence (>=0.45s) & tail-cut clipping
+  if (checkVoiceTrim && voiceItems.length > 0) {
+    warnings.push(
+      ...collectVoiceTrimWarnings({
+        projDir,
+        timeline,
+        voiceItems,
+        getBins,
+        leadSilenceThresholdSec: voiceLeadSilenceThresholdSec,
+        silenceNoiseDb: voiceSilenceNoiseDb,
+      }),
+    );
   }
 
   // Check true digital dead-silence holes (<= -60dB, >= 0.45s, excluding head 0.5s / tail 1.5s) on rendered master / mixed stem

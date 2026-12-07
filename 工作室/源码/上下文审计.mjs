@@ -24,9 +24,80 @@ const RETIRED_SKILL_FILES = [
   'jimeng-video-prompts/references/节点读回与交接核对.md',
   'comic-image-assets/references/生图纹理与局部返修.md',
   'comic-image-assets/references/转绘多视图与拼板.md',
+  'comic-image-assets/references/角色服化道设计.md',
+  'comic-image-assets/references/参考选择与阶段连续.md',
 ];
 
-const GITIGNORED_TOP_DIRS = new Set(['任务记录', '项目', 'dot收件', '素材库']);
+const GITIGNORED_TOP_DIRS = new Set(['任务记录', '项目', '素材库']);
+
+// 嵌套 AGENTS.md 扫描时跳过的第三方/大体积目录（相对仓库根，/ 分隔）。
+const NESTED_AGENTS_SKIP_DIRS = new Set(['.git', 'node_modules', '工作室/本地模型', '工作室/工具/安装包', '工作室/工具/中转部署包']);
+
+/** 查找仓库根以外的嵌套 AGENTS.md（Agent 进入子目录会自动叠加加载，易与根规则冲突）。 */
+export function findNestedAgentsFiles(rootDir) {
+  const found = [];
+  const walk = dir => {
+    let entries;
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      const full = join(dir, entry.name);
+      const rel = relative(rootDir, full).replace(/\\/g, '/');
+      if (entry.isDirectory()) {
+        if (!NESTED_AGENTS_SKIP_DIRS.has(rel) && entry.name !== 'node_modules' && !entry.name.startsWith('.审计测试-')) walk(full);
+      } else if (entry.name === 'AGENTS.md' && rel !== 'AGENTS.md') {
+        found.push(rel);
+      }
+    }
+  };
+  walk(rootDir);
+  return found.sort();
+}
+
+const normalizeNumberText = text => String(text).replace(/(\d),(?=\d{3}\b)/g, '$1');
+
+/**
+ * 核对网页助手 docs/*助手_SKILL.md 的核心阈值是否与 配置/提示词策略.json 同步（不设体积限制）。
+ * @returns {string[]} 问题列表
+ */
+export function checkWebHelperThresholds(rootDir, policy) {
+  const problems = [];
+  const num = v => String(v);
+  const shortBand = policy.短镜推荐甜区 || [];
+  const longBand = policy.长镜推荐甜区 || [];
+  const speech = policy.语速档位字每秒 || {};
+  const breath = policy.对白气口上限 || {};
+  const fmt1 = v => (Number.isInteger(v) ? `${v}.0` : String(v));
+  const specs = [
+    {
+      file: '漫剧分镜质检助手_SKILL.md',
+      required: [...shortBand, ...longBand, policy.创作硬顶, policy.目标长度上限, policy.本地长度上限]
+        .filter(v => v !== undefined).map(num)
+        .concat(policy.参考音频总长上限秒 !== undefined ? [fmt1(policy.参考音频总长上限秒)] : []),
+    },
+    {
+      file: '漫剧剧本审校助手_SKILL.md',
+      required: [breath.画内开口, breath['画外与OS']].filter(v => v !== undefined).map(num)
+        .concat([...(speech.慢抒情 || []), ...(speech.常态 || [])].map(fmt1))
+        .concat(speech.爆窗阻断 !== undefined ? [fmt1(speech.爆窗阻断)] : []),
+    },
+  ];
+  const obsolete = [/(?<!\d)1800(?!\d)/u, /(?<!\d)2600(?!\d)/u, /(?<!\d)3600(?!\d)/u, /(?<!\d)600\s*[–—~～-]\s*1000(?!\d)/u, /(?<!\d)1200\s*[–—~～-]\s*2400(?!\d)/u];
+  for (const spec of specs) {
+    const abs = join(rootDir, 'docs', spec.file);
+    if (!existsSync(abs)) continue;
+    const text = normalizeNumberText(readFileSync(abs, 'utf8'));
+    for (const v of [...new Set(spec.required)]) {
+      if (!new RegExp(`(?<![\\d.])${v.replace('.', '\\.')}(?![\\d])`, 'u').test(text)) {
+        problems.push(`docs/${spec.file} 缺少与 提示词策略.json 一致的阈值 ${v}`);
+      }
+    }
+    for (const re of obsolete) {
+      const m = text.match(re);
+      if (m) problems.push(`docs/${spec.file} 仍含已废止的旧提示词预算口径: ${m[0]}`);
+    }
+  }
+  return problems;
+}
 
 function walkFiles(dir) {
   if (!existsSync(dir)) return [];
@@ -210,13 +281,23 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
       issues.push(`提示词策略.json 限额不符预期: ${JSON.stringify(policy)}`);
     }
     if (existsSync(reviewChecklistMd)) {
-      const bText = readFileSync(reviewChecklistMd, 'utf8').replace(/,/g, '');
-      for (const [k, v] of [['创作硬顶', policy.创作硬顶], ['目标长度上限', policy.目标长度上限], ['本地长度上限', policy.本地长度上限]]) {
+      const bText = normalizeNumberText(readFileSync(reviewChecklistMd, 'utf8'));
+      const expected = [
+        ['创作硬顶', policy.创作硬顶], ['目标长度上限', policy.目标长度上限], ['本地长度上限', policy.本地长度上限],
+        ['短镜推荐甜区下沿', policy.短镜推荐甜区?.[0]], ['短镜推荐甜区上沿', policy.短镜推荐甜区?.[1]],
+        ['长镜推荐甜区下沿', policy.长镜推荐甜区?.[0]], ['长镜推荐甜区上沿', policy.长镜推荐甜区?.[1]],
+      ];
+      for (const [k, v] of expected) {
         if (v && !bText.includes(String(v))) {
           issues.push(`改稿与送前核对.md 缺少与提示词策略.json 一致的 ${k} (${v})`);
         }
       }
     }
+    for (const p of checkWebHelperThresholds(rootDir, policy)) issues.push(p);
+  }
+
+  for (const nested of findNestedAgentsFiles(rootDir)) {
+    issues.push(`存在未纳入治理的嵌套 AGENTS.md（目录约定请并入剧目补充或视觉取用文档）: ${nested}`);
   }
 
   const routingMdPath = join(rootDir, '配置', '模型路由策略.md');
@@ -319,15 +400,19 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
           .filter(p => p.endsWith('.md'))
           .filter(p => {
             const rel = relative(join(projRoot, '制作资料', '剧本'), p).replace(/\\/g, '/');
-            return !/(?:历史归档\/|旧第6集_|_(?:1\.\d|2\.\d|3\.0\.0定稿)|第一二集衔接)/u.test(rel);
+            return !/(?:^|\/)历史归档\//u.test(rel);
           });
         return [
           join(projRoot, 'README.md'),
+          ...listMdInDir(join(projRoot, '文档')),
           ...listMdInDir(join(projRoot, '制作资料')),
           ...listMdInDir(join(projRoot, '制作资料', '剧情与设定')),
           ...listMdInDir(join(projRoot, '制作资料', '剧情与设定', '角色')),
           ...listMdInDir(join(projRoot, '制作资料', '视觉底座')),
+          ...listMdInDir(join(projRoot, '制作资料', '界面与特效')),
+          ...listMdInDir(join(projRoot, '制作资料', '预告')),
           ...listMdInDir(join(projRoot, '制作资料', '声音')),
+          ...walkFiles(join(projRoot, '交付', 'OpenFilm工程')).filter(p => p.endsWith('.md')),
           ...activeScripts,
         ].filter(p => existsSync(p));
       })
@@ -398,7 +483,7 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
     for (const m of docText.matchAll(/\[[^\]]+\]\(<([^>]+)>\)|\[[^\]]+\]\(((?:[^()\s]|\([^()]*\))+)\)/gu)) {
       const target = (m[1] ?? m[2]).trim();
       if (/^(https?:|mailto:|conversation:|codex:)/i.test(target)) continue;
-      if (!isRetired && /(输入方式与成稿\.md|母版与视角\.md|GPT-6\.2可视化剧本\.md|提示词预算表\.md|体积核对与回片反查\.md|节点读回与交接核对\.md|生图纹理与局部返修\.md|转绘多视图与拼板\.md)/.test(target)) {
+      if (!isRetired && /(输入方式与成稿\.md|母版与视角\.md|GPT-6\.2可视化剧本\.md|提示词预算表\.md|体积核对与回片反查\.md|节点读回与交接核对\.md|生图纹理与局部返修\.md|转绘多视图与拼板\.md|角色服化道设计\.md|参考选择与阶段连续\.md)/.test(target)) {
         brokenLinks.push(`现役文档仍指向已清理/已合并旧名 (${relDoc} -> ${target})`);
       }
       if (!isRetired && /comic-capcut-post/.test(target)) {

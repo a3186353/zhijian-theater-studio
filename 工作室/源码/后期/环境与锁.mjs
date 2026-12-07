@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { execFile, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -72,39 +73,102 @@ function isProcessAlive(pid) {
 }
 
 /**
- * Acquire an inter-process GPU serial lock file (`wx`) so Topaz upscaling and OpenFilm WebGL never contend for VRAM.
+ * Acquire an inter-process GPU serial lock file (atomic write + hardlink/wx) so Topaz upscaling and OpenFilm WebGL never contend for VRAM.
  */
-export async function withGpuSerialLock(lockFilePath, taskName, asyncFn, { pollMs = 200, timeoutMs = 1800000 } = {}) {
+export async function withGpuSerialLock(
+  lockFilePath,
+  taskName,
+  asyncFn,
+  { pollMs = 200, timeoutMs = 1800000, staleMs = 1800000 } = {},
+) {
   fs.mkdirSync(path.dirname(lockFilePath), { recursive: true });
   const deadline = Date.now() + timeoutMs;
+  const lockToken = crypto.randomUUID();
   let acquired = false;
 
   while (!acquired) {
+    const tmpPath = `${lockFilePath}.${process.pid}.${lockToken}.tmp`;
+    const payload = JSON.stringify({
+      pid: process.pid,
+      token: lockToken,
+      taskName,
+      startedAt: new Date().toISOString(),
+    });
     try {
-      const fd = fs.openSync(lockFilePath, 'wx');
+      fs.writeFileSync(tmpPath, payload, 'utf8');
       try {
-        fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, taskName, startedAt: new Date().toISOString() }), 'utf8');
-      } finally {
-        fs.closeSync(fd);
+        fs.linkSync(tmpPath, lockFilePath);
+      } catch (linkErr) {
+        if (linkErr?.code === 'EXDEV' || linkErr?.code === 'ENOTSUP' || linkErr?.code === 'ENOSYS') {
+          const fd = fs.openSync(lockFilePath, 'wx');
+          try {
+            fs.writeFileSync(fd, payload, 'utf8');
+          } finally {
+            fs.closeSync(fd);
+          }
+        } else {
+          throw linkErr;
+        }
       }
       acquired = true;
     } catch (err) {
       if (err?.code !== 'EEXIST') throw err;
       let stale = false;
+      let observedText = null;
       try {
-        const raw = JSON.parse(fs.readFileSync(lockFilePath, 'utf8'));
-        if (!isProcessAlive(raw?.pid)) stale = true;
-      } catch {
-        stale = true;
+        observedText = fs.readFileSync(lockFilePath, 'utf8');
+        const trimmed = observedText.trim();
+        if (trimmed) {
+          const raw = JSON.parse(trimmed);
+          const pidAlive = isProcessAlive(Number(raw?.pid));
+          const startedAtMs = raw?.startedAt ? Date.parse(raw.startedAt) : NaN;
+          const ageMs = Number.isFinite(startedAtMs)
+            ? (Date.now() - startedAtMs)
+            : (Date.now() - fs.statSync(lockFilePath).mtimeMs);
+          if (!pidAlive || ageMs > staleMs) {
+            stale = true;
+          }
+        } else {
+          // Empty lock file: treat as writer-in-progress unless its file mtime already exceeded staleMs
+          const st = fs.statSync(lockFilePath);
+          if (Date.now() - st.mtimeMs > staleMs) {
+            stale = true;
+          }
+        }
+      } catch (readErr) {
+        if (readErr?.code === 'ENOENT') {
+          continue;
+        }
+        // Parse failure or transient read error: treat as writer-in-progress unless file age exceeded staleMs
+        try {
+          const st = fs.statSync(lockFilePath);
+          if (Date.now() - st.mtimeMs > staleMs) {
+            stale = true;
+          }
+        } catch (statErr) {
+          if (statErr?.code === 'ENOENT') continue;
+        }
       }
       if (stale) {
-        fs.rmSync(lockFilePath, { force: true });
+        let stillSame = true;
+        if (observedText !== null) {
+          try {
+            stillSame = fs.readFileSync(lockFilePath, 'utf8') === observedText;
+          } catch (cmpErr) {
+            if (cmpErr?.code === 'ENOENT') stillSame = false;
+          }
+        }
+        if (stillSame) {
+          fs.rmSync(lockFilePath, { force: true });
+        }
         continue;
       }
       if (Date.now() >= deadline) {
         throw new Error(`等待 GPU 串行锁超时 (${timeoutMs}ms): ${lockFilePath}`);
       }
       await new Promise(resolve => setTimeout(resolve, pollMs));
+    } finally {
+      fs.rmSync(tmpPath, { force: true });
     }
   }
 
@@ -113,9 +177,11 @@ export async function withGpuSerialLock(lockFilePath, taskName, asyncFn, { pollM
   } finally {
     try {
       const current = JSON.parse(fs.readFileSync(lockFilePath, 'utf8'));
-      if (current?.pid === process.pid) fs.rmSync(lockFilePath, { force: true });
+      if (current?.token === lockToken) {
+        fs.rmSync(lockFilePath, { force: true });
+      }
     } catch {
-      fs.rmSync(lockFilePath, { force: true });
+      // Missing, unreadable, or being rewritten by another owner: never delete blindly
     }
   }
 }
