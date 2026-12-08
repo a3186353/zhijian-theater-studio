@@ -18,6 +18,7 @@ import {
   wavDurationSeconds,
 } from './verify_all_sync.mjs';
 import { parseEpisodeNumber } from './连戏与批处理门禁.mjs';
+import { isOiioiiRetiredStatus } from './分集派生与核验.mjs';
 
 export { buildLeakedMetaRegex, DEFAULT_LEAKED_META_RE };
 
@@ -118,6 +119,7 @@ export async function runNewApiVideoPreflight({
   extraLeakedMetaPatterns = [],
   durationReader = null,
   runNegativeCheck = true,
+  enableOiioii = true,
 } = {}) {
   if (!workspaceDir) throw new Error('runNewApiVideoPreflight requires workspaceDir');
   const readAudioSec = typeof durationReader === 'function'
@@ -150,7 +152,7 @@ export async function runNewApiVideoPreflight({
   const siblingOiioiiScopedSegs = new Set();
   const siblingOiioiiUnscopedSegs = new Set();
   const siblingOiioiiNodeIds = new Set();
-  if (fs.existsSync(workspaceDir)) {
+  if (enableOiioii !== false && fs.existsSync(workspaceDir)) {
     for (const ent of fs.readdirSync(workspaceDir, { withFileTypes: true })) {
       if (!ent.isDirectory() || !/^(?:oiioii|magi)/iu.test(ent.name)) continue;
       if (/归档|历史|备份|淘汰|废弃/iu.test(ent.name)) continue;
@@ -197,7 +199,7 @@ export async function runNewApiVideoPreflight({
           throw new Error(`PREFLIGHT BLOCKED on ${ent.name}: mapping[${idx}] is not an object.`);
         }
         const rawSeg = String(m.seg || '').trim();
-        const isRetired = m.status === 'cancelled_empty' || m.status === 'superseded_empty';
+        const isRetired = isOiioiiRetiredStatus(m.status);
         if (!rawSeg || !String(m.status || '').trim() || (!isRetired && !String(m.client_id || '').trim())) {
           throw new Error(
             `PREFLIGHT BLOCKED on ${ent.name} :: ${rawSeg || `mapping[${idx}]`}: incomplete OiiOii manifest entry (missing seg, status, or client_id).`,

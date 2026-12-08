@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { 本地路径, 解析项目输入路径, 读取项目同步规则 } from './存储.mjs';
+import { isOiioiiRetiredStatus } from './分集派生与核验.mjs';
 import { 解析主源设定文件列表 } from './编剧备稿.mjs';
 import {
   arabicNumberToChineseReading,
@@ -2085,7 +2086,7 @@ export function loadStoryboardItems(projectDir, sourceAbs, options = {}) {
       const seg = m?.seg || extractSegFromLabel(node.title || node.client_id);
       if (epFilter && !matchesEpisodeFilter(seg, String(m?.ep || ''), epFilter)) continue;
       const status = m?.status || 'empty';
-      if (status === 'cancelled_empty' || status === 'superseded_empty') continue;
+      if (isOiioiiRetiredStatus(status)) continue;
       const cfg = node.generation_config || {};
       const duration = Number(cfg.duration ?? m?.duration ?? 0) || null;
       const resolution = String(cfg.resolution || m?.resolution || '1080p');

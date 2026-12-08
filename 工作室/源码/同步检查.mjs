@@ -333,6 +333,7 @@ export async function 同步检查(ctx, options = {}) {
     ? new RegExp(syncPolicy.episodeCanvasPattern, 'iu')
     : undefined;
 
+  const effectiveEnableOiioii = options.OiiOii目录 ? true : syncPolicy.enableOiiOii !== false;
   const effectiveDurationReader = options.durationReader || options.audioDurationReader || probeAudioDurationSeconds;
   const syncReport = verifyAllSync({
     toonsDir,
@@ -366,6 +367,7 @@ export async function 同步检查(ctx, options = {}) {
       providerPath,
       durationReader: effectiveDurationReader,
       extraLeakedMetaPatterns: syncPolicy.extraLeakedMetaPatterns || [],
+      enableOiioii: effectiveEnableOiioii,
       ...(episodeCanvasRegex ? { episodeCanvasRegex } : {}),
     });
   } catch (err) {
@@ -381,7 +383,7 @@ export async function 同步检查(ctx, options = {}) {
     toonsDir,
     oiioiiDir,
     syncReport,
-    syncPolicy,
+    syncPolicy: { ...syncPolicy, enableOiiOii: effectiveEnableOiioii },
   });
 
   const allErrors = [...errors, ...syncReport.错误, ...adoptedShotCheck.errors];

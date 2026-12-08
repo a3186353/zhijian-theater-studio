@@ -20,6 +20,11 @@ import {
 } from './合规刻度2026.mjs';
 import {
   inspectToonflowNodeLifecycle,
+  isOiioiiActiveTaskStatus,
+  isOiioiiGeneratedEntry,
+  isOiioiiPendingEntry,
+  isOiioiiRetiredEmptyStatus,
+  isOiioiiRetiredStatus,
   routeVideoShotPlatform,
   SHORT_SHOT_THRESHOLD_SEC,
 } from './分集派生与核验.mjs';
@@ -537,7 +542,11 @@ export function checkOiioiiManifestAndRemote({
   stageAssetRules = [],
   flashbackShots = null,
   durationReader = wavDurationSeconds,
+  offline = undefined,
+  requireLiveRemote = false,
+  remoteCheckAlreadyBlocked = false,
 } = {}) {
+  const effectiveOffline = offline !== undefined ? Boolean(offline) : (!requireLiveRemote && liveAssets == null);
   const effectiveMetaRegex = buildLeakedMetaRegex(leakedMetaRegex, extraLeakedMetaPatterns);
   const bannedHudUriRegex = buildLeakedMetaRegex(/user_uploaded/i, bannedHudUriPatterns);
   const pfx = labelPrefix ? `${labelPrefix}` : '';
@@ -560,7 +569,7 @@ export function checkOiioiiManifestAndRemote({
     }
     const segStr = String(entry.seg || '').trim();
     const label = fmtSeg(segStr || entry.client_id || `mapping[${idx}]`);
-    const isRetired = entry.status === 'cancelled_empty' || entry.status === 'superseded_empty';
+    const isRetired = isOiioiiRetiredStatus(entry.status);
     if (!segStr) {
       errors.push(`${label}: oiioii_drafts_result.json entry missing required "seg".`);
     }
@@ -574,7 +583,7 @@ export function checkOiioiiManifestAndRemote({
       const d = Number(entry.duration);
       if (!Number.isFinite(d) || d < 4 || d > 30) {
         errors.push(`${label}: OiiOii node duration=${entry.duration}s out of supported range [4, 30]s.`);
-      } else if (entry.status === 'empty' && routeVideoShotPlatform({ duration: d, enableOiioii: true }) !== 'oiioii') {
+      } else if (isOiioiiPendingEntry(entry) && routeVideoShotPlatform({ duration: d, enableOiioii: true }) !== 'oiioii') {
         errors.push(`${label}: OiiOii pending node duration=${d}s >= ${SHORT_SHOT_THRESHOLD_SEC}s (>=${SHORT_SHOT_THRESHOLD_SEC}s long clips must be routed to Toonflow, not OiiOii)`);
       }
     }
@@ -631,7 +640,7 @@ export function checkOiioiiManifestAndRemote({
     const compNode = entry.client_id ? compByClient.get(entry.client_id) : null;
     const live = liveById ? liveById.get(entry.oiioiiAssetId) : null;
 
-    if (entry.status === 'cancelled_empty' || entry.status === 'superseded_empty') {
+    if (isOiioiiRetiredEmptyStatus(entry.status)) {
       if (liveById && live && (live.status !== 'empty' || live.uri)) {
         errors.push(`Retired empty node ${segLabel} (${entry.oiioiiAssetId}) unexpectedly changed: status=${live.status}`);
       }
@@ -646,6 +655,24 @@ export function checkOiioiiManifestAndRemote({
       continue;
     }
 
+    if (isOiioiiRetiredStatus(entry.status)) {
+      let segMatched = true;
+      if (liveById && live && entry.remoteVideoUri && live.uri !== entry.remoteVideoUri) {
+        errors.push(`Protected retired node ${segLabel} remote URI changed: ${live.uri} != ${entry.remoteVideoUri}`);
+        segMatched = false;
+      }
+      segDetails.push({
+        seg: segLabel,
+        assetId: entry.oiioiiAssetId,
+        status: entry.status,
+        duration: entry.duration,
+        promptHash: compNode?.prompt ? sha256Text(compileOiiOiiPromptTags(compNode.prompt, entry.refUris || [])) : null,
+        refUrisCount: (entry.refUris || []).length,
+        matched: segMatched,
+      });
+      continue;
+    }
+
     if (!compNode) {
       errors.push(`${pfx}oiioii_composition.json missing node for ${entry.seg || 'unknown'} (${entry.client_id || 'missing_client_id'})`);
       continue;
@@ -655,7 +682,21 @@ export function checkOiioiiManifestAndRemote({
       errors.push(`${segLabel}: empty prompt in oiioii_composition.json`);
     }
 
-    if (entry.status !== 'empty') {
+    if (isOiioiiActiveTaskStatus(entry.status)) {
+      errors.push(`${segLabel}: OiiOii node is in active/in-flight task state (status=${entry.status}); wait for completion before handoff sync`);
+      segDetails.push({
+        seg: segLabel,
+        assetId: entry.oiioiiAssetId,
+        status: entry.status,
+        duration: entry.duration,
+        refUrisCount: (entry.refUris || []).length,
+        matched: false,
+      });
+      continue;
+    }
+
+    const isPending = isOiioiiPendingEntry(entry);
+    if (!isPending && isOiioiiGeneratedEntry(entry)) {
       let segMatched = true;
       if (liveById && !live) {
         errors.push(`Remote OiiOii missing protected node ${segLabel} (${entry.oiioiiAssetId})`);
@@ -897,10 +938,17 @@ export function checkOiioiiManifestAndRemote({
     }
   }
 
-  if (errors.length === 0) {
+  if (requireLiveRemote && !effectiveOffline && !liveById && pendingChecked > 0 && !remoteCheckAlreadyBlocked) {
+    errors.push(`${pfx}在线同步未核远端阻断：清单含 ${pendingChecked} 条待生成 OiiOii 分段，但未执行 OiiOii 远端核验（本地校验请显式使用 --offline）。`);
+  }
+
+  if (errors.length === 0 && (liveById || effectiveOffline || pendingChecked === 0)) {
+    const modeTag = liveById
+      ? ' against live remote workspace'
+      : (effectiveOffline ? ' (offline local check)' : ' (no pending remote check needed)');
     passes.push(
       `Verified ${pendingChecked} pending OiiOii segment(s)`
-      + (liveById ? ' against live remote workspace' : ' (offline local check)')
+      + modeTag
       + `; max audioSum=${maxAudSum.toFixed(3)}s (${maxAudSeg || 'n/a'}) <= ${maxAudioSeconds}s.`,
     );
   }
@@ -1075,7 +1123,7 @@ export function verifyAllSync({
     const dr = bundle.draftsResult;
     for (const m of dr?.mapping || []) {
       if (!m || typeof m !== 'object') continue;
-      if (m.status === 'cancelled_empty' || m.status === 'superseded_empty') continue;
+      if (isOiioiiRetiredStatus(m.status)) continue;
       const s = String(m.seg || '').trim();
       if (s) {
         const mEp = parseEpisodeNumber(s) ?? parseEpisodeNumber(m.ep || '') ?? parseEpisodeNumber(m.toonflowCanvas || '') ?? parseEpisodeNumber(m.client_id || '');
@@ -1135,6 +1183,16 @@ export function verifyAllSync({
     }
   }
   if (shouldCheckOiioii && !offline) {
+    for (const bundle of manifestBundles) {
+      if (bundle.parseFailed || !bundle.draftsResult) continue;
+      const wsId = String(bundle.draftsResult?.workspaceId || '').trim();
+      const pendingEntries = (bundle.draftsResult?.mapping || []).filter(isOiioiiPendingEntry);
+      if (pendingEntries.length > 0 && !wsId) {
+        remoteErrors.push(
+          `${bundle.labelPrefix}在线同步未核远端阻断：清单含 ${pendingEntries.length} 条待生成 OiiOii 分段，但缺少 workspaceId 远端绑定，未完成 OiiOii 远端核验禁止允许手点（本地校验请显式使用 --offline）。`,
+        );
+      }
+    }
     const uniqueWsIds = [...knownIdsByWs.keys()];
     if (uniqueWsIds.length > 0) {
       try {
@@ -1185,6 +1243,9 @@ export function verifyAllSync({
         class1ExemptTerms,
         stageAssetRules,
         flashbackShots,
+        offline,
+        requireLiveRemote: !offline,
+        remoteCheckAlreadyBlocked: remoteErrors.length > 0,
       });
       combinedErrors.push(...singleRes.errors);
       combinedWarnings.push(...singleRes.warnings);

@@ -1,14 +1,178 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { SHA, 安全输出路径, 本地路径, 文件摘要 } from './存储.mjs';
+import { SHA, 安全输出路径, 本地路径, 文件摘要, 读取项目同步规则 } from './存储.mjs';
 import { 当前引用, 精确版本 } from './资产.mjs';
 import { checkToonflowWriteGuard } from './Toonflow写前校验.mjs';
-import { matchesEpisodeFilter, naturalCompare, parseEpisodeNumber } from './连戏与批处理门禁.mjs';
+import { matchesEpisodeFilter, naturalCompare, parseEpisodeNumber, parseStateLedger } from './连戏与批处理门禁.mjs';
 
 export const SHORT_SHOT_THRESHOLD_SEC = 20;
 
-const ACTIVE_TASK_STATES = new Set(['running', 'queued', 'processing', 'pending', 'submitting']);
-const COMPLETED_TASK_STATES = new Set(['succeeded', 'completed']);
+const ACTIVE_TASK_STATES = new Set(['running', 'queued', 'processing', 'pending', 'submitting', 'generating', 'submitted', 'in_progress']);
+const COMPLETED_TASK_STATES = new Set(['succeeded', 'completed', 'success']);
+const OIIOII_RETIRED_EMPTY_STATUSES = new Set(['cancelled_empty', 'superseded_empty']);
+const OIIOII_RETIRED_GENERATED_STATUSES = new Set(['generated_deprecated', 'generated_rejected']);
+export const OIIOII_RETIRED_STATUSES = new Set([
+  ...OIIOII_RETIRED_EMPTY_STATUSES,
+  ...OIIOII_RETIRED_GENERATED_STATUSES,
+]);
+
+export function isOiioiiRetiredEmptyStatus(status) {
+  return OIIOII_RETIRED_EMPTY_STATUSES.has(String(status ?? '').trim().toLowerCase());
+}
+
+export function isOiioiiRetiredStatus(status) {
+  return OIIOII_RETIRED_STATUSES.has(String(status ?? '').trim().toLowerCase());
+}
+
+export function isOiioiiGeneratedEntry(entry) {
+  if (!entry || typeof entry !== 'object') return false;
+  const rawSt = String(entry.status ?? '').trim().toLowerCase();
+  if (COMPLETED_TASK_STATES.has(rawSt) || rawSt === 'generated' || rawSt.startsWith('generated_')) {
+    return true;
+  }
+  return Boolean(
+    entry.videoUrl
+    || entry.resultUri
+    || entry.outputUri
+    || entry.remoteVideoUri
+    || entry.adoptedLocalFile
+    || entry.downloadedLocalFile
+    || entry.localPath
+  );
+}
+
+export function isOiioiiActiveTaskStatus(status) {
+  return ACTIVE_TASK_STATES.has(String(status ?? '').trim().toLowerCase());
+}
+
+export function isOiioiiPendingEntry(entry) {
+  if (!entry || typeof entry !== 'object') return false;
+  const rawSt = String(entry.status ?? '').trim().toLowerCase();
+  if (isOiioiiRetiredStatus(rawSt)) return false;
+  if (rawSt === 'empty') return true;
+  if (isOiioiiGeneratedEntry(entry)) return false;
+  return true;
+}
+
+function parseExplicitEpNum(val) {
+  if (val === undefined || val === null) return null;
+  if (typeof val === 'string' && !val.trim()) return null;
+  const n = Number(val);
+  return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * 将多份派生文件先写入目标同目录临时文件，再统一原子替换；
+ * 任一步骤失败时自动恢复已被覆盖的旧文件并清理新创建的临时文件与空目录。
+ */
+export function commitFileBatchAtomically(writes, { onBeforeCommitStep = null } = {}) {
+  const uniqueTargets = new Set();
+  for (const w of writes) {
+    const resolved = path.resolve(w.targetPath);
+    const dedupKey = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+    if (uniqueTargets.has(dedupKey)) {
+      throw Error(`原子落盘冲突：目标文件重复 (${resolved})`);
+    }
+    uniqueTargets.add(dedupKey);
+  }
+
+  const stamp = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const createdDirs = [];
+  const tempFiles = [];
+  const backups = [];
+
+  const ensureDirTracked = (dir) => {
+    const missing = [];
+    let cur = path.resolve(dir);
+    while (!fs.existsSync(cur)) {
+      missing.push(cur);
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+    for (let i = missing.length - 1; i >= 0; i--) {
+      fs.mkdirSync(missing[i]);
+      createdDirs.push(missing[i]);
+    }
+  };
+
+  const cleanupEmptyDirs = () => {
+    for (let i = createdDirs.length - 1; i >= 0; i--) {
+      try {
+        if (fs.existsSync(createdDirs[i]) && fs.readdirSync(createdDirs[i]).length === 0) {
+          fs.rmdirSync(createdDirs[i]);
+        }
+      } catch {
+        // ignore cleanup errors on non-empty or already removed directories
+      }
+    }
+  };
+
+  // Phase 1: write all staged payloads to sibling temp files
+  try {
+    for (let idx = 0; idx < writes.length; idx++) {
+      const { targetPath, content } = writes[idx];
+      ensureDirTracked(path.dirname(targetPath));
+      const tmpPath = `${targetPath}.derive-tmp-${stamp}-${idx}`;
+      tempFiles.push({ targetPath, tmpPath });
+      fs.writeFileSync(tmpPath, content, 'utf8');
+    }
+  } catch (err) {
+    for (const tf of tempFiles) {
+      try {
+        if (fs.existsSync(tf.tmpPath)) fs.rmSync(tf.tmpPath, { force: true });
+      } catch {}
+    }
+    cleanupEmptyDirs();
+    throw err;
+  }
+
+  // Phase 2: backup existing targets and rename temp files into place
+  try {
+    for (let idx = 0; idx < tempFiles.length; idx++) {
+      const { targetPath, tmpPath } = tempFiles[idx];
+      if (typeof onBeforeCommitStep === 'function') {
+        onBeforeCommitStep({ index: idx, targetPath, tmpPath });
+      }
+      const existed = fs.existsSync(targetPath);
+      let backupPath = null;
+      if (existed) {
+        backupPath = `${targetPath}.derive-bak-${stamp}-${idx}`;
+        fs.renameSync(targetPath, backupPath);
+      }
+      backups.push({ targetPath, backupPath, existed });
+      fs.renameSync(tmpPath, targetPath);
+    }
+  } catch (err) {
+    for (let i = backups.length - 1; i >= 0; i--) {
+      const b = backups[i];
+      try {
+        if (fs.existsSync(b.targetPath)) fs.rmSync(b.targetPath, { force: true });
+      } catch {}
+      if (b.existed && b.backupPath && fs.existsSync(b.backupPath)) {
+        try {
+          fs.renameSync(b.backupPath, b.targetPath);
+        } catch {}
+      }
+    }
+    for (const tf of tempFiles) {
+      try {
+        if (fs.existsSync(tf.tmpPath)) fs.rmSync(tf.tmpPath, { force: true });
+      } catch {}
+    }
+    cleanupEmptyDirs();
+    throw err;
+  }
+
+  // Phase 3: remove backup copies after full batch commit
+  for (const b of backups) {
+    if (b.backupPath) {
+      try {
+        if (fs.existsSync(b.backupPath)) fs.rmSync(b.backupPath, { force: true });
+      } catch {}
+    }
+  }
+}
 
 /**
  * 唯一 `< 20s` 双端平台分流裁决函数（消除 `<= 19s` 与 `< 20s` 的多处阈值裂缝）。
@@ -173,9 +337,10 @@ export function loadAdoptedEpisodeManifests(ctx, { episodeFilter = null } = {}) 
     const snap = 精确版本(ctx, er.资产编号, er.版本号);
     const data = snap.body?.data || {};
     const epLabel = String(data.episode ?? data.ep ?? er.标题 ?? er.资产编号).trim();
-    const epNum = (data.epNum !== undefined && Number.isFinite(Number(data.epNum)) ? Number(data.epNum) : null)
+    const epNum = parseExplicitEpNum(data.epNum)
       ?? parseEpisodeNumber(epLabel)
       ?? parseEpisodeNumber(er.标题);
+    const epBindingErrors = [];
 
     if (episodeFilter && !matchesEpisodeFilter(epLabel, er.标题, episodeFilter)) {
       for (const ref of snap.body?.refs || []) {
@@ -189,34 +354,83 @@ export function loadAdoptedEpisodeManifests(ctx, { episodeFilter = null } = {}) 
       const scriptRel = normalizeSlash(data.script.path);
       const scriptAbs = 本地路径(ctx.dir, scriptRel);
       if (!fs.existsSync(scriptAbs)) {
-        bindingErrors.push(`已采用分集 ${ownerTag} 绑定的定稿剧本缺失: ${scriptRel}`);
+        epBindingErrors.push(`已采用分集 ${ownerTag} 绑定的定稿剧本缺失: ${scriptRel}`);
       } else if (data.script.sha256) {
         const curSha = 文件摘要(scriptAbs).sha256;
         if (curSha !== data.script.sha256) {
-          bindingErrors.push(`已采用分集 ${ownerTag} 绑定的剧本与磁盘发生漂移: ${scriptRel} (${curSha.slice(0, 12)} != ${String(data.script.sha256).slice(0, 12)})`);
+          epBindingErrors.push(`已采用分集 ${ownerTag} 绑定的剧本与磁盘发生漂移: ${scriptRel} (${curSha.slice(0, 12)} != ${String(data.script.sha256).slice(0, 12)})`);
         }
       }
     }
 
-    // 校验前集末态引用（非首集若声明 prev_state 或在项目存在采用 STATE 时必须绑定当前采用 STATE）
+    // 校验前集末态引用（非首集必须绑定已采用的 STATE 状态台账，且须包含对应上一集的有效集末状态）
     const stateRefs = (snap.body?.refs || []).filter(ref => /-STATE-\d+$/iu.test(String(ref?.asset_id || '')));
-    if (epNum !== null && epNum > 1 && (adoptedStates.length > 0 || data.prev_state) && stateRefs.length === 0) {
-      const curStateDesc = adoptedStates.map(s => `${s.资产编号}@${s.版本号}`).join(', ') || '未登记采用 STATE';
-      bindingErrors.push(`已采用非首集 ${ownerTag}（${epLabel}）未在 refs 中绑定当前采用的 STATE 状态台账（当前采用：${curStateDesc}）`);
+    if (epNum !== null && epNum > 1 && stateRefs.length === 0) {
+      const curStateDesc = adoptedStates.map(s => `${s.资产编号}@${s.版本号}`).join(', ') || '项目尚未登记采用 STATE';
+      epBindingErrors.push(`已采用非首集 ${ownerTag}（${epLabel}）未在 refs 中绑定前集末态 STATE 状态台账（当前采用：${curStateDesc}）`);
     }
-    if (data.prev_state?.asset_id && data.prev_state?.version) {
+    const declaredPrevId = data.prev_state?.asset_id || data.prev_state_asset || null;
+    const declaredPrevVer = data.prev_state?.version || data.prev_state_version || null;
+    if (declaredPrevId && declaredPrevVer) {
       const hasMatchingRef = stateRefs.some(
-        r => r.asset_id === data.prev_state.asset_id && r.version === data.prev_state.version,
+        r => r.asset_id === declaredPrevId && r.version === declaredPrevVer,
       );
       if (!hasMatchingRef) {
-        bindingErrors.push(`已采用分集 ${ownerTag} 声明的 prev_state (${data.prev_state.asset_id}@${data.prev_state.version}) 未在 refs 中同步绑定`);
+        epBindingErrors.push(`已采用分集 ${ownerTag} 声明的 prev_state (${declaredPrevId}@${declaredPrevVer}) 未在 refs 中同步绑定`);
       }
     }
+    let hasPrevEpisodeStateCoverage = false;
+    let checkedValidStateRef = false;
     for (const sRef of stateRefs) {
       const curState = ctx.db.prepare('SELECT 版本号 FROM 采用 WHERE 资产编号=?').get(sRef.asset_id);
       if (!curState || curState.版本号 !== sRef.version) {
-        bindingErrors.push(`已采用分集 ${ownerTag} 绑定的 STATE 版本 (${sRef.asset_id}@${sRef.version}) 与当前采用 (${curState?.版本号 ?? '未采用'}) 不一致`);
+        epBindingErrors.push(`已采用分集 ${ownerTag} 绑定的 STATE 版本 (${sRef.asset_id}@${sRef.version}) 与当前采用 (${curState?.版本号 ?? '未采用'}) 不一致`);
+        continue;
       }
+      checkedValidStateRef = true;
+      if (epNum !== null && epNum > 1) {
+        const expectedPrevEp = epNum - 1;
+        try {
+          const stateSnap = 精确版本(ctx, sRef.asset_id, sRef.version);
+          const sData = stateSnap.body?.data || {};
+          let stateText = typeof sData.content === 'string' ? sData.content : '';
+          if (!stateText && sData.source_file) {
+            const diskStateAbs = 本地路径(ctx.dir, sData.source_file);
+            if (!fs.existsSync(diskStateAbs)) {
+              epBindingErrors.push(`已采用分集 ${ownerTag} 绑定的 STATE 磁盘文件缺失 (${sRef.asset_id}@${sRef.version}): ${sData.source_file}`);
+              continue;
+            }
+            if (sData.sha256 && 文件摘要(diskStateAbs).sha256 !== sData.sha256) {
+              epBindingErrors.push(`已采用分集 ${ownerTag} 绑定的 STATE 磁盘哈希与冻结快照漂移 (${sRef.asset_id}@${sRef.version}): ${sData.source_file}`);
+              continue;
+            }
+            stateText = fs.readFileSync(diskStateAbs, 'utf8');
+          }
+          if (stateText.trim()) {
+            const parsedState = parseStateLedger(stateText);
+            if (!parsedState.ok) {
+              epBindingErrors.push(`已采用分集 ${ownerTag} 绑定的 STATE 台账校验未通过 (${sRef.asset_id}@${sRef.version}): ${parsedState.errors.join('；')}`);
+            } else if (parsedState.rows.some(row => row.epNum === expectedPrevEp && !row.isPreFilled)) {
+              hasPrevEpisodeStateCoverage = true;
+            }
+          } else {
+            const jsonEp = parseExplicitEpNum(sData.epNum)
+              ?? parseEpisodeNumber(sData.episode ?? sData.ep ?? '');
+            if (jsonEp === expectedPrevEp) {
+              hasPrevEpisodeStateCoverage = true;
+            }
+          }
+        } catch (err) {
+          epBindingErrors.push(`已采用分集 ${ownerTag} 绑定的 STATE 快照读取失败 (${sRef.asset_id}@${sRef.version}): ${err.message}`);
+        }
+      }
+    }
+    if (epNum !== null && epNum > 1 && checkedValidStateRef && !hasPrevEpisodeStateCoverage) {
+      const prevLabel = `EP${String(epNum - 1).padStart(2, '0')}`;
+      const boundDesc = stateRefs.map(r => `${r.asset_id}@${r.version}`).join(', ');
+      epBindingErrors.push(
+        `已采用非首集 ${ownerTag}（${epLabel}）绑定的前集末态 STATE (${boundDesc}) 中缺少上一集 ${prevLabel}（第${epNum - 1}集）的有效集末状态记录`,
+      );
     }
 
     const shots = [];
@@ -230,7 +444,7 @@ export function loadAdoptedEpisodeManifests(ctx, { episodeFilter = null } = {}) 
       consumedShotIds.add(ref.asset_id);
       const { row: sr, snap: sSnap } = shotSnapById.get(ref.asset_id);
       if (sr.版本号 !== ref.version) {
-        bindingErrors.push(`已采用分集 ${ownerTag} 引用的镜头 ${ref.asset_id}@${ref.version} 与当前采用 ${sr.版本号} 不一致`);
+        epBindingErrors.push(`已采用分集 ${ownerTag} 引用的镜头 ${ref.asset_id}@${ref.version} 与当前采用 ${sr.版本号} 不一致`);
         continue;
       }
       const sData = sSnap.body?.data || {};
@@ -250,9 +464,10 @@ export function loadAdoptedEpisodeManifests(ctx, { episodeFilter = null } = {}) 
     }
 
     if (shots.length === 0) {
-      bindingErrors.push(`已采用分集 ${ownerTag} 未包含任何镜头清单（data.shots 为空且未引用已采用 SHOT 资产）`);
+      epBindingErrors.push(`已采用分集 ${ownerTag} 未包含任何镜头清单（data.shots 为空且未引用已采用 SHOT 资产）`);
     }
 
+    bindingErrors.push(...epBindingErrors);
     episodes.push({
       assetId: er.资产编号,
       version: er.版本号,
@@ -264,6 +479,7 @@ export function loadAdoptedEpisodeManifests(ctx, { episodeFilter = null } = {}) 
       prevState: data.prev_state || null,
       script: data.script || null,
       shots,
+      bindingErrors: epBindingErrors,
     });
   }
 
@@ -343,7 +559,7 @@ function loadOiioiiPromptsBySeg(toonsDir, oiioiiDir) {
     const dirName = path.basename(dir);
     const dirEp = parseEpisodeNumber(dirName);
     for (const m of dr?.mapping || []) {
-      if (!m || m.status === 'cancelled_empty' || m.status === 'superseded_empty') continue;
+      if (!m || isOiioiiRetiredStatus(m.status)) continue;
       const seg = String(m.seg || '').trim();
       if (!seg) continue;
       const cNode = m.client_id ? compByCid.get(m.client_id) : null;
@@ -588,16 +804,18 @@ export function 派生采用分集产物(ctx, r = {}) {
   const manifests = loadAdoptedEpisodeManifests(ctx);
   const epManifest = manifests.episodes.find(e => e.assetId === assetId && e.version === ver);
   if (!epManifest) throw Error(`未能加载已采用分集清单：${assetId}@${ver}`);
-  if (manifests.bindingErrors.length > 0) {
-    throw Error(`采用分集绑定校验未通过：${manifests.bindingErrors.join('；')}`);
+  if (epManifest.bindingErrors?.length > 0) {
+    throw Error(`采用分集绑定校验未通过：${epManifest.bindingErrors.join('；')}`);
   }
 
+  const syncPolicy = 读取项目同步规则(ctx.dir, { strict: true });
   const toonsDir = r.工作区
     ? (path.isAbsolute(r.工作区) ? r.工作区 : 本地路径(ctx.dir, r.工作区))
     : path.join(ctx.dir, '生产过程', '制作准备', 'Toonflow工作区');
-  fs.mkdirSync(toonsDir, { recursive: true });
 
-  const enableOiioii = r.纯Toonflow ? false : true;
+  const enableOiioii = r.纯Toonflow
+    ? false
+    : (r.OiiOii目录 ? true : syncPolicy.enableOiiOii !== false);
   const toonflowShots = [];
   const oiioiiShots = [];
   for (const sh of epManifest.shots) {
@@ -613,12 +831,20 @@ export function 派生采用分集产物(ctx, r = {}) {
 
   const allowOverwriteGenerated = Boolean(r.允许改已出片 || r.允许覆盖已出片);
 
-  // 1a. 预校验已存在 Toonflow 画布（在途节点拒绝破坏，已出片节点受保护，写盘前强制过写前哈希校验）
+  // 0. 落盘前先完成全部输出路径合法性校验（防止中途路径非法留下半套产物）
   const epTag = epManifest.epNum !== null ? `第${epManifest.epNum}集` : epManifest.episode;
   const canvasRel = normalizeSlash(
     r.画布文件 || epManifest.canvasFile || `${String(10 + (epManifest.epNum || 1)).padStart(2, '0')} 制作｜正剧${epTag}.json`,
   );
-  const canvasAbs = path.join(toonsDir, canvasRel);
+  const canvasAbs = 安全输出路径(toonsDir, canvasRel);
+  const oiDir = r.OiiOii目录
+    ? (path.isAbsolute(r.OiiOii目录) ? r.OiiOii目录 : 安全输出路径(ctx.dir, r.OiiOii目录))
+    : 安全输出路径(toonsDir, epManifest.oiioiiDir || `OiiOii_${epManifest.episode}`);
+  const handoffRel = r.输出交接单 || `生产过程/制作准备/${epManifest.episode}_派生手点交接单.md`;
+  const handoffAbs = 安全输出路径(ctx.dir, handoffRel);
+  const handoffDir = path.dirname(handoffAbs);
+
+  // 1a. 预校验已存在 Toonflow 画布（在途节点拒绝破坏，已出片节点受保护，写盘前强制过写前哈希校验）
   const canvasExisted = fs.existsSync(canvasAbs);
   const existingGeneratedBySeg = new Map();
   if (canvasExisted) {
@@ -687,42 +913,75 @@ export function 派生采用分集产物(ctx, r = {}) {
     }
   }
 
-  // 1b. 预校验已存在 OiiOii 台账（对称保护在途与已出片分段，在任何文件落盘前完成阻断校验）
-  const oiDir = r.OiiOii目录
-    ? (path.isAbsolute(r.OiiOii目录) ? r.OiiOii目录 : 本地路径(ctx.dir, r.OiiOii目录))
-    : path.join(toonsDir, epManifest.oiioiiDir || `OiiOii_${epManifest.episode}`);
+  // 1b. 预校验已存在 OiiOii 台账（对称保护在途与已出片分段，保留跨集/已退役回片地址，在任何文件落盘前完成阻断校验）
   const oiDrPath = path.join(oiDir, 'oiioii_drafts_result.json');
   const oiCompPath = path.join(oiDir, 'oiioii_composition.json');
   const oiDrExisted = fs.existsSync(oiDrPath);
   let existingOiDr = null;
+  let existingOiComp = null;
   const existingOiBySeg = new Map();
+  const preservedHistoryEntries = [];
   if (oiDrExisted) {
     existingOiDr = JSON.parse(fs.readFileSync(oiDrPath, 'utf8'));
-    const existingOiComp = fs.existsSync(oiCompPath) ? JSON.parse(fs.readFileSync(oiCompPath, 'utf8')) : null;
+    existingOiComp = fs.existsSync(oiCompPath) ? JSON.parse(fs.readFileSync(oiCompPath, 'utf8')) : null;
     const oldCompByCid = new Map((existingOiComp?.nodes || []).map(n => [n?.client_id, n]));
     const nextOiBySeg = new Map(oiioiiShots.map(sh => [sh.seg, sh]));
     for (const m of existingOiDr?.mapping || []) {
-      if (!m || m.status === 'cancelled_empty' || m.status === 'superseded_empty') continue;
+      if (!m || typeof m !== 'object') continue;
       const seg = String(m.seg || '').trim();
       const rawSt = String(m.status || '').trim().toLowerCase();
+      const oldCompNode = m.client_id ? oldCompByCid.get(m.client_id) : null;
+
       if (ACTIVE_TASK_STATES.has(rawSt)) {
         throw Error(`目标 OiiOii 清单 (${path.basename(oiDir)}) 存在在途生成分段 ${seg} (${m.status})，拒绝覆盖！`);
       }
-      const isOiGenerated = COMPLETED_TASK_STATES.has(rawSt)
-        || rawSt === 'generated'
-        || Boolean(m.videoUrl || m.resultUri || m.outputUri);
+
+      const mEpNum = parseEpisodeNumber(seg)
+        ?? parseEpisodeNumber(m.ep || '')
+        ?? parseEpisodeNumber(m.toonflowCanvas || '')
+        ?? parseEpisodeNumber(m.client_id || '');
+      const isOtherEpisode = epManifest.epNum !== null && mEpNum !== null && mEpNum !== epManifest.epNum && !nextOiBySeg.has(seg);
+      if (isOtherEpisode) {
+        preservedHistoryEntries.push({ mapping: structuredClone(m), compNode: oldCompNode ? structuredClone(oldCompNode) : null });
+        continue;
+      }
+
+      const isRetired = isOiioiiRetiredStatus(rawSt);
+      const isOiGenerated = isOiioiiGeneratedEntry(m);
+      if (isRetired) {
+        if (isOiGenerated || m.oiioiiAssetId) {
+          preservedHistoryEntries.push({ mapping: structuredClone(m), compNode: oldCompNode ? structuredClone(oldCompNode) : null });
+        }
+        continue;
+      }
+
       const nextSh = nextOiBySeg.get(seg);
-      const oldCompNode = m.client_id ? oldCompByCid.get(m.client_id) : null;
       const hasOldRefList = Array.isArray(m.refLocalPaths);
       const oldRefs = hasOldRefList ? m.refLocalPaths.map(normalizeSlash) : [];
       const nextRefs = nextSh ? nextSh.refs.map(x => x.rel).filter(Boolean) : [];
-      const refsMatch = !hasOldRefList || (oldRefs.length === nextRefs.length && oldRefs.every((rel, i) => rel === nextRefs[i]));
+      const refsMatch = hasOldRefList
+        ? (oldRefs.length === nextRefs.length && oldRefs.every((rel, i) => rel === nextRefs[i]))
+        : (!isOiGenerated || nextRefs.length === 0);
+      const promptMatch = oldCompNode
+        ? (String(oldCompNode.prompt || '') === nextSh?.oiioiiPrompt)
+        : !isOiGenerated;
       const sameSpec = Boolean(nextSh)
         && Number(m.duration) === Number(nextSh.duration)
-        && (!oldCompNode || String(oldCompNode.prompt || '') === nextSh.oiioiiPrompt)
+        && promptMatch
         && refsMatch;
-      if (isOiGenerated && !sameSpec && !allowOverwriteGenerated) {
-        throw Error(`目标 OiiOii 清单 (${path.basename(oiDir)}) 中分段 ${seg} 已出片，拒绝静默抹除或覆写已出片台账！`);
+      if (isOiGenerated && !sameSpec) {
+        if (!allowOverwriteGenerated) {
+          throw Error(`目标 OiiOii 清单 (${path.basename(oiDir)}) 中分段 ${seg} 已出片（status=${m.status || 'generated'}），拒绝静默抹除或覆写已出片台账！`);
+        }
+        preservedHistoryEntries.push({
+          mapping: {
+            ...structuredClone(m),
+            status: 'generated_deprecated',
+            deprecationNote: m.deprecationNote || `由 ${epManifest.ownerTag} 重新派生时退役并保留回片记录`,
+          },
+          compNode: oldCompNode ? structuredClone(oldCompNode) : null,
+        });
+        continue;
       }
       if (sameSpec) {
         existingOiBySeg.set(seg, m);
@@ -737,7 +996,10 @@ export function 派生采用分集产物(ctx, r = {}) {
     }
   }
 
-  // 2a. 写入 Toonflow 画布（当本版无 >=20s 镜头但旧版画布已存在时，清空旧节点以防滞留自锁）
+  // 2. 在内存中构建全部待写入产物，随后一次原子交付（失败自动回滚）
+  const stagedWrites = [];
+
+  // 2a. 构建 Toonflow 画布（当本版无 >=20s 镜头但旧版画布已存在时，清空旧节点以防滞留自锁）
   let derivedCanvasRel = null;
   if (toonflowShots.length > 0 || canvasExisted) {
     const nodes = [];
@@ -798,17 +1060,18 @@ export function 派生采用分集产物(ctx, r = {}) {
       });
     });
 
-    fs.mkdirSync(path.dirname(canvasAbs), { recursive: true });
-    fs.writeFileSync(canvasAbs, JSON.stringify({ toonflowCanvas: true, name: path.basename(canvasRel, '.json'), nodes, edges }, null, 2) + '\n', 'utf8');
+    stagedWrites.push({
+      targetPath: canvasAbs,
+      content: JSON.stringify({ toonflowCanvas: true, name: path.basename(canvasRel, '.json'), nodes, edges }, null, 2) + '\n',
+    });
     if (toonflowShots.length > 0) {
       derivedCanvasRel = path.relative(ctx.dir, canvasAbs).replace(/\\/g, '/');
     }
   }
 
-  // 2b. 写入 OiiOii 本地双清单（< 20s 短镜；当本版全合长镜但旧版清单已存在时同步清空旧分段并保留远端 workspace 元信息）
+  // 2b. 构建 OiiOii 本地双清单（< 20s 短镜；保留历史已出片/跨集记录与远端 workspace 元信息）
   let derivedOiioiiRel = null;
   if (oiioiiShots.length > 0 || oiDrExisted) {
-    fs.mkdirSync(oiDir, { recursive: true });
     const cachePath = path.join(oiDir, 'oiioii_upload_cache.json');
     const cache = fs.existsSync(cachePath) ? JSON.parse(fs.readFileSync(cachePath, 'utf8')) : {};
     for (const sh of oiioiiShots) {
@@ -820,7 +1083,11 @@ export function 派生采用分集产物(ctx, r = {}) {
       }
     }
     const epKey = (epManifest.episode || 'ep1').toLowerCase().replace(/[^a-z0-9]/g, '');
-    const usedCids = new Set([...existingOiBySeg.values()].map(x => x?.client_id).filter(Boolean));
+    const usedCids = new Set([
+      ...[...existingOiBySeg.values()].map(x => x?.client_id),
+      ...preservedHistoryEntries.map(x => x.mapping?.client_id),
+      ...preservedHistoryEntries.map(x => x.compNode?.client_id),
+    ].filter(Boolean));
     let nextCidSeq = 1;
     const allocNextCid = () => {
       while (usedCids.has(`${epKey}_n${nextCidSeq}`)) nextCidSeq += 1;
@@ -831,7 +1098,12 @@ export function 派生采用分集产物(ctx, r = {}) {
     };
     const compNodes = [];
     const mapping = [];
-    oiioiiShots.sort((a, b) => naturalCompare(a.seg, b.seg)).forEach((sh) => {
+    for (const hist of preservedHistoryEntries) {
+      if (hist.compNode) compNodes.push(hist.compNode);
+      mapping.push(hist.mapping);
+    }
+    const newEpisodeCids = [];
+    [...oiioiiShots].sort((a, b) => naturalCompare(a.seg, b.seg)).forEach((sh) => {
       const preservedOi = existingOiBySeg.get(sh.seg);
       const cid = preservedOi?.client_id || allocNextCid();
       const refUris = sh.refs.map(ref => cache[ref.rel]);
@@ -840,6 +1112,7 @@ export function 派生采用分集产物(ctx, r = {}) {
         media_type: ref.mediaType,
         uri: refUris[rIdx],
       }));
+      newEpisodeCids.push(cid);
       compNodes.push({
         client_id: cid,
         type: 'video',
@@ -866,30 +1139,42 @@ export function 派生采用分集产物(ctx, r = {}) {
         refLocalPaths: sh.refs.map(ref => ref.rel),
       });
     });
+    const preservedGroups = Array.isArray(existingOiComp?.groups)
+      ? existingOiComp.groups.filter(g => g?.client_id !== `grp_${epKey}`)
+      : [];
+    const nextGroups = [
+      ...preservedGroups,
+      ...(newEpisodeCids.length > 0
+        ? [{ client_id: `grp_${epKey}`, title: epManifest.episode, members: newEpisodeCids.map(cid => ({ client_node_id: cid })) }]
+        : []),
+    ];
     const { mapping: _oldMapping, derivedFrom: _oldDerivedFrom, ...preservedDrTop } = existingOiDr || {};
-    fs.writeFileSync(cachePath, JSON.stringify(cache, null, 2) + '\n', 'utf8');
-    fs.writeFileSync(oiCompPath, JSON.stringify({
-      derivedFrom: epManifest.ownerTag,
-      nodes: compNodes,
-      groups: compNodes.length > 0
-        ? [{ client_id: `grp_${epKey}`, title: epManifest.episode, members: compNodes.map(n => ({ client_node_id: n.client_id })) }]
-        : [],
-    }, null, 2) + '\n', 'utf8');
-    fs.writeFileSync(oiDrPath, JSON.stringify({
-      ...preservedDrTop,
-      derivedFrom: epManifest.ownerTag,
-      mapping,
-    }, null, 2) + '\n', 'utf8');
+    stagedWrites.push({
+      targetPath: cachePath,
+      content: JSON.stringify(cache, null, 2) + '\n',
+    });
+    stagedWrites.push({
+      targetPath: oiCompPath,
+      content: JSON.stringify({
+        derivedFrom: epManifest.ownerTag,
+        nodes: compNodes,
+        groups: nextGroups,
+      }, null, 2) + '\n',
+    });
+    stagedWrites.push({
+      targetPath: oiDrPath,
+      content: JSON.stringify({
+        ...preservedDrTop,
+        derivedFrom: epManifest.ownerTag,
+        mapping,
+      }, null, 2) + '\n',
+    });
     if (oiioiiShots.length > 0) {
       derivedOiioiiRel = path.relative(ctx.dir, oiDir).replace(/\\/g, '/');
     }
   }
 
-  // 3. 派生手点交接单
-  const handoffRel = r.输出交接单 || `生产过程/制作准备/${epManifest.episode}_派生手点交接单.md`;
-  const handoffAbs = 安全输出路径(ctx.dir, handoffRel);
-  const handoffDir = path.dirname(handoffAbs);
-  fs.mkdirSync(handoffDir, { recursive: true });
+  // 2c. 构建手点交接单
   const mdLines = [
     `# ${ctx.id} ${epManifest.episode} 派生手点交接单（真源：\`${epManifest.ownerTag}\`）`,
     '',
@@ -898,7 +1183,9 @@ export function 派生采用分集产物(ctx, r = {}) {
     '',
   ];
   epManifest.shots.forEach((sh, idx) => {
-    const dest = oiioiiShots.includes(sh) ? 'OiiOii (<20s)' : 'Toonflow (>=20s)';
+    const dest = oiioiiShots.includes(sh)
+      ? 'OiiOii (<20s)'
+      : (sh.duration >= SHORT_SHOT_THRESHOLD_SEC ? 'Toonflow (>=20s)' : 'Toonflow');
     mdLines.push(`### ${idx + 1}. \`${sh.seg}\`（${sh.duration}s · ${sh.resolution} · ${dest}）`);
     sh.refs.forEach((ref, rIdx) => {
       const absMedia = path.resolve(toonsDir, ref.rel);
@@ -909,7 +1196,15 @@ export function 派生采用分集产物(ctx, r = {}) {
     });
     mdLines.push('', '```text', oiioiiShots.includes(sh) ? sh.oiioiiPrompt : sh.toonflowPrompt, '```', '');
   });
-  fs.writeFileSync(handoffAbs, mdLines.join('\n'), 'utf8');
+  stagedWrites.push({
+    targetPath: handoffAbs,
+    content: mdLines.join('\n'),
+  });
+
+  // 3. 统一原子落盘（任一写入/替换失败时自动恢复既有旧产物）
+  commitFileBatchAtomically(stagedWrites, {
+    onBeforeCommitStep: typeof r._onBeforeCommitStep === 'function' ? r._onBeforeCommitStep : null,
+  });
 
   return {
     状态: 'ready',

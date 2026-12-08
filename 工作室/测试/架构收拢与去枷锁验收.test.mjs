@@ -981,3 +981,300 @@ test('盲审二轮穿透加固：推进已采用资产必核基于版本、多�
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('2026-12-08 五项核心门禁回归：OiiOii已出片保护与退役口径、在线未核远端阻断、非首集前集末态校验、原子派生回滚、禁用OiiOii默认分流', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-fix20261208-'));
+  try {
+    // 准备通用项目 PJFIX1：验证问题 2（OiiOii保护+退役口径）、问题 3（在线未查远端阻断）、问题 5（原子派生失败零残留与旧产物回滚）
+    初始化(tmpRoot, { 项目: 'PJFIX1', 名称: '门禁回归测试剧1' });
+    const proj1 = path.join(tmpRoot, '项目', 'PJFIX1');
+    fs.mkdirSync(path.join(proj1, '配置'), { recursive: true });
+    fs.writeFileSync(
+      path.join(proj1, '配置', '同步规则.json'),
+      JSON.stringify({ enableOiiOii: true, aspectRatio: '16:9', fps: 24, deliveryResolution: '1080p' }, null, 2),
+      'utf8',
+    );
+    const ws1 = path.join(proj1, '生产过程', '制作准备', 'Toonflow工作区');
+    fs.mkdirSync(path.join(ws1, '03_资产'), { recursive: true });
+    fs.mkdirSync(path.join(proj1, '制作资料', '剧情与设定'), { recursive: true });
+    const imgRel1 = '生产过程/制作准备/Toonflow工作区/03_资产/bg.png';
+    fs.writeFileSync(path.join(proj1, imgRel1), makeMinimalPng());
+    const state1Rel = '制作资料/剧情与设定/STATE-001_1.0.0.md';
+    fs.writeFileSync(
+      path.join(proj1, state1Rel),
+      [
+        '| 集 | 现行版本 | 入 | 出 | 知情边界 | 数值余额 | 集末外观 |',
+        '| --- | --- | --- | --- | --- | --- | --- |',
+        '| EP01 | 1.0.0 | 雪林开局 | 取火成功 | 未知外界 | 积分 60 | 深灰冬装 |',
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    let ep2Id = '';
+    运行项目(tmpRoot, 'PJFIX1', true, ctx => {
+      同步设定入库(ctx, {
+        条目: [{ 类型: 'STATE', 标题: '状态台账', 版本号: '1.0.0', 文件: state1Rel, 采用: true, 依据: '初版' }],
+      });
+      ep2Id = 登记(ctx, { 类型: 'EP', 标题: '第2集分镜', 幂等键: 'fix-ep02' }).资产编号;
+      保存(ctx, {
+        资产编号: ep2Id,
+        版本号: '1.0.0',
+        资产正文对象: {
+          project_id: 'PJFIX1',
+          asset_id: ep2Id,
+          version: '1.0.0',
+          type: 'EP',
+          refs: [{ asset_id: 'PJFIX1-STATE-001', version: '1.0.0', role: '前集末态基线' }],
+          data: {
+            episode: 'EP02',
+            canvas_file: '12 制作｜正剧第2集.json',
+            oiioii_dir: 'OiiOii_EP02',
+            shots: [
+              {
+                seg: 'EP2-LONG01',
+                title: '长镜',
+                duration: 22,
+                resolution: '720p',
+                prompt: '22 秒，16:9，720p。参考 @图片1 雪原疾行。',
+                refs: [{ mediaType: 'image', rel: '03_资产/bg.png' }],
+              },
+              {
+                seg: 'EP2-SHORT01',
+                title: '短镜',
+                duration: 8,
+                resolution: '1080p',
+                prompt: '8 秒，16:9，1080p。参考 @图片1 炭火微亮。Locked-off tripod shot, no cuts.',
+                refs: [{ mediaType: 'image', rel: '03_资产/bg.png' }],
+              },
+            ],
+          },
+        },
+      });
+      采用版本(ctx, { 资产编号: ep2Id, 版本号: '1.0.0', 依据: '第2集定版' });
+
+      // 问题 5a：交接单路径越界（../交接单.md）必须在任何写盘前阻断，不留任何画布/OiiOii 半套产物
+      assert.throws(
+        () => 派生采用分集产物(ctx, { 资产: ep2Id, 输出交接单: '../交接单.md' }),
+        /越界|非法|路径/u,
+      );
+      assert.equal(fs.existsSync(path.join(ws1, '12 制作｜正剧第2集.json')), false, '路径非法失败后绝不能残留 Toonflow 画布');
+      assert.equal(fs.existsSync(path.join(ws1, 'OiiOii_EP02', 'oiioii_drafts_result.json')), false, '路径非法失败后绝不能残留 OiiOii 台账');
+
+      // 正常首次派生
+      const okDerive = 派生采用分集产物(ctx, { 资产: ep2Id });
+      assert.equal(okDerive.状态, 'ready');
+    });
+
+    // 问题 5b：交付中途报错时，必须完整恢复原有旧产物（不留半套新文件）
+    const canvasPath1 = path.join(ws1, '12 制作｜正剧第2集.json');
+    const oiDrPath1 = path.join(ws1, 'OiiOii_EP02', 'oiioii_drafts_result.json');
+    const oiCompPath1 = path.join(ws1, 'OiiOii_EP02', 'oiioii_composition.json');
+    const origCanvasText = fs.readFileSync(canvasPath1, 'utf8');
+    const origOiDrText = fs.readFileSync(oiDrPath1, 'utf8');
+    const memSnap1Rel = '生产过程/制作准备/mem1.json';
+    fs.writeFileSync(path.join(proj1, memSnap1Rel), JSON.stringify({ '12 制作｜正剧第2集.json': JSON.parse(origCanvasText) }), 'utf8');
+    运行项目(tmpRoot, 'PJFIX1', false, ctx => {
+      assert.throws(
+        () => 派生采用分集产物(ctx, {
+          资产: ep2Id,
+          内存画布: memSnap1Rel,
+          _onBeforeCommitStep: ({ index }) => {
+            if (index === 2) throw new Error('SIMULATED_MID_COMMIT_IO_FAIL');
+          },
+        }),
+        /SIMULATED_MID_COMMIT_IO_FAIL/,
+      );
+    });
+    assert.equal(fs.readFileSync(canvasPath1, 'utf8'), origCanvasText, '中途落盘失败后必须完整恢复旧画布');
+    assert.equal(fs.readFileSync(oiDrPath1, 'utf8'), origOiDrText, '中途落盘失败后必须完整恢复旧 OiiOii 台账');
+
+    // 问题 3：新派生 OiiOii 清单含待生成镜头但缺少 workspaceId -> 在线同步必须阻断且不报 offline local check
+    let remoteCalls = 0;
+    const liveMissingWs = await 运行项目(tmpRoot, 'PJFIX1', false, ctx => 同步检查(ctx, {
+      offline: false,
+      oiioii: () => {
+        remoteCalls += 1;
+        return { ok: true, data: {} };
+      },
+    }));
+    assert.equal(remoteCalls, 0);
+    assert.equal(liveMissingWs.模式, 'live');
+    assert.equal(liveMissingWs.允许手点, false, '在线模式有待生成 OiiOii 镜头且无 workspaceId 时必须阻断');
+    assert.match(liveMissingWs.错误.join('\n'), /在线同步未核远端阻断|workspaceId/u);
+    assert.equal(liveMissingWs.通过项.some(p => p.includes('offline local check')), false, 'live 模式严禁输出 offline local check');
+    assert.equal(liveMissingWs.通过项.some(p => p.includes('no pending remote check needed')), false, '有待生成分段且未核远端时严禁输出误导性通过项');
+
+    // 问题 2a：台账放入 generated_pending_review + remoteVideoUri 旧段（不在新采用版中）-> 默认重派生必须阻断保护，允许改已出片后保留为 generated_deprecated 且保留 remoteVideoUri
+    const drWithPendingReview = JSON.parse(fs.readFileSync(oiDrPath1, 'utf8'));
+    const compWithPendingReview = JSON.parse(fs.readFileSync(oiCompPath1, 'utf8'));
+    drWithPendingReview.mapping.push({
+      seg: 'EP2-OLD_PENDING',
+      client_id: 'ep02_old_pending',
+      ep: 'EP02',
+      status: 'generated_pending_review',
+      duration: 6,
+      oiioiiAssetId: 'asset-old-pending',
+      remoteVideoUri: 'hogi://video/old_pending_review_001.mp4',
+      refUris: [],
+      refLocalPaths: [],
+    });
+    compWithPendingReview.nodes.push({
+      client_id: 'ep02_old_pending',
+      type: 'video',
+      title: 'EP2-OLD_PENDING｜旧待审段',
+      prompt: '6 秒，16:9，1080p。旧待审回片。',
+      generation_config: { duration: 6, resolution: '1080p' },
+      references: [],
+    });
+    fs.writeFileSync(oiDrPath1, JSON.stringify(drWithPendingReview, null, 2) + '\n', 'utf8');
+    fs.writeFileSync(oiCompPath1, JSON.stringify(compWithPendingReview, null, 2) + '\n', 'utf8');
+
+    运行项目(tmpRoot, 'PJFIX1', false, ctx => {
+      assert.throws(
+        () => 派生采用分集产物(ctx, { 资产: ep2Id, 内存画布: memSnap1Rel }),
+        /EP2-OLD_PENDING.*已出片.*拒绝静默抹除/u,
+      );
+      const retiredDerive = 派生采用分集产物(ctx, { 资产: ep2Id, 内存画布: memSnap1Rel, 允许改已出片: true });
+      assert.equal(retiredDerive.状态, 'ready');
+    });
+    const afterRetireDr = JSON.parse(fs.readFileSync(oiDrPath1, 'utf8'));
+    const retiredRec = afterRetireDr.mapping.find(m => m.seg === 'EP2-OLD_PENDING');
+    assert.ok(retiredRec, '允许改已出片重派生后，旧已出片记录仍须保留在台账中用于追溯');
+    assert.equal(retiredRec.status, 'generated_deprecated');
+    assert.equal(retiredRec.remoteVideoUri, 'hogi://video/old_pending_review_001.mp4');
+
+    // 问题 2b：台账含 generated_deprecated 与 generated_rejected 历史回片 -> 离线同步必须放行不误报偷跑
+    afterRetireDr.mapping.push({
+      seg: 'EP2-OLD_REJECTED',
+      client_id: 'ep02_old_rejected',
+      ep: 'EP02',
+      status: 'generated_rejected',
+      duration: 5,
+      oiioiiAssetId: 'asset-old-rejected',
+      remoteVideoUri: 'hogi://video/old_rejected_001.mp4',
+      refUris: [],
+      refLocalPaths: [],
+    });
+    fs.writeFileSync(oiDrPath1, JSON.stringify(afterRetireDr, null, 2) + '\n', 'utf8');
+    const syncWithRetired = await 运行项目(tmpRoot, 'PJFIX1', false, ctx => 同步检查(ctx, { offline: true }));
+    assert.equal(syncWithRetired.允许手点, true, `generated_deprecated/generated_rejected 不得拦住当前集: ${syncWithRetired.错误.join('\n')}`);
+
+    // 问题 4：非首集（EP02）未登记 STATE 且未绑定前集末态 -> 派生与同步双阻断；绑定了缺少上一集记录的 STATE（EP03 仅绑定含 EP01 的 STATE）也阻断！
+    初始化(tmpRoot, { 项目: 'PJFIX4', 名称: '前集末态校验剧' });
+    const proj4 = path.join(tmpRoot, '项目', 'PJFIX4');
+    fs.mkdirSync(path.join(proj4, '生产过程', '制作准备', 'Toonflow工作区', '03_资产'), { recursive: true });
+    fs.writeFileSync(path.join(proj4, '生产过程', '制作准备', 'Toonflow工作区', '03_资产', 'bg.png'), makeMinimalPng());
+    let noStateEp2Id = '';
+    运行项目(tmpRoot, 'PJFIX4', true, ctx => {
+      noStateEp2Id = 登记(ctx, { 类型: 'EP', 标题: '无前集态第2集', 幂等键: 'nostate-ep02' }).资产编号;
+      保存(ctx, {
+        资产编号: noStateEp2Id,
+        版本号: '1.0.0',
+        资产正文对象: {
+          project_id: 'PJFIX4',
+          asset_id: noStateEp2Id,
+          version: '1.0.0',
+          type: 'EP',
+          refs: [],
+          data: {
+            episode: 'EP02',
+            epNum: null,
+            shots: [{ seg: 'EP2-S01', duration: 22, resolution: '720p', prompt: '22 秒，16:9，720p。参考 @图片1。', refs: [{ mediaType: 'image', rel: '03_资产/bg.png' }] }],
+          },
+        },
+      });
+      采用版本(ctx, { 资产编号: noStateEp2Id, 版本号: '1.0.0', 依据: '测试无STATE' });
+      assert.throws(
+        () => 派生采用分集产物(ctx, { 资产: noStateEp2Id }),
+        /未在 refs 中绑定前集末态 STATE/u,
+      );
+    });
+    const noStateSync = await 运行项目(tmpRoot, 'PJFIX4', false, ctx => 同步检查(ctx, { offline: true }));
+    assert.equal(noStateSync.允许手点, false);
+    assert.match(noStateSync.错误.join('\n'), /未在 refs 中绑定前集末态 STATE/u);
+
+    // 登记只含 EP01 的 STATE 并尝试让 EP03 绑定 -> 必须因缺少上一集 EP02 状态而拦截
+    fs.mkdirSync(path.join(proj4, '制作资料', '剧情与设定'), { recursive: true });
+    const state4Rel = '制作资料/剧情与设定/STATE-001_1.0.0.md';
+    fs.writeFileSync(
+      path.join(proj4, state4Rel),
+      '| 集 | 现行版本 | 入 | 出 | 知情边界 | 数值余额 | 集末外观 |\n| --- | --- | --- | --- | --- | --- | --- |\n| EP01 | 1.0.0 | 开局 | 守夜 | 未知 | 积分 10 | 冬装 |\n',
+      'utf8',
+    );
+    运行项目(tmpRoot, 'PJFIX4', true, ctx => {
+      同步设定入库(ctx, {
+        条目: [{ 类型: 'STATE', 标题: '状态台账', 版本号: '1.0.0', 文件: state4Rel, 采用: true, 依据: '仅含EP01' }],
+      });
+      const ep3Id = 登记(ctx, { 类型: 'EP', 标题: '第3集跳集测试', 幂等键: 'skip-ep03' }).资产编号;
+      保存(ctx, {
+        资产编号: ep3Id,
+        版本号: '1.0.0',
+        资产正文对象: {
+          project_id: 'PJFIX4',
+          asset_id: ep3Id,
+          version: '1.0.0',
+          type: 'EP',
+          refs: [{ asset_id: 'PJFIX4-STATE-001', version: '1.0.0', role: '前集末态基线' }],
+          data: {
+            episode: 'EP03',
+            shots: [{ seg: 'EP3-S01', duration: 22, resolution: '720p', prompt: '22 秒，16:9，720p。参考 @图片1。', refs: [{ mediaType: 'image', rel: '03_资产/bg.png' }] }],
+          },
+        },
+      });
+      采用版本(ctx, { 资产编号: ep3Id, 版本号: '1.0.0', 依据: '测试缺EP02末态' });
+      assert.throws(
+        () => 派生采用分集产物(ctx, { 资产: ep3Id }),
+        /缺少上一集 EP02（第2集）的有效集末状态记录/u,
+      );
+    });
+
+    // 问题 6：禁用 OiiOii（enableOiiOii=false）的剧目，默认派生自动将 8s 短镜派往 Toonflow，且离线同步一次绿灯！
+    初始化(tmpRoot, { 项目: 'PJFIX6', 名称: '纯Toonflow配置剧' });
+    const proj6 = path.join(tmpRoot, '项目', 'PJFIX6');
+    fs.mkdirSync(path.join(proj6, '配置'), { recursive: true });
+    fs.writeFileSync(
+      path.join(proj6, '配置', '同步规则.json'),
+      JSON.stringify({ enableOiiOii: false, aspectRatio: '16:9', fps: 24, deliveryResolution: '1080p' }, null, 2),
+      'utf8',
+    );
+    const ws6 = path.join(proj6, '生产过程', '制作准备', 'Toonflow工作区');
+    fs.mkdirSync(path.join(ws6, '03_资产'), { recursive: true });
+    fs.writeFileSync(path.join(ws6, '03_资产', 'bg.png'), makeMinimalPng());
+    运行项目(tmpRoot, 'PJFIX6', true, ctx => {
+      const ep1Id = 登记(ctx, { 类型: 'EP', 标题: '第1集短镜', 幂等键: 'fix6-ep01' }).资产编号;
+      保存(ctx, {
+        资产编号: ep1Id,
+        版本号: '1.0.0',
+        资产正文对象: {
+          project_id: 'PJFIX6',
+          asset_id: ep1Id,
+          version: '1.0.0',
+          type: 'EP',
+          refs: [],
+          data: {
+            episode: 'EP01',
+            canvas_file: '11 制作｜正剧第1集.json',
+            shots: [{
+              seg: 'EP1-SHORT01',
+              title: '8秒短镜',
+              duration: 8,
+              resolution: '720p',
+              prompt: '8 秒，16:9，720p。参考 @图片1 雪林开局。',
+              refs: [{ mediaType: 'image', rel: '03_资产/bg.png' }],
+            }],
+          },
+        },
+      });
+      采用版本(ctx, { 资产编号: ep1Id, 版本号: '1.0.0', 依据: '纯Toonflow短镜采用' });
+      const derived6 = 派生采用分集产物(ctx, { 资产: ep1Id });
+      assert.equal(derived6.状态, 'ready');
+      assert.equal(derived6.Toonflow镜数, 1, 'enableOiiOii=false 时默认派生应将 8s 短镜派往 Toonflow');
+      assert.equal(derived6.OiiOii镜数, 0);
+    });
+    const sync6 = await 运行项目(tmpRoot, 'PJFIX6', false, ctx => 同步检查(ctx, { offline: true }));
+    assert.equal(sync6.允许手点, true, `enableOiiOii=false 默认派生后离线同步应直接通过: ${sync6.错误.join('\n')}`);
+    assert.equal(sync6.已核镜头[0]?.去向, 'toonflow');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

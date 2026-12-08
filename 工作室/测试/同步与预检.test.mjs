@@ -236,6 +236,67 @@ function buildTempFixtureProject(prefix = '.同步测试-') {
   ].join('\n');
   fs.writeFileSync(path.join(entryDir, '00_清单.md'), checklistMd);
 
+  // 先登记并采用包含 EP01 集末状态的 STATE-001@1.0.0（供非首集 EP02 绑定前集末态基线）
+  const settingDir = path.join(projectDir, '制作资料', '剧情与设定');
+  fs.mkdirSync(settingDir, { recursive: true });
+  const stateRel = '制作资料/剧情与设定/STATE-001_1.0.0.md';
+  const stateContent = [
+    '| 集 | 现行版本 | 入 | 出 | 知情边界 | 数值余额 | 集末外观 |',
+    '| --- | --- | --- | --- | --- | --- | --- |',
+    '| EP01 | 1.0.0 | 雪林开局 | 搭棚取暖 | 未知外界 | 积分 50 | 深灰冬装 |',
+  ].join('\n') + '\n';
+  fs.writeFileSync(path.join(projectDir, stateRel), stateContent, 'utf8');
+  const regStateReqRel = 'reg_state.json';
+  fs.writeFileSync(path.join(projectDir, regStateReqRel), JSON.stringify({ 类型: 'STATE', 标题: '状态台账', 幂等键: 'synctest-state' }), 'utf8');
+  const regStateRes = spawnSync(
+    process.execPath,
+    [path.join(temp, '工作室/入口/工作室.mjs'), '接入', '登记资产', '--项目', projectId, '--请求', regStateReqRel, '--json'],
+    { cwd: temp, encoding: 'utf8', windowsHide: true },
+  );
+  assert.equal(regStateRes.status, 0, regStateRes.stderr);
+  const stateAssetId = JSON.parse(regStateRes.stdout).结果.资产编号;
+  const saveStateReqRel = 'save_state.json';
+  fs.writeFileSync(
+    path.join(projectDir, saveStateReqRel),
+    JSON.stringify({
+      资产编号: stateAssetId,
+      版本号: '1.0.0',
+      幂等键: 'synctest-state-v1',
+      资产正文对象: {
+        project_id: projectId,
+        asset_id: stateAssetId,
+        version: '1.0.0',
+        type: 'STATE',
+        refs: [],
+        data: {
+          format: 'markdown',
+          source_file: stateRel,
+          sha256: createHash('sha256').update(stateContent, 'utf8').digest('hex'),
+          content: stateContent,
+        },
+      },
+    }),
+    'utf8',
+  );
+  const saveStateRes = spawnSync(
+    process.execPath,
+    [path.join(temp, '工作室/入口/工作室.mjs'), '接入', '保存版本', '--项目', projectId, '--请求', saveStateReqRel, '--json'],
+    { cwd: temp, encoding: 'utf8', windowsHide: true },
+  );
+  assert.equal(saveStateRes.status, 0, saveStateRes.stderr);
+  const adoptStateReqRel = 'adopt_state.json';
+  fs.writeFileSync(
+    path.join(projectDir, adoptStateReqRel),
+    JSON.stringify({ 资产编号: stateAssetId, 版本号: '1.0.0', 依据: '同步夹具前集状态采用', 幂等键: 'synctest-state-adopt' }),
+    'utf8',
+  );
+  const adoptStateRes = spawnSync(
+    process.execPath,
+    [path.join(temp, '工作室/入口/工作室.mjs'), '质检', '采用', '--项目', projectId, '--请求', adoptStateReqRel, '--json'],
+    { cwd: temp, encoding: 'utf8', windowsHide: true },
+  );
+  assert.equal(adoptStateRes.status, 0, adoptStateRes.stderr);
+
   // 为 SYNCTEST01 登记并采用 EP-001@1.0.0（绑定 EP2-SEG04 20s 与 EP2-SEG05 12s，供 studio sync --check 从采用清单起查）
   const regEpRes = spawnSync(
     process.execPath,
@@ -261,9 +322,10 @@ function buildTempFixtureProject(prefix = '.同步测试-') {
         asset_id: epAssetId,
         version: '1.0.0',
         type: 'EP',
-        refs: [],
+        refs: [{ asset_id: stateAssetId, version: '1.0.0', role: '前集末态基线' }],
         data: {
           episode: 'EP02',
+          prev_state: { asset_id: stateAssetId, version: '1.0.0' },
           canvas_file: '42 制作｜第2集.json',
           oiioii_dir: 'OiiOii短段手点入口',
           shots: [
