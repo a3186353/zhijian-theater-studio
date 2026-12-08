@@ -18,7 +18,7 @@ import {
   loadStoryboardItems,
   normalizeLF,
 } from './盲审打包与回填.mjs';
-import { parseScriptForDirector } from './导演备镜.mjs';
+import { parseScreenplayMarkdown } from './剧本解析.mjs';
 import {
   evaluateStageAssetRules,
   extractChapterRanges,
@@ -540,8 +540,8 @@ export function auditSequenceDirecting(shotReports, items) {
 /**
  * 剧本 ⇄ 分镜台词与发声模式自动对账：揪出漏拍台词与闭口 OS 误写开口泄密。
  */
-export function reconcileScriptWithStoryboard(scriptText, items, syncPolicy = {}) {
-  const parsed = parseScriptForDirector(scriptText, syncPolicy);
+export function reconcileScriptWithStoryboard(scriptText, items, syncPolicy = {}, preParsedScript = null) {
+  const parsed = preParsedScript || parseScreenplayMarkdown(scriptText, { syncPolicy });
   const allDialogues = parsed.scenes.flatMap(sc => sc.dialogues.map(d => ({ ...d, sceneIndex: sc.index, sceneHeading: sc.heading })));
 
   // 预先为每个分镜构建归一化台词库与发声模式标记（按距离当前引号最近的标签判定，不跨前一句引文串染）
@@ -643,7 +643,11 @@ export function reconcileScriptWithStoryboard(scriptText, items, syncPolicy = {}
   const coveragePct = total > 0 ? Number(((matched.length / total) * 100).toFixed(1)) : 100;
   return {
     scriptTitle: parsed.title,
+    baseSha256: parsed.baseSha256,
     totalScriptDialogues: total,
+    spokenChars: parsed.totals.spokenChars,
+    voicedDanmakuCount: parsed.totals.voicedDanmakuCount,
+    voicedDanmakuChars: parsed.totals.voicedDanmakuChars,
     matchedCount: matched.length,
     missingCount: missing.length,
     coveragePct,
@@ -759,7 +763,7 @@ export function auditStoryboardDirecting({
     canvasFile: path.basename(sourceAbs),
   });
   const stageAssetRules = Array.isArray(syncPolicy.stageAssetRules) ? syncPolicy.stageAssetRules : [];
-  const parsedScriptForScenes = scriptText ? parseScriptForDirector(scriptText, syncPolicy) : null;
+  const parsedScriptForScenes = scriptText ? parseScreenplayMarkdown(scriptText, { syncPolicy }) : null;
   const sceneChMap = new Map();
   if (parsedScriptForScenes?.scenes) {
     for (const sc of parsedScriptForScenes.scenes) {
@@ -833,7 +837,7 @@ export function auditStoryboardDirecting({
   let scriptReconcile = null;
   if (scriptAbs) {
     if (!fs.existsSync(scriptAbs)) throw Error(`找不到对账分场剧本：${scriptAbs}`);
-    scriptReconcile = reconcileScriptWithStoryboard(scriptText, items, syncPolicy);
+    scriptReconcile = reconcileScriptWithStoryboard(scriptText, items, syncPolicy, parsedScriptForScenes);
     errors.push(...scriptReconcile.secrecyErrors);
     if (scriptReconcile.danmakuIntrusionLines?.length > 0) {
       for (const dm of scriptReconcile.danmakuIntrusionLines) {

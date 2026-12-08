@@ -97,14 +97,52 @@ export function 当前引用(ctx, id, version, seen = new Map()) {
   for (const ref of snapshot.body.refs) 当前引用(ctx, ref.asset_id, ref.version, seen);
   return snapshot;
 }
+function compareSemverStrict(a, b) {
+  const pa = String(a ?? '').split('.').map(Number);
+  const pb = String(b ?? '').split('.').map(Number);
+  for (let i = 0; i < 3; i++) {
+    const da = Number.isFinite(pa[i]) ? pa[i] : 0;
+    const db = Number.isFinite(pb[i]) ? pb[i] : 0;
+    if (da !== db) return da < db ? -1 : 1;
+  }
+  return 0;
+}
+
 export function 采用版本(ctx, r) {
   const 依据 = 文字(r.依据, '采用依据');
   const version = 精确版本(ctx, r.资产编号, r.版本号);
+  const curRow = ctx.db.prepare('SELECT 版本号 FROM 采用 WHERE 资产编号=?').get(r.资产编号);
+  const curVer = curRow?.版本号 ?? null;
+  const hasExplicitBase = Object.hasOwn(r, '基于版本') || Object.hasOwn(r, '原版本') || Object.hasOwn(r, 'expectedVersion');
+  const rawBase = r.基于版本 ?? r.原版本 ?? r.expectedVersion;
+  const expectedBase = (rawBase === '' || rawBase === 'none' || rawBase === undefined || rawBase === null)
+    ? null
+    : String(rawBase).trim();
+
+  if (curVer !== null && r.版本号 !== curVer && !hasExplicitBase) {
+    throw Error(
+      `采用版本缺少基线校验（${r.资产编号}）：当前已采用版本为 ${curVer}，推进至 ${r.版本号} 时必须在同一事务显式提供 基于版本="${curVer}"。`,
+    );
+  }
+  if (hasExplicitBase && expectedBase !== curVer) {
+    throw Error(
+      `采用版本并发/过期冲突（${r.资产编号}）：当前采用版本为 ${curVer ?? '未采用'}，请求所基于的旧版本为 ${expectedBase ?? '未采用'}。`,
+    );
+  }
+  if (curVer !== null && r.版本号 !== curVer && compareSemverStrict(r.版本号, curVer) < 0) {
+    const explicitRollbackOk = r.允许回退 === true && hasExplicitBase && expectedBase === curVer;
+    if (!explicitRollbackOk) {
+      throw Error(
+        `禁止把当前采用版本拨回旧版（${r.资产编号}：当前采用 ${curVer}，拒绝回拨至 ${r.版本号}）。`,
+      );
+    }
+  }
+
   for (const ref of version.body.refs) 当前引用(ctx, ref.asset_id, ref.version);
   ctx.db.prepare(`INSERT INTO 采用 VALUES(?,?,?,?) ON CONFLICT(资产编号) DO UPDATE SET
     版本号=excluded.版本号,依据=excluded.依据,时间UTC=excluded.时间UTC`)
     .run(r.资产编号, r.版本号, 依据, new Date().toISOString());
-  return { 资产编号: r.资产编号, 版本号: r.版本号, 依据, 清单SHA256: version.清单SHA256 };
+  return { 资产编号: r.资产编号, 版本号: r.版本号, 前一采用版本: curVer, 依据, 清单SHA256: version.清单SHA256 };
 }
 export function 项目状态(ctx, asset) {
   if (asset && !ctx.db.prepare('SELECT 1 FROM 资产 WHERE 编号=?').get(asset)) throw Error('未找到所选资产。');

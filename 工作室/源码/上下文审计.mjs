@@ -392,8 +392,9 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
       .filter(e => e.isFile() && e.name.endsWith('.md'))
       .map(e => join(recordsDir, e.name))
     : [];
+  const includeProjects = opts.includeProjects ?? true;
   const projectsDir = join(rootDir, '项目');
-  const projectActiveRecords = existsSync(projectsDir)
+  const projectActiveRecords = includeProjects && existsSync(projectsDir)
     ? readdirSync(projectsDir, { withFileTypes: true })
       .filter(e => e.isDirectory())
       .flatMap(e => {
@@ -435,7 +436,7 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
   const docsFiles = listMdInDir(join(rootDir, 'docs'));
   const templateDocs = listMdInDir(join(rootDir, '工作室', '模板'));
   const exampleDocs = walkFiles(join(rootDir, '工作室', '示例')).filter(p => p.endsWith('.md'));
-  const projectActiveDocs = existsSync(projectsDir)
+  const projectActiveDocs = includeProjects && existsSync(projectsDir)
     ? readdirSync(projectsDir, { withFileTypes: true })
       .filter(e => e.isDirectory())
       .flatMap(e => {
@@ -463,7 +464,7 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
     : [];
 
   const toonflowActiveDocs = [];
-  if (existsSync(projectsDir)) {
+  if (includeProjects && existsSync(projectsDir)) {
     for (const projEntry of readdirSync(projectsDir, { withFileTypes: true })) {
       if (!projEntry.isDirectory()) continue;
       const prepDir = join(projectsDir, projEntry.name, '生产过程', '制作准备');
@@ -640,7 +641,7 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
   for (const d of duplicates) issues.push(d);
 
   // 8. Toonflow 预览画布零漏挂与活动说明卡旧工程残留门禁
-  if (existsSync(projectsDir)) {
+  if (includeProjects && existsSync(projectsDir)) {
     const openFilmRefRe = /OpenFilm工程[\\/]([^\s`"'()>\]]+)/gu;
     const mediaExtRe = /\.(mp4|mov|mkv|webm|wav|mp3|m4a|flac|ogg)$/iu;
     for (const projEntry of readdirSync(projectsDir, { withFileTypes: true })) {

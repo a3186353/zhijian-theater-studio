@@ -7,6 +7,8 @@ import { fileURLToPath } from 'node:url';
 import { 生成导演备镜包, parseScriptForDirector } from '../源码/导演备镜.mjs';
 import { auditStoryboardDirecting, 检查分镜工程 } from '../源码/导演体检.mjs';
 import { 导出分镜盲审包, 回填分镜Patch, analyzePromptSpeechRate, loadStoryboardItems } from '../源码/盲审打包与回填.mjs';
+import { 初始化, 运行项目 } from '../源码/项目.mjs';
+import { 同步设定入库 } from '../源码/编剧备稿.mjs';
 
 const ROOT = path.resolve(fileURLToPath(new URL('../../', import.meta.url)));
 const CLI = path.join(ROOT, '工作室', '入口', '工作室.mjs');
@@ -34,6 +36,7 @@ function writeSilentWav(filePath, seconds, sampleRate = 8000) {
 
 function makeTempDramaProject(projId = 'PJ808') {
   const temp = fs.mkdtempSync(path.join(TEST_BASE, '.director-test-'));
+  初始化(temp, { 项目: projId, 名称: '导演测试剧' });
   const projDir = path.join(temp, '项目', projId);
   fs.mkdirSync(path.join(projDir, '制作资料', '剧情与设定', '角色'), { recursive: true });
   fs.mkdirSync(path.join(projDir, '制作资料', '剧本', '第1集'), { recursive: true });
@@ -52,6 +55,11 @@ test('导演备镜包：拆解戏眼/必拍因果/硬时长账/4红线，并按�
     fs.writeFileSync(path.join(projDir, '制作资料', '剧情与设定', '角色', '01_林岚.md'), '# 林岚\n', 'utf8');
     fs.writeFileSync(path.join(projDir, '制作资料', '剧情与设定', '角色', '02_老船长_陈海.md'), '# 陈海\n', 'utf8');
     fs.writeFileSync(path.join(projDir, '制作资料', '剧情与设定', 'STATE-001.md'), '| 集数 | 集末状态 |\n| --- | --- |\n| 第 0 集 | 潮水退至栈桥下 |\n', 'utf8');
+    运行项目(temp, 'PJ808', true, c => {
+      同步设定入库(c, {
+        条目: [{ 类型: 'STATE', 标题: 'STATE-001', 版本号: '1.0.0', 文件: '制作资料/剧情与设定/STATE-001.md', 采用: true, 依据: '开篇基线' }],
+      });
+    });
 
     const tfAssets = path.join(projDir, '生产过程', '制作准备', 'Toonflow工作区', '03_资产');
     const tfAudio = path.join(projDir, '生产过程', '制作准备', 'Toonflow工作区', '04_声音');
@@ -439,11 +447,22 @@ test('盲审回归专项：闭口保密防绕过、UI引文零误算、场内弹
 
     const settingDir = path.join(projDir, '制作资料', '剧情与设定');
     fs.writeFileSync(path.join(settingDir, 'STATE-001_1.2.0.md'), '| 集数 | 状态 |\n| --- | --- |\n| EP1 | 旧版1.2状态 |\n', 'utf8');
+    运行项目(temp, 'PJ812', true, c => {
+      同步设定入库(c, {
+        条目: [{ 类型: 'STATE', 标题: 'STATE-001', 版本号: '1.2.0', 文件: '制作资料/剧情与设定/STATE-001_1.2.0.md', 采用: true, 依据: '初版1.2.0' }],
+      });
+    });
+    fs.rmSync(path.join(settingDir, 'STATE-001_1.2.0.md'));
     fs.writeFileSync(path.join(settingDir, 'STATE-001_1.10.0.md'), '| 集数 | 状态 |\n| --- | --- |\n| EP1 | 最新1.10状态 |\n| EP10 | 第10集状态 |\n', 'utf8');
+    运行项目(temp, 'PJ812', true, c => {
+      同步设定入库(c, {
+        条目: [{ 类型: 'STATE', 资产编号: 'PJ812-STATE-001', 标题: 'STATE-001', 版本号: '1.10.0', 基于版本: '1.2.0', 文件: '制作资料/剧情与设定/STATE-001_1.10.0.md', 采用: true, 依据: '推进1.10.0' }],
+      });
+    });
     const dmScriptPath = path.join(projDir, '制作资料', '剧本', '第1集', 'EP02_弹幕.md');
     fs.writeFileSync(dmScriptPath, inlineDanmakuScript, 'utf8');
     const prepRes = 生成导演备镜包(ctx, { 剧本: dmScriptPath, 上集: 'EP1' });
-    assert.ok(prepRes.备镜包正文.includes('最新1.10状态'), '应按语义版本取 1.10.0 且精确命中 EP1 而非 EP10');
+    assert.ok(prepRes.备镜包正文.includes('最新1.10状态'), '应从已采用快照读取 1.10.0 且精确命中 EP1 而非 EP10');
     assert.ok(!prepRes.备镜包正文.includes('第10集状态'));
 
     // 4. P0-5：06 手册 §7.3 双镜标杆原样过体检（0 错 0 警，识别 STATIC + M / MS + 9字/7字）+ 正反打越轴必抓 + 「一名青年/老者」不误报

@@ -51,12 +51,13 @@ description: 作为纸间剧场 Studio 的漫剧成片初筛助手，专用于�
 
 ## 四、固定输出格式（含 `<<<MEDIA_AUDIT_JSON>>>` 契约）
 
-先输出 3–5 句简明总结（总体过审率、最大风险镜号、0 积分可救条数），随后**严格输出**以下定界符包裹的合法 JSON（不可含注释或尾随逗号）：
+先输出 3–5 句简明总结（总体过审率、最大风险镜号、0 积分可救条数），随后**严格输出唯一机器格式** `<<<MEDIA_AUDIT_JSON>>> ... <<<END_MEDIA_AUDIT_JSON>>>` 包裹的合法 JSON（不可含注释或尾随逗号；若指令提供 `base_sha256` / `base_version` 锚点必须在顶层原样回传；**哪怕全局结论为 `"PASS"`，`items` 也必须逐一列出本批全部送审 `clip_id`，严禁输出空数组 `[]`**）：
 
 ```text
 <<<MEDIA_AUDIT_JSON>>>
 {
   "verdict": "PROVISIONAL",
+  "base_sha256": "<原样回传指令中的 base_sha256>",
   "summary": "共初筛 6 条，4 条可通过 0 积分保留或裁切消化，1 条建议 Google Flow 局修，1 条因动作过载须拆镜重抽。",
   "items": [
     {

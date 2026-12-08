@@ -197,6 +197,23 @@ test('端到端 CLI：导出看片包（ffmpeg 接触表+硬指标+旧件清理�
       '# 主角\n- 外观：深灰冲锋衣。\n',
       'utf8',
     );
+    const syncReqAbs = path.join(projDir, 'sync_settings_req.json');
+    fs.writeFileSync(
+      syncReqAbs,
+      JSON.stringify({
+        条目: [
+          { 类型: 'WORLD', 标题: '世界规则', 版本号: '1.0.0', 文件: '制作资料/剧情与设定/WORLD-001_规则_1.0.0.md', 采用: true, 依据: '初版采用' },
+          { 类型: 'STATE', 标题: '状态台账', 版本号: '1.0.0', 文件: '制作资料/剧情与设定/STATE-001_状态_1.0.0.md', 采用: true, 依据: '初版采用' },
+          { 类型: 'PLOT', 标题: '主线规划', 版本号: '1.0.0', 文件: '制作资料/剧情与设定/PLOT-001_主线_1.0.0.md', 采用: true, 依据: '初版采用' },
+        ],
+      }, null, 2),
+      'utf8',
+    );
+    execFileSync(
+      process.execPath,
+      [CLI_PATH, '接入', '同步设定', '--项目', projId, '--请求', 'sync_settings_req.json', '--json'],
+      { cwd: STUDIO_ROOT, encoding: 'utf8' },
+    );
 
     const snapAllOut = JSON.parse(
       execFileSync(

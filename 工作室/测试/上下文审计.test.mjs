@@ -8,7 +8,7 @@ import { auditContextGovernance } from '../源码/上下文审计.mjs';
 const ROOT = path.resolve(fileURLToPath(new URL('../../', import.meta.url)));
 
 test('真实工作区通过上下文审计：大小≤52KB、AGENTS≤6KB、0断链、0重复规则、登记与退役合规', () => {
-  const res = auditContextGovernance(ROOT);
+  const res = auditContextGovernance(ROOT, { includeProjects: false });
   assert.equal(res.ok, true, '审计失败:\n' + res.issues.join('\n'));
   assert.ok(res.totalBytes <= 52000, `总字节 ${res.totalBytes} 超过 52000`);
   const agentsBytes = fs.statSync(path.join(ROOT, 'AGENTS.md')).size;

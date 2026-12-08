@@ -1,0 +1,546 @@
+import { SHA } from './存储.mjs';
+import { DEFAULT_PROMPT_POLICY } from './镜头正文.mjs';
+import { isDanmakuSpeaker, isPrivateVoiceMode } from './连戏与批处理门禁.mjs';
+
+export const PUNCT_AND_SPACE_RE = /[\s\u3000，,。\.！!？?、；;：:“”"‘’'（）()【】\[\]「」『』《》<>—\-–…·~`]/gu;
+
+const DIALOGUE_LINE_RE = /^\*\*([^*〔\n]+?)(?:〔([^〕\n]+)〕\*\*|\*\*\s*〔([^〕\n]+)〕)(?:[：:\s　]*)(.*)$/u;
+const NON_FULLWIDTH_DLG_HEAD_RE =
+  /^\*\*([^*〔\[\(（\n]{1,16})(?:\s*(?:\[([^\]]{1,12})\]|\(([^)]{1,12})\)|（([^）]{1,12})）)\*\*|\*\*\s*(?:\[([^\]]{1,12})\]|\(([^)]{1,12})\)|（([^）]{1,12})）))[：:\s　]+\S/u;
+
+const FOOTER_H2_RE = /^(?:[一二三四五六七八九十]+[、.．]\s*)?(?:后期公播弹幕层|(?:2D\s*)?(?:飘字)?弹幕(?:层|清单|表)?|集末状态|原著.*对照|知识库挑卡)/u;
+const NON_SCENE_H2_RE = /^(?:[一二三四五六七八九十]+[、.．]\s*)?(?:改编总览|全集总览|本集总览|本集信息|人物关系|角色列表|登场人物|场次总表|分场总表|背景设定|设定说明|制作说明|创作说明|附录|备注)/u;
+const H3_SCENE_RE = /^###\s+(?:【?\s*场\s*\d+|第\s*\d+\s*场)/u;
+const SILENT_ACTION_RE = /\[动作默演约\s*(\d+(?:\.\d+)?)(?:\s*[—\-–~至]\s*(\d+(?:\.\d+)?))?\s*s\]/giu;
+const DRAMA_TAG_RE = /\[(视觉锚点|情感锚点|视觉倒计时|上帝视角\/信息差|伏笔特写|伏笔回收|跨界余震|原著金句回归)[^\]]*\]/gu;
+const DEFAULT_FOREIGN_DANMAKU_RE = /\[(?:西方|外网|海外|星旗|海东|北熊|西半岛|南亚)[^\]]*\]|洋腔|塑料中文/u;
+
+const ZH_DIGITS = ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九'];
+const ZH_SMALL_UNITS = ['', '十', '百', '千'];
+
+export function normalizeLF(text) {
+  return String(text ?? '').replace(/^\uFEFF/u, '').replace(/\r\n?/g, '\n');
+}
+
+function fourDigitsToZh(num) {
+  const n = Math.floor(num);
+  if (n === 0) return '零';
+  const digits = [Math.floor(n / 1000) % 10, Math.floor(n / 100) % 10, Math.floor(n / 10) % 10, n % 10];
+  let out = '';
+  let needZero = false;
+  for (let i = 0; i < 4; i++) {
+    const d = digits[i];
+    const unitIdx = 3 - i;
+    if (d === 0) {
+      if (out) needZero = true;
+    } else {
+      if (needZero) {
+        out += '零';
+        needZero = false;
+      }
+      if (d === 1 && unitIdx === 1 && !out) {
+        out += '十';
+      } else {
+        out += ZH_DIGITS[d] + ZH_SMALL_UNITS[unitIdx];
+      }
+    }
+  }
+  return out;
+}
+
+function intToChineseReading(intStr) {
+  const clean = intStr.replace(/^0+(?=\d)/u, '');
+  if (!clean || /^0+$/u.test(clean)) return '零';
+  if (clean.length > 12) return clean.replace(/\d/gu, d => ZH_DIGITS[Number(d)]);
+  const num = Number(clean);
+  if (!Number.isSafeInteger(num)) return clean.replace(/\d/gu, d => ZH_DIGITS[Number(d)]);
+  const yi = Math.floor(num / 1e8);
+  const wan = Math.floor((num % 1e8) / 1e4);
+  const ge = num % 1e4;
+  let res = '';
+  if (yi > 0) res += `${fourDigitsToZh(yi)}亿`;
+  if (wan > 0) {
+    if (yi > 0 && wan < 1000) res += '零';
+    res += `${fourDigitsToZh(wan)}万`;
+  }
+  if (ge > 0) {
+    if ((yi > 0 || wan > 0) && ge < 1000) res += '零';
+    res += fourDigitsToZh(ge);
+  }
+  return res || '零';
+}
+
+export function arabicNumberToChineseReading(text) {
+  const withoutThousands = String(text ?? '').replace(/(?<=\d),(?=\d{3}(?!\d))/gu, '');
+  return withoutThousands.replace(/\d+(?:\.\d+)?/gu, (numStr, offset, whole) => {
+    const nextChar = whole[offset + numStr.length] ?? '';
+    if (!numStr.includes('.') && numStr.length === 4 && nextChar === '年') {
+      return [...numStr].map(ch => ZH_DIGITS[Number(ch)]).join('');
+    }
+    if (numStr.includes('.')) {
+      const [intPart, decPart] = numStr.split('.');
+      const decRead = [...decPart].map(ch => ZH_DIGITS[Number(ch)]).join('');
+      return `${intToChineseReading(intPart)}点${decRead}`;
+    }
+    return intToChineseReading(numStr);
+  });
+}
+
+export function countPureSpokenChars(text) {
+  return arabicNumberToChineseReading(text).replace(PUNCT_AND_SPACE_RE, '').length;
+}
+
+export function parseDialogueLine(trimmedLine) {
+  const m = String(trimmedLine ?? '').trim().match(DIALOGUE_LINE_RE);
+  if (!m) return null;
+  const speaker = m[1].trim();
+  const mode = (m[2] ?? m[3] ?? '').trim();
+  const spoken = (m[4] ?? '').trim();
+  if (!speaker || !mode) return null;
+  return { speaker, mode, spoken };
+}
+
+export function classifyDialogueMode(speaker, mode) {
+  const sp = String(speaker || '');
+  const md = String(mode || '');
+  if (/宇宙意志|法则|公告/u.test(sp)) return '画外公告';
+  if (/系统|向导|提示/u.test(sp)) return '画外系统';
+  if (isPrivateVoiceMode(md)) return '闭口心声';
+  if (/画外|广播/u.test(md)) return '画外声源';
+  return '画内开口';
+}
+
+export function extractSpeechPolicy() {
+  const speech = DEFAULT_PROMPT_POLICY.语速档位字每秒 || {};
+  const breath = DEFAULT_PROMPT_POLICY.对白气口上限 || {};
+  const slowMid = Array.isArray(speech.慢抒情) && speech.慢抒情.length >= 2
+    ? (Number(speech.慢抒情[0]) + Number(speech.慢抒情[1])) / 2
+    : 4.0;
+  const normMid = Array.isArray(speech.常态) && speech.常态.length >= 2
+    ? (Number(speech.常态[0]) + Number(speech.常态[1])) / 2
+    : 4.8;
+  return {
+    slowCps: Number(slowMid.toFixed(2)),
+    normalCps: Number(normMid.toFixed(2)),
+    onCamMaxChars: Number(breath.画内开口) || 24,
+    offCamMaxChars: Number(breath['画外与OS']) || 30,
+  };
+}
+
+export function classifyDanmakuBulletContent(innerLine) {
+  const clean = String(innerLine ?? '').replace(/^[-*]\s*/u, '').trim();
+  if (!clean) return null;
+  const firstQuoteIdx = clean.search(/[「“"]/u);
+  const headBeforeQuote = firstQuoteIdx >= 0 ? clean.slice(0, firstQuoteIdx) : clean;
+  if (/^(?:[^「“"\n]{0,18})无声(?:滚动|刷屏|飘字|弹幕|洪峰|补充)?/u.test(headBeforeQuote) && !/有声/u.test(headBeforeQuote)) {
+    return { kind: 'silent', rawInner: clean };
+  }
+  if (/^(?:[^「“"\n]{0,18})有声(?:[\s`：:（(\[【]|弹幕)/u.test(headBeforeQuote)) {
+    const quotes = [...clean.matchAll(/「([^」]+)」|“([^”]+)”|"([^"]+)"/gu)]
+      .map(m => (m[1] ?? m[2] ?? m[3] ?? '').trim())
+      .filter(Boolean);
+    return { kind: 'voiced', rawInner: clean, quotes };
+  }
+  return null;
+}
+
+/**
+ * 统一判定剧本中的引用行 `> ...` 是否属于公播弹幕（含龙国段有声、海外段有声、无声刷屏洪峰等分段前缀）。
+ */
+export function classifyScreenplayDanmakuQuoteLine(trimmedLine) {
+  const t = String(trimmedLine ?? '').trim();
+  if (!t.startsWith('>')) return { isDanmaku: false, isVoiced: false };
+  const inner = t.replace(/^>\s*/u, '').trim();
+  if (!inner) return { isDanmaku: false, isVoiced: false };
+  const inlineLayer = inner.match(/^\*\*(?:后期公播弹幕层|(?:2D\s*)?(?:飘字)?弹幕(?:层|清单|表)?)[^*]*\*\*[：:\s]*(.*)$/u);
+  if (inlineLayer) {
+    const rest = (inlineLayer[1] || '').trim();
+    if (!rest) return { isDanmaku: false, isVoiced: false };
+    const sub = classifyDanmakuBulletContent(rest);
+    if (sub) return { isDanmaku: true, isVoiced: sub.kind === 'voiced' };
+    const headBeforeQuote = rest.split(/[「“"]/u)[0] || '';
+    const isVoiced = /[「“"]/u.test(rest) && !/无声/u.test(headBeforeQuote);
+    return { isDanmaku: true, isVoiced };
+  }
+  const bullet = classifyDanmakuBulletContent(inner);
+  if (bullet) {
+    return { isDanmaku: true, isVoiced: bullet.kind === 'voiced' };
+  }
+  return { isDanmaku: false, isVoiced: false };
+}
+
+function resolveEffectiveForeignDanmakuRe(syncPolicy, explicitRe) {
+  if (explicitRe instanceof RegExp) return explicitRe;
+  const patterns = syncPolicy?.blindReviewRedactions?.foreignDanmakuPatterns;
+  if (!Array.isArray(patterns) || patterns.length === 0) return DEFAULT_FOREIGN_DANMAKU_RE;
+  const parts = [];
+  for (const item of patterns) {
+    if (typeof item === 'string' && item.trim()) {
+      parts.push(item.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+    } else if (item && typeof item === 'object' && typeof item.pattern === 'string' && item.pattern.trim()) {
+      parts.push(`(?:${item.pattern.trim()})`);
+    }
+  }
+  return parts.length > 0 ? new RegExp(parts.join('|'), 'u') : DEFAULT_FOREIGN_DANMAKU_RE;
+}
+
+/**
+ * 严格按送审场次 ID（S1 / 场 1 / 第 1 场）或精确完整标题定位场次，禁止前缀猜测。
+ */
+export function resolveCanonicalSceneTarget(scenes, rawSceneTag) {
+  const tag = String(rawSceneTag ?? '').trim();
+  if (!tag) {
+    throw Error('缺少送审场次标识 scene="..."（须填写 S1 / 场 1 或精确场次完整标题）。');
+  }
+  const list = Array.isArray(scenes) ? scenes : [];
+  const exactIdHits = list.filter(sc => sc.sceneId.toUpperCase() === tag.toUpperCase());
+  if (exactIdHits.length === 1) return exactIdHits[0];
+
+  const numMatch = tag.match(/^(?:【?\s*场\s*(\d+)\s*】?|第\s*(\d+)\s*场)$/u);
+  if (numMatch) {
+    const targetNum = Number(numMatch[1] ?? numMatch[2]);
+    const numHits = list.filter(sc => sc.sceneNum === targetNum);
+    if (numHits.length === 1) return numHits[0];
+    if (numHits.length > 1) {
+      throw Error(`场次标识 "${tag}" 命中 ${numHits.length} 个相同场号，请改用唯一 sceneId（如 S1）或精确完整标题。`);
+    }
+    throw Error(`找不到目标场次 "${tag}"（当前剧本共 ${list.length} 场）。`);
+  }
+
+  const exactHeadingHits = list.filter(sc => sc.heading.trim() === tag || `## ${sc.heading.trim()}` === tag);
+  if (exactHeadingHits.length === 1) return exactHeadingHits[0];
+  if (exactHeadingHits.length > 1) {
+    throw Error(`场次标题 "${tag}" 命中多处，请改用唯一 sceneId（如 S1）。`);
+  }
+  throw Error(`找不到目标场次 "${tag}"（已禁用标题前缀猜测；请使用 S1 / 场 N 或完整精确场次标题）。`);
+}
+
+/**
+ * 唯一分场剧本 Markdown 解析器：
+ * 导演备镜、剧本体检、分镜台词对账与盲审导出统一复用本函数输出的同一份场次、对白与有声/无声公播弹幕记录。
+ */
+export function parseScreenplayMarkdown(
+  scriptText,
+  { syncPolicy = {}, foreignDanmakuRe = null, allowHeaderlessSnippet = false } = {},
+) {
+  const lf = normalizeLF(scriptText);
+  const baseSha256 = SHA(Buffer.from(lf, 'utf8'));
+  const lines = lf.split('\n');
+  const speechPolicy = extractSpeechPolicy();
+  const effectiveForeignRe = resolveEffectiveForeignDanmakuRe(syncPolicy, foreignDanmakuRe);
+
+  let title = '';
+  const topNotes = [];
+  const preSceneLines = [];
+  const scenes = [];
+  const dialogueLines = [];
+  const voicedDanmakuLines = [];
+  const silentDanmakuLines = [];
+  const danmakuLayerLines = [];
+  const danmakuIntrusionLines = [];
+  const endStateLines = [];
+  const nonFullwidthHeadLines = [];
+
+  let curScene = null;
+  let sectionMode = 'header'; // header | scene | danmaku | end_state | footer_other
+  let dlgSeq = 0;
+  let dmSeq = 0;
+
+  const recordVoicedDanmaku = (rawLine, rawInner, quotes, lineNo, sc) => {
+    const joined = quotes.join('');
+    const pureChars = countPureSpokenChars(joined);
+    if (pureChars <= 0) return;
+    dmSeq += 1;
+    const isForeign = effectiveForeignRe.test(rawInner);
+    const dmRec = {
+      id: `DM${String(dmSeq).padStart(2, '0')}`,
+      lineNo,
+      sceneIndex: sc ? sc.index : null,
+      sceneId: sc ? sc.sceneId : 'FOOTER',
+      scene: sc ? sc.shortName : '文末弹幕层',
+      text: joined,
+      spoken: joined,
+      pureChars,
+      pureLen: pureChars,
+      isForeign,
+      raw: rawLine,
+    };
+    voicedDanmakuLines.push(dmRec);
+    if (sc) {
+      sc.voicedDanmaku.push(dmRec);
+      sc.events.push({ kind: 'voiced_danmaku', lineNo, item: dmRec });
+    }
+  };
+
+  const recordSilentDanmaku = (rawLine, rawInner, lineNo, sc) => {
+    const rec = {
+      lineNo,
+      sceneIndex: sc ? sc.index : null,
+      sceneId: sc ? sc.sceneId : 'FOOTER',
+      scene: sc ? sc.shortName : '文末弹幕层',
+      raw: rawLine,
+      text: rawInner,
+    };
+    silentDanmakuLines.push(rec);
+    if (sc) {
+      sc.silentDanmaku.push(rec);
+      sc.events.push({ kind: 'silent_danmaku', lineNo, item: rec });
+    }
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    const trimmed = raw.trim();
+    const lineNo = i + 1;
+
+    if (!title && /^#\s+(.+)$/u.test(trimmed)) {
+      title = trimmed.replace(/^#\s+/u, '').trim();
+      continue;
+    }
+
+    const h2 = trimmed.match(/^##\s+(.+)$/u);
+    const h3Scene = !h2 && H3_SCENE_RE.test(trimmed) ? trimmed.replace(/^###\s+/u, '').trim() : null;
+    if (h2 || h3Scene) {
+      if (curScene) curScene.endLineNo = i;
+      const heading = h2 ? h2[1].trim() : h3Scene;
+      if (h2 && /^(?:[一二三四五六七八九十]+[、.．]\s*)?(?:后期公播弹幕层|(?:2D\s*)?(?:飘字)?弹幕(?:层|清单|表)?)/u.test(heading)) {
+        sectionMode = 'danmaku';
+        curScene = null;
+      } else if (h2 && /^(?:[一二三四五六七八九十]+[、.．]\s*)?集末状态/u.test(heading)) {
+        sectionMode = 'end_state';
+        curScene = null;
+      } else if (h2 && (FOOTER_H2_RE.test(heading) || NON_SCENE_H2_RE.test(heading))) {
+        sectionMode = scenes.length === 0 ? 'header' : 'footer_other';
+        curScene = null;
+      } else if (h2 && /^分场正文|^正剧正文|^剧本正文/u.test(heading)) {
+        sectionMode = 'header';
+        curScene = null;
+      } else {
+        sectionMode = 'scene';
+        const idx = scenes.length + 1;
+        const explicitNoMatch = heading.match(/^(?:【?\s*场\s*(\d+)|第\s*(\d+)\s*场)/u);
+        const sceneNum = explicitNoMatch ? Number(explicitNoMatch[1] ?? explicitNoMatch[2]) : idx;
+        const shortTokens = heading.split(/[\s　｜|]+/u).filter(Boolean);
+        const shortName = shortTokens.slice(0, 2).join(' ').trim() || `场 ${idx}`;
+        curScene = {
+          index: idx,
+          sceneNum,
+          sceneId: `S${idx}`,
+          heading,
+          shortName,
+          startLineNo: lineNo,
+          endLineNo: lines.length,
+          eyeAndIrony: '',
+          causalChain: '',
+          dramaAnchors: '',
+          metaLines: [],
+          tags: [],
+          events: [],
+          dialogues: [],
+          voicedDanmaku: [],
+          silentDanmaku: [],
+          silentActionMarks: [],
+          silentActionSec: 0,
+          bodyLines: [],
+        };
+        scenes.push(curScene);
+      }
+      continue;
+    }
+
+    if (sectionMode === 'header') {
+      if (trimmed) preSceneLines.push(trimmed);
+      if (trimmed.startsWith('>')) topNotes.push(trimmed.replace(/^>\s*/u, '').trim());
+      continue;
+    }
+
+    if (sectionMode === 'danmaku') {
+      if (trimmed) {
+        danmakuLayerLines.push(trimmed);
+        const inner = trimmed.replace(/^>\s*/u, '').trim();
+        const dm = classifyDanmakuBulletContent(inner);
+        if (dm?.kind === 'voiced') recordVoicedDanmaku(trimmed, dm.rawInner, dm.quotes, lineNo, null);
+        else if (dm?.kind === 'silent') recordSilentDanmaku(trimmed, dm.rawInner, lineNo, null);
+      }
+      continue;
+    }
+
+    if (sectionMode === 'end_state') {
+      if (trimmed) endStateLines.push(trimmed);
+      continue;
+    }
+
+    if (sectionMode !== 'scene' || !curScene) continue;
+
+    // 场内引用块：场头元信息 或 后期公播弹幕层（兼容标题块、分段前缀“龙国段有声/海外段有声”与跨动作行续弹幕）
+    if (trimmed.startsWith('>')) {
+      const inner = trimmed.replace(/^>\s*/u, '').trim();
+      const metaMatch = trimmed.match(/^>\s*\*\*([^*]+)\*\*[：:\s]*(.*)$/u);
+      if (metaMatch) {
+        const k = metaMatch[1].trim();
+        const v = metaMatch[2].trim();
+        if (/后期公播弹幕层/u.test(k)) {
+          if (v) {
+            danmakuLayerLines.push(`[场 ${curScene.index}] ${v}`);
+            const quotes = [...v.matchAll(/「([^」]+)」|“([^”]+)”|"([^"]+)"/gu)]
+              .map(m => (m[1] ?? m[2] ?? m[3] ?? '').trim())
+              .filter(Boolean);
+            if (/无声(?:滚动)?/u.test(v) && !/有声/u.test(v)) {
+              recordSilentDanmaku(trimmed, v, lineNo, curScene);
+            } else if (quotes.length > 0) {
+              recordVoicedDanmaku(trimmed, v, quotes, lineNo, curScene);
+            }
+          }
+          continue;
+        }
+        curScene.metaLines.push(trimmed);
+        if (/戏眼|认知差/u.test(k)) curScene.eyeAndIrony = curScene.eyeAndIrony ? `${curScene.eyeAndIrony}；${v}` : v;
+        else if (/必拍因果/u.test(k)) curScene.causalChain = curScene.causalChain ? `${curScene.causalChain}；${v}` : v;
+        else if (/戏剧锚点/u.test(k)) curScene.dramaAnchors = curScene.dramaAnchors ? `${curScene.dramaAnchors}；${v}` : v;
+        for (const tm of v.matchAll(DRAMA_TAG_RE)) {
+          if (!curScene.tags.includes(tm[0])) curScene.tags.push(tm[0]);
+        }
+        continue;
+      }
+
+      const dm = classifyDanmakuBulletContent(inner);
+      if (dm) {
+        danmakuLayerLines.push(`[场 ${curScene.index}] ${inner}`);
+        if (dm.kind === 'voiced') recordVoicedDanmaku(trimmed, dm.rawInner, dm.quotes, lineNo, curScene);
+        else recordSilentDanmaku(trimmed, dm.rawInner, lineNo, curScene);
+        continue;
+      }
+
+      curScene.metaLines.push(trimmed);
+      continue;
+    }
+
+    if (!trimmed || /^-{3,}$/u.test(trimmed)) continue;
+
+    curScene.bodyLines.push(trimmed);
+    for (const tm of trimmed.matchAll(DRAMA_TAG_RE)) {
+      if (!curScene.tags.includes(tm[0])) curScene.tags.push(tm[0]);
+    }
+    for (const sm of trimmed.matchAll(SILENT_ACTION_RE)) {
+      const a = Number(sm[1]);
+      const b = sm[2] !== undefined ? Number(sm[2]) : a;
+      const mid = Number(((a + b) / 2).toFixed(2));
+      curScene.silentActionMarks.push({ lineNo, raw: sm[0], sec: mid });
+      curScene.silentActionSec = Number((curScene.silentActionSec + mid).toFixed(2));
+    }
+
+    const dlg = parseDialogueLine(trimmed);
+    if (!dlg && NON_FULLWIDTH_DLG_HEAD_RE.test(trimmed)) {
+      const errItem = { lineNo, sceneIndex: curScene.index, sceneId: curScene.sceneId, raw: trimmed };
+      nonFullwidthHeadLines.push(errItem);
+      curScene.events.push({ kind: 'non_fullwidth_dialogue_head', lineNo, raw: trimmed });
+      continue;
+    }
+
+    if (dlg && dlg.spoken) {
+      if (isDanmakuSpeaker(dlg.speaker, dlg.mode, syncPolicy)) {
+        const intr = {
+          lineNo,
+          sceneIndex: curScene.index,
+          sceneId: curScene.sceneId,
+          speaker: dlg.speaker,
+          mode: dlg.mode,
+          spoken: dlg.spoken,
+        };
+        danmakuIntrusionLines.push(intr);
+        danmakuLayerLines.push(`[场 ${curScene.index} · ⚠️正场混入待迁弹幕 L${lineNo}] **${dlg.speaker}〔${dlg.mode}〕**「${dlg.spoken}」`);
+        continue;
+      }
+
+      dlgSeq += 1;
+      const pureChars = countPureSpokenChars(dlg.spoken);
+      const category = classifyDialogueMode(dlg.speaker, dlg.mode);
+      const isOffScreen = category !== '画内开口' || /闭口|OS|内心|画外|贴耳|广播/iu.test(dlg.mode);
+      const maxBreath = isOffScreen ? speechPolicy.offCamMaxChars : speechPolicy.onCamMaxChars;
+      const dlgRec = {
+        id: `DLG${String(dlgSeq).padStart(2, '0')}`,
+        lineNo,
+        sceneIndex: curScene.index,
+        sceneId: curScene.sceneId,
+        scene: curScene.shortName,
+        speaker: dlg.speaker,
+        mode: dlg.mode,
+        category,
+        isOffScreen,
+        spoken: dlg.spoken,
+        text: dlg.spoken,
+        pureChars,
+        pureLen: pureChars,
+        minSecNormal: Number((pureChars / speechPolicy.normalCps).toFixed(2)),
+        minSecSlow: Number((pureChars / speechPolicy.slowCps).toFixed(2)),
+        breathExceeded: pureChars > maxBreath,
+        breathLimit: maxBreath,
+      };
+      curScene.dialogues.push(dlgRec);
+      dialogueLines.push(dlgRec);
+      curScene.events.push({ kind: 'dialogue', lineNo, text: dlg.spoken, dlg: dlgRec });
+    } else {
+      curScene.events.push({ kind: 'action', lineNo, text: trimmed });
+    }
+  }
+
+    if (scenes.length === 0 && allowHeaderlessSnippet && lf.trim()) {
+      const wrapped = parseScreenplayMarkdown(`## 场 1 片段\n${lf}`, {
+        syncPolicy,
+        foreignDanmakuRe: effectiveForeignRe,
+        allowHeaderlessSnippet: false,
+      });
+      return {
+        ...wrapped,
+        baseSha256,
+        scenes: [],
+      };
+    }
+
+  const totalDialogues = dialogueLines.length;
+  const totalSpokenChars = dialogueLines.reduce((s, d) => s + d.pureChars, 0);
+  const totalVoicedDanmakuChars = voicedDanmakuLines.reduce((s, d) => s + d.pureChars, 0);
+  const totalSilentActionSec = Number(scenes.reduce((s, sc) => s + sc.silentActionSec, 0).toFixed(2));
+  const totalMinSpeechSec = Number(dialogueLines.reduce((s, d) => s + d.minSecNormal, 0).toFixed(2));
+  const onCamBreathExceededCount = dialogueLines.filter(d => !d.isOffScreen && d.breathExceeded).length;
+  const offCamBreathExceededCount = dialogueLines.filter(d => d.isOffScreen && d.breathExceeded).length;
+  const breathExceededCount = onCamBreathExceededCount + offCamBreathExceededCount;
+
+  const estDanmakuSec = totalVoicedDanmakuChars > 0
+    ? Number(((totalVoicedDanmakuChars / speechPolicy.normalCps) + voicedDanmakuLines.length * 0.25).toFixed(2))
+    : 0;
+  const netDanmakuAddSec = Number((estDanmakuSec * 0.65).toFixed(2));
+  const estMinSec = Number((totalMinSpeechSec + totalSilentActionSec + netDanmakuAddSec + totalDialogues * 0.45).toFixed(1));
+  const estMaxSec = Number((totalMinSpeechSec * 1.25 + totalSilentActionSec + estDanmakuSec + totalDialogues * 0.75 + scenes.length * 2).toFixed(1));
+
+  return {
+    title: title || '未命名分场剧本',
+    baseSha256,
+    speechPolicy,
+    topNotes,
+    preSceneLines,
+    scenes,
+    dialogueLines,
+    voicedDanmakuLines,
+    silentDanmakuLines,
+    danmakuLayerLines,
+    danmakuIntrusionLines,
+    endStateLines,
+    nonFullwidthHeadLines,
+    totals: {
+      sceneCount: scenes.length,
+      dialogueCount: totalDialogues,
+      spokenChars: totalSpokenChars,
+      voicedDanmakuCount: voicedDanmakuLines.length,
+      voicedDanmakuChars: totalVoicedDanmakuChars,
+      silentDanmakuCount: silentDanmakuLines.length,
+      spokenTotalChars: totalSpokenChars + totalVoicedDanmakuChars,
+      silentActionSec: totalSilentActionSec,
+      minSpeechSec: totalMinSpeechSec,
+      estEpisodeSecRange: [estMinSec, estMaxSec],
+      breathExceededCount,
+      onCamBreathExceededCount,
+      offCamBreathExceededCount,
+    },
+  };
+}

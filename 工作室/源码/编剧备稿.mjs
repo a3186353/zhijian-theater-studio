@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { 本地路径, SHA, 安全输出路径 } from './存储.mjs';
 import { 登记, 保存, 精确版本, 采用版本 } from './资产.mjs';
@@ -961,41 +962,92 @@ function 判定高潮定调状态(问题) {
   return '待定调';
 }
 
-function 解析主源设定文件列表(ctx, settingDirAbs, assetType, fallbackPattern) {
-  const adoptedMap = new Map();
-  if (ctx?.db) {
-    try {
-      const rows = ctx.db.prepare(`
-        SELECT c.资产编号, c.版本号, a.类型
-        FROM 采用 c
-        JOIN 资产 a ON a.编号 = c.资产编号
-        WHERE a.类型 = ?
-        ORDER BY c.资产编号
-      `).all(assetType);
-      for (const row of rows) {
-        const snap = 精确版本(ctx, row.资产编号, row.版本号);
-        const sf = snap.body?.data?.source_file;
-        if (!sf || snap.body?.data?.format !== 'markdown') continue;
-        const normRel = String(sf).replace(/\\/g, '/');
-        if (!fallbackPattern.test(path.posix.basename(normRel))) continue;
-        const abs = 本地路径(ctx.dir, normRel);
-        if (fs.existsSync(abs)) {
-          adoptedMap.set(row.资产编号, { name: path.basename(abs), abs, rel: normRel });
-        }
-      }
-    } catch {
-      // ignore read fallback when uninitialized mock ctx has no full schema
-    }
+export function 解析主源设定文件列表(ctxOrDir, settingDirAbs, assetType, fallbackPattern) {
+  const isCtx = Boolean(ctxOrDir && typeof ctxOrDir === 'object' && ctxOrDir.dir);
+  const projectDir = isCtx ? ctxOrDir.dir : String(ctxOrDir);
+  const diskCandidates = 匹配文件前缀(settingDirAbs, fallbackPattern);
+  const dbPath = path.join(projectDir, '项目数据库.sqlite');
+
+  let activeDb = isCtx && ctxOrDir.db ? ctxOrDir.db : null;
+  let ownedDb = null;
+  if (!activeDb && fs.existsSync(dbPath)) {
+    ownedDb = new DatabaseSync(dbPath, { readOnly: true });
+    activeDb = ownedDb;
   }
-  if (adoptedMap.size > 0) {
-    const srcRelMap = new Map([...adoptedMap.entries()].map(([id, info]) => [id, info.rel]));
-    const shadowErrs = detectShadowSettingFiles(ctx.dir, srcRelMap, { strictAllGroups: false });
-    if (shadowErrs.length > 0) {
-      throw Error(shadowErrs.join('；'));
+
+  if (!activeDb) {
+    if (diskCandidates.length > 0) {
+      throw Error(
+        `项目尚未建立或连接 SQLite 主源，禁止绕过数据库直接按文件名读取磁盘 ${assetType} 设定（${diskCandidates.map(f => f.name).join('、')}）！`,
+      );
+    }
+    return [];
+  }
+
+  try {
+    const queryCtx = isCtx && ctxOrDir.db ? ctxOrDir : { id: isCtx ? ctxOrDir.id : path.basename(projectDir), dir: projectDir, db: activeDb };
+    const adoptedMap = new Map();
+    const rows = activeDb.prepare(`
+      SELECT c.资产编号, c.版本号, a.类型
+      FROM 采用 c
+      JOIN 资产 a ON a.编号 = c.资产编号
+      WHERE a.类型 = ?
+      ORDER BY c.资产编号
+    `).all(assetType);
+
+    for (const row of rows) {
+      const snap = 精确版本(queryCtx, row.资产编号, row.版本号);
+      const sf = snap.body?.data?.source_file ? String(snap.body.data.source_file).replace(/\\/g, '/') : null;
+      const snapSha = snap.body?.data?.sha256 || null;
+      let content = typeof snap.body?.data?.content === 'string' ? snap.body.data.content : null;
+      if (sf && !fallbackPattern.test(path.posix.basename(sf))) continue;
+      const abs = sf ? 本地路径(projectDir, sf) : path.join(settingDirAbs, `${row.资产编号}@${row.版本号}.md`);
+      if (sf && fs.existsSync(abs)) {
+        const diskBytes = fs.readFileSync(abs);
+        if (snapSha && SHA(diskBytes) !== snapSha) {
+          throw Error(`已采用 ${assetType} 设定磁盘与冻结快照漂移 (${row.资产编号}@${row.版本号}: ${sf})，请先显式运行 接入 同步设定 --请求`);
+        }
+        if (content === null) content = diskBytes.toString('utf8');
+      }
+      if (content === null) {
+        throw Error(`已采用 ${assetType} 冻结快照缺少正文 (${row.资产编号}@${row.版本号})`);
+      }
+      adoptedMap.set(row.资产编号, {
+        assetId: row.资产编号,
+        version: row.版本号,
+        name: sf ? path.posix.basename(sf) : `${row.资产编号}@${row.版本号}`,
+        abs,
+        rel: sf || `冻结快照/${row.资产编号}/${row.版本号}`,
+        content,
+      });
+    }
+
+    if (adoptedMap.size === 0) {
+      if (diskCandidates.length > 0) {
+        throw Error(
+          `检测到磁盘存在未显式登记采用的 ${assetType} 设定文件（${diskCandidates.map(f => f.name).join('、')}）：新剧首次登记须显式通过「接入 同步设定 --请求」入库采用，已禁用磁盘回退与按文件名猜最新版！`,
+        );
+      }
+      return [];
+    }
+
+    const srcRelMap = new Map(
+      [...adoptedMap.entries()]
+        .filter(([, info]) => info.rel && !info.rel.startsWith('冻结快照/'))
+        .map(([id, info]) => [id, info.rel]),
+    );
+    if (srcRelMap.size > 0) {
+      const shadowErrs = detectShadowSettingFiles(projectDir, srcRelMap, { strictAllGroups: false });
+      if (shadowErrs.length > 0) {
+        throw Error(shadowErrs.join('；'));
+      }
     }
     return [...adoptedMap.values()];
+  } finally {
+    if (ownedDb) {
+      try { ownedDb.close(); } catch { /* ignore */ }
+    }
   }
-  return 选取最新版本文件(匹配文件前缀(settingDirAbs, fallbackPattern));
 }
 
 export function 生成备稿包(ctx, r) {
@@ -1026,7 +1078,7 @@ export function 生成备稿包(ctx, r) {
   const worldSections = [];
   const blockedWorldChapters = [];
   for (const wf of worldFiles) {
-    const raw = fs.readFileSync(wf.abs, 'utf8');
+    const raw = wf.content ?? fs.readFileSync(wf.abs, 'utf8');
     const { text, blocked } = 提取世界观阶段(raw, maxCh, { forScreenwriter: true, minCh });
     worldSections.push(`### 来源：${wf.name}\n\n${重写嵌入相对链接(text, path.dirname(wf.abs), outDirAbs)}`);
     blockedWorldChapters.push(...blocked);
@@ -1038,7 +1090,7 @@ export function 生成备稿包(ctx, r) {
   });
 
   const plotFiles = 解析主源设定文件列表(ctx, settingDirAbs, 'PLOT', /^PLOT-.*\.md$/iu);
-  const plotTexts = plotFiles.map(pf => fs.readFileSync(pf.abs, 'utf8'));
+  const plotTexts = plotFiles.map(pf => pf.content ?? fs.readFileSync(pf.abs, 'utf8'));
   const warnings = [];
   for (let idx = 0; idx < plotFiles.length; idx++) {
     const pf = plotFiles[idx];
@@ -1082,12 +1134,12 @@ export function 生成备稿包(ctx, r) {
 
   const propFiles = 解析主源设定文件列表(ctx, settingDirAbs, 'PROP', /^PROP.*\.md$/iu);
   const propSnippets = propFiles.map(pf => (
-    `### 来源：${pf.name}\n\n${重写嵌入相对链接(提取道具台账(fs.readFileSync(pf.abs, 'utf8'), maxCh, { forScreenwriter: true, minCh, combinedText }), path.dirname(pf.abs), outDirAbs)}`
+    `### 来源：${pf.name}\n\n${重写嵌入相对链接(提取道具台账(pf.content ?? fs.readFileSync(pf.abs, 'utf8'), maxCh, { forScreenwriter: true, minCh, combinedText }), path.dirname(pf.abs), outDirAbs)}`
   ));
 
   const locFiles = 解析主源设定文件列表(ctx, settingDirAbs, 'LOC', /^LOC_.*\.md$/iu);
   const locSnippets = locFiles.map(lf => (
-    `### 来源：${lf.name}\n\n${重写嵌入相对链接(提取按章过滤台账(fs.readFileSync(lf.abs, 'utf8'), maxCh, '场景/营地阶段', { forScreenwriter: true, minCh, combinedText }), path.dirname(lf.abs), outDirAbs)}`
+    `### 来源：${lf.name}\n\n${重写嵌入相对链接(提取按章过滤台账(lf.content ?? fs.readFileSync(lf.abs, 'utf8'), maxCh, '场景/营地阶段', { forScreenwriter: true, minCh, combinedText }), path.dirname(lf.abs), outDirAbs)}`
   ));
 
   const parts = [
@@ -1234,92 +1286,37 @@ function bumpNextUnusedPatchVersion(ctx, assetId, currentVer) {
 const AUTO_SYNC_SETTING_TYPES = new Set(['WORLD', 'PLOT', 'STATE', 'PROP', 'LOC', 'CHAR']);
 
 export function 同步设定入库(ctx, r = {}) {
-  let entries = r?.条目;
-  if (entries === undefined) {
-    const adoptedRows = ctx.db.prepare(`
-      SELECT c.资产编号, c.版本号, a.类型
-      FROM 采用 c
-      JOIN 资产 a ON a.编号 = c.资产编号
-      ORDER BY c.资产编号
-    `).all();
-    const candidates = new Map();
-    const changedSet = new Set();
-    for (const row of adoptedRows) {
-      const snap = 精确版本(ctx, row.资产编号, row.版本号);
-      const isExplicitSettingReport = row.类型 === 'REPORT' && snap.body?.source_kind === '制作设定';
-      if (!AUTO_SYNC_SETTING_TYPES.has(row.类型) && !isExplicitSettingReport) continue;
-      const sf = snap.body?.data?.source_file;
-      if (!sf || snap.body?.data?.format !== 'markdown') continue;
-      if (snap.body?.source_kind && snap.body.source_kind !== '制作设定') continue;
-      const abs = 本地路径(ctx.dir, sf);
-      if (!fs.existsSync(abs)) continue;
-      const diskSha = SHA(fs.readFileSync(abs));
-      candidates.set(row.资产编号, { row, snap, sf, diskSha });
-      if (diskSha !== snap.body?.data?.sha256) changedSet.add(row.资产编号);
+  const entries = r?.条目;
+  if (!Array.isArray(entries) || !entries.length) {
+    throw Error(
+      '接入 同步设定 必须显式提供非空 条目 数组（指定设定文件、类型、版本号与采用依据；已移除无参扫盘自动采用与空采用表假一致）！',
+    );
+  }
+  const existingAdoptedRows = ctx.db.prepare(`
+    SELECT c.资产编号, c.版本号
+    FROM 采用 c
+    JOIN 资产 a ON a.编号 = c.资产编号
+    WHERE a.类型 IN ('WORLD', 'PLOT', 'STATE', 'PROP', 'LOC', 'CHAR')
+  `).all();
+  const adoptedSrcForShadow = new Map();
+  for (const row of existingAdoptedRows) {
+    const snap = 精确版本(ctx, row.资产编号, row.版本号);
+    const sf = snap.body?.data?.source_file;
+    if (sf) adoptedSrcForShadow.set(row.资产编号, sf);
+  }
+  for (const entry of entries) {
+    if (!entry?.文件) continue;
+    const targetId = entry.资产编号
+      || (entry.类型 && entry.标题
+        ? ctx.db.prepare('SELECT 编号 FROM 资产 WHERE 类型=? AND 标题=?').get(entry.类型, entry.标题)?.编号
+        : null);
+    if (targetId) {
+      adoptedSrcForShadow.set(targetId, String(entry.文件).replaceAll('\\', '/'));
     }
-    const adoptedSourceFiles = new Map([...candidates.entries()].map(([aid, item]) => [aid, item.sf]));
-    const shadowErrs = detectShadowSettingFiles(ctx.dir, adoptedSourceFiles);
-    if (shadowErrs.length > 0) {
-      throw Error(shadowErrs.join('；'));
-    }
-    // 级联标记引用了已变更设定的上游采用设定，防止库内遗留过期 refs
-    let cascaded = true;
-    while (cascaded) {
-      cascaded = false;
-      for (const [aid, item] of candidates.entries()) {
-        if (changedSet.has(aid)) continue;
-        const refs = Array.isArray(item.snap.body?.refs) ? item.snap.body.refs : [];
-        if (refs.some((ref) => changedSet.has(ref?.asset_id))) {
-          changedSet.add(aid);
-          cascaded = true;
-        }
-      }
-    }
-    if (!changedSet.size) {
-      return { 处理条数: 0, 明细: [], 说明: '已采用设定与磁盘完全一致，无需更新。' };
-    }
-    const nextVerById = new Map();
-    for (const aid of changedSet) {
-      const item = candidates.get(aid);
-      nextVerById.set(aid, bumpNextUnusedPatchVersion(ctx, aid, item.row.版本号));
-    }
-    // 按被引用优先拓扑排序，确保下游采用版本先行落库后再更新上游引用方
-    const orderedIds = [];
-    const visiting = new Set();
-    const visited = new Set();
-    const visit = (aid) => {
-      if (visited.has(aid)) return;
-      if (visiting.has(aid)) throw Error(`设定引用存在循环依赖：${aid}`);
-      visiting.add(aid);
-      const item = candidates.get(aid);
-      for (const ref of item?.snap.body?.refs || []) {
-        if (changedSet.has(ref?.asset_id)) visit(ref.asset_id);
-      }
-      visiting.delete(aid);
-      visited.add(aid);
-      orderedIds.push(aid);
-    };
-    for (const aid of changedSet) visit(aid);
-
-    entries = orderedIds.map((aid) => {
-      const item = candidates.get(aid);
-      const prevRefs = Array.isArray(item.snap.body?.refs) ? item.snap.body.refs : [];
-      const nextRefs = prevRefs.map((ref) => (
-        nextVerById.has(ref?.asset_id) ? { ...ref, version: nextVerById.get(ref.asset_id) } : ref
-      ));
-      return {
-        资产编号: aid,
-        标题: item.snap.body?.title,
-        文件: item.sf,
-        版本号: nextVerById.get(aid),
-        refs: nextRefs,
-        _prevBody: item.snap.body,
-        采用: true,
-        依据: '自动同步磁盘已变更的采用设定',
-      };
-    });
-  } else if (!Array.isArray(entries) || !entries.length) {
-    throw Error('条目须为非空数组。');
+  }
+  if (adoptedSrcForShadow.size > 0) {
+    const shadowErrs = detectShadowSettingFiles(ctx.dir, adoptedSrcForShadow, { strictAllGroups: false });
+    if (shadowErrs.length > 0) throw Error(shadowErrs.join('；'));
   }
   const results = [];
   for (const entry of entries) {
@@ -1384,11 +1381,18 @@ export function 同步设定入库(ctx, r = {}) {
     let adoptedState = '未变更采用';
     if (entry.采用) {
       const adopted = ctx.db.prepare('SELECT 版本号 FROM 采用 WHERE 资产编号=?').get(assetId);
-      if (adopted?.版本号 === ver) {
+      const hasBase = Object.hasOwn(entry, '基于版本') || Object.hasOwn(entry, '原版本') || Object.hasOwn(entry, 'expectedVersion');
+      if (adopted?.版本号 === ver && !hasBase) {
         adoptedState = '已采用(幂等)';
       } else {
-        采用版本(ctx, { 资产编号: assetId, 版本号: ver, 依据: entry.依据 ?? '设定同步入库采用' });
-    adoptedState = '已采用';
+        采用版本(ctx, {
+          资产编号: assetId,
+          版本号: ver,
+          ...(hasBase ? { 基于版本: entry.基于版本 ?? entry.原版本 ?? entry.expectedVersion } : {}),
+          允许回退: Boolean(entry.允许回退),
+          依据: entry.依据 ?? '设定同步入库采用',
+        });
+        adoptedState = adopted?.版本号 === ver ? '已采用(幂等)' : '已采用';
       }
     }
     results.push({ 资产编号: assetId, 版本号: ver, 新登记: newlyRegistered, 保存状态: saveState, 采用状态: adoptedState });
@@ -1458,7 +1462,7 @@ export function 同步设定入库(ctx, r = {}) {
           data: { ...(item.snap.body?.data || {}), format: 'markdown', source_file: item.sf, sha256: SHA(bytes), content: bytes.toString('utf8') },
         };
         保存(ctx, { 资产编号: aid, 版本号: newVer, 资产正文对象: body });
-        采用版本(ctx, { 资产编号: aid, 版本号: newVer, 依据: '上游采用设定变更自动级联同步' });
+        采用版本(ctx, { 资产编号: aid, 版本号: newVer, 基于版本: item.row.版本号, 依据: '上游采用设定变更自动级联同步' });
         results.push({ 资产编号: aid, 版本号: newVer, 新登记: false, 保存状态: '新保存版本(级联)', 采用状态: '已采用' });
       }
     }
@@ -1638,11 +1642,11 @@ export function 导出设定快照(ctx, r = {}) {
       ? 解析主源设定文件列表(ctx, dirAbs, assetType, regex)
       : 选取最新版本文件(匹配文件前缀(dirAbs, regex));
     for (const f of files) {
-      const raw = fs.readFileSync(f.abs, 'utf8').replace(/^\uFEFF/u, '').trim();
+      const raw = (f.content ?? fs.readFileSync(f.abs, 'utf8')).replace(/^\uFEFF/u, '').trim();
       const body = transform ? transform(raw, f) : raw;
       docEntries.push({
         label,
-        rel: path.relative(ctx.dir, f.abs).replace(/\\/g, '/'),
+        rel: f.rel || path.relative(ctx.dir, f.abs).replace(/\\/g, '/'),
         name: f.name,
         body,
       });
@@ -1651,7 +1655,7 @@ export function 导出设定快照(ctx, r = {}) {
 
   const latestPlotsForMap = maxCh === null
     ? []
-    : 解析主源设定文件列表(ctx, settingDirAbs, 'PLOT', /^PLOT-.*\.md$/iu).map(f => fs.readFileSync(f.abs, 'utf8'));
+    : 解析主源设定文件列表(ctx, settingDirAbs, 'PLOT', /^PLOT-.*\.md$/iu).map(f => f.content ?? fs.readFileSync(f.abs, 'utf8'));
   const epStartChMap = maxCh === null ? null : 提取集数到起始章映射(latestPlotsForMap);
 
   collectLatest(settingDirAbs, /^WORLD-.*\.md$/iu, '世界观与公私规则', raw => {

@@ -13,6 +13,7 @@ import { 生成备稿包, 同步设定入库, 导出设定快照 } from '../源�
 import { 刷新画布预览 } from '../源码/画布预览.mjs';
 import { 检查OpenFilm工程 } from '../源码/OpenFilm体检.mjs';
 import { 生成导演备镜包 } from '../源码/导演备镜.mjs';
+import { 派生采用分集产物 } from '../源码/分集派生与核验.mjs';
 import { 检查分镜工程 } from '../源码/导演体检.mjs';
 import { 检查剧本工程 } from '../源码/剧本体检.mjs';
 import { 起稿时间线 } from '../源码/后期/起稿.mjs';
@@ -22,12 +23,13 @@ import { 渲染时间线, 一键出片 } from '../源码/后期/渲染.mjs';
 import { 导出剧本盲审包, 回填剧本Patch, 导出分镜盲审包, 回填分镜Patch } from '../源码/盲审打包与回填.mjs';
 import { 导出看片盲审包, 解析看片回执 } from '../源码/看片初筛打包与解析.mjs';
 
-const root = fileURLToPath(new URL('../../', import.meta.url));
+const root = process.env.STUDIO_ROOT ? path.resolve(process.env.STUDIO_ROOT) : fileURLToPath(new URL('../../', import.meta.url));
 const actions = {
   '编剧 试写输入': [false, '模型 选段 专属约束', 分场试写输入],
   '编剧 备稿包': [false, '章 上集 角色 挑卡 输出', 生成备稿包],
   '编剧 导出设定快照': [false, '最大章 输出', 导出设定快照],
   '导演 备镜包': [false, '剧本 上集 工作区 挑卡 输出', 生成导演备镜包],
+  '导演 派生分集': [false, '资产 版本 工作区 画布文件 OiiOii目录 输出交接单 内存画布 纯Toonflow 允许改已出片 允许覆盖已出片', 派生采用分集产物],
   '画布 刷新预览': [false, '工作区 目录 演练', 刷新画布预览],
   '接入 原文预演': [false, '来源相对路径 原文SHA256 编码 模式 章节起始行', (c,r) => 导入(c,r,true)],
   '接入 导入原文': [true, '来源相对路径 原文SHA256 编码 模式 章节起始行', (c,r) => 导入(c,r,false)],
@@ -37,7 +39,7 @@ const actions = {
   '接入 同步设定': [true, '条目', 同步设定入库],
   '接入 登记资产': [true, '类型 标题 原因', 登记],
   '接入 保存版本': [true, '资产编号 版本号 原因 资产正文对象 来源资产JSON路径 文件', 保存],
-  '质检 采用': [true, '资产编号 版本号 依据', 采用版本],
+  '质检 采用': [true, '资产编号 版本号 基于版本 原版本 允许回退 依据', 采用版本],
   '质检 OpenFilm工程': [false, '工程 档位 严格合规2026', 检查OpenFilm工程],
   '质检 剧本工程': [false, '剧本 目标时长 输出', 检查剧本工程],
   '质检 分镜工程': [false, '来源 剧本 豁免清单 集 仅待生成 输出', 检查分镜工程],
@@ -46,12 +48,12 @@ const actions = {
   '后期 编译': [false, '工程 档位 跳过体检', 编译时间线],
   '后期 渲染': [false, '工程 档位 跳过验收 强制超分 强制超分镜头', 渲染时间线],
   '后期 一键出片': [false, '工程 档位 跳过验收 强制超分 强制超分镜头', 一键出片],
-  '盲审 导出剧本': [false, '剧本 集 上集 目标时长 类型 行号 输出 拆附件目录', 导出剧本盲审包],
-  '盲审 回填剧本': [false, '剧本 回执 演练', 回填剧本Patch],
-  '盲审 导出分镜': [false, '来源 集 仅待生成 干声已锁 输出', 导出分镜盲审包],
-  '盲审 回填分镜': [false, '目标 回执 演练 允许改已出片', 回填分镜Patch],
-  '盲审 导出看片包': [false, '视频 分镜 场次说明 间隔 单页帧数 包含视频 高敏转本地 输出', 导出看片盲审包],
-  '盲审 解析看片回执': [false, '回执 输出', 解析看片回执]
+  '盲审 导出剧本': [false, '剧本 集 上集 目标时长 类型 行号 底稿版本 输出 拆附件目录', 导出剧本盲审包],
+  '盲审 回填剧本': [false, '剧本 回执 底稿版本 底稿哈希 演练', 回填剧本Patch],
+  '盲审 导出分镜': [false, '来源 集 仅待生成 干声已锁 底稿版本 输出', 导出分镜盲审包],
+  '盲审 回填分镜': [false, '目标 回执 底稿版本 底稿哈希 演练 允许改已出片', 回填分镜Patch],
+  '盲审 导出看片包': [false, '视频 分镜 场次说明 间隔 单页帧数 包含视频 高敏转本地 底稿版本 输出', 导出看片盲审包],
+  '盲审 解析看片回执': [false, '回执 清单 期望片段 底稿版本 底稿哈希 输出', 解析看片回执]
 };
 function resolveProjectForSync(explicitId) {
   if (explicitId) return 文字(explicitId, '--项目');
@@ -64,8 +66,8 @@ function resolveProjectForSync(explicitId) {
   throw Error('请通过 --项目 <编号> 显式指定要核对的项目。');
 }
 async function command() {
-  const strings = ['项目','请求','名称','幂等键','资产','版本','工作区','OiiOii目录','导入','输出','章','上集','角色','挑卡','最大章','工程','来源工程','来源HTML','音频目录','底片目录','采用清单','档位','帧率','画幅','比例','目录','强制超分镜头','剧本','豁免清单','集','目标时长','类型','行号','拆附件目录','回执','来源','目标','视频','分镜','场次说明','间隔','单页帧数'];
-  const flags = ['帮助','help','json','check','offline','跳过验收','跳过体检','严格合规2026','强制超分','保留原声','静音底片','演练','仅待生成','干声已锁','允许改已出片','包含视频','高敏转本地'];
+  const strings = ['项目','请求','名称','幂等键','资产','版本','工作区','OiiOii目录','画布文件','输出交接单','内存画布','导入','输出','章','上集','角色','挑卡','最大章','工程','来源工程','来源HTML','音频目录','底片目录','采用清单','档位','帧率','画幅','比例','目录','强制超分镜头','剧本','豁免清单','集','目标时长','类型','行号','拆附件目录','回执','来源','目标','视频','分镜','场次说明','间隔','单页帧数','清单','期望片段','底稿版本','底稿哈希'];
+  const flags = ['帮助','help','json','check','offline','纯Toonflow','跳过验收','跳过体检','严格合规2026','强制超分','保留原声','静音底片','演练','仅待生成','干声已锁','允许改已出片','包含视频','高敏转本地'];
   const { values, positionals } = parseArgs({ allowPositionals: true, options: Object.fromEntries([
     ...strings.map(k => [k, { type: 'string' }]), ...flags.map(k => [k, { type: 'boolean' }])
   ]) });
@@ -73,13 +75,14 @@ async function command() {
     命令: ['接入 初始化','接入 状态','接入 读取版本','质检 章节正文','sync --check',...Object.keys(actions)], 请求说明: '工作室/入口/使用.md' };
   const action = positionals.join(' ');
   if (action === 'sync') {
-    for (const k of Object.keys(values)) if (!['项目','json','check','offline','工作区','OiiOii目录'].includes(k)) throw Error('sync 不接受 --' + k);
+    for (const k of Object.keys(values)) if (!['项目','json','check','offline','工作区','OiiOii目录','集'].includes(k)) throw Error('sync 不接受 --' + k);
     if (!values.check) throw Error('手点前校验请显式使用：studio sync --check [--项目 <编号>]');
     const id = resolveProjectForSync(values.项目);
     const result = await 运行项目(root, id, false, c => 同步检查(c, {
       offline: values.offline,
       工作区: values.工作区,
       OiiOii目录: values.OiiOii目录,
+      集: values.集,
     }));
     return result;
   }
@@ -90,6 +93,7 @@ async function command() {
     '编剧 备稿包': ['请求','章','上集','角色','挑卡','输出'],
     '编剧 导出设定快照': ['请求','最大章','输出'],
     '导演 备镜包': ['请求','剧本','上集','工作区','挑卡','输出'],
+    '导演 派生分集': ['请求','资产','版本','工作区','画布文件','OiiOii目录','输出交接单','内存画布','纯Toonflow','允许改已出片'],
     '画布 刷新预览': ['请求','工作区','目录','演练'],
     '质检 OpenFilm工程': ['请求','工程','档位','严格合规2026'],
     '质检 剧本工程': ['请求','剧本','目标时长','输出'],
@@ -99,12 +103,12 @@ async function command() {
     '后期 编译': ['请求','工程','档位','跳过体检'],
     '后期 渲染': ['请求','工程','档位','跳过验收','强制超分','强制超分镜头'],
     '后期 一键出片': ['请求','工程','档位','跳过验收','强制超分','强制超分镜头'],
-    '盲审 导出剧本': ['请求','剧本','集','上集','目标时长','类型','行号','输出','拆附件目录'],
-    '盲审 回填剧本': ['请求','剧本','回执','演练'],
-    '盲审 导出分镜': ['请求','来源','集','仅待生成','干声已锁','输出'],
-    '盲审 回填分镜': ['请求','目标','回执','演练','允许改已出片'],
-    '盲审 导出看片包': ['请求','视频','分镜','场次说明','间隔','单页帧数','包含视频','高敏转本地','输出'],
-    '盲审 解析看片回执': ['请求','回执','输出'],
+    '盲审 导出剧本': ['请求','剧本','集','上集','目标时长','类型','行号','底稿版本','输出','拆附件目录'],
+    '盲审 回填剧本': ['请求','剧本','回执','底稿版本','底稿哈希','演练'],
+    '盲审 导出分镜': ['请求','来源','集','仅待生成','干声已锁','底稿版本','输出'],
+    '盲审 回填分镜': ['请求','目标','回执','底稿版本','底稿哈希','演练','允许改已出片'],
+    '盲审 导出看片包': ['请求','视频','分镜','场次说明','间隔','单页帧数','包含视频','高敏转本地','底稿版本','输出'],
+    '盲审 解析看片回执': ['请求','回执','清单','期望片段','底稿版本','底稿哈希','输出'],
   };
   const applicable = action === '接入 初始化' ? ['名称','幂等键'] : action === '接入 状态' ? ['资产']
     : ['质检 章节正文','接入 读取版本'].includes(action) ? ['资产','版本']
@@ -154,6 +158,10 @@ async function command() {
         for (const k of ['最大章','输出']) if (values[k] !== undefined) ov[k] = values[k];
       } else if (action === '导演 备镜包') {
         for (const k of ['剧本','上集','工作区','挑卡','输出']) if (values[k] !== undefined) ov[k] = values[k];
+      } else if (action === '导演 派生分集') {
+        for (const k of ['资产','版本','工作区','画布文件','OiiOii目录','输出交接单','内存画布']) if (values[k] !== undefined) ov[k] = values[k];
+        if (values.纯Toonflow) ov.纯Toonflow = true;
+        if (values.允许改已出片) ov.允许改已出片 = true;
       } else if (action === '画布 刷新预览') {
         for (const k of ['工作区','目录']) if (values[k] !== undefined) ov[k] = values[k];
         if (values.演练) ov.演练 = true;
@@ -166,24 +174,24 @@ async function command() {
         for (const k of ['来源','剧本','豁免清单','集','输出']) if (values[k] !== undefined) ov[k] = values[k];
         if (values.仅待生成) ov.仅待生成 = true;
       } else if (action === '盲审 导出剧本') {
-        for (const k of ['剧本','集','上集','目标时长','类型','行号','输出','拆附件目录']) if (values[k] !== undefined) ov[k] = values[k];
+        for (const k of ['剧本','集','上集','目标时长','类型','行号','底稿版本','输出','拆附件目录']) if (values[k] !== undefined) ov[k] = values[k];
       } else if (action === '盲审 回填剧本') {
-        for (const k of ['剧本','回执']) if (values[k] !== undefined) ov[k] = values[k];
+        for (const k of ['剧本','回执','底稿版本','底稿哈希']) if (values[k] !== undefined) ov[k] = values[k];
         if (values.演练) ov.演练 = true;
       } else if (action === '盲审 导出分镜') {
-        for (const k of ['来源','集','输出']) if (values[k] !== undefined) ov[k] = values[k];
+        for (const k of ['来源','集','底稿版本','输出']) if (values[k] !== undefined) ov[k] = values[k];
         if (values.仅待生成) ov.仅待生成 = true;
         if (values.干声已锁) ov.干声已锁 = true;
       } else if (action === '盲审 回填分镜') {
-        for (const k of ['目标','回执']) if (values[k] !== undefined) ov[k] = values[k];
+        for (const k of ['目标','回执','底稿版本','底稿哈希']) if (values[k] !== undefined) ov[k] = values[k];
         if (values.演练) ov.演练 = true;
         if (values.允许改已出片) ov.允许改已出片 = true;
       } else if (action === '盲审 导出看片包') {
-        for (const k of ['视频','分镜','场次说明','间隔','单页帧数','输出']) if (values[k] !== undefined) ov[k] = values[k];
+        for (const k of ['视频','分镜','场次说明','间隔','单页帧数','底稿版本','输出']) if (values[k] !== undefined) ov[k] = values[k];
         if (values.包含视频) ov.包含视频 = true;
         if (values.高敏转本地) ov.高敏转本地 = true;
       } else if (action === '盲审 解析看片回执') {
-        for (const k of ['回执','输出']) if (values[k] !== undefined) ov[k] = values[k];
+        for (const k of ['回执','清单','期望片段','底稿版本','底稿哈希','输出']) if (values[k] !== undefined) ov[k] = values[k];
       }
       return ov;
     };

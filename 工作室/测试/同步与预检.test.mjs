@@ -236,6 +236,85 @@ function buildTempFixtureProject(prefix = '.同步测试-') {
   ].join('\n');
   fs.writeFileSync(path.join(entryDir, '00_清单.md'), checklistMd);
 
+  // 为 SYNCTEST01 登记并采用 EP-001@1.0.0（绑定 EP2-SEG04 20s 与 EP2-SEG05 12s，供 studio sync --check 从采用清单起查）
+  const regEpRes = spawnSync(
+    process.execPath,
+    [path.join(temp, '工作室/入口/工作室.mjs'), '接入', '登记资产', '--项目', projectId, '--请求', (() => {
+      const reqRel = 'reg_ep.json';
+      fs.writeFileSync(path.join(projectDir, reqRel), JSON.stringify({ 类型: 'EP', 标题: '第2集分镜清单', 幂等键: 'synctest-ep2' }), 'utf8');
+      return reqRel;
+    })(), '--json'],
+    { cwd: temp, encoding: 'utf8', windowsHide: true },
+  );
+  assert.equal(regEpRes.status, 0, regEpRes.stderr);
+  const epAssetId = JSON.parse(regEpRes.stdout).结果.资产编号;
+
+  const saveEpRel = 'save_ep.json';
+  fs.writeFileSync(
+    path.join(projectDir, saveEpRel),
+    JSON.stringify({
+      资产编号: epAssetId,
+      版本号: '1.0.0',
+      幂等键: 'synctest-ep2-v1',
+      资产正文对象: {
+        project_id: projectId,
+        asset_id: epAssetId,
+        version: '1.0.0',
+        type: 'EP',
+        refs: [],
+        data: {
+          episode: 'EP02',
+          canvas_file: '42 制作｜第2集.json',
+          oiioii_dir: 'OiiOii短段手点入口',
+          shots: [
+            {
+              seg: 'EP2-SEG04',
+              title: 'EP2-SEG04｜长段测试',
+              duration: 20,
+              resolution: '720p',
+              prompt: longPromptRaw,
+              refs: [
+                { tag: '@图片1', mediaType: 'image', rel: 'refs/scene.png' },
+                { tag: '@音频1', mediaType: 'audio', rel: 'refs/voice.wav' },
+              ],
+            },
+            {
+              seg: 'EP2-SEG05',
+              title: 'EP2-SEG05｜短段测试',
+              duration: 12,
+              resolution: '720p',
+              prompt: compPrompt,
+              refs: [
+                { tag: '@图片1', mediaType: 'image', rel: 'refs/scene.png' },
+                { tag: '@音频1', mediaType: 'audio', rel: 'refs/voice.wav' },
+              ],
+            },
+          ],
+        },
+      },
+    }),
+    'utf8',
+  );
+  const saveEpRes = spawnSync(
+    process.execPath,
+    [path.join(temp, '工作室/入口/工作室.mjs'), '接入', '保存版本', '--项目', projectId, '--请求', saveEpRel, '--json'],
+    { cwd: temp, encoding: 'utf8', windowsHide: true },
+  );
+  assert.equal(saveEpRes.status, 0, saveEpRes.stderr);
+
+  const adoptEpRel = 'adopt_ep.json';
+  fs.writeFileSync(
+    path.join(projectDir, adoptEpRel),
+    JSON.stringify({ 资产编号: epAssetId, 版本号: '1.0.0', 依据: '同步夹具基线采用', 幂等键: 'synctest-ep2-adopt' }),
+    'utf8',
+  );
+  const adoptEpRes = spawnSync(
+    process.execPath,
+    [path.join(temp, '工作室/入口/工作室.mjs'), '质检', '采用', '--项目', projectId, '--请求', adoptEpRel, '--json'],
+    { cwd: temp, encoding: 'utf8', windowsHide: true },
+  );
+  assert.equal(adoptEpRes.status, 0, adoptEpRes.stderr);
+
   return { temp, projectId, projectDir, toonsDir, entryDir, imgUri, audUri, compPrompt, longPromptRaw, shortCanvas };
 }
 
@@ -615,10 +694,12 @@ test('双端互斥去重与分端时长/分辨率门禁（OiiOii 仅限 <20s、T
     assert.equal(skipLongPlan.nodes.length, 1);
     assert.equal(skipLongPlan.nodes[0].generation_config.duration, 12);
 
-    // 5. stripMigratedVgNodes removes migrated OiiOii VG node and leaves 回片槽位
+    // 5. stripMigratedVgNodes requires memoryCanvases write-guard, then removes empty migrated OiiOii VG node and leaves 回片槽位
+    const shortDiskSnapshot = JSON.parse(fs.readFileSync(path.join(toonsDir, 'short_source.json'), 'utf8'));
     const stripRes = stripMigratedVgNodes({
       toonsDir,
       mapping: [{ toonflowCanvas: 'short_source.json', toonflowNodeId: 'vg-short', seg: 'EP2-SEG05', oiioiiAssetId: 'asset-ep2-seg05' }],
+      memoryCanvases: { 'short_source.json': shortDiskSnapshot },
     });
     assert.equal(stripRes.strippedCount, 1);
     const shortAfter = JSON.parse(fs.readFileSync(path.join(toonsDir, 'short_source.json'), 'utf8'));
@@ -715,29 +796,42 @@ test('双端互斥去重与分端时长/分辨率门禁（OiiOii 仅限 <20s、T
     );
     fs.rmSync(path.join(toonsDir, '49_dup_preflight.json'));
 
-    // 8. runBuildPipeline with updateExisting:true auto-strips <20s VG node into 回片槽位 when stripToonflowVg is omitted
-    fs.writeFileSync(
-      path.join(toonsDir, 'short_update.json'),
-      JSON.stringify({
-        nodes: [
-          { id: 'upd-img', type: 'remote-imageNode', data: { label: '图', outputs: { image: { value: { url: 'refs/scene.png' } } } } },
-          { id: 'upd-vg', type: 'remote-videoGenerationNode', data: { label: 'EP2-SEG05｜短片', duration: 12, prompt: '{{ref 1}}', model: '["newApiVideo","seedance2.5-720-max"]' } },
-        ],
-        edges: [{ id: 'e-upd', source: 'upd-img', sourceHandle: 'image', target: 'upd-vg', targetHandle: 'in' }],
-      }),
-    );
-    const updOut = runBuildPipeline({
+    // 8. runBuildPipeline leaves Toonflow canvas untouched by default, and only strips into 回片槽位 when stripToonflowVg:true + memoryCanvases write-guard pass
+    const shortUpdateInitial = {
+      toonflowCanvas: true,
+      nodes: [
+        { id: 'upd-img', type: 'remote-imageNode', data: { label: '图', outputs: { image: { value: { url: 'refs/scene.png' } } } } },
+        { id: 'upd-vg', type: 'remote-videoGenerationNode', data: { label: 'EP2-SEG05｜短片', duration: 12, prompt: '{{ref 1}}', model: '["newApiVideo","seedance2.5-720-max"]' } },
+      ],
+      edges: [{ id: 'e-upd', source: 'upd-img', sourceHandle: 'image', target: 'upd-vg', targetHandle: 'in' }],
+    };
+    fs.writeFileSync(path.join(toonsDir, 'short_update.json'), JSON.stringify(shortUpdateInitial, null, 2));
+    const mockUpdOiioii = args => {
+      if (args[0] === 'points') return { ok: true, data: { points: 1000 } };
+      if (args[0] === 'workspace' && args[1] === 'assets') {
+        return { ok: true, data: { assets: [{ assetId: 'asset-ep2-seg05', status: 'empty', title: 'EP2-SEG05｜短片' }] } };
+      }
+      return { ok: true, data: {} };
+    };
+    const defaultNoStripOut = runBuildPipeline({
       toonsDir,
       files: [{ ep: 'ep2', title: 'EP2', file: 'short_update.json' }],
       updateExisting: true,
       workspaceId: 'ws-test',
-      oiioii: args => {
-        if (args[0] === 'points') return { ok: true, data: { points: 1000 } };
-        if (args[0] === 'workspace' && args[1] === 'assets') {
-          return { ok: true, data: { assets: [{ assetId: 'asset-ep2-seg05', status: 'empty', title: 'EP2-SEG05｜短片' }] } };
-        }
-        return { ok: true, data: {} };
-      },
+      oiioii: mockUpdOiioii,
+    });
+    assert.equal(defaultNoStripOut.strippedFromToonflow.strippedCount, 0);
+    const untouchedCanvas = JSON.parse(fs.readFileSync(path.join(toonsDir, 'short_update.json'), 'utf8'));
+    assert.equal(untouchedCanvas.nodes.filter(n => n.type === 'remote-videoGenerationNode').length, 1);
+
+    const updOut = runBuildPipeline({
+      toonsDir,
+      files: [{ ep: 'ep2', title: 'EP2', file: 'short_update.json' }],
+      updateExisting: true,
+      stripToonflowVg: true,
+      memoryCanvases: { 'short_update.json': JSON.parse(fs.readFileSync(path.join(toonsDir, 'short_update.json'), 'utf8')) },
+      workspaceId: 'ws-test',
+      oiioii: mockUpdOiioii,
     });
     assert.equal(updOut.strippedFromToonflow.strippedCount, 1);
     const updAfter = JSON.parse(fs.readFileSync(path.join(toonsDir, 'short_update.json'), 'utf8'));

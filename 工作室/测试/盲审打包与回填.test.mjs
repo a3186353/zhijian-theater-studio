@@ -20,6 +20,8 @@ import {
   回填分镜Patch,
 } from '../源码/盲审打包与回填.mjs';
 import { sha256Text, compileOiiOiiPromptTags } from '../源码/verify_all_sync.mjs';
+import { 初始化, 运行项目 } from '../源码/项目.mjs';
+import { 同步设定入库 } from '../源码/编剧备稿.mjs';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const BASE = path.join(ROOT, '工作室', '测试');
@@ -49,6 +51,7 @@ function makeWav(seconds, sampleRate = 8000) {
 
 function makeFixtureProject({ includeBlindReviewRedactions = true } = {}) {
   const temp = fs.mkdtempSync(path.join(BASE, '.盲审测试-'));
+  初始化(temp, { 项目: 'DEMO99', 名称: '盲审测试剧' });
   const projDir = path.join(temp, '项目', 'DEMO99');
   fs.mkdirSync(path.join(projDir, '配置'), { recursive: true });
   fs.mkdirSync(path.join(projDir, '制作资料', '原著分章', '正文'), { recursive: true });
@@ -165,6 +168,17 @@ function makeFixtureProject({ includeBlindReviewRedactions = true } = {}) {
     ].join('\n') + '\n',
     'utf8',
   );
+
+  if (includeBlindReviewRedactions) {
+    运行项目(temp, 'DEMO99', true, ctx => {
+      同步设定入库(ctx, {
+        条目: [
+          { 类型: 'STATE', 标题: 'STATE-001', 版本号: '1.0.0', 文件: '制作资料/剧情与设定/STATE-001_1.0.0.md', 采用: true, 依据: '测试夹具采用' },
+          { 类型: 'WORLD', 标题: 'WORLD-001', 版本号: '1.0.0', 文件: '制作资料/剧情与设定/WORLD-001_1.0.0.md', 采用: true, 依据: '测试夹具采用' },
+        ],
+      });
+    });
+  }
 
   // 剧本（含版本背书、顶部导语、场头戏眼与客观硬约束、黑牙猪词汇、未建卡配角“战略部女干事”、以及文末挑卡复盘；刻意让最后一场与 ## 集末状态 之间没有 --- 分隔线，测试边界兼容）
   const scriptPath = path.join(projDir, '制作资料', '剧本', '第5集', 'EP05_测试剧本.md');

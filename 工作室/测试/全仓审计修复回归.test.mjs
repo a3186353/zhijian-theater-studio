@@ -150,13 +150,18 @@ test('项目初始化、异步事务提交与回滚、设定自动同步与防�
     assert.equal(firstSync.处理条数, 2);
   });
 
-  // Modify WORLD-001 on disk and call 同步设定入库 without 条目 (auto-discovery)
+  // Modify WORLD-001 on disk: parameterless auto-sync is banned, explicit 条目 with 基于版本 advances 1.0.0 -> 1.0.1
   fs.appendFileSync(path.join(projDir, worldRel), '- 第2章：水源识别提示。\n', 'utf8');
   await 运行项目(tempRoot, 'PJ901', true, (ctx) => {
-    const autoSync = 同步设定入库(ctx, {});
-    assert.equal(autoSync.处理条数, 1);
-    assert.equal(autoSync.明细[0].版本号, '1.0.1');
-    assert.equal(autoSync.明细[0].采用状态, '已采用');
+    assert.throws(() => 同步设定入库(ctx, {}), /条目|扫盘自动采用/u);
+    const explicitSync = 同步设定入库(ctx, {
+      条目: [
+        { 类型: 'WORLD', 标题: 'WORLD-001', 文件: worldRel, 版本号: '1.0.1', 基于版本: '1.0.0', 采用: true, 依据: '显式升版1.0.1' },
+      ],
+    });
+    assert.equal(explicitSync.处理条数, 1);
+    assert.equal(explicitSync.明细[0].版本号, '1.0.1');
+    assert.equal(explicitSync.明细[0].采用状态, '已采用');
   });
 
   await 运行项目(tempRoot, 'PJ901', false, (ctx) => {
@@ -424,6 +429,7 @@ test('OiiOii序号提取与远端metadata更新判定、盲审Patch空替换与�
 
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-blind-reg-'));
   t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+  初始化(tempDir, { 项目: 'PJ904', 名称: '盲审与起稿隔离测试' });
   const projDir = path.join(tempDir, '项目', 'PJ904');
   fs.mkdirSync(path.join(projDir, '制作资料', '剧本'), { recursive: true });
   fs.mkdirSync(path.join(projDir, '配置'), { recursive: true });
@@ -523,8 +529,8 @@ test('OiiOii序号提取与远端metadata更新判定、盲审Patch空替换与�
   const draftOut = JSON.parse(
     execFileSync(
       process.execPath,
-      [cliPath, '后期', '起稿', '--项目', 'IP004', '--工程', cliPostDir, '--音频目录', cliAudioDir, '--画幅', '9:16', '--json'],
-      { encoding: 'utf8' },
+      [cliPath, '后期', '起稿', '--项目', 'PJ904', '--工程', cliPostDir, '--音频目录', cliAudioDir, '--画幅', '9:16', '--json'],
+      { encoding: 'utf8', env: { ...process.env, STUDIO_ROOT: tempDir } },
     ),
   );
   assert.equal(draftOut.成功, true);
@@ -540,7 +546,7 @@ test('OiiOii序号提取与远端metadata更新判定、盲审Patch空替换与�
         '盲审',
         '回填分镜',
         '--项目',
-        'IP004',
+        'PJ904',
         '--目标',
         path.join(oiioiiDir, 'oiioii_composition.json'),
         '--回执',
@@ -549,7 +555,7 @@ test('OiiOii序号提取与远端metadata更新判定、盲审Patch空替换与�
         '--演练',
         '--json',
       ],
-      { encoding: 'utf8' },
+      { encoding: 'utf8', env: { ...process.env, STUDIO_ROOT: tempDir } },
     ),
   );
   assert.equal(allowOverrideOut.成功, true);
@@ -654,11 +660,15 @@ test('二轮深审回归：真实FFmpeg双层路径转义、9:16竖屏HUD与140p
     采用版本(ctx, { 资产编号: rep.资产编号, 版本号: '1.0.0', 依据: '测试报告' });
   });
 
-  // Edit WORLD-001 and nonSettingRel; auto-sync must bump WORLD-001 -> 1.0.1 AND cascade STATE-001 -> 1.0.1, ignoring REPORT
+  // Edit WORLD-001 and nonSettingRel; explicit sync of WORLD-001 -> 1.0.1 cascades downstream STATE-001 -> 1.0.1 while ignoring REPORT
   fs.appendFileSync(path.join(p905, wRel), '- 第1章补充：夜间禁火。\n', 'utf8');
   fs.writeFileSync(path.join(p905, nonSettingRel), 'report v2 modified', 'utf8');
   await 运行项目(tempRoot, 'PJ905', true, (ctx) => {
-    const cascaded = 同步设定入库(ctx, {});
+    const cascaded = 同步设定入库(ctx, {
+      条目: [
+        { 类型: 'WORLD', 资产编号: worldAssetId, 标题: 'W905', 文件: wRel, 版本号: '1.0.1', 基于版本: '1.0.0', 采用: true, 依据: '显式升版级联' },
+      ],
+    });
     assert.equal(cascaded.处理条数, 2);
     const byId = new Map(cascaded.明细.map((x) => [x.资产编号, x.版本号]));
     assert.equal(byId.get(worldAssetId), '1.0.1');
@@ -859,14 +869,22 @@ test('三轮深审回归：后期字幕进位与花括号转义、空叠层与�
   assert.equal(ofAudit.状态, 'passed', JSON.stringify(ofAudit));
   assert.equal(ofAudit.警告.some((w) => w.includes('主视频轨未静音直撞')), false);
 
-  // 3) Blind review Pass 3 blank_line_tolerant replace + 16mm rebar non-false-positive + single-line danmaku + shot guardrails
-  const repBlank = applyTolerantSearchReplace(
-    '第一段台词。\n\n\n第二段动作。',
-    '第一段台词。\n第二段动作。',
+  // 3) Blind review: collapsed blank lines are rejected (no fuzzy cross-paragraph guessing), trailing line-end whitespace works
+  assert.throws(
+    () => applyTolerantSearchReplace(
+      '第一段台词。\n\n\n第二段动作。',
+      '第一段台词。\n第二段动作。',
+      '第一段精修。\n\n第二段动作。',
+    ),
+    /未找到匹配的 SEARCH 原文/,
+  );
+  const repTrimmed = applyTolerantSearchReplace(
+    '第一段台词。   \n\n第二段动作。',
+    '第一段台词。\n\n第二段动作。',
     '第一段精修。\n\n第二段动作。',
   );
-  assert.equal(repBlank.matchType, 'blank_line_tolerant');
-  assert.match(repBlank.text, /第一段精修/);
+  assert.equal(repTrimmed.matchType, 'trimmed_line_end');
+  assert.match(repTrimmed.text, /第一段精修/);
 
   const singleLineDm = analyzeScriptCapacity([
     '# 第 1 集',
@@ -974,7 +992,24 @@ test('三轮深审回归：后期字幕进位与花括号转义、空叠层与�
   );
 
   await 运行项目(tempRoot, 'PJ909', true, async (ctx) => {
-    const prep6 = 生成备稿包(ctx, { 章: '6' });
+    // 先显式登记采用设定入库，再跑备稿包与设定快照防剧透测试
+    const syncIn = 同步设定入库(ctx, {
+      条目: [
+        { 类型: 'WORLD', 标题: 'W909', 文件: '制作资料/剧情与设定/WORLD-001_规则_1.0.0.md', 版本号: '1.0.0', 采用: true },
+        { 类型: 'PLOT', 标题: 'P909', 文件: '制作资料/剧情与设定/PLOT-001_主线_1.0.0.md', 版本号: '1.0.0', 采用: true },
+        {
+          类型: 'STATE',
+          标题: 'S909',
+          文件: '制作资料/剧情与设定/STATE-001_状态_1.0.0.md',
+          版本号: '1.0.0',
+          依赖: [{ asset_id: 'PJ909-WORLD-001', version: '1.0.0' }],
+          采用: true,
+        },
+      ],
+    });
+    assert.equal(syncIn.处理条数, 3);
+
+    const prep6 = 生成备稿包(ctx, { 章: '6', 上集: '新第 5 集' });
     assert.equal(prep6.命中角色.includes('林父'), true, '“爸妈”合称应自动匹配林父角色卡');
     assert.equal(prep6.命中角色.includes('林母'), true, '“爸妈”合称应自动匹配林母角色卡');
     assert.equal(prep6.命中角色.includes('黑牙猪'), false, '“黑牙猪熏肉/比黑牙猪还大”不应误拉活体怪物卡');
@@ -991,20 +1026,6 @@ test('三轮深审回归：后期字幕进位与花括号转义、空叠层与�
     assert.match(snap5Text, /仍未到第 6 章/, '最大章=5 时否定句“仍未到第 6 章”属当期合法边界说明，不得误删');
 
     // SSOT refs check: markdown setting locking stale upstream setting blocks; frozen binary MEDIA provenance refs pass
-    const syncIn = 同步设定入库(ctx, {
-      条目: [
-        { 类型: 'WORLD', 标题: 'W909', 文件: '制作资料/剧情与设定/WORLD-001_规则_1.0.0.md', 版本号: '1.0.0', 采用: true },
-        {
-          类型: 'STATE',
-          标题: 'S909',
-          文件: '制作资料/剧情与设定/STATE-001_状态_1.0.0.md',
-          版本号: '1.0.0',
-          依赖: [{ asset_id: 'PJ909-WORLD-001', version: '1.0.0' }],
-          采用: true,
-        },
-      ],
-    });
-    assert.equal(syncIn.处理条数, 2);
     const mediaReg = 登记(ctx, { 类型: 'MEDIA', 标题: '冻结立绘' });
     fs.writeFileSync(path.join(p909, '制作资料', 'dummy.png'), Buffer.from('89504e470d0a1a0a', 'hex'));
     保存(ctx, {
@@ -1044,7 +1065,7 @@ test('三轮深审回归：后期字幕进位与花括号转义、空叠层与�
         },
       },
     });
-    采用版本(ctx, { 资产编号: 'PJ909-WORLD-001', 版本号: '1.0.1', 依据: '单独升版测试' });
+    采用版本(ctx, { 资产编号: 'PJ909-WORLD-001', 版本号: '1.0.1', 基于版本: '1.0.0', 依据: '单独升版测试' });
     fs.mkdirSync(path.join(p909, '生产过程', '制作准备', 'Toonflow工作区'), { recursive: true });
     fs.writeFileSync(
       path.join(p909, '生产过程', '制作准备', 'Toonflow工作区', '00 首屏.json'),

@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { 本地路径 } from './存储.mjs';
+import { SHA, 本地路径 } from './存储.mjs';
 import { resolveMediaBinaries } from './后期/环境与锁.mjs';
 
 const VIDEO_EXT_RE = /\.(mp4|mov|mkv|webm)$/iu;
@@ -547,6 +547,18 @@ export function 导出看片盲审包(ctx, r = {}) {
 
   // 生成客观中性的看片指令（含场次锚点与逐镜动作说明，零防御性免责话术）
   const anchorLines = [];
+  const baseVersion = r.底稿版本 ? String(r.底稿版本).trim() : null;
+  const baseSha256 = SHA(
+    Buffer.from(
+      JSON.stringify({
+        projectId: ctx.id,
+        baseVersion,
+        clips: metrics.map(m => ({ clipId: m.clipId, durationSec: m.durationSec, sizeBytes: m.sizeBytes })),
+      }),
+      'utf8',
+    ),
+  );
+  anchorLines.push(`送审核验锚点（必须在 MEDIA_AUDIT_JSON 顶层原样回传）：base_sha256=${baseSha256}${baseVersion ? ` ｜ base_version=${baseVersion}` : ''}`);
   if (sceneDesc) anchorLines.push(`本批场次客观说明：${sceneDesc}`);
   for (const m of metrics) {
     if (m.objectiveDesc) {
@@ -626,6 +638,8 @@ export function 导出看片盲审包(ctx, r = {}) {
     JSON.stringify({
       projectId: ctx.id,
       generatedAt: new Date().toISOString(),
+      baseVersion,
+      baseSha256,
       sceneDesc: sceneDesc || null,
       limits: {
         maxAttachmentsPerBatch: MAX_WEB_ATTACHMENTS_PER_BATCH,
@@ -646,6 +660,8 @@ export function 导出看片盲审包(ctx, r = {}) {
   return {
     状态: 'ok',
     项目编号: ctx.id,
+    底稿版本: baseVersion,
+    底稿哈希: baseSha256,
     输出目录: path.relative(ctx.dir, outAbs).replace(/\\/g, '/'),
     视频条数: metrics.length,
     接触表总数: totalSheets,
@@ -659,59 +675,82 @@ export function 导出看片盲审包(ctx, r = {}) {
   };
 }
 
+function matchesSha256Prefix(declared, expected) {
+  const d = String(declared || '').trim().toLowerCase();
+  const e = String(expected || '').trim().toLowerCase();
+  if (!d || !e) return true;
+  if (!/^[a-f0-9]{12,64}$/u.test(d)) return false;
+  return e === d || e.startsWith(d);
+}
+
+function buildSafetySkipResult(skipObj) {
+  const clipIds = String(skipObj.clip_id || 'unknown')
+    .split(/[,，;；]+/u)
+    .map(s => s.trim())
+    .filter(Boolean);
+  return {
+    verdict: 'MANUAL_CHECK_SAFETY_BLOCKED',
+    skipped: true,
+    summary: `网页端经断链换新窗重试仍被拦截（${skipObj.reason || skipObj.code || 'safety_blocked'}），已自动标记 manual_check_safety_blocked 跳过，请转本地多模态模型初筛。`,
+    blockedInfo: {
+      status: 'manual_check_safety_blocked',
+      clipIds: clipIds.length ? clipIds : ['unknown'],
+      code: String(skipObj.code || ''),
+      reason: String(skipObj.reason || ''),
+      blockedLogPath: String(skipObj.blockedLogPath || ''),
+      lastReply: String(skipObj.lastReply || ''),
+    },
+    items: [],
+  };
+}
+
 /**
- * 解析网页端返回的 <<<MEDIA_AUDIT_JSON>>> 六档初筛看片 JSON。
+ * 解析网页端返回的唯一机器格式 <<<MEDIA_AUDIT_JSON>>> 六档初筛看片 JSON（按送审条目 ID 与底稿版本核验，拦截空条目与截断块）。
  */
-export function parseMediaAuditReply(replyText) {
+export function parseMediaAuditReply(
+  replyText,
+  { expectedClipIds = null, expectedBaseVersion = null, expectedBaseSha256 = null } = {},
+) {
   const raw = String(replyText ?? '').replace(/^\uFEFF/u, '').trim();
   if (!raw) throw new Error('看片回执内容为空。');
 
   let jsonCandidate = '';
-  const markerMatch = raw.match(/<<<MEDIA_AUDIT_JSON>>>\s*([\s\S]*?)\s*<<<END_MEDIA_AUDIT_JSON>>>/u);
-  if (markerMatch) {
-    jsonCandidate = markerMatch[1].trim();
+  const openCount = (raw.match(/<<<MEDIA_AUDIT_JSON>>>/gu) || []).length;
+  const closeCount = (raw.match(/<<<END_MEDIA_AUDIT_JSON>>>/gu) || []).length;
+  if (openCount !== closeCount) {
+    throw new Error(`看片回执 <<<MEDIA_AUDIT_JSON>>> 标记截断或未成对闭合（open=${openCount}, close=${closeCount}）。`);
+  }
+  const markerMatches = [...raw.matchAll(/<<<MEDIA_AUDIT_JSON>>>\s*([\s\S]*?)\s*<<<END_MEDIA_AUDIT_JSON>>>/gu)];
+  if (markerMatches.length > 1) {
+    throw new Error('看片回执包含多个 <<<MEDIA_AUDIT_JSON>>> 块，单份回执只允许唯一机器结论块。');
+  }
+  if (markerMatches.length === 1) {
+    const residual = raw.replace(/<<<MEDIA_AUDIT_JSON>>>\s*[\s\S]*?\s*<<<END_MEDIA_AUDIT_JSON>>>/gu, '');
+    if (/<<<\s*(?:END_)?MEDIA_AUDIT_JSON|<<<[A-Z_]{2,}/u.test(residual)) {
+      throw new Error('看片回执 <<<MEDIA_AUDIT_JSON>>> 外部残留截断或未闭合的机器标记。');
+    }
+    jsonCandidate = markerMatches[0][1].trim();
   } else {
+    if (/<<<\s*(?:END_)?MEDIA_AUDIT_JSON|<<<[A-Z_]{2,}/u.test(raw)) {
+      throw new Error('看片回执 <<<MEDIA_AUDIT_JSON>>> 标记截断或缺少 <<<END_MEDIA_AUDIT_JSON>>> 闭合标记。');
+    }
     const fencedBlocks = [...raw.matchAll(/```(?:json)?\s*([\s\S]*?)```/giu)].map(m => m[1].trim());
-    const foundAudit = fencedBlocks.find(b => b.includes('"items"') && b.includes('"verdict"'));
-    if (foundAudit) {
-      jsonCandidate = foundAudit;
-    } else {
-      const foundSkip = fencedBlocks.find(b => b.includes('"manual_check_safety_blocked"'))
-        || (raw.startsWith('{') && raw.includes('"manual_check_safety_blocked"') ? raw : '');
-      if (foundSkip) {
-        let skipObj;
-        try {
-          skipObj = JSON.parse(foundSkip);
-        } catch (err) {
-          throw new Error(`遇阻跳过回执 JSON 语法解析失败: ${err.message}`);
-        }
-        if (skipObj?.status === 'manual_check_safety_blocked') {
-          const clipIds = String(skipObj.clip_id || 'unknown')
-            .split(/[,，;；]+/u)
-            .map(s => s.trim())
-            .filter(Boolean);
-          return {
-            verdict: 'MANUAL_CHECK_SAFETY_BLOCKED',
-            skipped: true,
-            summary: `网页端经断链换新窗重试仍被拦截（${skipObj.reason || skipObj.code || 'safety_blocked'}），已自动标记 manual_check_safety_blocked 跳过，请转本地多模态模型初筛。`,
-            blockedInfo: {
-              status: 'manual_check_safety_blocked',
-              clipIds: clipIds.length ? clipIds : ['unknown'],
-              code: String(skipObj.code || ''),
-              reason: String(skipObj.reason || ''),
-              blockedLogPath: String(skipObj.blockedLogPath || ''),
-              lastReply: String(skipObj.lastReply || ''),
-            },
-            items: [],
-          };
-        }
+    const foundSkip = fencedBlocks.find(b => b.includes('"manual_check_safety_blocked"'))
+      || (raw.startsWith('{') && raw.includes('"manual_check_safety_blocked"') ? raw : '');
+    if (foundSkip) {
+      let skipObj;
+      try {
+        skipObj = JSON.parse(foundSkip);
+      } catch (err) {
+        throw new Error(`遇阻跳过回执 JSON 语法解析失败: ${err.message}`);
+      }
+      if (skipObj?.status === 'manual_check_safety_blocked') {
+        return buildSafetySkipResult(skipObj);
       }
     }
+    throw new Error('回执中未找到唯一合法机器格式 <<<MEDIA_AUDIT_JSON>>> ... <<<END_MEDIA_AUDIT_JSON>>> 结构化块（已禁用裸 JSON 代码块回退）。');
   }
 
-  if (!jsonCandidate) {
-    throw new Error('回执中未找到 <<<MEDIA_AUDIT_JSON>>> ... <<<END_MEDIA_AUDIT_JSON>>> 结构化块。');
-  }
   jsonCandidate = jsonCandidate.replace(/^```(?:json)?\s*/iu, '').replace(/\s*```$/u, '').trim();
 
   let parsed;
@@ -721,6 +760,10 @@ export function parseMediaAuditReply(replyText) {
     throw new Error(`看片回执 JSON 语法解析失败: ${err.message}`);
   }
 
+  if (parsed?.status === 'manual_check_safety_blocked') {
+    return buildSafetySkipResult(parsed);
+  }
+
   const verdict = String(parsed?.verdict || '').trim().toUpperCase();
   if (!VALID_VERDICTS.has(verdict)) {
     throw new Error(`无效的全局看片结论 verdict="${parsed?.verdict}"，须为 PASS / PROVISIONAL / REVISE / REJECT。`);
@@ -728,12 +771,39 @@ export function parseMediaAuditReply(replyText) {
   if (!Array.isArray(parsed?.items)) {
     throw new Error('看片回执 JSON 缺少 items 数组。');
   }
+  if (parsed.items.length === 0) {
+    throw new Error('看片回执 items 不能为空数组（严禁 PASS 加空条目或空清单放行）。');
+  }
+
+  const declaredBaseVer = parsed?.base_version ? String(parsed.base_version).trim() : '';
+  const declaredBaseSha = parsed?.base_sha256 ? String(parsed.base_sha256).trim() : '';
+  if (expectedBaseVersion) {
+    if (!declaredBaseVer) {
+      throw new Error(`看片回执缺少 base_version 字段（期望 "${expectedBaseVersion}"）。`);
+    }
+    if (declaredBaseVer !== String(expectedBaseVersion).trim()) {
+      throw new Error(`看片回执底稿版本不匹配：回执 base_version="${declaredBaseVer}"，期望 "${expectedBaseVersion}"。`);
+    }
+  }
+  if (expectedBaseSha256) {
+    if (!declaredBaseSha) {
+      throw new Error(`看片回执缺少 base_sha256 字段（期望 "${expectedBaseSha256}"）。`);
+    }
+    if (!matchesSha256Prefix(declaredBaseSha, expectedBaseSha256)) {
+      throw new Error(`看片回执底稿指纹不匹配：回执 base_sha256="${declaredBaseSha}"，期望 "${expectedBaseSha256}"。`);
+    }
+  }
 
   const toFiniteOrNull = v => (v === null || v === undefined || v === '' ? null : (Number.isFinite(Number(v)) ? Number(v) : null));
+  const seenClipIds = new Set();
   const items = parsed.items.map((it, idx) => {
     const clipId = String(it?.clip_id || '').trim();
     const tier = String(it?.tier || '').trim();
     if (!clipId) throw new Error(`items[${idx}] 缺少 clip_id。`);
+    if (seenClipIds.has(clipId)) {
+      throw new Error(`看片回执包含重复的送审条目 clip_id="${clipId}"。`);
+    }
+    seenClipIds.add(clipId);
     if (!Object.hasOwn(SIX_TIER_META, tier)) {
       throw new Error(`items[${idx}] (${clipId}) 包含未知分流档位 tier="${tier}"。`);
     }
@@ -752,20 +822,74 @@ export function parseMediaAuditReply(replyText) {
     };
   });
 
+  if (verdict === 'PASS') {
+    const nonKeep = items.filter(it => !SIX_TIER_META[it.tier].zeroCost);
+    if (nonKeep.length > 0) {
+      throw new Error(
+        `看片回执 verdict="PASS" 与返修/重抽条目冲突：${nonKeep.map(it => `${it.clip_id}(${it.tier})`).join('、')}。`,
+      );
+    }
+  }
+
+  if (Array.isArray(expectedClipIds) && expectedClipIds.length > 0) {
+    const expectedSet = new Set(expectedClipIds.map(s => String(s ?? '').trim()).filter(Boolean));
+    const missingClips = [...expectedSet].filter(cid => !seenClipIds.has(cid));
+    const unexpectedClips = [...seenClipIds].filter(cid => !expectedSet.has(cid));
+    if (missingClips.length > 0 || unexpectedClips.length > 0) {
+      const parts = [];
+      if (missingClips.length) parts.push(`漏审条目：${missingClips.join('、')}`);
+      if (unexpectedClips.length) parts.push(`未知条目：${unexpectedClips.join('、')}`);
+      throw new Error(`看片回执与送审清单条目不一致（${parts.join('；')}）。`);
+    }
+  }
+
   return {
     verdict,
+    baseVersion: declaredBaseVer || null,
+    baseSha256: declaredBaseSha || null,
     summary: String(parsed?.summary || '').trim(),
     items,
   };
 }
 
 /**
- * 读取网页端看片回执，生成结构化《六档返修交接单.md》。
+ * 读取网页端看片回执，按送审清单核验条目与底稿版本后生成结构化《六档返修交接单.md》。
  */
 export function 解析看片回执(ctx, r = {}) {
   const receiptAbs = resolveInputPath(ctx.dir, r.回执, '回执');
   const raw = fs.readFileSync(receiptAbs, 'utf8');
-  const parsed = parseMediaAuditReply(raw);
+
+  let manifest = null;
+  if (r.清单) {
+    const manifestAbs = resolveInputPath(ctx.dir, r.清单, '清单');
+    manifest = JSON.parse(fs.readFileSync(manifestAbs, 'utf8').replace(/^\uFEFF/u, ''));
+  } else {
+    const autoManifestAbs = path.join(path.dirname(receiptAbs), '03_附件发送清单.json');
+    if (fs.existsSync(autoManifestAbs)) {
+      manifest = JSON.parse(fs.readFileSync(autoManifestAbs, 'utf8').replace(/^\uFEFF/u, ''));
+    }
+  }
+
+  let expectedClipIds = null;
+  if (r.期望片段) {
+    expectedClipIds = String(r.期望片段).split(/[,，;；]+/u).map(s => s.trim()).filter(Boolean);
+  } else if (manifest && Array.isArray(manifest.batches) && manifest.batches.length > 0) {
+    const batchMatch = path.basename(receiptAbs).match(/batch\s*(\d+)/iu);
+    if (batchMatch) {
+      const hitBatch = manifest.batches.find(b => Number(b.batch) === Number(batchMatch[1]));
+      if (hitBatch && Array.isArray(hitBatch.clips)) expectedClipIds = hitBatch.clips;
+    } else if (manifest.batches.length === 1 && Array.isArray(manifest.batches[0].clips)) {
+      expectedClipIds = manifest.batches[0].clips;
+    }
+  }
+
+  const expectedBaseVersion = r.底稿版本 ?? manifest?.baseVersion ?? null;
+  const expectedBaseSha256 = r.底稿哈希 ?? manifest?.baseSha256 ?? null;
+  const parsed = parseMediaAuditReply(raw, {
+    expectedClipIds,
+    expectedBaseVersion,
+    expectedBaseSha256,
+  });
 
   const tierCounts = Object.fromEntries(Object.keys(SIX_TIER_META).map(k => [k, 0]));
   let zeroCostCount = 0;

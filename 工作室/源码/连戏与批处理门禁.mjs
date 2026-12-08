@@ -512,114 +512,97 @@ function readFrozenSnapshotBody(projectDir, assetId, version, manifestJsonStr) {
 
 /**
  * 编剧备稿、导演备镜与盲审导出共用的唯一 STATE 主源加载器：
- * 1) 优先从项目 SQLite `采用` 表 + `冻结快照/` 读取已采用 STATE 快照（校验影子文件与磁盘未同步漂移）；
- * 2) 仅当 SQLite 尚未登记/采用 STATE 时，才回退到磁盘语义最新版 `STATE-*.md`（旧格式走显式兼容）；
- * 3) 无论来自快照还是磁盘，一律经 `parseStateLedger` 强校验表头、列数、集号、余额与主线章号。
+ * 1) 严格从项目 SQLite `采用` 表 + `冻结快照/` 读取已采用 STATE 快照（校验影子文件与磁盘未同步漂移）；
+ * 2) 严禁吞掉查库异常静默改读磁盘，严禁正常生产中磁盘回退或按文件名猜最新版；
+ * 3) 一律经 `parseStateLedger` 强校验表头、列数、集号、余额与主线章号。
  */
 export function loadAdoptedStateLedger(ctxOrDir, { allowLegacyCompact = true } = {}) {
   const projectDir = typeof ctxOrDir === 'string' ? ctxOrDir : ctxOrDir?.dir;
   if (!projectDir) throw Error('loadAdoptedStateLedger 缺少项目目录');
   const settingDirAbs = path.join(projectDir, '制作资料', '剧情与设定');
+  const diskFiles = pickLatestDiskStateFiles(settingDirAbs);
 
   let externalDb = typeof ctxOrDir === 'object' && ctxOrDir?.db ? ctxOrDir.db : null;
   let tempDb = null;
   const sqlitePath = path.join(projectDir, '项目数据库.sqlite');
   if (!externalDb && fs.existsSync(sqlitePath)) {
-    try {
-      tempDb = new DatabaseSync(sqlitePath, { readOnly: true });
-      externalDb = tempDb;
-    } catch {
-      tempDb = null;
+    tempDb = new DatabaseSync(sqlitePath, { readOnly: true });
+    externalDb = tempDb;
+  }
+
+  if (!externalDb) {
+    if (diskFiles.length > 0) {
+      throw Error(
+        `项目尚未初始化 SQLite 主源或未连接数据库，禁止绕过主源直接读取磁盘状态台账（${diskFiles.map(f => f.name).join('、')}）！`,
+      );
     }
+    return { found: false, sourceMode: 'adopted_snapshot', entries: [] };
   }
 
   const entries = [];
   try {
-    if (externalDb) {
-      let adoptedRows = [];
-      try {
-        adoptedRows = externalDb.prepare(`
-          SELECT c.资产编号, c.版本号, v.清单
-          FROM 采用 c
-          JOIN 资产 a ON a.编号 = c.资产编号
-          JOIN 版本 v ON v.资产编号 = c.资产编号 AND v.版本号 = c.版本号
-          WHERE a.类型 = 'STATE'
-          ORDER BY c.资产编号
-        `).all();
-      } catch {
-        adoptedRows = [];
-      }
+    const adoptedRows = externalDb.prepare(`
+      SELECT c.资产编号, c.版本号, v.清单
+      FROM 采用 c
+      JOIN 资产 a ON a.编号 = c.资产编号
+      JOIN 版本 v ON v.资产编号 = c.资产编号 AND v.版本号 = c.版本号
+      WHERE a.类型 = 'STATE'
+      ORDER BY c.资产编号
+    `).all();
 
-      if (adoptedRows.length > 0) {
-        const adoptedSrcMap = new Map();
-        for (const row of adoptedRows) {
-          const body = readFrozenSnapshotBody(projectDir, row.资产编号, row.版本号, row.清单);
-          const sf = body?.data?.source_file ? String(body.data.source_file).replace(/\\/g, '/') : null;
-          if (sf) adoptedSrcMap.set(row.资产编号, sf);
-          const snapSha = body?.data?.sha256 || null;
-          let content = typeof body?.data?.content === 'string' ? body.data.content : null;
-          const diskAbs = sf ? path.resolve(projectDir, sf) : null;
-          if (diskAbs && fs.existsSync(diskAbs)) {
-            const diskBytes = fs.readFileSync(diskAbs);
-            if (snapSha && sha256Bytes(diskBytes) !== snapSha) {
-              throw Error(`已采用 STATE 设定磁盘与冻结快照漂移 (${row.资产编号}@${row.版本号}: ${sf})，请先运行 接入 同步设定`);
-            }
-            if (content === null) content = diskBytes.toString('utf8');
-          }
-          if (content === null) {
-            throw Error(`已采用 STATE 快照缺少正文内容 (${row.资产编号}@${row.版本号})`);
-          }
-          const name = sf ? path.posix.basename(sf) : `${row.资产编号}@${row.版本号}`;
-          const parsed = parseStateLedger(content, { allowLegacyCompact });
-          if (!parsed.ok) {
-            throw Error(`STATE 状态库污染阻断 (${name})：${parsed.errors.join('；')}`);
-          }
-          entries.push({
-            sourceMode: 'adopted_snapshot',
-            assetId: row.资产编号,
-            version: row.版本号,
-            name,
-            rel: sf,
-            sourceDirAbs: diskAbs ? path.dirname(diskAbs) : settingDirAbs,
-            content,
-            parsed,
-          });
-        }
-        const shadowErrs = detectShadowSettingFiles(projectDir, adoptedSrcMap, { strictAllGroups: false });
-        if (shadowErrs.length > 0) {
-          throw Error(shadowErrs.join('；'));
-        }
-        return { found: true, sourceMode: 'adopted_snapshot', entries };
+    if (adoptedRows.length === 0) {
+      if (diskFiles.length > 0) {
+        throw Error(
+          `检测到磁盘存在未显式登记采用的 STATE 台账（${diskFiles.map(f => f.name).join('、')}）：新剧首次登记须显式通过「接入 同步设定 --请求」入库采用，已禁用磁盘回退与按文件名猜最新版！`,
+        );
       }
+      return { found: false, sourceMode: 'adopted_snapshot', entries: [] };
     }
+
+    const adoptedSrcMap = new Map();
+    for (const row of adoptedRows) {
+      const body = readFrozenSnapshotBody(projectDir, row.资产编号, row.版本号, row.清单);
+      const sf = body?.data?.source_file ? String(body.data.source_file).replace(/\\/g, '/') : null;
+      if (sf) adoptedSrcMap.set(row.资产编号, sf);
+      const snapSha = body?.data?.sha256 || null;
+      let content = typeof body?.data?.content === 'string' ? body.data.content : null;
+      const diskAbs = sf ? path.resolve(projectDir, sf) : null;
+      if (diskAbs && fs.existsSync(diskAbs)) {
+        const diskBytes = fs.readFileSync(diskAbs);
+        if (snapSha && sha256Bytes(diskBytes) !== snapSha) {
+          throw Error(`已采用 STATE 设定磁盘与冻结快照漂移 (${row.资产编号}@${row.版本号}: ${sf})，请先显式运行 接入 同步设定 --请求`);
+        }
+        if (content === null) content = diskBytes.toString('utf8');
+      }
+      if (content === null) {
+        throw Error(`已采用 STATE 快照缺少正文内容 (${row.资产编号}@${row.版本号})`);
+      }
+      const name = sf ? path.posix.basename(sf) : `${row.资产编号}@${row.版本号}`;
+      const parsed = parseStateLedger(content, { allowLegacyCompact });
+      if (!parsed.ok) {
+        throw Error(`STATE 状态库污染阻断 (${name})：${parsed.errors.join('；')}`);
+      }
+      entries.push({
+        sourceMode: 'adopted_snapshot',
+        assetId: row.资产编号,
+        version: row.版本号,
+        name,
+        rel: sf,
+        sourceDirAbs: diskAbs ? path.dirname(diskAbs) : settingDirAbs,
+        content,
+        parsed,
+      });
+    }
+    const shadowErrs = detectShadowSettingFiles(projectDir, adoptedSrcMap, { strictAllGroups: false });
+    if (shadowErrs.length > 0) {
+      throw Error(shadowErrs.join('；'));
+    }
+    return { found: true, sourceMode: 'adopted_snapshot', entries };
   } finally {
     if (tempDb) {
-      try { tempDb.close(); } catch { /* ignore */ }
+      try { tempDb.close(); } catch { /* ignore close */ }
     }
   }
-
-  const diskFiles = pickLatestDiskStateFiles(settingDirAbs);
-  if (!diskFiles.length) {
-    return { found: false, sourceMode: 'none', entries: [] };
-  }
-  for (const df of diskFiles) {
-    const content = fs.readFileSync(df.abs, 'utf8');
-    const parsed = parseStateLedger(content, { allowLegacyCompact });
-    if (!parsed.ok) {
-      throw Error(`STATE 状态库污染阻断 (${df.name})：${parsed.errors.join('；')}`);
-    }
-    entries.push({
-      sourceMode: 'disk_fallback',
-      assetId: null,
-      version: null,
-      name: df.name,
-      rel: `制作资料/剧情与设定/${df.name}`,
-      sourceDirAbs: path.dirname(df.abs),
-      content,
-      parsed,
-    });
-  }
-  return { found: true, sourceMode: 'disk_fallback', entries };
 }
 
 /**

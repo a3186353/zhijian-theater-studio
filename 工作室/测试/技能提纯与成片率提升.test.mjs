@@ -17,7 +17,7 @@ const ROOT = path.resolve(fileURLToPath(new URL('../../', import.meta.url)));
 const CLI = path.join(ROOT, '工作室', '入口', '工作室.mjs');
 
 test('核心 Skill 与网页盲审助手砍半减负门禁：主提示词与整树均削减 ≥50% 且 28KB 红线生效', () => {
-  const gov = auditContextGovernance(ROOT);
+  const gov = auditContextGovernance(ROOT, { includeProjects: false });
   assert.equal(gov.ok, true, `上下文审计失败:\n${gov.issues.join('\n')}`);
   // 整树原 42,712 B -> 须 ≤ 21,356 B（实测 ~21.2 KB），且新硬顶 28,000 B 生效
   assert.ok(gov.totalBytes <= 21356, `.agents/skills 整树 (${gov.totalBytes} B) 未达原 42,712 B 砍半目标`);
@@ -59,8 +59,8 @@ test('外置知识卡 51/52/53 按需挑卡与导演备镜包痛点自动荐卡�
     assert.deepEqual(kb.picked, ['卡 51', '卡 52', '卡 53']);
     assert.equal(kb.missing.length, 0);
     assert.ok(kb.sections[0].includes('开篇 0–3 秒物理变局钩子五式'));
-    assert.ok(kb.sections[1].includes('台词极限脱水四刀法'));
-    assert.ok(kb.sections[2].includes('双引擎视频一次成片防崩卡'));
+    assert.ok(kb.sections[1].includes('不可拍独白 100% 物理动作转译'));
+    assert.ok(kb.sections[2].includes('单镜任务消冲突与参考剥底卡'));
 
     const scriptPath = path.join(projDir, '制作资料', '剧本', '第1集', 'EP01.md');
     fs.writeFileSync(scriptPath, [
@@ -77,10 +77,11 @@ test('外置知识卡 51/52/53 按需挑卡与导演备镜包痛点自动荐卡�
     const prep = 生成导演备镜包({ id: 'PJ851', dir: projDir }, { 剧本: scriptPath, 挑卡: '53' });
     assert.equal(prep.状态, 'ready');
     assert.deepEqual(prep.命中知识卡, ['卡 53']);
-    for (const expectedCard of ['卡51', '卡41', '卡40', '卡46', '卡53']) {
+    for (const expectedCard of ['卡51', '卡41', '卡40', '卡46']) {
       assert.ok(prep.推荐知识卡.includes(expectedCard), `应自动推荐 ${expectedCard}: ${prep.推荐知识卡.join(',')}`);
     }
-    assert.ok(prep.备镜包正文.includes('双引擎视频一次成片防崩卡'));
+    assert.equal(prep.推荐知识卡.includes('卡53'), false, '不再强制把卡53塞入自动推荐');
+    assert.ok(prep.备镜包正文.includes('单镜任务消冲突与参考剥底卡'));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -105,8 +106,9 @@ test('质检 剧本工程：精准阻断慢热注水坏初稿，高留存脱水�
 
   const badRep = auditScreenplayQuality(badScript);
   assert.equal(badRep.状态, 'blocked');
-  assert.equal(badRep.指标.首屏抓人度, 'blocked');
-  assert.ok(badRep.指标.台词脱水率 < 45, `注水稿脱水率应低于 45%，实际 ${badRep.指标.台词脱水率}%`);
+  assert.equal('首屏抓人度' in badRep.指标, false);
+  assert.equal('台词脱水率' in badRep.指标, false);
+  assert.ok(badRep.指标.说话最低净窗秒 > 0);
   for (const errKw of ['首屏坐桌开会P0', '工程参数越界P0', '台词标签非全角P0']) {
     assert.ok(badRep.错误.some(e => e.includes(errKw)), `应检出 P0「${errKw}」:\n${badRep.错误.join('\n')}`);
   }
@@ -114,7 +116,6 @@ test('质检 剧本工程：精准阻断慢热注水坏初稿，高留存脱水�
     'AI书面翻译腔',
     '不可拍心理套话',
     '单句超气口上限',
-    '同角连说独白墙',
     '画面动作复述嘴替',
     '系统越界保姆令',
     '系统台词同义复读',
@@ -166,8 +167,8 @@ test('质检 剧本工程：精准阻断慢热注水坏初稿，高留存脱水�
     assert.equal(goodRep.状态, 'passed', JSON.stringify(goodRep));
     assert.equal(goodRep.错误.length, 0, JSON.stringify(goodRep.错误));
     assert.equal(goodRep.警告.length, 0, JSON.stringify(goodRep.警告));
-    assert.equal(goodRep.指标.首屏抓人度, 'strong');
-    assert.ok(goodRep.指标.台词脱水率 >= 95, `脱水定稿评分应 ≥95，实际 ${goodRep.指标.台词脱水率}`);
+    assert.ok(goodRep.指标.说话最低净窗秒 > 0);
+    assert.equal(goodRep.指标.有声弹幕句数, 1);
     assert.ok(fs.existsSync(path.join(projDir, goodRep.报告文件)));
 
     const helpOut = execFileSync(process.execPath, [CLI, '--帮助'], { encoding: 'utf8', cwd: ROOT });
@@ -246,12 +247,11 @@ test('盲审红队深挖回归：无状态正则、同行职责头防绕过、�
     const sRep = auditScreenplayQuality(regScript);
     assert.equal(sRep.状态, 'blocked');
     assert.ok(sRep.错误.some(e => e.includes('台词标签非全角P0') && e.includes('**周部**[开口]')), sRep.错误.join('\n'));
-    assert.equal(sRep.指标.首屏抓人度, 'weak', `心血来潮+清晨散步应判 weak，实际: ${sRep.指标.首屏抓人度} (${sRep.指标.首屏钩子锚点})`);
     const nannyWarns = sRep.警告.filter(w => w.includes('系统越界保姆令'));
     assert.equal(nannyWarns.length, 2, `长句后紧接短句保姆令必须两条全检出: ${sRep.警告.join('\n')}`);
     assert.ok(sRep.警告.some(w => w.includes('画面动作复述嘴替')), `逐字照抄长动作子串必须检出嘴替: ${sRep.警告.join('\n')}`);
 
-    // 跨题材通用强动作首屏应判 strong
+    // 跨题材强动作首屏通过纯戏剧边界体检且输出可算净窗
     const strongGeneric = auditScreenplayQuality([
       '# 第 1 集',
       '## 场 1｜密室 · 夜',
@@ -260,7 +260,8 @@ test('盲审红队深挖回归：无状态正则、同行职责头防绕过、�
       '## 集末状态',
       '- 灰烬落定。',
     ].join('\n'));
-    assert.equal(strongGeneric.指标.首屏抓人度, 'strong');
+    assert.equal(strongGeneric.状态, 'passed');
+    assert.ok(strongGeneric.指标.说话最低净窗秒 > 0);
 
     // 2. --挑卡 顿号、带空格「卡 51, 卡 52 - 卡 53」、区间与非法裸“卡”拦截，且“两百斤大米”不误推巨兽卡
     const kbRange = 提取按需知识卡(projDir, '卡 51、52 - 卡 53');

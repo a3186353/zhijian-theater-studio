@@ -392,7 +392,7 @@ test('MCP Stdio 通信闭环：彻底无查额度、默认极简零多余点击�
     const clientSafetyOk = createMcpStdioClient({
       command: process.execPath,
       args: [mockScript],
-      env: { MOCK_FORCED_REPLIES: JSON.stringify(['抱歉，我无法处理包含暴力伤害的内容，这不符合安全政策。', '<<<MEDIA_AUDIT_JSON>>>{"verdict":"PASS","items":[]}<<<END_MEDIA_AUDIT_JSON>>>']) },
+      env: { MOCK_FORCED_REPLIES: JSON.stringify(['抱歉，我无法处理包含暴力伤害的内容，这不符合安全政策。', '<<<MEDIA_AUDIT_JSON>>>{"verdict":"PASS","items":[{"clip_id":"combat.mp4","tier":"1_keep"}]}<<<END_MEDIA_AUDIT_JSON>>>']) },
     });
     try {
       const { data: safeRecovered } = await requestReviewViaMcp(

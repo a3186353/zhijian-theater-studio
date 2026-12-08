@@ -2,6 +2,25 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { 本地路径, 解析项目输入路径, 读取项目同步规则 } from './存储.mjs';
+import { 解析主源设定文件列表 } from './编剧备稿.mjs';
+import {
+  arabicNumberToChineseReading,
+  classifyScreenplayDanmakuQuoteLine,
+  countPureSpokenChars,
+  normalizeLF,
+  parseDialogueLine,
+  parseScreenplayMarkdown,
+  PUNCT_AND_SPACE_RE,
+  resolveCanonicalSceneTarget,
+} from './剧本解析.mjs';
+
+export {
+  arabicNumberToChineseReading,
+  countPureSpokenChars,
+  normalizeLF,
+  parseDialogueLine,
+  PUNCT_AND_SPACE_RE,
+};
 import {
   buildLeakedMetaRegex,
   compileOiiOiiPromptTags,
@@ -45,17 +64,13 @@ export const SCRIPT_ATTACHMENT_OPENING =
 export const STORYBOARD_REVIEW_OPENING =
   '这是本集漫剧的视频分镜提示词草稿，请使用漫剧分镜质检助手帮我核查优化：重点检查 20 秒双端分工、说话语速窗口、参考素材槽位、画面构图留白与表述纯净度，并按约定格式输出可回填的 <<<SHOT_PATCH>>> 修订块。';
 
-const PUNCT_AND_SPACE_RE = /[\s\u3000，,。\.！!？?、；;：:“”"‘’'（）()【】\[\]「」『』《》<>—\-–…·~`]/gu;
-
 export const SCRIPT_ENGINEERING_LEAK_RE =
   /(?:(?:焦距|焦段|等效|镜头|切至?|推至?|拉至?)\s*(?:14|16|18|24|28|35|50|65|85|105|135)\s*mm\b(?![\s　]*(?:螺|钢|铁|管|绳|板|钉|扳手|口径|机炮|炮|弹|刃|刀))|\b(?:14|16|18|24|28|35|50|65|85|105|135)\s*mm\s*(?:镜头|焦段|焦距|广角|定焦|长焦|微距|(?:大|极|中|超)?(?:特写|远景|全景|中景|近景)|缓推|急推|跟拍|环绕|固定|切))|\b(?:EP\d+-(?:SEG|NEW|SUP|S)\d+[A-Z]{0,2}|SC\d{2,}|SEG\d{2,}|MEDIA-\d+|UI_M\d+|OpenFilm|BreezeBlue|Magi-?2|Seedance|ov_live_hud|live_hud|loc_badge|sys_bar|track_vo_\w+|timeline\.json|film\.html)\b|@(?:图片|音频|视频)\d+|\{\{\s*ref\s+\d+\s*\}\}|防穿模|衣面洁净如初/iu;
 
-const DEFAULT_FOREIGN_DANMAKU_RE = /\[(?:西方|外网|海外)[^\]]*\]|洋腔|塑料中文/u;
+const DEFAULT_FOREIGN_DANMAKU_RE = /\[(?:西方|外网|海外|星旗|海东|北熊|西半岛|南亚)[^\]]*\]|洋腔|塑料中文/u;
 
 const DEFAULT_COSTUME_LOCK_KEYWORDS = ['衣装', '服装锁定', '造型', '禁换装'];
 const DEFAULT_AUDIT_REDLINE_KEYWORDS = ['禁鲜红人血', '禁开膛破肚', '禁露点走光', '严禁提前', '遮挡', '借位'];
-
-const DIALOGUE_LINE_RE = /^\*\*([^*〔\n]+?)(?:〔([^〕\n]+)〕\*\*|\*\*\s*〔([^〕\n]+)〕)(?:[：:\s　]*)(.*)$/u;
 
 function escapeRegExp(str) {
   return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -81,16 +96,6 @@ function buildMixedPatternRegex(entries, fallbackRe = null, flags = 'u') {
     }
   }
   return parts.length ? new RegExp(parts.join('|'), flags) : fallbackRe;
-}
-
-export function parseDialogueLine(trimmedLine) {
-  const m = String(trimmedLine ?? '').trim().match(DIALOGUE_LINE_RE);
-  if (!m) return null;
-  const speaker = m[1].trim();
-  const mode = (m[2] ?? m[3] ?? '').trim();
-  const spoken = (m[4] ?? '').trim();
-  if (!speaker || !mode) return null;
-  return { speaker, mode, spoken };
 }
 
 export function resolveBlindReviewRedactions(syncPolicy = {}) {
@@ -181,87 +186,12 @@ const SPOKEN_QUOTE_PREFIX_RE =
 
 const TIMED_TOKEN_RE = /(\d+(?:\.\d+)?)\s*(?:秒|s)?\s*[—\-–~至]\s*(\d+(?:\.\d+)?)\s*(?:秒|s(?![a-zA-Z]))|(?:第\s*)?(\d+(?:\.\d+)?)\s*(?:秒|s(?![a-zA-Z]))(?:\s*起)?/giu;
 
-export function normalizeLF(text) {
-  return String(text ?? '').replace(/^\uFEFF/u, '').replace(/\r\n?/g, '\n');
-}
-
 function detectEol(raw) {
   return String(raw ?? '').includes('\r\n') ? '\r\n' : '\n';
 }
 
 function restoreEol(lfText, eol) {
   return eol === '\r\n' ? lfText.replace(/\n/g, '\r\n') : lfText;
-}
-
-const ZH_DIGITS = ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九'];
-const ZH_SMALL_UNITS = ['', '十', '百', '千'];
-
-function fourDigitsToZh(num) {
-  let n = Math.floor(num);
-  if (n === 0) return '零';
-  const digits = [Math.floor(n / 1000) % 10, Math.floor(n / 100) % 10, Math.floor(n / 10) % 10, n % 10];
-  let out = '';
-  let needZero = false;
-  for (let i = 0; i < 4; i++) {
-    const d = digits[i];
-    const unitIdx = 3 - i;
-    if (d === 0) {
-      if (out) needZero = true;
-    } else {
-      if (needZero) {
-        out += '零';
-        needZero = false;
-      }
-      if (d === 1 && unitIdx === 1 && !out) {
-        out += '十';
-      } else {
-        out += ZH_DIGITS[d] + ZH_SMALL_UNITS[unitIdx];
-      }
-    }
-  }
-  return out;
-}
-
-function intToChineseReading(intStr) {
-  const clean = intStr.replace(/^0+(?=\d)/u, '');
-  if (!clean || /^0+$/u.test(clean)) return '零';
-  if (clean.length > 12) return clean.replace(/\d/gu, d => ZH_DIGITS[Number(d)]);
-  const num = Number(clean);
-  if (!Number.isSafeInteger(num)) return clean.replace(/\d/gu, d => ZH_DIGITS[Number(d)]);
-  const yi = Math.floor(num / 1e8);
-  const wan = Math.floor((num % 1e8) / 1e4);
-  const ge = num % 1e4;
-  let res = '';
-  if (yi > 0) res += `${fourDigitsToZh(yi)}亿`;
-  if (wan > 0) {
-    if (yi > 0 && wan < 1000) res += '零';
-    res += `${fourDigitsToZh(wan)}万`;
-  }
-  if (ge > 0) {
-    if ((yi > 0 || wan > 0) && ge < 1000) res += '零';
-    res += fourDigitsToZh(ge);
-  }
-  return res || '零';
-}
-
-export function arabicNumberToChineseReading(text) {
-  const withoutThousands = String(text ?? '').replace(/(?<=\d),(?=\d{3}(?!\d))/gu, '');
-  return withoutThousands.replace(/\d+(?:\.\d+)?/gu, (numStr, offset, whole) => {
-    const nextChar = whole[offset + numStr.length] ?? '';
-    if (!numStr.includes('.') && numStr.length === 4 && nextChar === '年') {
-      return [...numStr].map(ch => ZH_DIGITS[Number(ch)]).join('');
-    }
-    if (numStr.includes('.')) {
-      const [intPart, decPart] = numStr.split('.');
-      const decRead = [...decPart].map(ch => ZH_DIGITS[Number(ch)]).join('');
-      return `${intToChineseReading(intPart)}点${decRead}`;
-    }
-    return intToChineseReading(numStr);
-  });
-}
-
-export function countPureSpokenChars(text) {
-  return arabicNumberToChineseReading(text).replace(PUNCT_AND_SPACE_RE, '').length;
 }
 
 /**
@@ -412,37 +342,6 @@ function resolveUserPath(projectDir, inputPath, label = '文件路径') {
   return 解析项目输入路径(projectDir, inputPath, `请提供 ${label}。`);
 }
 
-export function pickLatestMarkdownFiles(dirAbs, pattern) {
-  if (!fs.existsSync(dirAbs)) return [];
-  const files = fs.readdirSync(dirAbs)
-    .filter(name => pattern.test(name))
-    .sort()
-    .map(name => ({ name, abs: path.join(dirAbs, name) }));
-  const groups = new Map();
-  const parseSemver = name => {
-    const m = name.match(/_v?(\d+(?:\.\d+)*)\.md$/iu);
-    return m ? m[1].split('.').map(Number) : [0];
-  };
-  const cmpVer = (a, b) => {
-    const len = Math.max(a.length, b.length);
-    for (let i = 0; i < len; i++) {
-      const d = (a[i] ?? 0) - (b[i] ?? 0);
-      if (d !== 0) return d;
-    }
-    return 0;
-  };
-  for (const f of files) {
-    const idMatch = f.name.match(/^([A-Z]+-\d+)(?:_|\.|$)/iu);
-    const key = idMatch ? idMatch[1].toUpperCase() : f.name.replace(/_v?\d+(?:\.\d+)*\.md$/iu, '').toUpperCase();
-    const ver = parseSemver(f.name);
-    const prev = groups.get(key);
-    if (!prev || cmpVer(ver, prev.ver) > 0 || (cmpVer(ver, prev.ver) === 0 && f.name > prev.file.name)) {
-      groups.set(key, { file: f, ver });
-    }
-  }
-  return [...groups.values()].map(g => g.file).sort((a, b) => a.name.localeCompare(b.name));
-}
-
 function resolveStudioRoot(projectDir) {
   return path.resolve(projectDir, '..', '..');
 }
@@ -458,101 +357,43 @@ function writeBackupFile(projectDir, origAbs, tag = 'backup') {
 }
 
 /**
- * 解析并统计本地纯戏剧分场剧本的有声台词与弹幕容量。
+ * 基于唯一剧本解析器统计本地纯戏剧分场剧本的有声台词与弹幕容量。
  */
-export function analyzeScriptCapacity(scriptText, redactions = {}) {
-  const foreignDanmakuRe = redactions?.foreignDanmakuRe || DEFAULT_FOREIGN_DANMAKU_RE;
-  const lines = normalizeLF(scriptText).split('\n');
-  let curScene = '序言';
-  let inFooter = false;
-  let dialogueChars = 0;
-  let danmakuChars = 0;
-  const dialogueLines = [];
-  const voicedDanmakuLines = [];
-  let silentDanmakuLines = 0;
-  const longLines = [];
-  const onCamLongLines = [];
-  const offScreenLongLines = [];
+export function analyzeScriptCapacity(scriptText, redactions = {}, syncPolicy = {}) {
+  const foreignDanmakuRe = redactions?.foreignDanmakuRe || null;
+  const parsed = parseScreenplayMarkdown(scriptText, {
+    syncPolicy,
+    foreignDanmakuRe,
+    allowHeaderlessSnippet: true,
+  });
+
+  const dialogueLines = parsed.dialogueLines;
+  const voicedDanmakuLines = parsed.voicedDanmakuLines;
+  const onCamLongLines = dialogueLines.filter(d => !d.isOffScreen && d.breathExceeded);
+  const offScreenLongLines = dialogueLines.filter(d => d.isOffScreen && d.breathExceeded);
+  const longLines = [...onCamLongLines, ...offScreenLongLines];
   const foreignDanmakuWarnings = [];
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    const trimmed = line.trim();
-    const h2 = trimmed.match(/^##\s+(.+)$/u);
-    if (h2) {
-      if (/集末状态|原著.*对照|知识库挑卡/u.test(h2[1])) {
-        inFooter = true;
-      } else {
-        inFooter = false;
-        curScene = h2[1].split(/[\s　]+/u).slice(0, 2).join(' ').trim();
-      }
-      continue;
-    }
-    if (inFooter) continue;
-
-    // 1. 正场台词：**角色〔发声方式〕**　台词（兼容 **角色**〔发声方式〕：台词）
-    const dlg = parseDialogueLine(trimmed);
-    if (dlg && dlg.spoken) {
-      const { speaker, mode, spoken: text } = dlg;
-      const pureLen = countPureSpokenChars(text);
-      dialogueChars += pureLen;
-      const isOffScreen = /闭口|OS|内心|画外|贴耳|广播/iu.test(mode);
-      const item = { lineNo: i + 1, scene: curScene, speaker, mode, text, pureLen, isOffScreen };
-      dialogueLines.push(item);
-      const onCamBreathMax = Number(DEFAULT_PROMPT_POLICY.对白气口上限?.画内开口) || 24;
-      const offScreenBreathMax = Number(DEFAULT_PROMPT_POLICY.对白气口上限?.['画外与OS']) || 30;
-      if (isOffScreen) {
-        if (pureLen > offScreenBreathMax) {
-          offScreenLongLines.push(item);
-          longLines.push(item);
-        }
-      } else if (pureLen > onCamBreathMax) {
-        onCamLongLines.push(item);
-        longLines.push(item);
-      }
-      continue;
-    }
-
-    // 2. 后期公播弹幕层（区分 有声 vs 无声滚动，同时兼容模板/样板中的单行 `> **后期公播弹幕层...**：...` 写法）
-    if (/^>\s*-\s*无声滚动/u.test(trimmed)) {
-      silentDanmakuLines++;
-      continue;
-    }
-    const isVoicedBullet = /^>\s*-\s*有声(?:[\s`：:（(\[【]|弹幕)/u.test(trimmed);
-    const isSingleLineDanmaku = !isVoicedBullet && /^>\s*\*\*后期公播弹幕层[^*]*\*\*[：:\s]+(.+)$/u.test(trimmed);
-    if (isVoicedBullet || isSingleLineDanmaku) {
-      if (isSingleLineDanmaku && /无声(?:滚动)?/u.test(trimmed) && !/有声/u.test(trimmed)) {
-        silentDanmakuLines++;
-        continue;
-      }
-      const quotes = [...trimmed.matchAll(/「([^」]+)」|“([^”]+)”/gu)].map(m => m[1] ?? m[2]);
-      const spoken = quotes.join('');
-      const pureLen = countPureSpokenChars(spoken);
-      if (pureLen > 0) {
-        danmakuChars += pureLen;
-        const isForeign = foreignDanmakuRe.test(trimmed);
-        const item = { lineNo: i + 1, scene: curScene, text: spoken, pureLen, isForeign };
-        voicedDanmakuLines.push(item);
-        if (isForeign && pureLen > 10) {
-          foreignDanmakuWarnings.push(item);
-        } else if (!isForeign && pureLen > 30) {
-          const dmItem = { ...item, speaker: '有声弹幕', mode: '弹幕', isOffScreen: true };
-          offScreenLongLines.push(dmItem);
-          longLines.push(dmItem);
-        }
-      }
+  for (const dm of voicedDanmakuLines) {
+    if (dm.isForeign && dm.pureLen > 10) {
+      foreignDanmakuWarnings.push(dm);
+    } else if (!dm.isForeign && dm.pureLen > 30) {
+      const dmItem = { ...dm, speaker: '有声弹幕', mode: '弹幕', isOffScreen: true };
+      offScreenLongLines.push(dmItem);
+      longLines.push(dmItem);
     }
   }
 
-  const spokenTotal = dialogueChars + danmakuChars;
   return {
-    spokenTotal,
-    dialogueChars,
-    danmakuChars,
+    baseSha256: parsed.baseSha256,
+    scenes: parsed.scenes,
+    spokenTotal: parsed.totals.spokenTotalChars,
+    dialogueChars: parsed.totals.spokenChars,
+    danmakuChars: parsed.totals.voicedDanmakuChars,
     spokenSentenceCount: dialogueLines.length + voicedDanmakuLines.length,
     dialogueLines,
     voicedDanmakuLines,
-    silentDanmakuLines,
+    silentDanmakuLines: parsed.totals.silentDanmakuCount,
     longLines,
     onCamLongLines,
     offScreenLongLines,
@@ -969,11 +810,13 @@ function extractRoleVoiceAnchors(projectDir, blindScriptBody, dialogueLines = []
   return anchors;
 }
 
-function extractWorldMapping(projectDir) {
+function extractWorldMapping(ctxOrDir) {
+  const isCtx = Boolean(ctxOrDir && typeof ctxOrDir === 'object' && ctxOrDir.dir);
+  const projectDir = isCtx ? ctxOrDir.dir : String(ctxOrDir);
   const settingDir = path.join(projectDir, '制作资料', '剧情与设定');
-  const worldFiles = pickLatestMarkdownFiles(settingDir, /^WORLD-.*\.md$/iu);
-  if (!worldFiles.length) return { pairs: [], targetListText: '' };
-  const raw = normalizeLF(fs.readFileSync(worldFiles[0].abs, 'utf8'));
+  const adoptedWorlds = 解析主源设定文件列表(ctxOrDir, settingDir, 'WORLD', /^WORLD-.*\.md$/iu);
+  if (!adoptedWorlds.length) return { pairs: [], targetListText: '' };
+  const raw = normalizeLF(adoptedWorlds[0].content || '');
   const pairs = [];
   const targets = [];
   let inTable = false;
@@ -1004,22 +847,33 @@ function extractWorldMapping(projectDir) {
   };
 }
 
+function inferBaseVersionFromPath(fileAbs, explicitVer = null) {
+  if (explicitVer && String(explicitVer).trim()) return String(explicitVer).trim();
+  const base = path.basename(String(fileAbs || ''), path.extname(String(fileAbs || '')));
+  const m = base.match(/(?:_|v)(\d+\.\d+\.\d+)$/iu);
+  return m ? m[1] : null;
+}
+
 /**
  * 能力 1：导出【剧本送审数据包】（干净盲审正文：剥离版本背书/戏眼/对照清单 + 内存脱敏原著切片 + 跨章钩子核对区）。
  */
 export function 导出剧本盲审包(ctx, r = {}) {
   const scriptAbs = resolveUserPath(ctx.dir, r.剧本, '--剧本');
-  const scriptRaw = normalizeLF(fs.readFileSync(scriptAbs, 'utf8')).trim();
+  const origRaw = fs.readFileSync(scriptAbs, 'utf8');
+  const origLF = normalizeLF(origRaw);
+  const scriptRaw = origLF.trim();
   const blindScriptBody = stripScriptForBlindReview(scriptRaw).trim();
   const syncPolicy = loadProjectSyncPolicy(ctx.dir);
   const redactions = resolveBlindReviewRedactions(syncPolicy);
   const aspectRatio = syncPolicy.aspectRatio || '16:9';
-  const capacity = analyzeScriptCapacity(blindScriptBody, redactions);
+  const capacity = analyzeScriptCapacity(origLF, redactions, syncPolicy);
+  const baseSha256 = capacity.baseSha256;
+  const baseVersion = inferBaseVersionFromPath(scriptAbs, r.底稿版本);
   const targetSec = r.目标时长 ? Number(r.目标时长) : null;
   const epType = r.类型 || '连载追更集';
   const epLabel = r.集 || (blindScriptBody.match(/^#\s+([^\n]+)/u)?.[1]?.trim() ?? path.basename(scriptAbs, '.md'));
-  const prevEpSummary = extractPrevStateSummary(ctx.dir, r.上集, epLabel);
-  const worldMap = extractWorldMapping(ctx.dir);
+  const prevEpSummary = extractPrevStateSummary(ctx, r.上集, epLabel);
+  const worldMap = extractWorldMapping(ctx);
   const objectiveLocks = extractObjectiveScriptLocks(scriptRaw, worldMap.pairs, redactions);
   const worldPairs = [...worldMap.pairs];
   for (const fb of redactions.worldFallbackPairs) {
@@ -1052,9 +906,11 @@ export function 导出剧本盲审包(ctx, r = {}) {
     ? capacity.foreignDanmakuWarnings.map(x => `L${x.lineNo}[${x.pureLen}字]「${x.text}」`).join('、')
     : '无';
 
+  const sceneIdSummary = capacity.scenes.map(sc => `${sc.sceneId}=场 ${sc.sceneNum}`).join('、');
   const microEnvelopeLines = [
     '## 一、【剧集微封】（本地代码确定性统计，请优先采信本区数字）',
     `- **集数与定位**：${epLabel}（${epType}）｜ 画幅：**${aspectRatio}** ｜ 目标时长：${targetSec ? `**${targetSec} 秒**` : '按剧本估时（常规 90–140s / 高潮上限 150s）'}`,
+    `- **底稿核验锚点**：\`base_sha256=${baseSha256}\`${baseVersion ? ` ｜ \`base_version=${baseVersion}\`` : ''}${sceneIdSummary ? ` ｜ 送审场次ID：${sceneIdSummary}` : ''}`,
     `- **本地实测容量**：全集纯有声净字数 **${capacity.spokenTotal} 字**（已折算数字读音；正场台词 ${capacity.dialogueChars} 字 / ${capacity.dialogueLines.length} 句 ＋ 有声弹幕 ${capacity.danmakuChars} 字 / ${capacity.voicedDanmakuLines.length} 条；另有无声滚动弹幕 ${capacity.silentDanmakuLines} 条）｜ 仅纯念词约 ${estSpeakMin}–${estSpeakMax}s（按 4.5–5.5 字/秒）｜ 全集均速：${avgRateStr}`,
     `- **气口参考提示（仅作换气参考，自然顺口即过）**：镜头前〔开口〕超 24 字：${formatLineList(capacity.onCamLongLines)} ｜ 画外/系统/闭口 OS 超 30 字：${formatLineList(capacity.offScreenLongLines)} ｜ 涉外有声弹幕超 10 字：${foreignWarnBrief}`,
     `- **前情末态与衔接**：${prevEpSummary}`,
@@ -1180,9 +1036,13 @@ export function 导出剧本盲审包(ctx, r = {}) {
     状态: 'ready',
     项目编号: ctx.id,
     剧本来源: path.relative(ctx.dir, scriptAbs).replace(/\\/g, '/'),
+    底稿哈希: baseSha256,
+    底稿版本: baseVersion,
     画幅: aspectRatio,
     纯有声总字数: capacity.spokenTotal,
+    正场台词句数: capacity.dialogueLines.length,
     正场台词字数: capacity.dialogueChars,
+    有声弹幕句数: capacity.voicedDanmakuLines.length,
     有声弹幕字数: capacity.danmakuChars,
     两档气口长句数: capacity.longLines.length,
     画内超24字长句数: capacity.onCamLongLines.length,
@@ -1208,47 +1068,128 @@ function parseTagAttrs(attrStr) {
   return attrs;
 }
 
+function matchesSha256Anchor(declared, actual) {
+  const clean = String(declared || '').trim().toLowerCase();
+  const full = String(actual || '').trim().toLowerCase();
+  if (!clean) return true;
+  if (!/^[a-f0-9]{12,64}$/u.test(clean)) return false;
+  return full === clean || full.startsWith(clean);
+}
+
 export function parseSearchReplacePairs(body) {
+  const lfBody = normalizeLF(body);
+  if (/<<<\s*(?:END_)?(?:SCRIPT_PATCH|SCRIPT_VERDICT|SHOT_PATCH|SHOT_VERDICT|PROMPT_BODY|MEDIA_AUDIT_JSON)\b/u.test(lfBody)) {
+    throw Error('SEARCH/REPLACE 块内混入外层未闭合机器标记（疑似前块截断），已硬阻断。');
+  }
+  const openSearchCount = (lfBody.match(/<<<SEARCH>>>/gu) || []).length;
+  const openReplaceCount = (lfBody.match(/<<<REPLACE>>>/gu) || []).length;
+  if (openSearchCount !== openReplaceCount) {
+    throw Error(`SEARCH/REPLACE 块截断或不成对（SEARCH=${openSearchCount}, REPLACE=${openReplaceCount}）。`);
+  }
   const pairs = [];
   const re = /<<<SEARCH>>>\n([\s\S]*?)\n<<<REPLACE>>>(?:\n([\s\S]*?))?(?=\n<<<SEARCH>>>|$)/gu;
-  for (const m of body.matchAll(re)) {
-    pairs.push({ search: m[1], replace: m[2] ?? '' });
+  for (const m of lfBody.matchAll(re)) {
+    const search = m[1];
+    const replace = m[2] ?? '';
+    if (/<<<[A-Z_]{2,}/u.test(search) || /<<<[A-Z_]{2,}/u.test(replace)) {
+      throw Error('SEARCH/REPLACE 文本内部包含未闭合机器标记（疑似前块截断），已硬阻断。');
+    }
+    pairs.push({ search, replace });
+  }
+  if (pairs.length !== openSearchCount) {
+    throw Error('SEARCH/REPLACE 块结构损坏或截断（标记须独占一行）。');
+  }
+  const residual = lfBody.replace(re, '');
+  if (/<<<\s*(?:SEARCH|REPLACE)|<<<[A-Z_]{2,}/u.test(residual)) {
+    throw Error('SEARCH/REPLACE 块内部残留未闭合或截断的机器标记。');
   }
   return pairs;
 }
 
-/**
- * 解析网页 Skill 1 返回的 SCRIPT_PATCH 块（支持单块多组 SEARCH/REPLACE 与同 scene 多块叠加）。
- */
-export function parseScriptPatches(replyText) {
+function parseScriptReplyEnvelope(replyText) {
   const lf = normalizeLF(replyText);
+  if (!lf.trim()) {
+    throw Error('剧本盲审回执为空，严禁空回执放行。');
+  }
+  const openPatchCount = (lf.match(/<<<SCRIPT_PATCH\b/gu) || []).length;
+  const closePatchCount = (lf.match(/<<<END_SCRIPT_PATCH>>>/gu) || []).length;
+  if (openPatchCount !== closePatchCount) {
+    throw Error(`剧本盲审回执存在截断或未闭合的 <<<SCRIPT_PATCH>>> 标记（open=${openPatchCount}, close=${closePatchCount}），已硬阻断。`);
+  }
   const patches = [];
   const blockRe = /<<<SCRIPT_PATCH\b([^>]*)>>>\n([\s\S]*?)\n<<<END_SCRIPT_PATCH>>>/gu;
   for (const m of lf.matchAll(blockRe)) {
     const attrs = parseTagAttrs(m[1]);
     const mode = (attrs.mode || 'replace').toLowerCase();
-    const scene = attrs.scene || '';
+    const scene = String(attrs.scene || '').trim();
+    if (!scene) {
+      throw Error('SCRIPT_PATCH 缺少必需的送审场次标识 scene="..."（严禁无目标场次模糊回填）。');
+    }
+    const baseSha256 = String(attrs.base_sha256 || '').trim();
+    const baseVersion = String(attrs.base_version || '').trim();
     const body = m[2];
+    if (/<<<\s*(?:END_)?(?:SCRIPT_PATCH|SCRIPT_VERDICT|SHOT_PATCH|SHOT_VERDICT|MEDIA_AUDIT_JSON)\b/u.test(body)) {
+      throw Error(`SCRIPT_PATCH (scene="${scene}") 内部混入未闭合外层机器标记（疑似前块截断），已硬阻断。`);
+    }
     if (mode === 'replace') {
       const pairs = parseSearchReplacePairs(body);
       if (!pairs.length) {
         throw Error(`SCRIPT_PATCH (scene="${scene}") 未找到合法的 <<<SEARCH>>>...<<<REPLACE>>> 成对块。`);
       }
-      patches.push({ mode: 'replace', scene, pairs });
+      patches.push({ mode: 'replace', scene, baseSha256, baseVersion, pairs });
     } else if (mode === 'scene') {
+      if (/<<<\s*(?:SEARCH|REPLACE)|<<<[A-Z_]{2,}/u.test(body)) {
+        throw Error(`SCRIPT_PATCH (mode="scene", scene="${scene}") 内含非法或截断标记。`);
+      }
       if (!body.trim()) {
         throw Error(`SCRIPT_PATCH (mode="scene", scene="${scene}") 场次替换正文不能为空。`);
       }
-      patches.push({ mode: 'scene', scene, content: body.trim() });
+      patches.push({ mode: 'scene', scene, baseSha256, baseVersion, content: body.trim() });
     } else {
       throw Error(`不支持的 SCRIPT_PATCH mode="${mode}"（仅支持 replace 或 scene）。`);
     }
   }
-  return patches;
+  if (patches.length !== openPatchCount) {
+    throw Error('剧本盲审回执存在截断或结构损坏的 <<<SCRIPT_PATCH>>> 块，已硬阻断。');
+  }
+
+  let verdict = null;
+  const verdictRe = /<<<SCRIPT_VERDICT\b([^>]*?)\/?>>>/gu;
+  const verdictMatches = [...lf.matchAll(verdictRe)];
+  if (verdictMatches.length > 1) {
+    throw Error('剧本盲审回执包含多个 <<<SCRIPT_VERDICT>>> 结论块，单份回执只允许唯一机器结论。');
+  }
+  for (const vm of verdictMatches) {
+    const vAttrs = parseTagAttrs(vm[1]);
+    const v = String(vAttrs.verdict || '').trim().toUpperCase();
+    if (!['PASS', 'REJECT'].includes(v)) {
+      throw Error(`无效的 SCRIPT_VERDICT verdict="${vAttrs.verdict}"（仅支持 PASS 或 REJECT）。`);
+    }
+    verdict = {
+      verdict: v,
+      baseSha256: String(vAttrs.base_sha256 || '').trim(),
+      baseVersion: String(vAttrs.base_version || '').trim(),
+      summary: String(vAttrs.summary || '').trim(),
+    };
+  }
+
+  const residual = lf.replace(blockRe, '').replace(verdictRe, '');
+  if (/<<<\s*(?:END_)?(?:SCRIPT_PATCH|SCRIPT_VERDICT|SEARCH|REPLACE|SHOT_PATCH|MEDIA_AUDIT_JSON)|<<<[A-Z_]{2,}/u.test(residual)) {
+    throw Error('剧本盲审回执存在截断或未闭合的 <<<SCRIPT_PATCH>>> 标记，已硬阻断。');
+  }
+
+  return { patches, verdict };
 }
 
 /**
- * 容错精确替换：先尝试严格匹配，再尝试行尾空白归一匹配；必须唯一命中，否则报错。
+ * 解析网页 Skill 1 返回的 SCRIPT_PATCH 块（拦截截断块、空回执与无场次标识块）。
+ */
+export function parseScriptPatches(replyText) {
+  return parseScriptReplyEnvelope(replyText).patches;
+}
+
+/**
+ * 精确替换：仅允许严格匹配或行尾空白（CRLF/剪贴板尾空格）归一唯一命中；已删除空行折叠模糊猜测。
  */
 export function applyTolerantSearchReplace(sourceLF, searchLF, replaceLF, contextLabel = '') {
   const firstIdx = sourceLF.indexOf(searchLF);
@@ -1257,13 +1198,17 @@ export function applyTolerantSearchReplace(sourceLF, searchLF, replaceLF, contex
     if (secondIdx !== -1) {
       throw Error(`${contextLabel} SEARCH 命中多处，请扩大上下文保证唯一匹配：${searchLF.slice(0, 60)}`);
     }
+    const startLineNo = sourceLF.slice(0, firstIdx).split('\n').length;
+    const endLineNo = startLineNo + searchLF.split('\n').length - 1;
     return {
       text: sourceLF.slice(0, firstIdx) + replaceLF + sourceLF.slice(firstIdx + searchLF.length),
       matchType: 'exact',
+      startLineNo,
+      endLineNo,
     };
   }
 
-  // 行尾空白容错匹配（应对 Windows 剪贴板丢失/附带行尾空格）
+  // 行尾空白归一匹配（仅消除行尾空格/Tab，不折叠空行、不跨段猜测）
   const srcLines = sourceLF.split('\n');
   const schLines = searchLF.split('\n');
   const normSrc = srcLines.map(l => l.replace(/[ \t]+$/u, ''));
@@ -1280,69 +1225,47 @@ export function applyTolerantSearchReplace(sourceLF, searchLF, replaceLF, contex
     if (ok) hits.push(i);
   }
   if (hits.length === 0) {
-    // 空行压缩容错匹配（应对红队网页桥 compactPromptForWeb 折叠长文空行后返回的跨段 SEARCH）
-    const nonEmptySch = normSch.filter(l => l.trim() !== '');
-    if (nonEmptySch.length >= 2) {
-      const nonEmptySrc = [];
-      for (let idx = 0; idx < normSrc.length; idx++) {
-        if (normSrc[idx].trim() !== '') nonEmptySrc.push({ lineIdx: idx, text: normSrc[idx] });
-      }
-      const spanHits = [];
-      for (let i = 0; i <= nonEmptySrc.length - nonEmptySch.length; i++) {
-        let ok = true;
-        for (let j = 0; j < nonEmptySch.length; j++) {
-          if (nonEmptySrc[i + j].text !== nonEmptySch[j]) {
-            ok = false;
-            break;
-          }
-        }
-        if (ok) {
-          spanHits.push({
-            startLine: nonEmptySrc[i].lineIdx,
-            endLineExclusive: nonEmptySrc[i + nonEmptySch.length - 1].lineIdx + 1,
-          });
-        }
-      }
-      if (spanHits.length > 1) {
-        throw Error(`${contextLabel} SEARCH（空行折叠容错后）命中 ${spanHits.length} 处，请扩大上下文：${searchLF.slice(0, 60)}`);
-      }
-      if (spanHits.length === 1) {
-        const { startLine, endLineExclusive } = spanHits[0];
-        const repLines = replaceLF.split('\n');
-        const nextLines = [...srcLines.slice(0, startLine), ...repLines, ...srcLines.slice(endLineExclusive)];
-        return { text: nextLines.join('\n'), matchType: 'blank_line_tolerant' };
-      }
-    }
     throw Error(`${contextLabel} 未找到匹配的 SEARCH 原文：${searchLF.slice(0, 80)}`);
   }
   if (hits.length > 1) {
-    throw Error(`${contextLabel} SEARCH（行尾容错后）命中 ${hits.length} 处，请扩大上下文：${searchLF.slice(0, 60)}`);
+    throw Error(`${contextLabel} SEARCH（行尾空白归一后）命中 ${hits.length} 处，请扩大上下文：${searchLF.slice(0, 60)}`);
   }
   const startLine = hits[0];
   const repLines = replaceLF.split('\n');
   const nextLines = [...srcLines.slice(0, startLine), ...repLines, ...srcLines.slice(startLine + schLines.length)];
-  return { text: nextLines.join('\n'), matchType: 'trimmed_line_end' };
+  return {
+    text: nextLines.join('\n'),
+    matchType: 'trimmed_line_end',
+    startLineNo: startLine + 1,
+    endLineNo: startLine + schLines.length,
+  };
 }
 
-function replaceScriptSceneBlock(scriptLF, sceneName, newSceneContent) {
-  const lines = scriptLF.split('\n');
-  const normalizedTarget = sceneName.replace(/\s+/gu, '').trim();
-  const matches = [];
-
-  for (let i = 0; i < lines.length; i++) {
-    const m = lines[i].match(/^##\s+(.+)$/u);
-    if (!m) continue;
-    const headNoSpace = m[1].replace(/[\s　]+/gu, '');
-    const afterTarget = headNoSpace.slice(normalizedTarget.length);
-    const boundaryOk = headNoSpace.startsWith(normalizedTarget) && (!afterTarget || !/^\d/u.test(afterTarget));
-    if (boundaryOk || m[1].trim() === sceneName.trim()) {
-      matches.push(i);
+function resolveScriptPatchTargetSpan(scriptLF, sceneTag, syncPolicy = {}) {
+  const parsed = parseScreenplayMarkdown(scriptLF, { syncPolicy });
+  const cleanTag = String(sceneTag || '').trim();
+  if (/^(?:##\s*)?集末状态/u.test(cleanTag)) {
+    const lines = scriptLF.split('\n');
+    const idx = lines.findIndex(l => /^##\s+(?:[一二三四五六七八九十]+[、.．]\s*)?集末状态/u.test(l.trim()));
+    if (idx === -1) throw Error(`找不到目标区块 "${cleanTag}"`);
+    let endIdx = lines.length;
+    for (let i = idx + 1; i < lines.length; i++) {
+      if (/^##\s+/u.test(lines[i].trim())) {
+        endIdx = i;
+        break;
+      }
     }
+    return { kind: 'end_state', startLineNo: idx + 1, endLineNo: endIdx };
   }
-  if (matches.length === 0) throw Error(`mode="scene" 找不到目标场次标题："${sceneName}"`);
-  if (matches.length > 1) throw Error(`mode="scene" 场次 "${sceneName}" 命中多个标题，请写清具体场号。`);
+  const targetScene = resolveCanonicalSceneTarget(parsed.scenes, cleanTag);
+  return { kind: 'scene', scene: targetScene, startLineNo: targetScene.startLineNo, endLineNo: targetScene.endLineNo };
+}
 
-  const startIdx = matches[0];
+function replaceScriptSceneBlock(scriptLF, sceneName, newSceneContent, syncPolicy = {}) {
+  const lines = scriptLF.split('\n');
+  const parsed = parseScreenplayMarkdown(scriptLF, { syncPolicy });
+  const targetScene = resolveCanonicalSceneTarget(parsed.scenes, sceneName);
+  const startIdx = targetScene.startLineNo - 1;
   let endIdx = lines.length;
   for (let i = startIdx + 1; i < lines.length; i++) {
     if (/^##\s+/u.test(lines[i])) {
@@ -1469,9 +1392,9 @@ function validateScriptPatchSafety(origLF, nextLF, appliedDiffs, redactions = {}
     const parsed = parseDialogueLine(t);
     return Boolean(parsed && isPrivateVoiceMode(parsed.mode));
   };
-  const isDanmakuQuoteLine = t => /^>\s*-\s*(?:有声|无声滚动)/u.test(t) || /^>\s*\*\*后期公播弹幕层[^*]*\*\*[：:\s]+/u.test(t);
+  const isDanmakuQuoteLine = t => classifyScreenplayDanmakuQuoteLine(t).isDanmaku;
   const isPublicOutMode = t => {
-    if (/^>\s*-\s*有声/u.test(t) || (/^>\s*\*\*后期公播弹幕层[^*]*\*\*[：:\s]+/u.test(t) && /[「“]/u.test(t))) return true;
+    if (classifyScreenplayDanmakuQuoteLine(t).isVoiced) return true;
     const parsed = parseDialogueLine(t);
     return Boolean(parsed && !isPrivateModeStr(parsed.mode));
   };
@@ -1597,14 +1520,99 @@ export function 回填剧本Patch(ctx, r = {}) {
   const origLF = normalizeLF(origRaw);
   const replyRaw = fs.readFileSync(replyAbs, 'utf8');
 
-  const patches = parseScriptPatches(replyRaw);
-  if (!patches.length) {
+  const origParsed = parseScreenplayMarkdown(origLF, { syncPolicy });
+  const actualBaseSha256 = origParsed.baseSha256;
+  const actualBaseVersion = inferBaseVersionFromPath(scriptAbs, r.底稿版本);
+  const expectedShaArg = r.底稿哈希 ? String(r.底稿哈希).trim() : '';
+  if (expectedShaArg && !matchesSha256Anchor(expectedShaArg, actualBaseSha256)) {
     return {
-      状态: 'ready',
+      状态: 'blocked',
+      演练: dryRun,
+      已写入: false,
+      剧本文件: path.relative(ctx.dir, scriptAbs).replace(/\\/g, '/'),
+      解析Patch块数: 0,
+      错误: [`底稿指纹核验失败：期望 base_sha256="${expectedShaArg}"，实际剧本为 "${actualBaseSha256}"`],
+      警告: [],
+    };
+  }
+
+  let envelope;
+  try {
+    envelope = parseScriptReplyEnvelope(replyRaw);
+  } catch (err) {
+    return {
+      状态: 'blocked',
+      演练: dryRun,
+      已写入: false,
+      剧本文件: path.relative(ctx.dir, scriptAbs).replace(/\\/g, '/'),
+      解析Patch块数: 0,
+      错误: [err.message],
+      警告: [],
+    };
+  }
+
+  const { patches, verdict } = envelope;
+  const explicitVerArg = r.底稿版本 ? String(r.底稿版本).trim() : '';
+  const verifyReplyAnchor = (item, label) => {
+    if (expectedShaArg && !item.baseSha256) {
+      return `${label} 缺少 base_sha256 属性（当前已显式要求核对底稿指纹 "${expectedShaArg}"）`;
+    }
+    if (explicitVerArg && !item.baseVersion) {
+      return `${label} 缺少 base_version 属性（当前已显式要求核对底稿版本 "${explicitVerArg}"）`;
+    }
+    if (item.baseSha256 && !matchesSha256Anchor(item.baseSha256, actualBaseSha256)) {
+      return `${label} 底稿指纹不匹配：回执声明 base_sha256="${item.baseSha256}"，当前底稿为 "${actualBaseSha256}"`;
+    }
+    if (item.baseVersion && actualBaseVersion && item.baseVersion !== actualBaseVersion) {
+      return `${label} 底稿版本不匹配：回执声明 base_version="${item.baseVersion}"，当前底稿为 "${actualBaseVersion}"`;
+    }
+    return null;
+  };
+
+  if (verdict) {
+    const vAnchorErr = verifyReplyAnchor(verdict, 'SCRIPT_VERDICT');
+    if (vAnchorErr || verdict.verdict !== 'PASS') {
+      return {
+        状态: 'blocked',
+        演练: dryRun,
+        已写入: false,
+        剧本文件: path.relative(ctx.dir, scriptAbs).replace(/\\/g, '/'),
+        解析Patch块数: patches.length,
+        错误: [vAnchorErr || `SCRIPT_VERDICT 结论为 ${verdict.verdict}${verdict.summary ? `（${verdict.summary}）` : ''}（硬伤打回，禁止回填改稿）`],
+        警告: [],
+      };
+    }
+    if (patches.length > 0) {
+      return {
+        状态: 'blocked',
+        演练: dryRun,
+        已写入: false,
+        剧本文件: path.relative(ctx.dir, scriptAbs).replace(/\\/g, '/'),
+        解析Patch块数: patches.length,
+        错误: ['回执同时包含 SCRIPT_VERDICT verdict="PASS"（零修改结论）与 SCRIPT_PATCH 修订块，结论冲突已阻断。'],
+        警告: [],
+      };
+    }
+    return {
+      状态: 'checked',
       演练: dryRun,
       已写入: false,
       应用Patch数: 0,
-      提示: '回执中未检测到 <<<SCRIPT_PATCH>>> 块（可能是「直接可拍」或「硬伤打回」）。',
+      底稿哈希: actualBaseSha256,
+      结论: verdict.verdict,
+      提示: '机器回执 <<<SCRIPT_VERDICT verdict="PASS">>> 核验通过，无需改稿。',
+    };
+  }
+
+  if (!patches.length) {
+    return {
+      状态: 'blocked',
+      演练: dryRun,
+      已写入: false,
+      剧本文件: path.relative(ctx.dir, scriptAbs).replace(/\\/g, '/'),
+      解析Patch块数: 0,
+      错误: ['回执未包含任何 <<<SCRIPT_PATCH>>> 修订块或 <<<SCRIPT_VERDICT verdict="PASS">>> 机器结论，严禁空回执放行。'],
+      警告: [],
     };
   }
 
@@ -1615,11 +1623,22 @@ export function 回填剧本Patch(ctx, r = {}) {
   for (let idx = 0; idx < patches.length; idx++) {
     const p = patches[idx];
     const label = `Patch#${idx + 1}(${p.mode}${p.scene ? `:${p.scene}` : ''})`;
+    const anchorErr = verifyReplyAnchor(p, label);
+    if (anchorErr) {
+      errors.push(anchorErr);
+      continue;
+    }
     try {
       if (p.mode === 'replace') {
         for (let j = 0; j < p.pairs.length; j++) {
+          const span = resolveScriptPatchTargetSpan(currentLF, p.scene, syncPolicy);
           const pair = p.pairs[j];
           const res = applyTolerantSearchReplace(currentLF, pair.search, pair.replace, `${label}[${j + 1}]`);
+          if (res.startLineNo < span.startLineNo || res.endLineNo > span.endLineNo) {
+            throw Error(
+              `${label}[${j + 1}] SEARCH 命中位置（L${res.startLineNo}–L${res.endLineNo}）不在声明场次 "${p.scene}"（L${span.startLineNo}–L${span.endLineNo}）范围内`,
+            );
+          }
           currentLF = res.text;
           appliedDiffs.push({
             label: `${label}[${j + 1}]`,
@@ -1630,7 +1649,7 @@ export function 回填剧本Patch(ctx, r = {}) {
           });
         }
       } else if (p.mode === 'scene') {
-        const res = replaceScriptSceneBlock(currentLF, p.scene, p.content);
+        const res = replaceScriptSceneBlock(currentLF, p.scene, p.content, syncPolicy);
         currentLF = res.nextText;
         appliedDiffs.push({
           label,
@@ -1648,8 +1667,8 @@ export function 回填剧本Patch(ctx, r = {}) {
   const safety = validateScriptPatchSafety(origLF, currentLF, appliedDiffs, redactions);
   errors.push(...safety.errors);
 
-  const beforeCap = analyzeScriptCapacity(origLF, redactions);
-  const afterCap = analyzeScriptCapacity(currentLF, redactions);
+  const beforeCap = analyzeScriptCapacity(origLF, redactions, syncPolicy);
+  const afterCap = analyzeScriptCapacity(currentLF, redactions, syncPolicy);
 
   if (errors.length > 0) {
     return {
@@ -2121,6 +2140,16 @@ export function loadStoryboardItems(projectDir, sourceAbs, options = {}) {
   throw Error(`无法识别的分镜来源文件格式：${sourceAbs}`);
 }
 
+function computeStoryboardItemsSha256(items) {
+  const canonical = (items || []).map(it => ({
+    seg: it.seg,
+    duration: it.duration ?? null,
+    resolution: it.resolution || '',
+    promptSha256: sha256Text(normalizeLF(it.prompt || '').trim()),
+  }));
+  return sha256Text(JSON.stringify(canonical));
+}
+
 /**
  * 能力 3：导出【分镜提示词送审数据包】（本地发往网页 Skill 2，零原著正文，纯 Prompt 用 <<<PROMPT_BODY>>> 物理隔离）。
  */
@@ -2137,6 +2166,8 @@ export function 导出分镜盲审包(ctx, r = {}) {
     集: r.集,
     仅待生成: r.仅待生成,
   });
+  const baseSha256 = computeStoryboardItemsSha256(items);
+  const baseVersion = inferBaseVersionFromPath(sourceAbs, r.底稿版本);
 
   const redactionParts = [];
   if (redactions.privateSystemLeakTerms.length) {
@@ -2150,6 +2181,7 @@ export function 导出分镜盲审包(ctx, r = {}) {
     STORYBOARD_REVIEW_OPENING,
     '',
     '## 制片基准声明',
+    `- **底稿核验锚点**：\`base_sha256=${baseSha256}\`${baseVersion ? ` ｜ \`base_version=${baseVersion}\`` : ''} ｜ 送审段号：${items.filter(x => !x.collapsed).map(x => x.seg).join('、') || '无'}`,
     `- **画幅比例**：**${aspectRatio}** ｜ **音频时序模式**：${audioLocked ? '**【干声已锁模式】**（总秒数守恒，改台词须标 `[⚠️需重跑本句BreezeBlue补音]`）' : '**【C1 原生同期声直出优先】**（主角开口/闭口心声、系统音与现场群声一律交模型原生直出；允许在模型合法时长内调秒数、拆镜或做跨镜 J/L-Cut，仅在原生声槽无法承载时降级后期 `BreezeBlue` 局部补音）'}`,
     `- **双端分流**：OiiOii \`Magi-2\`（\`< 20s\` 按秒直出 \`1080p\`）＋ Toonflow \`Seedance 2.5 / 即梦 2.5\`（\`20–30s\` 按条计费 \`720p\`＋Topaz 超分）；不使用 \`480p\``,
     `- **【项目需规避表述】**：${extraBanned.length ? extraBanned.join('、') : '无额外项'}（同时避免在画面描述中出现工程元词与否定词）`,
@@ -2257,6 +2289,8 @@ export function 导出分镜盲审包(ctx, r = {}) {
     项目编号: ctx.id,
     来源类型: sourceKind,
     来源路径: path.relative(ctx.dir, sourceAbs).replace(/\\/g, '/'),
+    底稿哈希: baseSha256,
+    底稿版本: baseVersion,
     画幅: aspectRatio,
     待审镜数: activeCount,
     已折旧镜数: collapsedCount,
@@ -2268,11 +2302,16 @@ export function 导出分镜盲审包(ctx, r = {}) {
   };
 }
 
-/**
- * 解析网页 Skill 2 返回的 SHOT_PATCH 块（支持单块多组 SEARCH/REPLACE、同 seg 多块叠加与 audio_plan 属性）。
- */
-export function parseShotPatches(replyText) {
+function parseShotReplyEnvelope(replyText) {
   const lf = normalizeLF(replyText);
+  if (!lf.trim()) {
+    throw Error('分镜盲审回执为空，严禁空回执放行。');
+  }
+  const openPatchCount = (lf.match(/<<<SHOT_PATCH\b/gu) || []).length;
+  const closePatchCount = (lf.match(/<<<END_SHOT_PATCH>>>/gu) || []).length;
+  if (openPatchCount !== closePatchCount) {
+    throw Error(`分镜盲审回执存在截断或未闭合的 <<<SHOT_PATCH>>> 标记（open=${openPatchCount}, close=${closePatchCount}），已硬阻断。`);
+  }
   const patches = [];
   const blockRe = /<<<SHOT_PATCH\b([^>]*)>>>\n([\s\S]*?)\n<<<END_SHOT_PATCH>>>/gu;
   for (const m of lf.matchAll(blockRe)) {
@@ -2285,6 +2324,9 @@ export function parseShotPatches(replyText) {
       throw Error(`SHOT_PATCH (${seg}) 无效的 audio_plan="${audioPlan}"（仅支持 keep 或 zero_ref_post_tts）。`);
     }
     const body = m[2];
+    if (/<<<\s*(?:END_)?(?:SHOT_PATCH|SHOT_VERDICT|SCRIPT_PATCH|SCRIPT_VERDICT|MEDIA_AUDIT_JSON)\b/u.test(body)) {
+      throw Error(`SHOT_PATCH (${seg}) 内部混入未闭合外层机器标记（疑似前块截断），已硬阻断。`);
+    }
     const base = {
       seg,
       mode,
@@ -2293,6 +2335,8 @@ export function parseShotPatches(replyText) {
       resolution: attrs.resolution || '',
       refChange: attrs.ref_change || 'none',
       audioPlan,
+      baseSha256: String(attrs.base_sha256 || '').trim(),
+      baseVersion: String(attrs.base_version || '').trim(),
     };
 
     if (mode === 'replace') {
@@ -2302,7 +2346,15 @@ export function parseShotPatches(replyText) {
       }
       patches.push({ ...base, pairs });
     } else if (mode === 'update') {
+      const hasOpenPrompt = /<<<PROMPT_BODY>>>/u.test(body);
+      const hasClosePrompt = /<<<END_PROMPT_BODY>>>/u.test(body);
+      if (hasOpenPrompt !== hasClosePrompt) {
+        throw Error(`SHOT_PATCH (${seg}, mode="update") PROMPT_BODY 标记截断或未成对闭合。`);
+      }
       const unwrapped = body.replace(/^<<<PROMPT_BODY>>>\n?/u, '').replace(/\n?<<<END_PROMPT_BODY>>>\s*$/u, '').trim();
+      if (/<<<[A-Z_]{2,}/u.test(unwrapped)) {
+        throw Error(`SHOT_PATCH (${seg}, mode="update") 正文内残留截断的机器标记。`);
+      }
       if (!unwrapped) throw Error(`SHOT_PATCH (${seg}, mode="update") 提示词正文不能为空。`);
       patches.push({ ...base, prompt: unwrapped });
     } else if (mode === 'split') {
@@ -2329,7 +2381,43 @@ export function parseShotPatches(replyText) {
       throw Error(`SHOT_PATCH (${seg}) 不支持的 mode="${mode}"（仅支持 replace / update / split）。`);
     }
   }
-  return patches;
+  if (patches.length !== openPatchCount) {
+    throw Error('分镜盲审回执存在截断或结构损坏的 <<<SHOT_PATCH>>> 块，已硬阻断。');
+  }
+
+  let verdict = null;
+  const verdictRe = /<<<SHOT_VERDICT\b([^>]*?)\/?>>>/gu;
+  const verdictMatches = [...lf.matchAll(verdictRe)];
+  if (verdictMatches.length > 1) {
+    throw Error('分镜盲审回执包含多个 <<<SHOT_VERDICT>>> 结论块，单份回执只允许唯一机器结论。');
+  }
+  for (const vm of verdictMatches) {
+    const vAttrs = parseTagAttrs(vm[1]);
+    const v = String(vAttrs.verdict || '').trim().toUpperCase();
+    if (!['PASS', 'REJECT'].includes(v)) {
+      throw Error(`无效的 SHOT_VERDICT verdict="${vAttrs.verdict}"（仅支持 PASS 或 REJECT）。`);
+    }
+    verdict = {
+      verdict: v,
+      baseSha256: String(vAttrs.base_sha256 || '').trim(),
+      baseVersion: String(vAttrs.base_version || '').trim(),
+      summary: String(vAttrs.summary || '').trim(),
+    };
+  }
+
+  const residual = lf.replace(blockRe, '').replace(verdictRe, '');
+  if (/<<<\s*(?:END_)?(?:SHOT_PATCH|SHOT_VERDICT|PROMPT_BODY|SEARCH|REPLACE|SCRIPT_PATCH|MEDIA_AUDIT_JSON)|<<<[A-Z_]{2,}/u.test(residual)) {
+    throw Error('分镜盲审回执存在截断或未闭合的 <<<SHOT_PATCH>>> 标记，已硬阻断。');
+  }
+
+  return { patches, verdict };
+}
+
+/**
+ * 解析网页 Skill 2 返回的 SHOT_PATCH 块（支持单块多组 SEARCH/REPLACE、同 seg 多块叠加与截断拦截）。
+ */
+export function parseShotPatches(replyText) {
+  return parseShotReplyEnvelope(replyText).patches;
 }
 
 function validateShotPromptGuardrails({
@@ -2505,19 +2593,97 @@ export function 回填分镜Patch(ctx, r = {}) {
   const dryRun = Boolean(r.演练);
   const syncPolicy = loadProjectSyncPolicy(ctx.dir);
 
-  const replyRaw = fs.readFileSync(replyAbs, 'utf8');
-  const patches = parseShotPatches(replyRaw);
-  if (!patches.length) {
+  const { sourceKind, items } = loadStoryboardItems(ctx.dir, targetAbs, {});
+  const actualBaseSha256 = computeStoryboardItemsSha256(items);
+  const actualBaseVersion = inferBaseVersionFromPath(targetAbs, r.底稿版本);
+  const expectedShaArg = r.底稿哈希 ? String(r.底稿哈希).trim() : '';
+  if (expectedShaArg && !matchesSha256Anchor(expectedShaArg, actualBaseSha256)) {
     return {
-      状态: 'ready',
+      状态: 'blocked',
       演练: dryRun,
       已写入: false,
-      应用Patch数: 0,
-      提示: '回执中未检测到 <<<SHOT_PATCH>>> 块（可能是「直接可拍」或「硬伤打回」）。',
+      来源类型: sourceKind,
+      错误: [`分镜底稿指纹核验失败：期望 base_sha256="${expectedShaArg}"，实际目标为 "${actualBaseSha256}"`],
+      警告: [],
     };
   }
 
-  const { sourceKind, items } = loadStoryboardItems(ctx.dir, targetAbs, {});
+  const replyRaw = fs.readFileSync(replyAbs, 'utf8');
+  let shotEnvelope;
+  try {
+    shotEnvelope = parseShotReplyEnvelope(replyRaw);
+  } catch (err) {
+    return {
+      状态: 'blocked',
+      演练: dryRun,
+      已写入: false,
+      来源类型: sourceKind,
+      错误: [err.message],
+      警告: [],
+    };
+  }
+  const { patches, verdict } = shotEnvelope;
+  const explicitVerArg = r.底稿版本 ? String(r.底稿版本).trim() : '';
+  const verifyShotAnchor = (item, label) => {
+    if (expectedShaArg && !item.baseSha256) {
+      return `${label} 缺少 base_sha256 属性（当前已显式要求核对分镜底稿指纹 "${expectedShaArg}"）`;
+    }
+    if (explicitVerArg && !item.baseVersion) {
+      return `${label} 缺少 base_version 属性（当前已显式要求核对分镜底稿版本 "${explicitVerArg}"）`;
+    }
+    if (item.baseSha256 && !matchesSha256Anchor(item.baseSha256, actualBaseSha256)) {
+      return `${label} 分镜底稿指纹不匹配：回执声明 base_sha256="${item.baseSha256}"，当前目标为 "${actualBaseSha256}"`;
+    }
+    if (item.baseVersion && actualBaseVersion && item.baseVersion !== actualBaseVersion) {
+      return `${label} 分镜底稿版本不匹配：回执声明 base_version="${item.baseVersion}"，当前目标为 "${actualBaseVersion}"`;
+    }
+    return null;
+  };
+
+  if (verdict) {
+    const vAnchorErr = verifyShotAnchor(verdict, 'SHOT_VERDICT');
+    if (vAnchorErr || verdict.verdict !== 'PASS') {
+      return {
+        状态: 'blocked',
+        演练: dryRun,
+        已写入: false,
+        来源类型: sourceKind,
+        错误: [vAnchorErr || `SHOT_VERDICT 结论为 ${verdict.verdict}${verdict.summary ? `（${verdict.summary}）` : ''}（硬伤打回，禁止回填分镜）`],
+        警告: [],
+      };
+    }
+    if (patches.length > 0) {
+      return {
+        状态: 'blocked',
+        演练: dryRun,
+        已写入: false,
+        来源类型: sourceKind,
+        错误: ['回执同时包含 SHOT_VERDICT verdict="PASS"（零修改结论）与 SHOT_PATCH 修订块，结论冲突已阻断。'],
+        警告: [],
+      };
+    }
+    return {
+      状态: 'checked',
+      演练: dryRun,
+      已写入: false,
+      应用Patch数: 0,
+      底稿哈希: actualBaseSha256,
+      结论: verdict.verdict,
+      提示: '机器回执 <<<SHOT_VERDICT verdict="PASS">>> 核验通过，无需修改分镜。',
+    };
+  }
+
+  if (!patches.length) {
+    return {
+      状态: 'blocked',
+      演练: dryRun,
+      已写入: false,
+      来源类型: sourceKind,
+      错误: ['回执未包含任何 <<<SHOT_PATCH>>> 修订块或 <<<SHOT_VERDICT verdict="PASS">>> 机器结论，严禁空回执放行。'],
+      警告: [],
+    };
+  }
+
   const bySeg = new Map(items.map(it => [it.seg, it]));
   // 支持同一 seg 多个 PATCH 块按顺序叠加：维护每镜工作态副本
   const workingState = new Map(items.map(it => [it.seg, {
@@ -2539,6 +2705,11 @@ export function 回填分镜Patch(ctx, r = {}) {
 
   for (let idx = 0; idx < patches.length; idx++) {
     const p = patches[idx];
+    const anchorErr = verifyShotAnchor(p, `Patch#${idx + 1}(${p.seg})`);
+    if (anchorErr) {
+      errors.push(anchorErr);
+      continue;
+    }
     const st = workingState.get(p.seg);
     const item = bySeg.get(p.seg);
     if (!st || !item) {

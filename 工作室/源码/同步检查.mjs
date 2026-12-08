@@ -28,6 +28,10 @@ import {
   validateStateLedgerSchema,
 } from './连戏与批处理门禁.mjs';
 import {
+  loadAdoptedEpisodeManifests,
+  verifyAdoptedShotsAgainstTargets,
+} from './分集派生与核验.mjs';
+import {
   scanClass1SpecialSubjects,
   scanConcreteTextDeadlines,
   scanConcreteVisualDeadlines,
@@ -62,7 +66,8 @@ function walkHandoffMarkdowns(dir) {
 
 export function checkHandoffSheets(ctx, errors, warnings, passes, syncPolicy = {}, audioDurationReader = probeAudioDurationSeconds) {
   const scriptDir = path.join(ctx.dir, '制作资料', '剧本');
-  const sheets = walkHandoffMarkdowns(scriptDir);
+  const prepDir = path.join(ctx.dir, '生产过程', '制作准备');
+  const sheets = [...new Set([...walkHandoffMarkdowns(scriptDir), ...walkHandoffMarkdowns(prepDir)])].sort();
   if (!sheets.length) return;
   const effectiveMetaRe = buildLeakedMetaRegex(DEFAULT_LEAKED_META_RE, syncPolicy.extraLeakedMetaPatterns || []);
   let refsChecked = 0;
@@ -367,12 +372,27 @@ export async function 同步检查(ctx, options = {}) {
     errors.push(`Toonflow 预检失败: ${err.message}`);
   }
 
-  const allErrors = [...errors, ...syncReport.错误];
+  // 4. Adopted Episode / Shot Manifest -> Target Destination & Content Verification
+  const adoptedManifests = loadAdoptedEpisodeManifests(ctx, { episodeFilter: options.集 || null });
+  const adoptedShotCheck = verifyAdoptedShotsAgainstTargets({
+    ctx,
+    totalAdoptedCount: adopted.length,
+    manifests: adoptedManifests,
+    toonsDir,
+    oiioiiDir,
+    syncReport,
+    syncPolicy,
+  });
+
+  const allErrors = [...errors, ...syncReport.错误, ...adoptedShotCheck.errors];
   const allWarnings = [...warnings, ...(syncReport.warnings || syncReport.警告 || [])];
   const allPasses = [
     ...ssotPasses,
     ...syncReport.通过项,
     ...(preflight ? [`Toonflow 预检通过：${preflight.results.length}/${preflight.totalNodes} 节点 ($0 / 0 网络)。`] : []),
+    ...(adoptedShotCheck.ok
+      ? [`采用镜头清单对账通过：核验版本 [${adoptedShotCheck.verifiedVersions.join(', ')}]，共 ${adoptedShotCheck.verifiedShots.length} 个镜头去向与内容哈希一致。`]
+      : []),
   ];
   const ok = allErrors.length === 0;
 
@@ -385,8 +405,13 @@ export async function 同步检查(ctx, options = {}) {
     工作区目录: toonsDir,
     远端空间ID: syncReport.远端空间ID,
     当前积分: syncReport.当前积分,
+    核验采用版本: adoptedShotCheck.verifiedVersions,
+    已核镜头数: adoptedShotCheck.verifiedShots.length,
+    已核镜头: adoptedShotCheck.verifiedShots,
     摘要: {
       采用资产数: adopted.length,
+      采用分集数: adoptedManifests.adoptedEpCount,
+      采用镜头数: adoptedShotCheck.verifiedShots.length,
       Toonflow活跃视频段数: syncReport.摘要.Toonflow活跃视频段数,
       OiiOii分段数: syncReport.摘要.OiiOii分段数,
       警告数: allWarnings.length,

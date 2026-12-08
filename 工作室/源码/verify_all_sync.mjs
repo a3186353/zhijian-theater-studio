@@ -18,6 +18,11 @@ import {
   scanConcreteTextDeadlines,
   scanConcreteVisualDeadlines,
 } from './合规刻度2026.mjs';
+import {
+  inspectToonflowNodeLifecycle,
+  routeVideoShotPlatform,
+  SHORT_SHOT_THRESHOLD_SEC,
+} from './分集派生与核验.mjs';
 
 /** 单节点参考音频（音色样音）总长上限，唯一真源：配置/提示词策略.json 「参考音频总长上限秒」。 */
 export const MAX_REF_AUDIO_SECONDS = Number(DEFAULT_PROMPT_POLICY.参考音频总长上限秒) || 15.0;
@@ -328,9 +333,10 @@ export function checkToonflowCanvases({
     const skipMediaCheck = ignoredFiles.has(jf) || ignoredFiles.has(path.posix.basename(String(jf).replace(/\\/g, '/')));
 
     for (const n of cv.nodes || []) {
-      if (isEpCanvas && n.data?.mediaTask && ['queued', 'running', 'processing', 'pending'].includes(String(n.data.mediaTask.status || '').toLowerCase())) {
+      const nodeLife = inspectToonflowNodeLifecycle(n);
+      if (isEpCanvas && nodeLife.inFlight) {
         activeTasks++;
-        errors.push(`${jf} node ${n.id} has active mediaTask: ${n.data.mediaTask.status}`);
+        errors.push(`${jf} node ${n.id} has active mediaTask: ${nodeLife.rawStatus}`);
       }
       if (!skipMediaCheck) {
         for (const k of ['image', 'video', 'audio']) {
@@ -450,7 +456,7 @@ export function checkToonflowCanvases({
           }
         }
         const rawResolution = String(n.data?.resolution || '').trim();
-        const hasGenerated = Boolean(n.data?.outputs?.video?.value?.url || n.data?.mediaTask?.state === 'succeeded');
+        const hasGenerated = nodeLife.hasGenerated;
         let modelTuple = n.data?.model;
         if (typeof modelTuple === 'string') {
           try { modelTuple = JSON.parse(modelTuple); } catch { /* keep string */ }
@@ -487,6 +493,7 @@ export function checkToonflowCanvases({
           hasGenerated,
           promptHash,
           refCount: refFiles.length,
+          refPaths: refFiles.map(r => String(r.rel || '').replace(/\\/g, '/')),
           audioSumSeconds: Number(audSum.toFixed(3)),
         });
       }
@@ -567,8 +574,8 @@ export function checkOiioiiManifestAndRemote({
       const d = Number(entry.duration);
       if (!Number.isFinite(d) || d < 4 || d > 30) {
         errors.push(`${label}: OiiOii node duration=${entry.duration}s out of supported range [4, 30]s.`);
-      } else if (entry.status === 'empty' && d >= 20) {
-        errors.push(`${label}: OiiOii pending node duration=${d}s >= 20s (>=20s long clips must be routed to Toonflow, not OiiOii)`);
+      } else if (entry.status === 'empty' && routeVideoShotPlatform({ duration: d, enableOiioii: true }) !== 'oiioii') {
+        errors.push(`${label}: OiiOii pending node duration=${d}s >= ${SHORT_SHOT_THRESHOLD_SEC}s (>=${SHORT_SHOT_THRESHOLD_SEC}s long clips must be routed to Toonflow, not OiiOii)`);
       }
     }
   }
@@ -1102,9 +1109,14 @@ export function verifyAllSync({
       duplicateErrors.push(
         `${vg.canvas} ${vg.seg}: duration=${vg.duration}s out of supported range [4, 30]s.`,
       );
-    } else if (!vg.hasGenerated && shouldCheckOiioii && vg.duration < 20 && !vg.allowShortInToonflow) {
+    } else if (!vg.hasGenerated && routeVideoShotPlatform({
+      duration: vg.duration,
+      targetChannel: vg.targetChannel,
+      allowShortInToonflow: vg.allowShortInToonflow,
+      enableOiioii: shouldCheckOiioii,
+    }) === 'oiioii') {
       duplicateErrors.push(
-        `${vg.canvas} ${vg.seg}: Toonflow pending node duration=${vg.duration}s < 20s (<20s short clips must be routed to OiiOii Magi-2 1080p; set data.allowShortSeedance=true only for intentional Toonflow exceptions).`,
+        `${vg.canvas} ${vg.seg}: Toonflow pending node duration=${vg.duration}s < ${SHORT_SHOT_THRESHOLD_SEC}s (<${SHORT_SHOT_THRESHOLD_SEC}s short clips must be routed to OiiOii Magi-2 1080p; set data.allowShortSeedance=true only for intentional Toonflow exceptions).`,
       );
     }
   }

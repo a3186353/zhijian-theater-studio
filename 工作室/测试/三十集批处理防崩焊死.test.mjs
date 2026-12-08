@@ -181,7 +181,9 @@ test('30集防崩焊死① 状态库防污染：EP1不串EP10-19、阻断重复�
   const shadowAbs = path.join(setDir, 'STATE-001_状态_2.0.0.md');
   fs.writeFileSync(shadowAbs, stateRows.join('\n') + '\n', 'utf8');
   await assert.rejects(
-    async () => 运行项目(tempRoot, 'PJ30A', true, ctx => 同步设定入库(ctx, {})),
+    async () => 运行项目(tempRoot, 'PJ30A', true, ctx => 同步设定入库(ctx, {
+      条目: [{ 类型: 'STATE', 标题: 'STATE-001', 版本号: '1.0.0', 文件: '制作资料/剧情与设定/STATE-001_状态_1.0.0.md', 采用: true }],
+    })),
     /影子文件/,
   );
   await 运行项目(tempRoot, 'PJ30A', false, async (ctx) => {
@@ -250,6 +252,15 @@ test('30集防崩焊死② 角色道具与营地防穿帮：未来耗尽不误�
     ].join('\n'),
     'utf8',
   );
+  await 运行项目(tempRoot, 'PJ30B', true, (ctx) => {
+    同步设定入库(ctx, {
+      条目: [
+        { 类型: 'PROP', 标题: '道具台账', 版本号: '1.0.0', 文件: '制作资料/剧情与设定/PROP_道具台账.md', 采用: true, 依据: '初版采用' },
+        { 类型: 'LOC', 标题: '营地阶段台账', 版本号: '1.0.0', 文件: '制作资料/剧情与设定/LOC_营地阶段台账.md', 采用: true, 依据: '初版采用' },
+        { 类型: 'STATE', 标题: '分集动态状态', 版本号: '1.0.0', 文件: '制作资料/剧情与设定/STATE-001_分集动态状态.md', 采用: true, 依据: '初版采用' },
+      ],
+    });
+  });
 
   // 1) 在第 10 集（Ch15-16）生成备稿包验证生命周期时序
   await 运行项目(tempRoot, 'PJ30B', false, (ctx) => {

@@ -1209,7 +1209,11 @@ async function review(values) {
     if (values['输出']) {
       const outAbs = path.isAbsolute(values['输出']) ? values['输出'] : path.resolve(studioRoot, values['输出']);
       fs.mkdirSync(path.dirname(outAbs), { recursive: true });
-      fs.writeFileSync(outAbs, `# 遇阻跳过回执（manual_check_safety_blocked）\n\n\`\`\`json\n${skipPayload}\n\`\`\`\n`, 'utf8');
+      fs.writeFileSync(
+        outAbs,
+        `# 遇阻跳过回执（manual_check_safety_blocked）\n\n<<<MEDIA_AUDIT_JSON>>>\n${skipPayload}\n<<<END_MEDIA_AUDIT_JSON>>>\n`,
+        'utf8',
+      );
     }
     console.log(skipPayload);
     return;
