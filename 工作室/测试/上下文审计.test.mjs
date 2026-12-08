@@ -7,10 +7,10 @@ import { auditContextGovernance } from '../源码/上下文审计.mjs';
 
 const ROOT = path.resolve(fileURLToPath(new URL('../../', import.meta.url)));
 
-test('真实工作区通过上下文审计：大小≤52KB、AGENTS≤6KB、0断链、0重复规则、登记与退役合规', () => {
+test('真实工作区通过上下文审计：大小≤28KB、AGENTS≤6KB、0断链、0重复规则、登记与退役合规', () => {
   const res = auditContextGovernance(ROOT, { includeProjects: false });
   assert.equal(res.ok, true, '审计失败:\n' + res.issues.join('\n'));
-  assert.ok(res.totalBytes <= 52000, `总字节 ${res.totalBytes} 超过 52000`);
+  assert.ok(res.totalBytes <= 28000, `总字节 ${res.totalBytes} 超过 28000`);
   const agentsBytes = fs.statSync(path.join(ROOT, 'AGENTS.md')).size;
   assert.ok(agentsBytes <= 6000, `AGENTS.md 字节 ${agentsBytes} 超过 6000`);
   assert.equal(res.brokenLinks.length, 0);
@@ -370,7 +370,14 @@ test('上下文审计阻断未登记 Skill、超限文件、断链、重复规�
     }
     fs.rmSync(path.join(tmp, '项目', 'IP004', '交付'), { recursive: true, force: true });
 
-    // 10d. 嵌套 AGENTS.md 拦截
+    // 10d. 嵌套 AGENTS.md 拦截，且外部参考仓库目录 .ref_repos/ 应安全跳过
+    const refRepoDir = path.join(tmp, '.ref_repos', 'external-demo');
+    fs.mkdirSync(refRepoDir, { recursive: true });
+    fs.writeFileSync(path.join(refRepoDir, 'AGENTS.md'), '# external ref repo\n', 'utf8');
+    let rRefSkip = auditContextGovernance(tmp);
+    assert.equal(rRefSkip.ok, true, '.ref_repos 外部参考仓库的 AGENTS.md 应豁免:\n' + rRefSkip.issues.join('\n'));
+    fs.rmSync(path.join(tmp, '.ref_repos'), { recursive: true, force: true });
+
     const nestedAgentsDir = path.join(tmp, '项目', 'IP004', '生产过程', '某工作区');
     fs.mkdirSync(nestedAgentsDir, { recursive: true });
     fs.writeFileSync(path.join(nestedAgentsDir, 'AGENTS.md'), '# 嵌套规则\n', 'utf8');

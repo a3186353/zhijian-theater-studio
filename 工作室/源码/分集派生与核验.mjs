@@ -48,10 +48,14 @@ export function isOiioiiActiveTaskStatus(status) {
 export function isOiioiiPendingEntry(entry) {
   if (!entry || typeof entry !== 'object') return false;
   const rawSt = String(entry.status ?? '').trim().toLowerCase();
-  if (isOiioiiRetiredStatus(rawSt)) return false;
+  if (isOiioiiRetiredStatus(rawSt) || isOiioiiActiveTaskStatus(rawSt)) return false;
   if (rawSt === 'empty') return true;
   if (isOiioiiGeneratedEntry(entry)) return false;
   return true;
+}
+
+function isPlaceholderUri(uri) {
+  return typeof uri === 'string' && /^hogi:\/\/(?:image|audio|video)\/(?:pending_|dryrun_)/iu.test(uri.trim());
 }
 
 function parseExplicitEpNum(val) {
@@ -72,6 +76,9 @@ export function commitFileBatchAtomically(writes, { onBeforeCommitStep = null } 
     const dedupKey = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
     if (uniqueTargets.has(dedupKey)) {
       throw Error(`原子落盘冲突：目标文件重复 (${resolved})`);
+    }
+    if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
+      throw Error(`原子落盘拦截：目标路径是目录而非文件 (${resolved})`);
     }
     uniqueTargets.add(dedupKey);
   }
@@ -206,8 +213,17 @@ export function inspectToonflowNodeLifecycle(node) {
 }
 
 function extractVgSegToken(labelOrId) {
-  const head = String(labelOrId ?? '').trim().split(/[｜|\s]/u)[0] || '';
-  return head.trim();
+  const raw = String(labelOrId ?? '').trim();
+  if (!raw) return '';
+  const parts = raw.split(/[｜|]/u).map(s => s.trim()).filter(Boolean);
+  for (const part of parts) {
+    if (/^(?:EP\d+|SC\d+|SEG\d+|PJ\d+|S\d+)[A-Za-z0-9_-]*$/iu.test(part)) return part;
+  }
+  for (const part of parts) {
+    const m = part.match(/^((?:EP\d+|SC\d+|SEG\d+|PJ\d+|S\d+)[A-Za-z0-9_-]*)/iu);
+    if (m) return m[1];
+  }
+  return (parts[0] || raw).split(/\s+/u)[0].trim();
 }
 
 function normalizeSlash(p) {
@@ -302,6 +318,88 @@ function normalizeManifestShot(rawShot, fallbackEp = null, ownerTag = '') {
   };
 }
 
+function validatePrevEpisodeStateBinding({
+  ctx,
+  ownerTag,
+  ownerKind = '分集',
+  epLabel,
+  epNum,
+  refs = [],
+  data = {},
+  adoptedStates = [],
+}) {
+  const errors = [];
+  const stateRefs = (refs || []).filter(ref => /-STATE-\d+$/iu.test(String(ref?.asset_id || '')));
+  if (epNum !== null && epNum > 1 && stateRefs.length === 0) {
+    const curStateDesc = adoptedStates.map(s => `${s.资产编号}@${s.版本号}`).join(', ') || '项目尚未登记采用 STATE';
+    errors.push(`已采用非首集${ownerKind} ${ownerTag}（${epLabel}）未在 refs 中绑定前集末态 STATE 状态台账（当前采用：${curStateDesc}）`);
+  }
+  const declaredPrevId = data?.prev_state?.asset_id || data?.prev_state_asset || null;
+  const declaredPrevVer = data?.prev_state?.version || data?.prev_state_version || null;
+  if (declaredPrevId && declaredPrevVer) {
+    const hasMatchingRef = stateRefs.some(
+      r => r.asset_id === declaredPrevId && r.version === declaredPrevVer,
+    );
+    if (!hasMatchingRef) {
+      errors.push(`已采用${ownerKind} ${ownerTag} 声明的 prev_state (${declaredPrevId}@${declaredPrevVer}) 未在 refs 中同步绑定`);
+    }
+  }
+  let hasPrevEpisodeStateCoverage = false;
+  let checkedValidStateRef = false;
+  for (const sRef of stateRefs) {
+    const curState = ctx.db.prepare('SELECT 版本号 FROM 采用 WHERE 资产编号=?').get(sRef.asset_id);
+    if (!curState || curState.版本号 !== sRef.version) {
+      errors.push(`已采用${ownerKind} ${ownerTag} 绑定的 STATE 版本 (${sRef.asset_id}@${sRef.version}) 与当前采用 (${curState?.版本号 ?? '未采用'}) 不一致`);
+      continue;
+    }
+    checkedValidStateRef = true;
+    if (epNum !== null && epNum > 1) {
+      const expectedPrevEp = epNum - 1;
+      try {
+        const stateSnap = 精确版本(ctx, sRef.asset_id, sRef.version);
+        const sData = stateSnap.body?.data || {};
+        let stateText = typeof sData.content === 'string' ? sData.content : '';
+        if (!stateText && sData.source_file) {
+          const diskStateAbs = 本地路径(ctx.dir, sData.source_file);
+          if (!fs.existsSync(diskStateAbs)) {
+            errors.push(`已采用${ownerKind} ${ownerTag} 绑定的 STATE 磁盘文件缺失 (${sRef.asset_id}@${sRef.version}): ${sData.source_file}`);
+            continue;
+          }
+          if (sData.sha256 && 文件摘要(diskStateAbs).sha256 !== sData.sha256) {
+            errors.push(`已采用${ownerKind} ${ownerTag} 绑定的 STATE 磁盘哈希与冻结快照漂移 (${sRef.asset_id}@${sRef.version}): ${sData.source_file}`);
+            continue;
+          }
+          stateText = fs.readFileSync(diskStateAbs, 'utf8');
+        }
+        if (stateText.trim()) {
+          const parsedState = parseStateLedger(stateText);
+          if (!parsedState.ok) {
+            errors.push(`已采用${ownerKind} ${ownerTag} 绑定的 STATE 台账校验未通过 (${sRef.asset_id}@${sRef.version}): ${parsedState.errors.join('；')}`);
+          } else if (parsedState.rows.some(row => row.epNum === expectedPrevEp && !row.isPreFilled)) {
+            hasPrevEpisodeStateCoverage = true;
+          }
+        } else {
+          const jsonEp = parseExplicitEpNum(sData.epNum)
+            ?? parseEpisodeNumber(sData.episode ?? sData.ep ?? '');
+          if (jsonEp === expectedPrevEp) {
+            hasPrevEpisodeStateCoverage = true;
+          }
+        }
+      } catch (err) {
+        errors.push(`已采用${ownerKind} ${ownerTag} 绑定的 STATE 快照读取失败 (${sRef.asset_id}@${sRef.version}): ${err.message}`);
+      }
+    }
+  }
+  if (epNum !== null && epNum > 1 && checkedValidStateRef && !hasPrevEpisodeStateCoverage) {
+    const prevLabel = `EP${String(epNum - 1).padStart(2, '0')}`;
+    const boundDesc = stateRefs.map(r => `${r.asset_id}@${r.version}`).join(', ');
+    errors.push(
+      `已采用非首集${ownerKind} ${ownerTag}（${epLabel}）绑定的前集末态 STATE (${boundDesc}) 中缺少上一集 ${prevLabel}（第${epNum - 1}集）的有效集末状态记录`,
+    );
+  }
+  return errors;
+}
+
 /**
  * 从 SQLite `采用` 表与 `冻结快照/` 读取当前已采用的分集（EP）与独立镜头（SHOT）清单。
  */
@@ -364,74 +462,18 @@ export function loadAdoptedEpisodeManifests(ctx, { episodeFilter = null } = {}) 
     }
 
     // 校验前集末态引用（非首集必须绑定已采用的 STATE 状态台账，且须包含对应上一集的有效集末状态）
-    const stateRefs = (snap.body?.refs || []).filter(ref => /-STATE-\d+$/iu.test(String(ref?.asset_id || '')));
-    if (epNum !== null && epNum > 1 && stateRefs.length === 0) {
-      const curStateDesc = adoptedStates.map(s => `${s.资产编号}@${s.版本号}`).join(', ') || '项目尚未登记采用 STATE';
-      epBindingErrors.push(`已采用非首集 ${ownerTag}（${epLabel}）未在 refs 中绑定前集末态 STATE 状态台账（当前采用：${curStateDesc}）`);
-    }
-    const declaredPrevId = data.prev_state?.asset_id || data.prev_state_asset || null;
-    const declaredPrevVer = data.prev_state?.version || data.prev_state_version || null;
-    if (declaredPrevId && declaredPrevVer) {
-      const hasMatchingRef = stateRefs.some(
-        r => r.asset_id === declaredPrevId && r.version === declaredPrevVer,
-      );
-      if (!hasMatchingRef) {
-        epBindingErrors.push(`已采用分集 ${ownerTag} 声明的 prev_state (${declaredPrevId}@${declaredPrevVer}) 未在 refs 中同步绑定`);
-      }
-    }
-    let hasPrevEpisodeStateCoverage = false;
-    let checkedValidStateRef = false;
-    for (const sRef of stateRefs) {
-      const curState = ctx.db.prepare('SELECT 版本号 FROM 采用 WHERE 资产编号=?').get(sRef.asset_id);
-      if (!curState || curState.版本号 !== sRef.version) {
-        epBindingErrors.push(`已采用分集 ${ownerTag} 绑定的 STATE 版本 (${sRef.asset_id}@${sRef.version}) 与当前采用 (${curState?.版本号 ?? '未采用'}) 不一致`);
-        continue;
-      }
-      checkedValidStateRef = true;
-      if (epNum !== null && epNum > 1) {
-        const expectedPrevEp = epNum - 1;
-        try {
-          const stateSnap = 精确版本(ctx, sRef.asset_id, sRef.version);
-          const sData = stateSnap.body?.data || {};
-          let stateText = typeof sData.content === 'string' ? sData.content : '';
-          if (!stateText && sData.source_file) {
-            const diskStateAbs = 本地路径(ctx.dir, sData.source_file);
-            if (!fs.existsSync(diskStateAbs)) {
-              epBindingErrors.push(`已采用分集 ${ownerTag} 绑定的 STATE 磁盘文件缺失 (${sRef.asset_id}@${sRef.version}): ${sData.source_file}`);
-              continue;
-            }
-            if (sData.sha256 && 文件摘要(diskStateAbs).sha256 !== sData.sha256) {
-              epBindingErrors.push(`已采用分集 ${ownerTag} 绑定的 STATE 磁盘哈希与冻结快照漂移 (${sRef.asset_id}@${sRef.version}): ${sData.source_file}`);
-              continue;
-            }
-            stateText = fs.readFileSync(diskStateAbs, 'utf8');
-          }
-          if (stateText.trim()) {
-            const parsedState = parseStateLedger(stateText);
-            if (!parsedState.ok) {
-              epBindingErrors.push(`已采用分集 ${ownerTag} 绑定的 STATE 台账校验未通过 (${sRef.asset_id}@${sRef.version}): ${parsedState.errors.join('；')}`);
-            } else if (parsedState.rows.some(row => row.epNum === expectedPrevEp && !row.isPreFilled)) {
-              hasPrevEpisodeStateCoverage = true;
-            }
-          } else {
-            const jsonEp = parseExplicitEpNum(sData.epNum)
-              ?? parseEpisodeNumber(sData.episode ?? sData.ep ?? '');
-            if (jsonEp === expectedPrevEp) {
-              hasPrevEpisodeStateCoverage = true;
-            }
-          }
-        } catch (err) {
-          epBindingErrors.push(`已采用分集 ${ownerTag} 绑定的 STATE 快照读取失败 (${sRef.asset_id}@${sRef.version}): ${err.message}`);
-        }
-      }
-    }
-    if (epNum !== null && epNum > 1 && checkedValidStateRef && !hasPrevEpisodeStateCoverage) {
-      const prevLabel = `EP${String(epNum - 1).padStart(2, '0')}`;
-      const boundDesc = stateRefs.map(r => `${r.asset_id}@${r.version}`).join(', ');
-      epBindingErrors.push(
-        `已采用非首集 ${ownerTag}（${epLabel}）绑定的前集末态 STATE (${boundDesc}) 中缺少上一集 ${prevLabel}（第${epNum - 1}集）的有效集末状态记录`,
-      );
-    }
+    epBindingErrors.push(
+      ...validatePrevEpisodeStateBinding({
+        ctx,
+        ownerTag,
+        ownerKind: '分集',
+        epLabel,
+        epNum,
+        refs: snap.body?.refs || [],
+        data,
+        adoptedStates,
+      }),
+    );
 
     const shots = [];
     if (Array.isArray(data.shots) && data.shots.length > 0) {
@@ -483,14 +525,15 @@ export function loadAdoptedEpisodeManifests(ctx, { episodeFilter = null } = {}) 
     });
   }
 
-  // 兼容未挂在 EP 下但已单独采用的 SHOT 资产
+  // 兼容未挂在 EP 下但已单独采用的 SHOT 资产（非首集独立镜头同样须绑定前集末态 STATE）
   const standaloneShots = [];
   for (const [shotId, { row: sr, snap: sSnap }] of shotSnapById.entries()) {
     if (consumedShotIds.has(shotId)) continue;
     const sData = sSnap.body?.data || {};
     const segCandidate = String(sData.seg || sr.标题 || shotId).trim();
-    if (episodeFilter && !matchesEpisodeFilter(segCandidate, sr.标题, episodeFilter)) continue;
-    standaloneShots.push(normalizeManifestShot({
+    const standaloneEpFallback = sData.episode ?? sData.ep ?? null;
+    if (episodeFilter && !matchesEpisodeFilter(segCandidate, standaloneEpFallback || sr.标题, episodeFilter)) continue;
+    const normalizedShot = normalizeManifestShot({
       seg: segCandidate,
       duration: sData.duration ?? sData.时长 ?? 6,
       resolution: sData.resolution,
@@ -500,7 +543,21 @@ export function loadAdoptedEpisodeManifests(ctx, { episodeFilter = null } = {}) 
       allowShortInToonflow: sData.allowShortInToonflow,
       prompt: sData.prompt ?? [sData.画面, sData.声音].filter(Boolean).join('\n'),
       refs: (sData.refs || sSnap.body?.refs || []).filter(x => x.file || x.rel),
-    }, sData.ep || null, `${sr.资产编号}@${sr.版本号}`));
+    }, standaloneEpFallback, `${sr.资产编号}@${sr.版本号}`);
+    const standaloneEpNum = parseExplicitEpNum(sData.epNum) ?? normalizedShot.epNum;
+    bindingErrors.push(
+      ...validatePrevEpisodeStateBinding({
+        ctx,
+        ownerTag: `${sr.资产编号}@${sr.版本号}`,
+        ownerKind: '独立镜头',
+        epLabel: normalizedShot.ep || segCandidate,
+        epNum: standaloneEpNum,
+        refs: sSnap.body?.refs || [],
+        data: sData,
+        adoptedStates,
+      }),
+    );
+    standaloneShots.push(normalizedShot);
   }
 
   const allShots = [
@@ -758,11 +815,13 @@ export function verifyAdoptedShotsAgainstTargets({
     }
   }
 
-  // 反向全覆盖核验：拦截工作区中未登记采用的活跃视频节点或 OiiOii 分段偷跑
+  // 反向全覆盖核验：拦截工作区中未登记采用的活跃视频节点或 OiiOii 分段偷跑（无集号孤立项在 --集 筛选下同样拦截）
   const epFilter = manifests.episodeFilter;
   for (const vg of allTfRecords) {
     if (matchedTfKeys.has(vg._key)) continue;
-    const inScope = !epFilter || (vg.epNum !== null && matchesEpisodeFilter(`EP${vg.epNum}`, vg.canvas, epFilter));
+    const inScope = !epFilter
+      || vg.epNum === null
+      || matchesEpisodeFilter(`EP${vg.epNum}`, vg.canvas, epFilter);
     if (inScope) {
       errors.push(`未采用镜头滞留/偷跑阻断 [Toonflow ${vg.canvas} :: ${vg.seg}]：工作区存在未绑定到任何当前采用 EP/SHOT 版本的视频节点！`);
     }
@@ -770,7 +829,9 @@ export function verifyAdoptedShotsAgainstTargets({
   if (enableOiioii) {
     for (const rec of oiioiiIdx.allRecords) {
       if (matchedOiKeys.has(rec._key)) continue;
-      const inScope = !epFilter || (rec.epNum !== null && matchesEpisodeFilter(`EP${rec.epNum}`, rec.sourceDir, epFilter));
+      const inScope = !epFilter
+        || rec.epNum === null
+        || matchesEpisodeFilter(`EP${rec.epNum}`, rec.sourceDir, epFilter);
       if (inScope) {
         errors.push(`未采用镜头滞留/偷跑阻断 [OiiOii ${rec.sourceDir} :: ${rec.seg}]：工作区存在未绑定到任何当前采用 EP/SHOT 版本的分段！`);
       }
@@ -816,6 +877,21 @@ export function 派生采用分集产物(ctx, r = {}) {
   const enableOiioii = r.纯Toonflow
     ? false
     : (r.OiiOii目录 ? true : syncPolicy.enableOiiOii !== false);
+  if (r.纯Toonflow && syncPolicy.enableOiiOii !== false) {
+    const conflictSegs = epManifest.shots
+      .filter(sh => routeVideoShotPlatform({
+        duration: sh.duration,
+        targetChannel: sh.targetChannel,
+        allowShortInToonflow: sh.allowShortInToonflow,
+        enableOiioii: true,
+      }) === 'oiioii')
+      .map(sh => `${sh.seg}(${sh.duration}s)`);
+    if (conflictSegs.length > 0) {
+      throw Error(
+        `--纯Toonflow 与项目配置/同步规则.json 冲突：当前项目未设置 "enableOiiOii": false，${conflictSegs.join('、')} 按双端规则应走 OiiOii，强行派生到 Toonflow 将导致 sync --check 失败。请先在 配置/同步规则.json 显式配置 "enableOiiOii": false，或为特例镜头声明 allowShortInToonflow: true。`,
+      );
+    }
+  }
   const toonflowShots = [];
   const oiioiiShots = [];
   for (const sh of epManifest.shots) {
@@ -846,9 +922,11 @@ export function 派生采用分集产物(ctx, r = {}) {
 
   // 1a. 预校验已存在 Toonflow 画布（在途节点拒绝破坏，已出片节点受保护，写盘前强制过写前哈希校验）
   const canvasExisted = fs.existsSync(canvasAbs);
+  let existingCanvas = null;
   const existingGeneratedBySeg = new Map();
+  const existingVgBySeg = new Map();
   if (canvasExisted) {
-    const existingCanvas = JSON.parse(fs.readFileSync(canvasAbs, 'utf8'));
+    existingCanvas = JSON.parse(fs.readFileSync(canvasAbs, 'utf8'));
     const inFlightNodes = (existingCanvas.nodes || []).filter(n => inspectToonflowNodeLifecycle(n).inFlight);
     if (inFlightNodes.length > 0) {
       throw Error(`目标画布 ${canvasRel} 存在 ${inFlightNodes.length} 个在途生成节点（${inFlightNodes.map(n => n.id).join(', ')}），拒绝覆盖！`);
@@ -892,8 +970,9 @@ export function 派生采用分集产物(ctx, r = {}) {
     const nextSegMap = new Map(toonflowShots.map(sh => [sh.seg, sh]));
     for (const n of existingCanvas.nodes || []) {
       if (n.type !== 'remote-videoGenerationNode') continue;
-      if (!inspectToonflowNodeLifecycle(n).hasGenerated) continue;
       const seg = extractVgSegToken(n.data?.label || n.id);
+      if (!existingVgBySeg.has(seg)) existingVgBySeg.set(seg, n);
+      if (!inspectToonflowNodeLifecycle(n).hasGenerated) continue;
       const nextShot = nextSegMap.get(seg);
       const oldRefRels = extractExistingRefRels(n);
       const nextRefRels = nextShot ? nextShot.refs.map(x => x.rel).filter(Boolean) : [];
@@ -999,18 +1078,116 @@ export function 派生采用分集产物(ctx, r = {}) {
   // 2. 在内存中构建全部待写入产物，随后一次原子交付（失败自动回滚）
   const stagedWrites = [];
 
-  // 2a. 构建 Toonflow 画布（当本版无 >=20s 镜头但旧版画布已存在时，清空旧节点以防滞留自锁）
+  // 2a. 构建 Toonflow 画布（原地保留已有非视频节点、自定义连线、节点 UUID/promptModel/mode，并清理已移除分段的孤立自动 ref-* 节点）
   let derivedCanvasRel = null;
   if (toonflowShots.length > 0 || canvasExisted) {
-    const nodes = [];
-    const edges = [];
+    const AUTO_REF_ID_RE = /^ref-\d+$/u;
+    const AUTO_REF_NODE_TYPES = new Set(['remote-imageNode', 'remote-audioNode', 'remote-videoNode']);
+    const preservedNonVgNodes = canvasExisted
+      ? (existingCanvas?.nodes || [])
+        .filter(n => n?.type !== 'remote-videoGenerationNode')
+        .map(n => structuredClone(n))
+      : [];
+    const preservedNonVgIds = new Set(preservedNonVgNodes.map(n => n.id));
+    const nodes = [...preservedNonVgNodes];
+    const edges = canvasExisted
+      ? (existingCanvas?.edges || [])
+        .filter(e => preservedNonVgIds.has(e.source) && preservedNonVgIds.has(e.target))
+        .map(e => structuredClone(e))
+      : [];
+    const usedNodeIds = new Set(nodes.map(n => n.id));
+    const usedEdgeIds = new Set(edges.map(e => e.id));
     const refNodeIdByRel = new Map();
-    let refY = 0;
+
+    // 优先索引非自动 ref-* 的既有画布媒体/生图输出节点，避免覆盖破坏用户原有生图管线连线
+    const orderedPreserved = [
+      ...preservedNonVgNodes.filter(n => !AUTO_REF_ID_RE.test(String(n.id || ''))),
+      ...preservedNonVgNodes.filter(n => AUTO_REF_ID_RE.test(String(n.id || ''))),
+    ];
+    for (const n of orderedPreserved) {
+      const outs = n?.data?.outputs;
+      if (!outs || typeof outs !== 'object') continue;
+      for (const [handleId, outObj] of Object.entries(outs)) {
+        const rawUrl = outObj?.value?.url;
+        if (!rawUrl || typeof rawUrl !== 'string') continue;
+        const normRel = normalizeSlash(rawUrl);
+        if (normRel && !refNodeIdByRel.has(normRel)) {
+          refNodeIdByRel.set(normRel, { id: n.id, handleId });
+        }
+      }
+    }
+
+    let nextRefSeq = 1;
+    const allocRefId = () => {
+      while (usedNodeIds.has(`ref-${nextRefSeq}`)) nextRefSeq += 1;
+      const id = `ref-${nextRefSeq}`;
+      usedNodeIds.add(id);
+      nextRefSeq += 1;
+      return id;
+    };
+    const allocVgId = (seg) => {
+      const base = `vg-${seg.toLowerCase().replace(/[^a-z0-9_-]/g, '-')}`;
+      if (!usedNodeIds.has(base)) {
+        usedNodeIds.add(base);
+        return base;
+      }
+      let seq = 2;
+      while (usedNodeIds.has(`${base}-${seq}`)) seq += 1;
+      const id = `${base}-${seq}`;
+      usedNodeIds.add(id);
+      return id;
+    };
+    const allocEdgeId = (base) => {
+      if (!usedEdgeIds.has(base)) {
+        usedEdgeIds.add(base);
+        return base;
+      }
+      let seq = 2;
+      while (usedEdgeIds.has(`${base}-${seq}`)) seq += 1;
+      const id = `${base}-${seq}`;
+      usedEdgeIds.add(id);
+      return id;
+    };
+
+    let refY = preservedNonVgNodes.reduce((maxY, n) => {
+      const y = Number(n?.position?.y);
+      return Number.isFinite(y) ? Math.max(maxY, y + 180) : maxY;
+    }, 0);
+
+    const keptGenVgIds = new Set(
+      toonflowShots
+        .map(sh => existingGeneratedBySeg.get(sh.seg)?.id)
+        .filter(Boolean),
+    );
+    const preservedValidSourceIds = new Set([...preservedNonVgIds, ...keptGenVgIds]);
+
     toonflowShots.forEach((sh, sIdx) => {
+      const preservedGenVg = existingGeneratedBySeg.get(sh.seg);
+      if (preservedGenVg && !usedNodeIds.has(preservedGenVg.id)) {
+        usedNodeIds.add(preservedGenVg.id);
+        nodes.push(structuredClone(preservedGenVg));
+        for (const e of existingCanvas?.edges || []) {
+          if (e.target === preservedGenVg.id && preservedValidSourceIds.has(e.source)) {
+            const clonedEdge = structuredClone(e);
+            if (!clonedEdge.id || usedEdgeIds.has(clonedEdge.id)) {
+              clonedEdge.id = allocEdgeId(`e-${clonedEdge.source}-${clonedEdge.target}`);
+            } else {
+              usedEdgeIds.add(clonedEdge.id);
+            }
+            edges.push(clonedEdge);
+          }
+        }
+        return;
+      }
+
+      const oldVg = existingVgBySeg.get(sh.seg);
+      const vgId = (oldVg && !usedNodeIds.has(oldVg.id))
+        ? (() => { usedNodeIds.add(oldVg.id); return oldVg.id; })()
+        : allocVgId(sh.seg);
       const refOrderIn = [];
       sh.refs.forEach((ref) => {
         if (!refNodeIdByRel.has(ref.rel)) {
-          const nid = `ref-${refNodeIdByRel.size + 1}`;
+          const nid = allocRefId();
           const handleId = ref.mediaType === 'audio' ? 'audio' : (ref.mediaType === 'video' ? 'video' : 'image');
           const nodeType = ref.mediaType === 'audio' ? 'remote-audioNode' : (ref.mediaType === 'video' ? 'remote-videoNode' : 'remote-imageNode');
           nodes.push({
@@ -1027,9 +1204,8 @@ export function 派生采用分集产物(ctx, r = {}) {
           refNodeIdByRel.set(ref.rel, { id: nid, handleId });
         }
         const srcInfo = refNodeIdByRel.get(ref.rel);
-        const vgId = `vg-${sh.seg.toLowerCase().replace(/[^a-z0-9_-]/g, '-')}`;
         edges.push({
-          id: `e-${srcInfo.id}-${vgId}-${ref.slot}`,
+          id: allocEdgeId(`e-${srcInfo.id}-${vgId}-${ref.slot}`),
           source: srcInfo.id,
           target: vgId,
           sourceHandle: srcInfo.handleId,
@@ -1038,31 +1214,67 @@ export function 派生采用分集产物(ctx, r = {}) {
         refOrderIn.push(encodeURIComponent(JSON.stringify([srcInfo.id, srcInfo.handleId])));
       });
 
-      const vgId = `vg-${sh.seg.toLowerCase().replace(/[^a-z0-9_-]/g, '-')}`;
-      const preservedVg = existingGeneratedBySeg.get(sh.seg);
+      const oldData = oldVg?.data ? structuredClone(oldVg.data) : {};
+      const oldRefOrderIn = Array.isArray(oldVg?.data?.referenceOrder?.in) ? oldVg.data.referenceOrder.in : [];
+      const promptAndRefsUnchanged = Boolean(oldVg)
+        && String(oldVg.data?.prompt || '') === sh.toonflowPrompt
+        && oldRefOrderIn.length === refOrderIn.length
+        && oldRefOrderIn.every((val, idx) => val === refOrderIn[idx]);
+      if (!promptAndRefsUnchanged) delete oldData.promptModel;
+      delete oldData.mediaTask;
+      delete oldData.allowShortSeedance;
+      delete oldData.allowShortInToonflow;
+      delete oldData.targetChannel;
+      const keepPrefixedLabel = Boolean(
+        oldVg?.data?.label
+        && /^[①②③④⑤⑥⑦⑧⑨⑩\d]/u.test(String(oldVg.data.label).trim())
+        && extractVgSegToken(oldVg.data.label) === sh.seg
+        && (!sh.title || String(oldVg.data.label).includes(sh.title)),
+      );
       nodes.push({
+        ...(oldVg ? structuredClone(oldVg) : {}),
         id: vgId,
         type: 'remote-videoGenerationNode',
-        position: { x: 480, y: sIdx * 260 },
+        position: oldVg?.position ? structuredClone(oldVg.position) : { x: 480, y: sIdx * 260 },
         data: {
-          label: `${sh.seg}｜${sh.title}`,
+          ...oldData,
+          label: keepPrefixedLabel ? oldVg.data.label : `${sh.seg}｜${sh.title}`,
           duration: sh.duration,
           ratio: sh.ratio,
           resolution: sh.resolution,
-          generateAudio: false,
-          model: sh.model || '["newApiVideo","seedance2.5-301010-face"]',
+          generateAudio: oldData.generateAudio ?? false,
+          model: sh.model || oldData.model || '["newApiVideo","seedance2.5-301010-face"]',
           prompt: sh.toonflowPrompt,
           referenceOrder: { in: refOrderIn },
+          ...(sh.targetChannel ? { targetChannel: sh.targetChannel } : {}),
           ...(sh.allowShortInToonflow ? { allowShortSeedance: true } : {}),
-          ...(preservedVg?.data?.mediaTask ? { mediaTask: preservedVg.data.mediaTask } : {}),
-          outputs: preservedVg?.data?.outputs ? structuredClone(preservedVg.data.outputs) : {},
+          outputs: {},
         },
       });
     });
 
+    // 清理已失去所有连线的自动派生 ref-* 占位节点（用户自定义非 ref-* 节点与生图/文本节点完整保留）
+    const connectedNodeIds = new Set();
+    for (const e of edges) {
+      if (e?.source) connectedNodeIds.add(e.source);
+      if (e?.target) connectedNodeIds.add(e.target);
+    }
+    const finalNodes = nodes.filter(n => !(
+      AUTO_REF_ID_RE.test(String(n?.id || ''))
+      && AUTO_REF_NODE_TYPES.has(n?.type)
+      && !connectedNodeIds.has(n.id)
+    ));
+    const { nodes: _oldCanvasNodes, edges: _oldCanvasEdges, ...preservedCanvasTop } = existingCanvas || {};
+
     stagedWrites.push({
       targetPath: canvasAbs,
-      content: JSON.stringify({ toonflowCanvas: true, name: path.basename(canvasRel, '.json'), nodes, edges }, null, 2) + '\n',
+      content: JSON.stringify({
+        ...preservedCanvasTop,
+        toonflowCanvas: true,
+        name: existingCanvas?.name || path.basename(canvasRel, '.json'),
+        nodes: finalNodes,
+        edges,
+      }, null, 2) + '\n',
     });
     if (toonflowShots.length > 0) {
       derivedCanvasRel = path.relative(ctx.dir, canvasAbs).replace(/\\/g, '/');
@@ -1074,6 +1286,29 @@ export function 派生采用分集产物(ctx, r = {}) {
   if (oiioiiShots.length > 0 || oiDrExisted) {
     const cachePath = path.join(oiDir, 'oiioii_upload_cache.json');
     const cache = fs.existsSync(cachePath) ? JSON.parse(fs.readFileSync(cachePath, 'utf8')) : {};
+    const uriMatchesMediaType = (uri, mediaType) => {
+      const scheme = mediaType === 'audio' ? 'audio' : (mediaType === 'video' ? 'video' : 'image');
+      return typeof uri === 'string' && uri.startsWith(`hogi://${scheme}/`) && !isPlaceholderUri(uri);
+    };
+    const inferRelMediaType = (rel) => {
+      const ext = path.posix.extname(rel).toLowerCase();
+      if (/\.(?:wav|mp3|m4a|flac|ogg)$/iu.test(ext)) return 'audio';
+      if (/\.(?:mp4|mov|webm|mkv)$/iu.test(ext)) return 'video';
+      return 'image';
+    };
+    // 从既有台账全部条目（含改词未出片、跨集与退役条目）中回收路径与类型严格匹配的真实 URI
+    for (const oldEntry of existingOiDr?.mapping || []) {
+      if (!Array.isArray(oldEntry?.refLocalPaths) || !Array.isArray(oldEntry?.refUris)) continue;
+      oldEntry.refLocalPaths.forEach((rawRel, idx) => {
+        const rel = normalizeSlash(rawRel);
+        const uri = oldEntry.refUris[idx];
+        if (!rel || !uri) return;
+        const expectedType = inferRelMediaType(rel);
+        if (uriMatchesMediaType(uri, expectedType) && (!cache[rel] || isPlaceholderUri(cache[rel]))) {
+          cache[rel] = uri;
+        }
+      });
+    }
     for (const sh of oiioiiShots) {
       for (const ref of sh.refs) {
         if (ref.rel && !cache[ref.rel]) {
@@ -1106,7 +1341,16 @@ export function 派生采用分集产物(ctx, r = {}) {
     [...oiioiiShots].sort((a, b) => naturalCompare(a.seg, b.seg)).forEach((sh) => {
       const preservedOi = existingOiBySeg.get(sh.seg);
       const cid = preservedOi?.client_id || allocNextCid();
-      const refUris = sh.refs.map(ref => cache[ref.rel]);
+      const refUris = sh.refs.map((ref, rIdx) => {
+        const cached = cache[ref.rel];
+        const prevRel = Array.isArray(preservedOi?.refLocalPaths) ? normalizeSlash(preservedOi.refLocalPaths[rIdx] || '') : '';
+        const prevUri = Array.isArray(preservedOi?.refUris) ? preservedOi.refUris[rIdx] : null;
+        if (prevRel === ref.rel && uriMatchesMediaType(prevUri, ref.mediaType) && (!cached || isPlaceholderUri(cached))) {
+          cache[ref.rel] = prevUri;
+          return prevUri;
+        }
+        return cached;
+      });
       const references = sh.refs.map((ref, rIdx) => ({
         kind: 'media',
         media_type: ref.mediaType,
@@ -1139,8 +1383,19 @@ export function 派生采用分集产物(ctx, r = {}) {
         refLocalPaths: sh.refs.map(ref => ref.rel),
       });
     });
+    const newEpisodeCidSet = new Set(newEpisodeCids);
+    const preservedCompCidSet = new Set(preservedHistoryEntries.map(h => h.compNode?.client_id).filter(Boolean));
     const preservedGroups = Array.isArray(existingOiComp?.groups)
-      ? existingOiComp.groups.filter(g => g?.client_id !== `grp_${epKey}`)
+      ? existingOiComp.groups
+        .filter(g => g?.client_id !== `grp_${epKey}`)
+        .map((g) => {
+          if (!Array.isArray(g?.members)) return g;
+          const keptMembers = g.members.filter(m =>
+            preservedCompCidSet.has(m?.client_node_id) && !newEpisodeCidSet.has(m?.client_node_id),
+          );
+          return { ...g, members: keptMembers };
+        })
+        .filter(g => !Array.isArray(g?.members) || g.members.length > 0)
       : [];
     const nextGroups = [
       ...preservedGroups,

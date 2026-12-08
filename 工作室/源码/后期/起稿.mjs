@@ -254,12 +254,18 @@ function loadAdoptedClipsSpec({ rawSpec = null, outProjDir = null, videoDir = nu
     if (normKey) byKey.set(normKey, base.toLowerCase());
   };
 
+  const isAdoptedEntryAllowed = (obj) => {
+    const rawSt = String(obj?.status ?? '').trim().toLowerCase();
+    if (!rawSt) return true;
+    return rawSt === 'adopted' || rawSt === 'generated_adopted' || obj?.采用 === true;
+  };
+
   if (Array.isArray(raw)) {
     for (const item of raw) {
       if (typeof item === 'string') addFileChoice(null, item);
       else if (item && typeof item === 'object') {
-        if (item.status && item.status !== 'adopted' && item.status !== 'generated_adopted' && item.采用 !== true) continue;
-        addFileChoice(item.key || item.seg || item.shotKey || null, item.file || item.video || item.audio || item.src || '');
+        if (!isAdoptedEntryAllowed(item)) continue;
+        addFileChoice(item.key || item.seg || item.shotKey || null, item.adoptedLocalFile || item.downloadedLocalFile || item.file || item.video || item.audio || item.src || '');
       }
     }
   } else if (typeof raw === 'object') {
@@ -269,15 +275,16 @@ function loadAdoptedClipsSpec({ rawSpec = null, outProjDir = null, videoDir = nu
         for (const item of node) {
           if (typeof item === 'string') addFileChoice(null, item);
           else if (item && typeof item === 'object') {
-            if (item.status && item.status !== 'adopted' && item.status !== 'generated_adopted' && item.采用 !== true) continue;
-            addFileChoice(item.key || item.seg || item.shotKey || null, item.file || item.video || item.audio || item.src || '');
+            if (!isAdoptedEntryAllowed(item)) continue;
+            addFileChoice(item.key || item.seg || item.shotKey || null, item.adoptedLocalFile || item.downloadedLocalFile || item.file || item.video || item.audio || item.src || '');
           }
         }
       } else if (typeof node === 'object') {
         for (const [k, v] of Object.entries(node)) {
           if (typeof v === 'string') addFileChoice(k, v);
           else if (v && typeof v === 'object') {
-            addFileChoice(k, v.video || v.file || v.src || '');
+            if (!isAdoptedEntryAllowed(v)) continue;
+            addFileChoice(k, v.adoptedLocalFile || v.downloadedLocalFile || v.video || v.file || v.src || '');
             if (v.audio) addFileChoice(k, v.audio);
           }
         }

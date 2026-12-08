@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { 本地路径, 解析项目输入路径, 读取项目同步规则 } from './存储.mjs';
-import { isOiioiiRetiredStatus } from './分集派生与核验.mjs';
+import { inspectToonflowNodeLifecycle, isOiioiiActiveTaskStatus, isOiioiiRetiredStatus } from './分集派生与核验.mjs';
 import { 解析主源设定文件列表 } from './编剧备稿.mjs';
 import {
   arabicNumberToChineseReading,
@@ -2008,8 +2008,8 @@ export function loadStoryboardItems(projectDir, sourceAbs, options = {}) {
       const label = String(n.data?.label || n.id);
       const seg = extractSegFromLabel(label);
       if (epFilter && !matchesEpisodeFilter(seg, path.basename(sourceAbs), epFilter)) continue;
-      const hasGenerated = Boolean(n.data?.outputs?.video?.value?.url || n.data?.mediaTask?.state === 'succeeded');
-      const status = hasGenerated ? 'generated' : 'empty';
+      const life = inspectToonflowNodeLifecycle(n);
+      const status = life.inFlight ? life.state : (life.hasGenerated ? 'generated' : 'empty');
       const prompt = normalizeLF(n.data?.prompt || '').trim();
       const duration = Number(n.data?.duration || 0) || null;
       const resolution = String(n.data?.resolution || '720p').trim();
@@ -2053,6 +2053,7 @@ export function loadStoryboardItems(projectDir, sourceAbs, options = {}) {
         resolution,
         slotSyntax: '{{ref k}}',
         status,
+        inFlight: life.inFlight,
         allowShortSeedance: Boolean(n.data?.allowShortSeedance || n.data?.allowShortInToonflow),
         collapsed: onlyPending && status !== 'empty',
         refs,
@@ -2129,6 +2130,7 @@ export function loadStoryboardItems(projectDir, sourceAbs, options = {}) {
         resolution,
         slotSyntax: '@图片k/@音频m',
         status,
+        inFlight: isOiioiiActiveTaskStatus(status),
         collapsed: onlyPending && status !== 'empty',
         refs,
         prompt: normalizeLF(node.prompt || '').trim(),
@@ -2715,6 +2717,12 @@ export function 回填分镜Patch(ctx, r = {}) {
     const item = bySeg.get(p.seg);
     if (!st || !item) {
       errors.push(`Patch#${idx + 1} 找不到目标段号 "${p.seg}"。`);
+      continue;
+    }
+    if (item.inFlight && p.mode !== 'split') {
+      errors.push(
+        `在途生成保护拦截：${p.seg} 当前处于在途生成状态 "${item.status}"，绝对禁止盲审 Patch 覆写（请等待该任务结束后再处理）。`,
+      );
       continue;
     }
     if (item.status && item.status !== 'empty' && !r.允许改已出片 && p.mode !== 'split') {

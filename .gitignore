@@ -7,7 +7,6 @@
 /工作室/测试/.*/
 /工作室/工具/安装包/
 /工作室/工具/中转部署包/
-/工作室/工具/旧版工作室CLI/
 node_modules/
 __pycache__/
 *.pyc
@@ -21,3 +20,5 @@ __pycache__/
 *.pem
 *.p12
 *.pfx
+/.ref_repos/
+/studio-workbench/

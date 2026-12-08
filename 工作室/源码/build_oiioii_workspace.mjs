@@ -158,7 +158,7 @@ const NON_EMPTY_STATUSES = new Set([
 export function extractSegFromLabel(label) {
   const raw = String(label || '').trim();
   if (!raw) return '';
-  const parts = raw.split('｜').map(s => s.trim()).filter(Boolean);
+  const parts = raw.split(/[｜|]/u).map(s => s.trim()).filter(Boolean);
   for (const part of parts) {
     if (/^(?:EP\d+|SC\d+|SEG\d+|PJ\d+|S\d+)[A-Za-z0-9_-]*$/iu.test(part)) {
       return part;
@@ -363,11 +363,18 @@ export function convertPromptTags(rawPrompt, slotMappings, nodeLabel = '') {
   });
 }
 
+export function isPlaceholderOiioiiUri(uri) {
+  return typeof uri === 'string' && /^hogi:\/\/(?:image|audio|video)\/(?:pending_|dryrun_)/iu.test(uri.trim());
+}
+
 export function cacheHasValidUri(cache, rel, mediaType) {
   const prefix = MEDIA_PREFIX[mediaType];
   if (!prefix) return false;
   const value = cache?.[rel];
-  return typeof value === 'string' && value.startsWith(prefix) && value.length > prefix.length;
+  return typeof value === 'string'
+    && value.startsWith(prefix)
+    && value.length > prefix.length
+    && !isPlaceholderOiioiiUri(value);
 }
 
 function dryRunPlaceholderUri(rel, mediaType) {

@@ -32,7 +32,7 @@ const RETIRED_SKILL_FILES = [
 const GITIGNORED_TOP_DIRS = new Set(['任务记录', '项目', '素材库']);
 
 // 嵌套 AGENTS.md 扫描时跳过的第三方/大体积目录（相对仓库根，/ 分隔）。
-const NESTED_AGENTS_SKIP_DIRS = new Set(['.git', 'node_modules', '工作室/本地模型', '工作室/工具/安装包', '工作室/工具/中转部署包']);
+const NESTED_AGENTS_SKIP_DIRS = new Set(['.git', '.ref_repos', 'node_modules', '工作室/本地模型', '工作室/工具/安装包', '工作室/工具/中转部署包']);
 
 /** 查找仓库根以外的嵌套 AGENTS.md（Agent 进入子目录会自动叠加加载，易与根规则冲突）。 */
 export function findNestedAgentsFiles(rootDir) {

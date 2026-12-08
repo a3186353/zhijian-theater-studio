@@ -3,7 +3,14 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { extractSegFromLabel, isNodeNonEmptyOrSubmitted, orderIncomingEdges, resolveSourceOutput, runOiioii } from './build_oiioii_workspace.mjs';
+import {
+  extractSegFromLabel,
+  isNodeNonEmptyOrSubmitted,
+  isPlaceholderOiioiiUri,
+  orderIncomingEdges,
+  resolveSourceOutput,
+  runOiioii,
+} from './build_oiioii_workspace.mjs';
 import { DEFAULT_PROMPT_POLICY, 统计提示词分段预算, 格式化分段超限明细 } from './镜头正文.mjs';
 import {
   evaluateStageAssetRules,
@@ -856,6 +863,9 @@ export function checkOiioiiManifestAndRemote({
       errors.push(`${segLabel}: mixes ${uiMasterBasename || 'UI master'} with single-item/points card URI`);
     }
     for (const u of expectedRefs) {
+      if (!effectiveOffline && isPlaceholderOiioiiUri(u)) {
+        errors.push(`${segLabel}: 包含未上传的本地占位 URI (${u})，请先完成 OiiOii 资源上传与远端同步后再执行在线手点校验`);
+      }
       if (clearUris.has(u)) errors.push(`${segLabel}: uses clear 4-view URI ${u}`);
       if (bannedHudUris.has(u) || (bannedHudUriRegex && bannedHudUriRegex.test(u))) {
         errors.push(`${segLabel}: binds banned HUD URI ${u}`);

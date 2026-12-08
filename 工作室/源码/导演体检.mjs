@@ -6,10 +6,13 @@ import {
   buildLeakedMetaRegex,
   DEFAULT_LEAKED_META_RE,
   findFragmentSecondRanges,
+  isClear4ViewPath,
   MAX_REF_AUDIO_SECONDS,
   stripDialogueQuotes,
   validateModelResolution,
 } from './verify_all_sync.mjs';
+import { loadAdoptedEpisodeManifests, routeVideoShotPlatform } from './分集派生与核验.mjs';
+import { discoverToonflowWorkspace, probeAudioDurationSeconds } from './同步检查.mjs';
 import { DEFAULT_PROMPT_POLICY, 统计提示词分段预算, 剥离参考职责头, 扫描镜头导演信号 } from './镜头正文.mjs';
 import {
   analyzePromptSpeechRate,
@@ -25,6 +28,7 @@ import {
   extractShotStageMetadata,
   inferEpisodeAndChapterContext,
   isHeadlessMannequinAsset,
+  matchesEpisodeFilter,
 } from './连戏与批处理门禁.mjs';
 import {
   scanClass1SpecialSubjects,
@@ -189,6 +193,7 @@ export function analyzeShotDirectingRisks(item, { syncPolicy = {} } = {}) {
   }
   const allowShortSeedance = Boolean(
     item.allowShortSeedance
+    || syncPolicy.enableOiiOii === false
     || syncPolicy.allowShortSeedance
     || (Array.isArray(syncPolicy.allowShortSeedanceSegs) && syncPolicy.allowShortSeedanceSegs.includes(seg)),
   );
@@ -719,24 +724,119 @@ function isDialogueExemptByManifest(missingItem, exemption) {
 }
 
 /**
- * 核心导演分镜体检入口（支持 实送净稿目录 / Toonflow 画布 JSON / OiiOii composition JSON，并联立剧本对账）。
+ * 从已采用 EP 冻结快照合并加载双端（OiiOii + Toonflow）全集分镜条目，消除“两头分检各缺一半台词”的盲区。
+ */
+export function loadAdoptedEpStoryboardItems(ctx, { assetId, version = null, syncPolicy = {}, epFilter = null } = {}) {
+  const cleanAssetId = String(assetId ?? '').trim();
+  if (!cleanAssetId) throw Error('请通过 --资产 指定已采用的分集资产编号（如 IP004-EP-004）。');
+  const manifests = loadAdoptedEpisodeManifests(ctx);
+  const ep = manifests.episodes.find(e => e.assetId === cleanAssetId);
+  if (!ep) {
+    throw Error(`未找到已采用的分集资产：${cleanAssetId}（请先通过「质检 采用」采用该 EP 版本）`);
+  }
+  if (version && String(version).trim() !== ep.version) {
+    throw Error(`只能核验当前已采用版本（${cleanAssetId} 当前采用 ${ep.version}，请求版本 ${version}）`);
+  }
+  const toonsDir = discoverToonflowWorkspace(ctx.dir) || path.join(ctx.dir, '生产过程', '制作准备', 'Toonflow工作区');
+  const enableOiioii = syncPolicy.enableOiiOii !== false;
+  const items = [];
+  for (const sh of ep.shots) {
+    if (epFilter && !matchesEpisodeFilter(sh.seg, ep.episode || '', epFilter)) continue;
+    const dest = routeVideoShotPlatform({
+      duration: sh.duration,
+      targetChannel: sh.targetChannel,
+      allowShortInToonflow: sh.allowShortInToonflow,
+      enableOiioii,
+    });
+    const isOi = dest === 'oiioii';
+    let modelTuple = sh.model;
+    if (typeof modelTuple === 'string') {
+      try { modelTuple = JSON.parse(modelTuple); } catch { /* keep */ }
+    }
+    const unpackedModel = Array.isArray(modelTuple) ? (modelTuple[1] || modelTuple[0] || '') : String(modelTuple || '');
+    const isMagi = isOi && (
+      /^1080p$/iu.test(String(sh.resolution || '').trim())
+      || /magi[-_]?2/iu.test(`${unpackedModel} ${sh.targetChannel || ''}`)
+    );
+    const counts = { image: 0, audio: 0, video: 0 };
+    const refs = (sh.refs || []).map((ref, idx) => {
+      const mt = ref.mediaType || 'image';
+      counts[mt] = (counts[mt] || 0) + 1;
+      const tag = isOi
+        ? (mt === 'audio' ? `@音频${counts[mt]}` : mt === 'video' ? `@视频${counts[mt]}` : `@图片${counts[mt]}`)
+        : `{{ref ${idx + 1}}}`;
+      const rel = ref.rel || '';
+      const abs = rel ? (path.isAbsolute(rel) ? rel : path.resolve(toonsDir, rel)) : null;
+      let audioSec = null;
+      if (mt === 'audio' && abs && fs.existsSync(abs) && /\.(?:wav|mp3|m4a)$/iu.test(abs)) {
+        try { audioSec = probeAudioDurationSeconds(abs); } catch { /* ignore */ }
+      }
+      return {
+        tag,
+        mediaType: mt,
+        file: rel ? path.basename(rel) : '',
+        rel,
+        isClear4View: mt === 'image' && isClear4ViewPath(rel, syncPolicy.clear4ViewPatterns),
+        isWebp: mt === 'image' && /\.webp$/iu.test(rel),
+        isKeyFrame: /(?:^|[_-])KF[_-]/iu.test(path.basename(rel)),
+        audioSec,
+      };
+    });
+
+    items.push({
+      sourceKind: isOi ? 'oiioii_composition' : 'toonflow_canvas',
+      seg: sh.seg,
+      title: sh.title ? `${sh.seg}｜${sh.title}` : sh.seg,
+      channel: isOi ? (isMagi ? 'oiioii_magi2' : 'oiioii_seedance25') : 'toonflow_seedance25',
+      modelLabel: isOi ? (isMagi ? 'OiiOii Magi-2' : 'OiiOii Seedance 2.5') : `Toonflow ${unpackedModel || 'Seedance 2.5'}`,
+      duration: sh.duration,
+      resolution: sh.resolution,
+      slotSyntax: isOi ? '@图片k/@音频m' : '{{ref k}}',
+      status: 'empty',
+      allowShortSeedance: Boolean(sh.allowShortInToonflow),
+      collapsed: false,
+      refs,
+      prompt: normalizeLF(isOi ? sh.oiioiiPrompt : sh.toonflowPrompt).trim(),
+      rawData: { ep: ep.episode, ownerTag: ep.ownerTag, targetChannel: sh.targetChannel },
+    });
+  }
+  return {
+    sourceKind: 'adopted_ep',
+    sourceLabel: ep.ownerTag,
+    sourceHint: ep.canvasFile || ep.episode || ep.ownerTag,
+    scriptRel: ep.script?.path || null,
+    bindingErrors: ep.bindingErrors || [],
+    items,
+  };
+}
+
+/**
+ * 核心导演分镜体检入口（支持 实送净稿目录 / Toonflow 画布 JSON / OiiOii composition JSON / 已采用 EP 快照合并核验，并联立剧本对账）。
  */
 export function auditStoryboardDirecting({
   projectDir,
-  sourceAbs,
+  sourceAbs = null,
   scriptAbs = null,
   requireScript = false,
   exemptions = null,
   epFilter = null,
   onlyPending = false,
+  preloadedItems = null,
+  preloadedSourceKind = null,
+  sourceLabel = null,
+  sourceHint = null,
+  extraErrors = [],
 } = {}) {
   const syncPolicy = projectDir ? loadProjectSyncPolicy(projectDir) : {};
-  const { sourceKind, items } = loadStoryboardItems(projectDir || path.dirname(sourceAbs), sourceAbs, {
-    集: epFilter,
-    仅待生成: onlyPending,
-  });
+  const loaded = preloadedItems
+    ? { sourceKind: preloadedSourceKind || 'adopted_ep', items: preloadedItems }
+    : loadStoryboardItems(projectDir || path.dirname(sourceAbs), sourceAbs, {
+      集: epFilter,
+      仅待生成: onlyPending,
+    });
+  const { sourceKind, items } = loaded;
 
-  const errors = [];
+  const errors = [...extraErrors];
   const warnings = [];
   const shotReports = [];
 
@@ -756,11 +856,12 @@ export function auditStoryboardDirecting({
     }
   }
 
+  const effectiveSourceName = sourceAbs ? path.basename(sourceAbs) : (sourceHint || sourceLabel || '');
   const scriptText = scriptAbs && fs.existsSync(scriptAbs) ? fs.readFileSync(scriptAbs, 'utf8') : '';
   const baseStageCtx = inferEpisodeAndChapterContext({
     scriptText,
     epHint: epFilter || '',
-    canvasFile: path.basename(sourceAbs),
+    canvasFile: effectiveSourceName,
   });
   const stageAssetRules = Array.isArray(syncPolicy.stageAssetRules) ? syncPolicy.stageAssetRules : [];
   const parsedScriptForScenes = scriptText ? parseScreenplayMarkdown(scriptText, { syncPolicy }) : null;
@@ -785,7 +886,7 @@ export function auditStoryboardDirecting({
       title: it.title,
       prompt: it.prompt,
       data: it.rawData,
-      canvasFile: path.basename(sourceAbs),
+      canvasFile: effectiveSourceName,
     });
     let sceneCh = null;
     if (!shotMeta.hasExplicitShotChapter && sceneChMap.size > 0) {
@@ -885,7 +986,7 @@ export function auditStoryboardDirecting({
   return {
     状态: errors.length > 0 ? 'blocked' : 'passed',
     来源类型: sourceKind,
-    来源路径: projectDir ? path.relative(projectDir, sourceAbs).replace(/\\/g, '/') : sourceAbs,
+    来源路径: sourceLabel || (projectDir && sourceAbs ? path.relative(projectDir, sourceAbs).replace(/\\/g, '/') : (sourceAbs || '')),
     统计: {
       总镜数: items.length,
       待检镜数: activeReports.length,
@@ -954,22 +1055,62 @@ function formatDirectorAuditMarkdown(report) {
 }
 
 /**
- * CLI 入口能力：`质检 分镜工程`
+ * CLI 入口能力：`质检 分镜工程`（支持 `--来源` 单端核验，或 `--资产 <已采用EP编号>` 双端整集合并核验）
  */
 export function 检查分镜工程(ctx, r = {}) {
-  const sourceAbs = resolvePath(ctx.dir, r.来源, '--来源');
-  if (!fs.existsSync(sourceAbs)) throw Error(`找不到分镜来源路径：${sourceAbs}`);
-  const scriptAbs = r.剧本 ? resolvePath(ctx.dir, r.剧本, '--剧本') : null;
+  const hasSource = Boolean(r.来源);
+  const hasAsset = Boolean(r.资产);
+  if (!hasSource && !hasAsset) {
+    throw Error('请通过 --来源 <画布/目录/composition> 或 --资产 <已采用EP编号> 指定分镜来源。');
+  }
+  if (hasSource && hasAsset) {
+    throw Error('--来源 与 --资产 不能同时指定，请二选一。');
+  }
 
-  const report = auditStoryboardDirecting({
-    projectDir: ctx.dir,
-    sourceAbs,
-    scriptAbs,
-    requireScript: true,
-    exemptions: r.豁免清单 || null,
-    epFilter: r.集 || null,
-    onlyPending: Boolean(r.仅待生成),
-  });
+  let report;
+  if (hasAsset) {
+    if (r.仅待生成) {
+      throw Error('--仅待生成 仅适用于 --来源（磁盘画布或 OiiOii 清单）；--资产 模式固定对已采用 EP 的全集双端镜头做完整体检。');
+    }
+    const syncPolicy = loadProjectSyncPolicy(ctx.dir);
+    const loaded = loadAdoptedEpStoryboardItems(ctx, {
+      assetId: r.资产,
+      version: r.版本 || null,
+      syncPolicy,
+      epFilter: r.集 || null,
+    });
+    const scriptAbs = r.剧本
+      ? resolvePath(ctx.dir, r.剧本, '--剧本')
+      : (loaded.scriptRel ? resolvePath(ctx.dir, loaded.scriptRel, 'EP绑定剧本') : null);
+    report = auditStoryboardDirecting({
+      projectDir: ctx.dir,
+      sourceAbs: null,
+      scriptAbs,
+      requireScript: true,
+      exemptions: r.豁免清单 || null,
+      epFilter: r.集 || null,
+      onlyPending: Boolean(r.仅待生成),
+      preloadedItems: loaded.items,
+      preloadedSourceKind: loaded.sourceKind,
+      sourceLabel: loaded.sourceLabel,
+      sourceHint: loaded.sourceHint,
+      extraErrors: loaded.bindingErrors.map(msg => `[EP快照绑定失败P0] ${msg}`),
+    });
+  } else {
+    const sourceAbs = resolvePath(ctx.dir, r.来源, '--来源');
+    if (!fs.existsSync(sourceAbs)) throw Error(`找不到分镜来源路径：${sourceAbs}`);
+    const scriptAbs = r.剧本 ? resolvePath(ctx.dir, r.剧本, '--剧本') : null;
+
+    report = auditStoryboardDirecting({
+      projectDir: ctx.dir,
+      sourceAbs,
+      scriptAbs,
+      requireScript: true,
+      exemptions: r.豁免清单 || null,
+      epFilter: r.集 || null,
+      onlyPending: Boolean(r.仅待生成),
+    });
+  }
 
   let outRel = null;
   if (r.输出) {
