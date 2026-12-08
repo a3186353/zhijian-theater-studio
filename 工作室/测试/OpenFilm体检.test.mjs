@@ -681,3 +681,176 @@ test('DOC-16 OpenFilm体检拦截 timeline.json 引用仓库 素材库/音乐/ �
     fs.rmSync(temp, { recursive: true, force: true });
   }
 });
+
+test('OpenFilm体检自动抓出专业剪辑缺陷：字幕闪烁/超长/快闪/重叠、节奏碎剁、转场/打击违规、对白响度跳变与同场跳色', () => {
+  const temp = fs.mkdtempSync(path.join(BASE, '.openfilm-pro-qc-'));
+  const bins = resolveMediaBinaries();
+  try {
+    const assetsDir = path.join(temp, 'assets');
+    const cacheDir = path.join(temp, '.pipeline-cache');
+    fs.mkdirSync(assetsDir, { recursive: true });
+    fs.mkdirSync(cacheDir, { recursive: true });
+
+    const makeVid = (name, color, dur) => {
+      execFileSync(bins.ffmpeg, [
+        '-y', '-v', 'error',
+        '-f', 'lavfi', '-i', `color=c=${color}:s=320x180:r=24:d=${dur}`,
+        '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-an',
+        path.join(assetsDir, name),
+      ], { env: bins.env });
+    };
+    const makeVo = (name, vol) => {
+      execFileSync(bins.ffmpeg, [
+        '-y', '-v', 'error',
+        '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=0.8',
+        '-af', `volume=${vol},afade=t=in:st=0:d=0.05,afade=t=out:st=0.72:d=0.08`,
+        '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s16le',
+        path.join(assetsDir, name),
+      ], { env: bins.env });
+    };
+
+    // 3 段连续极短镜 (<1.3s) + 同场景 cave 从深暗跳到高白
+    makeVid('s1.mp4', '#101824', 0.9);
+    makeVid('s2.mp4', '#e8f0f8', 0.9);
+    makeVid('s3.mp4', '#e0e8f0', 0.9);
+    makeVo('vo_loud.wav', 0.70);
+    makeVo('vo_quiet.wav', 0.12);
+
+    // 合并生成 base_video_only.mp4 供同场景 signalstats 检测
+    const listTxt = path.join(cacheDir, 'list.txt');
+    fs.writeFileSync(
+      listTxt,
+      ['s1.mp4', 's2.mp4', 's3.mp4'].map(f => `file '${path.join(assetsDir, f).replace(/\\/g, '/')}'`).join('\n') + '\n',
+      'utf8',
+    );
+    execFileSync(bins.ffmpeg, ['-y', '-v', 'error', '-f', 'concat', '-safe', '0', '-i', listTxt, '-c', 'copy', path.join(cacheDir, 'base_video_only.mp4')], { env: bins.env });
+
+    fs.writeFileSync(
+      path.join(temp, 'film.html'),
+      [
+        '<film>',
+        '<section id="track_main_picture">',
+        '  <video id="S1" src="assets/s1.mp4#t=0,0.9" at="0" muted data-silent-ok="true"></video>',
+        '  <video id="S2" src="assets/s2.mp4#t=0,0.9" at="0.9" muted data-silent-ok="true"></video>',
+        '  <video id="S3" src="assets/s3.mp4#t=0,0.9" at="1.8" muted data-silent-ok="true"></video>',
+        '</section>',
+        '<section id="track_vo_main">',
+        '  <audio id="vo_loud" src="assets/vo_loud.wav" at="0.05"></audio>',
+        '  <audio id="vo_quiet" src="assets/vo_quiet.wav" at="1.20"></audio>',
+        '</section>',
+        '</film>',
+      ].join('\n'),
+      'utf8',
+    );
+
+    fs.writeFileSync(
+      path.join(temp, 'timeline.json'),
+      JSON.stringify({
+        fps: 24,
+        shots: [
+          { id: 'S1', scene: 'cave', silentOk: true, impact: { atSec: 0.4, freezeFrames: 2 }, video: { src: 'assets/s1.mp4', muted: true } },
+          { id: 'S2', scene: 'cave', silentOk: true, impact: { atSec: 0.4, freezeFrames: 2 }, video: { src: 'assets/s2.mp4', muted: true } },
+          { id: 'S3', scene: 'cave', silentOk: true, transitionIn: { type: 'dissolve', duration: 0.2 }, video: { src: 'assets/s3.mp4', muted: true } },
+        ],
+        subtitles: [
+          { start: 0.0, end: 1.00, text: '这是一行故意写得超级长超过十六个汉字的手机大字字幕' },
+          { start: 0.95, end: 1.25, text: '快闪一二三四五六' },
+        ],
+      }, null, 2),
+      'utf8',
+    );
+
+    // Ensure base_video_only.mp4 mtime >= timeline.json mtime so color QC reads it as fresh
+    const now = new Date(Date.now() + 200);
+    fs.utimesSync(path.join(cacheDir, 'base_video_only.mp4'), now, now);
+
+    const rep = auditOpenFilmProjectDir(temp);
+    assert.equal(rep.状态, 'passed', JSON.stringify(rep.错误));
+    assert.ok(rep.警告.some(w => w.includes('字幕单行超长预警')), JSON.stringify(rep.警告));
+    assert.ok(rep.警告.some(w => w.includes('字幕阅读过快/闪现预警')), JSON.stringify(rep.警告));
+    assert.ok(rep.警告.some(w => w.includes('字幕重叠预警')), JSON.stringify(rep.警告));
+    assert.ok(rep.警告.some(w => w.includes('字幕切点闪烁带预警')), JSON.stringify(rep.警告));
+    assert.ok(rep.警告.some(w => w.includes('转场节奏违规预警')), JSON.stringify(rep.警告));
+    assert.ok(rep.警告.some(w => w.includes('打击顿帧超频预警')), JSON.stringify(rep.警告));
+    assert.ok(rep.警告.some(w => w.includes('对白跨句响度跳变预警')), JSON.stringify(rep.警告));
+    assert.ok(rep.警告.some(w => w.includes('同场景跨镜光色跳变预警') && w.includes('S1 → S2')), JSON.stringify(rep.警告));
+
+    // Also test pacing micro-chop when no impact exempts the 3 consecutive short shots
+    fs.writeFileSync(
+      path.join(temp, 'timeline.json'),
+      JSON.stringify({
+        fps: 24,
+        shots: [
+          { id: 'S1', scene: 'cave', silentOk: true, colorJumpOk: true, video: { src: 'assets/s1.mp4', muted: true } },
+          { id: 'S2', scene: 'cave', silentOk: true, colorJumpOk: true, video: { src: 'assets/s2.mp4', muted: true } },
+          { id: 'S3', scene: 'cave', silentOk: true, colorJumpOk: true, video: { src: 'assets/s3.mp4', muted: true } },
+        ],
+        subtitles: [
+          { start: 0.0, end: 0.88, text: '第一句字幕' },
+          { start: 1.12, end: 2.30, text: '正常第二句字幕' },
+        ],
+      }, null, 2),
+      'utf8',
+    );
+    const chopRep = auditOpenFilmProjectDir(temp);
+    assert.ok(chopRep.警告.some(w => w.includes('节奏碎剁预警')), JSON.stringify(chopRep.警告));
+
+    // Fix pacing exemption & equal loudness VIA <audio volume> (P0-1 regression) + punctuation-heavy short line (P1-3 regression) -> 0 warnings
+    fs.writeFileSync(
+      path.join(temp, 'film.html'),
+      [
+        '<film>',
+        '<section id="track_main_picture">',
+        '  <video id="S1" src="assets/s1.mp4#t=0,0.9" at="0" muted data-silent-ok="true"></video>',
+        '  <video id="S2" src="assets/s2.mp4#t=0,0.9" at="0.9" muted data-silent-ok="true"></video>',
+        '  <video id="S3" src="assets/s3.mp4#t=0,0.9" at="1.8" muted data-silent-ok="true"></video>',
+        '</section>',
+        '<section id="track_vo_main">',
+        '  <audio id="vo_loud" src="assets/vo_loud.wav" at="0.05" volume="0.18"></audio>',
+        '  <audio id="vo_quiet" src="assets/vo_quiet.wav" at="1.20" volume="1.0"></audio>',
+        '</section>',
+        '</film>',
+      ].join('\n'),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(temp, 'timeline.json'),
+      JSON.stringify({
+        fps: 24,
+        shots: [
+          { id: 'S1', scene: 'cave', silentOk: true, shortOk: true, video: { src: 'assets/s1.mp4', muted: true } },
+          { id: 'S2', scene: 'cave', silentOk: true, shortOk: true, colorJumpOk: true, video: { src: 'assets/s2.mp4', muted: true } },
+          { id: 'S3', scene: 'cave', silentOk: true, shortOk: true, video: { src: 'assets/s3.mp4', muted: true } },
+        ],
+        subtitles: [
+          // 跨硬切 0.90s：后句贴齐 0.90s，前句提前 2 帧 (0.82s) 避让，且含高密度中文标点 -> 均不得误报
+          { start: 0.0, end: 0.82, text: '六、六十万倍？！' },
+          { start: 0.90, end: 2.30, text: '正常第二句字幕' },
+        ],
+      }, null, 2),
+      'utf8',
+    );
+    const cleanRep = auditOpenFilmProjectDir(temp);
+    assert.equal(cleanRep.状态, 'passed');
+    assert.equal(cleanRep.警告.length, 0, JSON.stringify(cleanRep.警告));
+
+    // Verify red impact flash is hard-blocked in OpenFilm体检 directly
+    fs.writeFileSync(
+      path.join(temp, 'timeline.json'),
+      JSON.stringify({
+        fps: 24,
+        shots: [
+          { id: 'S1', scene: 'cave', silentOk: true, shortOk: true, impact: { atSec: 0.3, flashMode: 'red' }, video: { src: 'assets/s1.mp4', muted: true } },
+          { id: 'S2', scene: 'cave', silentOk: true, shortOk: true, colorJumpOk: true, video: { src: 'assets/s2.mp4', muted: true } },
+          { id: 'S3', scene: 'cave', silentOk: true, shortOk: true, video: { src: 'assets/s3.mp4', muted: true } },
+        ],
+      }, null, 2),
+      'utf8',
+    );
+    const redRep = auditOpenFilmProjectDir(temp);
+    assert.equal(redRep.状态, 'blocked');
+    assert.ok(redRep.错误.some(e => e.includes('打击特效禁用红闪')), JSON.stringify(redRep.错误));
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});

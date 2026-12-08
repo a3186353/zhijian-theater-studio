@@ -1,12 +1,22 @@
 import { SHA, JSON字节, 本地路径, 文件摘要, 发布文件组, 文字, 读JSON } from './存储.mjs';
+import { compareAssetIds } from './连戏与批处理门禁.mjs';
 
 const types = new Set(['CH','CHAR','EP','LOC','MEDIA','PLOT','PROMPT','PROP','REPORT','SC','SHOT','STATE','WORLD']);
 const semver = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u;
 export function 登记(ctx, r) {
   if (!types.has(r.类型)) throw Error('未知资产类型。');
   文字(r.标题, '资产标题');
-  const { 数量 } = ctx.db.prepare('SELECT COUNT(*) AS 数量 FROM 资产 WHERE 类型=?').get(r.类型);
-  const id = ctx.id + '-' + r.类型 + '-' + String(数量 + 1).padStart(3, '0');
+  const existingIds = ctx.db.prepare('SELECT 编号 FROM 资产 WHERE 类型=?').all(r.类型);
+  let maxNum = 0;
+  const prefix = `${ctx.id}-${r.类型}-`;
+  for (const row of existingIds) {
+    const s = String(row.编号 || '');
+    if (s.startsWith(prefix)) {
+      const n = Number(s.slice(prefix.length));
+      if (Number.isInteger(n) && n > maxNum) maxNum = n;
+    }
+  }
+  const id = prefix + String(maxNum + 1).padStart(3, '0');
   ctx.db.prepare('INSERT INTO 资产 VALUES(?,?,?)').run(id, r.类型, r.标题);
   return { 资产编号: id, 类型: r.类型, 标题: r.标题 };
 }
@@ -38,6 +48,8 @@ export function 保存(ctx, r, { 接入原文 = false } = {}) {
   if ((r.资产正文对象 !== undefined) === (r.来源资产JSON路径 !== undefined))
     throw Error('请指定资产正文对象或项目内来源资产JSON路径。');
   const body = r.资产正文对象 ?? 读JSON(本地路径(ctx.dir, r.来源资产JSON路径));
+  if (!body || typeof body !== 'object' || Array.isArray(body))
+    throw Error('资产正文须为 JSON 对象。');
   if (body.project_id !== ctx.id || body.asset_id !== id || body.version !== version || body.type !== asset.类型)
     throw Error('资产正文身份与目标项目、类型或版本不一致。');
   if (!Array.isArray(body.refs) || !body.data || typeof body.data !== 'object' || Array.isArray(body.data))
@@ -45,6 +57,7 @@ export function 保存(ctx, r, { 接入原文 = false } = {}) {
   if (asset.类型 === 'CH' && !接入原文 && (body.source_kind === '原文事实' || body.data.source_mapping))
     throw Error('原文事实须通过建立章节从正式原稿取得。');
   for (const ref of body.refs) {
+    if (!ref || typeof ref !== 'object') throw Error('refs 项须为包含 asset_id 与 version 的对象。');
     if (ref.asset_id === id) throw Error('资产不可引用自身。');
     精确版本(ctx, ref.asset_id, ref.version);
   }
@@ -60,7 +73,8 @@ export function 保存(ctx, r, { 接入原文 = false } = {}) {
   const entries = [{ 名称: 'asset.json', 内容: JSON字节(body) }];
   for (const file of r.文件 ?? []) entries.push({ 名称: file.相对路径, 来源: 本地路径(ctx.dir, file.来源相对路径) });
   if (body.data.files !== undefined) {
-    if (!Array.isArray(body.data.files) || body.data.files.some(x => !entries.slice(1).some(e => e.名称 === x.path)))
+    const normSlash = s => String(s ?? '').replaceAll('\\', '/');
+    if (!Array.isArray(body.data.files) || body.data.files.some(x => !x || typeof x !== 'object' || !entries.slice(1).some(e => normSlash(e.名称) === normSlash(x.path))))
       throw Error('正文 data.files 声明了未提供的附件。');
   }
   const relative = '冻结快照/' + id + '/' + version;
@@ -96,7 +110,9 @@ export function 项目状态(ctx, asset) {
   if (asset && !ctx.db.prepare('SELECT 1 FROM 资产 WHERE 编号=?').get(asset)) throw Error('未找到所选资产。');
   const query = `SELECT 资产.编号 AS 资产编号,资产.类型,资产.标题,采用.版本号 AS 当前采用版本,采用.依据
     FROM 资产 LEFT JOIN 采用 ON 资产.编号=采用.资产编号`;
-  const assets = asset ? ctx.db.prepare(query + ' WHERE 资产.编号=?').all(asset) : ctx.db.prepare(query + ' ORDER BY 资产.编号').all();
+  const assets = asset
+    ? ctx.db.prepare(query + ' WHERE 资产.编号=?').all(asset)
+    : ctx.db.prepare(query).all().sort((a, b) => compareAssetIds(a.资产编号, b.资产编号));
   return { 项目编号: ctx.id, 名称: ctx.name, 资产: assets, ...(asset ? { 版本: ctx.db.prepare(
     'SELECT 版本号 FROM 版本 WHERE 资产编号=? ORDER BY rowid').all(asset).map(x => x.版本号) } : {}) };
 }

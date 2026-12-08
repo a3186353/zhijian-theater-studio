@@ -23,6 +23,12 @@ import {
 import { auditOpenFilmProjectDir } from '../源码/OpenFilm体检.mjs';
 import { isIgnoredPreviewSubdir, 刷新画布预览 } from '../源码/画布预览.mjs';
 import { runExec } from '../源码/后期/环境与锁.mjs';
+import {
+  buildMasterAudioFilterGraph,
+  buildShotSegmentFilterPlan,
+  normalizeImpactSpec,
+  probeFrameSignalStats,
+} from '../源码/后期/剪辑精修.mjs';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const TEST_BASE = path.join(ROOT, '工作室', '测试');
@@ -1485,6 +1491,258 @@ test('CODE-12① 编译时间线：检索 OpenFilm工程 UI 音效时跳过 试�
     const hudOpenEv = plan.audioEvents.find(a => a.section === 'track_sfx_ui');
     assert.ok(hudOpenEv, '应自动派生 UI 音效事件');
     assert.equal(文件摘要(path.join(projTarget, hudOpenEv.srcRel)).sha256, validSha, '必须跳过试剪/废弃/备份/模板工程而选用正式工程音效');
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+test('专业剪辑视频引擎：追色/微颗粒/动态微推、打击顿帧剪影微震零帧漂移与整数帧 xfade 叠化', async () => {
+  const temp = fs.mkdtempSync(path.join(TEST_BASE, '.pro-video-edit-'));
+  try {
+    // 1. 严禁红闪护栏 + 缺失 LUT 显式报错
+    assert.throws(
+      () => normalizeImpactSpec({ atSec: 0.5, flashMode: 'red' }, { fps: 24, durationFrames: 48 }),
+      /红闪/,
+    );
+    assert.throws(
+      () => buildShotSegmentFilterPlan({
+        shot: { id: 'BAD_LUT', grade: { lut: 'nonexistent.cube' } },
+        fps: 24,
+        width: 1920,
+        height: 1080,
+        durationFrames: 24,
+        projDir: temp,
+      }),
+      /找不到指定的 LUT 文件/,
+    );
+
+    const ctx = { dir: temp, id: 'PRO_VID', name: 'PRO_VID' };
+    const projDir = path.join(temp, '交付', 'OpenFilm工程', 'EP_PRO_VID');
+    const s1Path = path.join(projDir, 'raw', 'S01_dark.mp4');
+    const s2Path = path.join(projDir, 'raw', 'S02_hit.mp4');
+    const s3Path = path.join(projDir, 'raw', 'S03_warm.mp4');
+    makeTestVideo(s1Path, { width: 1920, height: 1080, fps: 24, dur: 2.0, color: '#1a2844', audioSr: 0 });
+    // S02 用深色底 + 中灰亮点，验证 bw_silhouette 帧压成严格灰度 (U≈128, V≈128)
+    fs.mkdirSync(path.dirname(s2Path), { recursive: true });
+    execFileSync(BINS.ffmpeg, [
+      '-y', '-v', 'error',
+      '-f', 'lavfi', '-i', 'color=c=#336699:s=1920x1080:r=24:d=2.0',
+      '-vf', 'drawbox=x=600:y=300:w=720:h=480:color=#d0d8e0@1.0:t=fill',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-an',
+      s2Path,
+    ], { env: BINS.env });
+    makeTestVideo(s3Path, { width: 1920, height: 1080, fps: 24, dur: 2.0, color: '#995522', audioSr: 0 });
+
+    const rawS1Stats = probeFrameSignalStats(BINS, s1Path, 0.5);
+    assert.ok(rawS1Stats, '应能读取原始 S01 亮度色度');
+
+    fs.writeFileSync(path.join(projDir, 'timeline.json'), JSON.stringify({
+      schemaVersion: '1.0',
+      episodeId: 'EP_PRO_VID',
+      fps: 24,
+      width: 1920,
+      height: 1080,
+      postGrade: { grain: 3 },
+      shots: [
+        {
+          id: 'S01',
+          scene: 'sc_a',
+          silentOk: true,
+          duration: 2.0,
+          grade: { brightness: 0.16, contrast: 1.05, temp: 0.14 },
+          transform: { zoomFrom: 1.0, zoomTo: 1.08, panX: 0, panY: 0 },
+          video: { src: 'raw/S01_dark.mp4', in: 0, out: 2.0, muted: true },
+        },
+        {
+          id: 'S02',
+          scene: 'sc_b',
+          silentOk: true,
+          duration: 2.0,
+          impact: { atSec: 0.50, freezeFrames: 3, flashMode: 'bw_silhouette', flashFrames: 1, shakePx: 12, shakeFrames: 4 },
+          video: { src: 'raw/S02_hit.mp4', in: 0, out: 2.0, muted: true },
+        },
+        {
+          id: 'S03',
+          scene: 'sc_c',
+          silentOk: true,
+          duration: 2.0,
+          transitionOk: true,
+          transitionIn: { type: 'dissolve', duration: 0.5 },
+          fadeOut: 0.4,
+          video: { src: 'raw/S03_warm.mp4', in: 0, out: 2.0, muted: true },
+        },
+      ],
+      overlays: [],
+      audioTracks: {},
+    }, null, 2));
+
+    await 标准化媒体(ctx, { 工程: '交付/OpenFilm工程/EP_PRO_VID', 档位: 'preview' });
+    const compRes = await 编译时间线(ctx, { 工程: '交付/OpenFilm工程/EP_PRO_VID' });
+    // 48 + 48 + 48 - 12 (0.5s dissolve overlap) = 132 frames = 5.500s
+    assert.equal(compRes.总帧数, 132, 'xfade 叠化必须精确扣除重叠帧数');
+    assert.equal(compRes.总时长秒, 5.5);
+    const fcpXml = fs.readFileSync(path.join(projDir, 'exports', 'defect_pack', 'timeline_fcp7.xml'), 'utf8');
+    const edlTxt = fs.readFileSync(path.join(projDir, 'exports', 'defect_pack', 'timeline.edl'), 'utf8');
+    assert.ok(fcpXml.includes('<transitionitem>') && fcpXml.includes('Cross Dissolve'), 'FCP7 XML 应输出叠化 transitionitem');
+    assert.ok(edlTxt.includes('D    012'), 'EDL 应输出 12 帧叠化 D    012');
+
+    const renderRes = await 渲染时间线(ctx, { 工程: '交付/OpenFilm工程/EP_PRO_VID', 档位: 'preview', 跳过验收: true });
+    assert.equal(renderRes.状态, 'passed');
+
+    const masterProbe = probeMedia(BINS.ffprobe, renderRes.纯净母版.路径, BINS.env);
+    assert.equal(masterProbe.videoFrames, 132, '渲染母版必须严格保持 132 帧（打击顿帧+叠化零帧漂移）');
+    assert.equal(masterProbe.width, 1920);
+    assert.equal(masterProbe.height, 1080);
+
+    // 验证 S01 提亮+暖色追色真实生效
+    const gradedS1 = probeFrameSignalStats(BINS, renderRes.纯净母版.路径, 0.5);
+    assert.ok(gradedS1 && gradedS1.y > rawS1Stats.y + 18, `S01 brightness 追色应显著提亮: raw=${rawS1Stats.y} graded=${gradedS1?.y}`);
+    assert.ok(gradedS1.v > rawS1Stats.v + 4, `S01 暖色 temp 追色应抬高 V 通道: raw=${rawS1Stats.v} graded=${gradedS1.v}`);
+
+    // 验证 S02 2.50s 接触帧纯黑白硬剪影 (U≈128, V≈128)
+    const impactFlash = probeFrameSignalStats(BINS, renderRes.纯净母版.路径, 2.50);
+    assert.ok(impactFlash, '应能读取打击剪影帧统计');
+    assert.ok(Math.abs(impactFlash.u - 128) <= 2.5 && Math.abs(impactFlash.v - 128) <= 2.5, `纯黑白剪影帧色度应归中 (128): U=${impactFlash.u}, V=${impactFlash.v}`);
+
+    // 验证 S03 尾帧淡黑
+    const tailFade = probeFrameSignalStats(BINS, renderRes.纯净母版.路径, 5.45);
+    assert.ok(tailFade && tailFade.y < 35, `fadeOut 尾帧应明显淡黑: Y=${tailFade?.y}`);
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+test('专业混音引擎：原生视频 J/L-Cut 扩音、防爆音微淡入淡出、BGM 自动侧链闪避与字幕切点吸附', async () => {
+  const temp = fs.mkdtempSync(path.join(TEST_BASE, '.pro-audio-edit-'));
+  try {
+    const ctx = { dir: temp, id: 'PRO_AUD', name: 'PRO_AUD' };
+    const projDir = path.join(temp, '交付', 'OpenFilm工程', 'EP_PRO_AUD');
+    const s1Path = path.join(projDir, 'raw', 'S01_lcut.mp4');
+    const s2Path = path.join(projDir, 'raw', 'S02_next.mp4');
+    const bgmPath = path.join(projDir, 'raw', 'bgm_bed.wav');
+    const voPath = path.join(projDir, 'raw', 'vo_s2.wav');
+    fs.mkdirSync(path.dirname(s1Path), { recursive: true });
+
+    // S01 总长 3.0s，前 2.0s 极轻底噪，2.0–2.8s 含明显 440Hz 延续台词音；画面裁切 0.5–2.0s (1.5s)，挂 audioTailSec: 0.6 做 L-Cut
+    execFileSync(BINS.ffmpeg, [
+      '-y', '-v', 'error',
+      '-f', 'lavfi', '-i', 'color=c=navy:s=1920x1080:r=24:d=3.0',
+      '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=3.0',
+      '-af', "volume='if(between(t,2.0,2.8),0.6,0.005)':eval=frame",
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+      '-ar', '48000', '-ac', '2', '-c:a', 'aac',
+      s1Path,
+    ], { env: BINS.env });
+    makeTestVideo(s2Path, { width: 1920, height: 1080, fps: 24, dur: 3.0, color: 'darkslategray', audioSr: 0 });
+    makeToneWav(bgmPath, 4.5, 220, 48000);
+    makeToneWav(voPath, 1.5, 660, 48000);
+
+    // 1. 直接实测 buildMasterAudioFilterGraph 侧链闪避效果：有人声段 BGM 被显著压低 (>= 3 dB)
+    const duckWav = path.join(temp, 'duck_verify.wav');
+    const duckGraph = buildMasterAudioFilterGraph(
+      [
+        { id: 'bgm', section: 'track_bgm', at: 0, in: 0, out: 4.0, duration: 4.0, volume: 0.5, speed: 1 },
+        { id: 'vo', section: 'track_vo_main', at: 2.0, in: 0, out: 1.5, duration: 1.5, volume: 0.0, duckTrigger: true, speed: 1, af: 'volume=0' },
+      ],
+      { totalDuration: 4.0, audioMix: { duckBgm: { threshold: 0.02, ratio: 6, attackMs: 15, releaseMs: 200, bgmMidCutDb: -2.5 } } },
+    );
+    // 用带触发但仅输出 bgm_ducked 节点实测：验证有人声时 bgm 能量下降
+    const bgmOnlyGraph = buildMasterAudioFilterGraph(
+      [
+        { id: 'bgm', section: 'track_bgm', at: 0, in: 0, out: 4.0, duration: 4.0, volume: 0.5, speed: 1 },
+        { id: 'vo', section: 'track_vo_main', at: 2.0, in: 0, out: 1.5, duration: 1.5, volume: 0.8, speed: 1 },
+      ],
+      { totalDuration: 4.0, audioMix: { duckBgm: { threshold: 0.02, ratio: 8, attackMs: 15, releaseMs: 150, bgmMidCutDb: -2.5 } } },
+    ).replace(/\[trig_mix\]\[bgm_ducked\]amix=[^[]+\[aout\]/u, '[trig_mix]anullsink;[bgm_ducked]atrim=0:4.000000[aout]');
+    assert.ok(duckGraph.includes('sidechaincompress'), '开启 duckBgm 必须生成 sidechaincompress 滤镜');
+    execFileSync(BINS.ffmpeg, [
+      '-y', '-v', 'error',
+      '-f', 'lavfi', '-t', '4.0', '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000',
+      '-ss', '0', '-to', '4.0', '-i', bgmPath,
+      '-ss', '0', '-to', '1.5', '-i', voPath,
+      '-filter_complex', bgmOnlyGraph,
+      '-map', '[aout]', '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s24le',
+      duckWav,
+    ], { env: BINS.env });
+    const readRms = (wavAbs, s, e) => {
+      const r = spawnSync(BINS.ffmpeg, ['-hide_banner', '-nostats', '-ss', String(s), '-to', String(e), '-i', wavAbs, '-af', 'astats=metadata=0:reset=0', '-f', 'null', '-'], { encoding: 'utf8', env: BINS.env });
+      const vals = [...String(r.stderr || '').matchAll(/RMS level dB:\s*([-\d.]+)/giu)].map(m => Number(m[1]));
+      return vals[vals.length - 1];
+    };
+    const bgmIdleRms = readRms(duckWav, 0.3, 1.5);
+    const bgmDuckRms = readRms(duckWav, 2.2, 3.2);
+    assert.ok(bgmDuckRms < bgmIdleRms - 4.0, `BGM 侧链闪避必须压低 ≥4dB: idle=${bgmIdleRms}dB ducked=${bgmDuckRms}dB`);
+
+    // 验证 duckBgm + preset:'bgm_bed' 去重不双重叠加 2800Hz 挖槽
+    const dedupGraph = buildMasterAudioFilterGraph(
+      [
+        { id: 'bgm', section: 'track_bgm', at: 0, in: 0, out: 4.0, duration: 4.0, volume: 0.5, speed: 1, preset: 'bgm_bed' },
+        { id: 'vo', section: 'track_vo_main', at: 1.0, in: 0, out: 1.5, duration: 1.5, volume: 0.8, speed: 1 },
+      ],
+      { totalDuration: 4.0, audioMix: { duckBgm: true } },
+    );
+    assert.equal((dedupGraph.match(/equalizer=f=2800/g) || []).length, 1, 'duckBgm 与 bgm_bed 不应双重叠加 2800Hz 挖槽');
+
+    // 2. 端到端管线：L-Cut 原生扩音 + BGM 自动闪避 + preset + subtitleOptions 切点吸附（含跨硬切连续双句零误报）
+    fs.writeFileSync(path.join(projDir, 'timeline.json'), JSON.stringify({
+      schemaVersion: '1.0',
+      episodeId: 'EP_PRO_AUD',
+      fps: 24,
+      width: 1920,
+      height: 1080,
+      audioMix: { duckBgm: true },
+      subtitleOptions: { snapToShotCutSec: 0.18, minGapFrames: 2 },
+      shots: [
+        {
+          id: 'S01',
+          scene: 'river',
+          duration: 1.5,
+          video: { src: 'raw/S01_lcut.mp4', in: 0.5, out: 2.0, muted: false, audioTailSec: 0.6, audioPreset: 'dialogue_clean' },
+        },
+        {
+          id: 'S02',
+          scene: 'forest',
+          duration: 3.0,
+          silentOk: true,
+          video: { src: 'raw/S02_next.mp4', in: 0, out: 3.0, muted: true },
+        },
+      ],
+      audioTracks: {
+        vo_extra: [
+          { id: 'vo_s2', src: 'raw/vo_s2.wav', anchorShotId: 'S02', offsetSec: 1.0, volume: 0.9, fadeIn: 0.03, fadeOut: 0.05 },
+        ],
+        bgm: [
+          { id: 'bgm_1', src: 'raw/bgm_bed.wav', at: 0, volume: 0.25, fadeIn: 0.2, fadeOut: 0.4, preset: 'bgm_bed' },
+        ],
+      },
+      subtitles: [
+        // 落在 1.50s 切点后 0.10s 闪烁带 -> 吸附后经 minGapFrames=2 避让至 1.42s
+        { start: 0.1, end: 1.60, text: '第一句台词测试' },
+        // 落在 1.50s 切点后 0.06s 闪烁带 -> 吸附至 1.50s，体检应自动豁免前句 2 帧避让
+        { start: 1.56, end: 3.20, text: '第二句台词测试' },
+      ],
+      overlays: [],
+    }, null, 2));
+
+    await 标准化媒体(ctx, { 工程: '交付/OpenFilm工程/EP_PRO_AUD', 档位: 'preview' });
+    await 编译时间线(ctx, { 工程: '交付/OpenFilm工程/EP_PRO_AUD' });
+    const assText = fs.readFileSync(path.join(projDir, 'exports', 'EP_PRO_AUD_1080p_手机字幕.ass'), 'utf8');
+    assert.ok(!assText.includes('0:00:01.60'), `字幕应脱离切点闪烁带 1.60s:\n${assText}`);
+    const audAudit = auditOpenFilmProjectDir(projDir);
+    assert.equal(
+      audAudit.警告.filter(w => w.includes('字幕切点闪烁带预警')).length,
+      0,
+      `跨硬切自动防闪烁整理后不得自触发切点闪烁预警: ${JSON.stringify(audAudit.警告)}`,
+    );
+
+    const renderRes = await 渲染时间线(ctx, { 工程: '交付/OpenFilm工程/EP_PRO_AUD', 档位: 'preview', 跳过验收: true });
+    assert.equal(renderRes.状态, 'passed');
+
+    // 验证 L-Cut 声音真实淌入 S02 (1.60–2.00s 比 0.30–1.20s 仅微弱底噪段高出明显能量)
+    const mixedWav = path.join(projDir, '.pipeline-cache', 'mixed_master.wav');
+    const preLcutRms = readRms(mixedWav, 0.4, 1.2);
+    const inLcutRms = readRms(mixedWav, 1.6, 2.0);
+    assert.ok(inLcutRms > preLcutRms + 6.0, `S01 L-Cut 原声必须真实淌入 S02 [1.6–2.0s]: pre=${preLcutRms}dB lcut=${inLcutRms}dB`);
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
   }

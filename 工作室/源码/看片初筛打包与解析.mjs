@@ -18,6 +18,7 @@ const HIGH_RISK_VISUAL_RULES = Object.freeze([
   { tag: 'blade_weapon', re: /刀具|匕首|砍刀|冷兵器|刺入|劈砍|利刃|箭头|弓箭|长矛|长枪|木桩刺/gu },
   { tag: 'blood_wound', re: /血迹|鲜血|伤痕|伤口|断口|割肉|穿刺|流血|血腥/gu },
   { tag: 'smoke_blast', re: /浓烟|烟雾|爆炸|炸裂|轰炸|爆燃|炸碎/gu },
+  { tag: 'alien_fluid_combat', re: /异兽体液|兽浆|爆浆|荧光冰?蓝体液|暗绿(?:体液|浆液)|紫黑(?:体液|兽血)|绞索勒入/gu },
 ]);
 
 /**
@@ -170,14 +171,17 @@ function pickHeaderFontPath() {
 function escapeDrawtext(raw) {
   return String(raw || '')
     .replace(/\\/g, '\\\\')
+    .replace(/\[/g, '(')
+    .replace(/\]/g, ')')
     .replace(/:/g, '\\:')
+    .replace(/([,;])/g, '\\$1')
     .replace(/'/g, '')
     .replace(/%/g, '%%')
     .replace(/\r?\n/g, ' ')
     .trim();
 }
 
-function generateContactSheets(ffmpegBin, videoAbs, outDir, stem, { intervalSec, cols, rows, headerTitle = '' }, execEnv) {
+function generateContactSheets(ffmpegBin, videoAbs, outDir, stem, { intervalSec, cols, rows, headerTitle = '', durationSec = 0 }, execEnv) {
   const outPattern = path.join(outDir, `${stem}_sheet_%02d.jpg`);
   const escapedTsFont = fs.existsSync('C:\\Windows\\Fonts\\arial.ttf')
     ? 'C\\:/Windows/Fonts/arial.ttf'
@@ -193,11 +197,16 @@ function generateContactSheets(ffmpegBin, videoAbs, outDir, stem, { intervalSec,
     : `${baseFilter},tile=${cols}x${rows}`;
   const fullFilter = `${tsTileFilter}${bannerSuffix}`;
   const plainFilter = `${baseFilter},tile=${cols}x${rows}`;
+  const cellsPerSheet = Math.max(1, (Number(cols) || 4) * (Number(rows) || 3));
+  const estSheets = Number(durationSec) > 0
+    ? Math.ceil((Number(durationSec) / Math.max(0.1, Number(intervalSec) || 0.5)) / cellsPerSheet) + 2
+    : 20;
+  const maxSheets = String(Math.max(20, Math.min(120, estSheets)));
 
   const runFfmpegSheet = vf => {
     execFileSync(
       ffmpegBin,
-      ['-y', '-hide_banner', '-loglevel', 'error', '-i', videoAbs, '-vf', vf, '-frames:v', '20', '-q:v', '3', outPattern],
+      ['-y', '-hide_banner', '-loglevel', 'error', '-i', videoAbs, '-vf', vf, '-frames:v', maxSheets, '-q:v', '3', outPattern],
       { encoding: 'utf8', env: execEnv, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] },
     );
   };
@@ -474,7 +483,14 @@ export function 导出看片盲审包(ctx, r = {}) {
       ? probeAudioMetrics(bins.ffmpeg, vf, bins.env)
       : { integratedLufs: null, truePeakDbtp: null, silenceGaps: [], audioProbeError: null };
     const intervalSec = explicitInterval ?? (vInfo.durationSec > 25 ? 1.0 : 0.5);
-    const sheets = generateContactSheets(bins.ffmpeg, vf, sheetDir, stem, { intervalSec, ...grid, headerTitle }, bins.env);
+    const sheets = generateContactSheets(
+      bins.ffmpeg,
+      vf,
+      sheetDir,
+      stem,
+      { intervalSec, ...grid, headerTitle, durationSec: vInfo.durationSec },
+      bins.env,
+    );
     totalSheets += sheets.length;
 
     metrics.push({
@@ -502,10 +518,11 @@ export function 导出看片盲审包(ctx, r = {}) {
 
   // 若开启 --高敏转本地 且本批无法满足“每条高敏至少配 2 条常规镜头稀释”，将高敏片段分流至本地队列
   const normalCountTotal = allItemAttachments.filter(it => !it.risk.highRisk).length;
+  const highCountTotal = allItemAttachments.filter(it => it.risk.highRisk).length;
   const localDivertedItems = [];
   const webItemAttachments = [];
   for (const it of allItemAttachments) {
-    if (routeHighRiskLocal && it.risk.highRisk && normalCountTotal < 2) {
+    if (routeHighRiskLocal && it.risk.highRisk && normalCountTotal < highCountTotal * 2) {
       localDivertedItems.push(it);
     } else {
       webItemAttachments.push(it);
@@ -517,7 +534,7 @@ export function 导出看片盲审包(ctx, r = {}) {
     const divertLines = [
       `# ${ctx.id} 高误报风险片段｜建议转本地多模态模型初筛清单`,
       '',
-      '> 以下片段命中高误报视觉元素且当前批次缺少足够的常规镜头做混排稀释，已按 `--高敏转本地` 提前从网页队列分流，建议直接交本地 `Gemini 4 Neon high` 多模态子代理看片初筛，避免拖垮整批网页请求。',
+      '> 以下片段命中高误报视觉元素且当前批次缺少足够的常规镜头做混排稀释，已按 `--高敏转本地` 提前从网页队列分流，建议直接交本地多模态独立子代理（`Model: inherit / pro`）看片初筛，避免拖垮整批网页请求。',
       '',
       ...localDivertedItems.map(it =>
         `- **\`${it.clipId}\`**｜命中标签：\`${it.risk.matchedTags.join(', ')}\`（关键词：${it.risk.matchedKeywords.join('、')}）｜接触表：${it.files.map(f => `\`${path.basename(f.abs)}\``).join('、')}`
@@ -580,9 +597,10 @@ export function 导出看片盲审包(ctx, r = {}) {
   fs.writeFileSync(metricFileAbs, metricDoc, 'utf8');
   commonFiles.push(metricFileAbs);
 
+  const psDq = v => `"${String(v ?? '').replace(/`/g, '``').replace(/\$/g, '`$').replace(/"/g, '`"')}"`;
   const batches = webItemAttachments.length ? packWebAttachmentBatches(commonFiles, webItemAttachments) : [];
   const dilutionWarnings = batches.map(b => b.dilutionWarning).filter(Boolean);
-  const neutralArg = sceneDesc ? ` --中性说明 "${sceneDesc.replace(/"/g, '')}"` : '';
+  const neutralArg = sceneDesc ? ` --中性说明 ${psDq(sceneDesc.replace(/"/g, ''))}` : '';
   const batchCommands = batches.map((b, idx) => {
     const batchNum = idx + 1;
     const receiptPath = path.join(outAbs, `网页看片回执_batch${batchNum}.md`);
@@ -598,7 +616,7 @@ export function 导出看片盲审包(ctx, r = {}) {
       totalBytes: b.totalBytes,
       totalVideoSec: b.totalVideoSec,
       files: b.files,
-      recommendedCommand: `node 工作室/源码/红队网页桥/控制与调用.mjs review --提示文件 "${promptFileAbs}" --附件 "${attachArg}" --期望标记 "<<<MEDIA_AUDIT_JSON>>>" --片段标识 "${clipLabel}" --遇阻跳过${neutralArg} --输出 "${receiptPath}"`,
+      recommendedCommand: `node 工作室/源码/红队网页桥/控制与调用.mjs review --提示文件 ${psDq(promptFileAbs)} --附件 ${psDq(attachArg)} --期望标记 ${psDq('<<<MEDIA_AUDIT_JSON>>>')} --片段标识 ${psDq(clipLabel)} --遇阻跳过${neutralArg} --输出 ${psDq(receiptPath)}`,
     };
   });
 
@@ -767,7 +785,7 @@ export function 解析看片回执(ctx, r = {}) {
     `- **摘要诊断**：${parsed.summary || '（无）'}`,
     `- **条目统计**：共 ${parsed.items.length} 条｜**0 积分消化 ${zeroCostCount} 条**｜**需拍板或重抽 ${rerollOrReviewCount} 条**${skippedClips.length ? `｜**安全拦截跳过转本地 ${skippedClips.length} 条**` : ''}`,
     '',
-    '> 提醒：本单为网页端多模态初筛结果；涉及听感细节与定稿签收仍须由本地 `Gemini 4 Neon high` 独立子代理复核。',
+    '> 提醒：本单为网页端多模态初筛结果；涉及听感细节与定稿签收仍须由本地多模态独立子代理（`Model: inherit / pro`）复核。',
     '',
   ];
 

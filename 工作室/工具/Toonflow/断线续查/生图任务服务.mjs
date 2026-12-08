@@ -4,8 +4,8 @@ import { createServer } from 'node:http';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 
-const maxRequestBytes = 32 * 1024 * 1024;
-const maxResultBytes = 64 * 1024 * 1024;
+const maxRequestBytes = 80 * 1024 * 1024;
+const maxResultBytes = 96 * 1024 * 1024;
 const timeoutMs = 5 * 60_000;
 const jobRoute = /^\/jobs\/([\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12})$/i;
 const operations = new Set(['generations', 'edits']);
@@ -117,7 +117,7 @@ async function resultImages(response, options) {
   const data = [];
   let totalBase64 = 0;
   for (const entry of result.data) {
-    let base64 = typeof entry?.b64_json === 'string' ? entry.b64_json.trim() : '';
+    let base64 = typeof entry?.b64_json === 'string' ? entry.b64_json.replace(/\s+/g, '') : '';
     if (!base64 && typeof entry?.url === 'string') {
       const url = webUrl(entry.url, true);
       if (!options.imageOrigins.has(url.origin)) throw new Error('图片来源不在允许范围。');
@@ -146,6 +146,9 @@ function send(response, status, body) {
 
 async function main() {
   const options = config(process.argv.slice(2));
+  if (!options.apiKey) {
+    console.warn('[生图任务服务预警] 未设置环境变量 TOONFLOW_IMAGE_UPSTREAM_KEY，上游鉴权接口可能返回 401。');
+  }
   await mkdir(options.directory, { recursive: true });
   const accepting = new Map();
   const active = new Set();

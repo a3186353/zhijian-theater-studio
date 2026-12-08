@@ -2,6 +2,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isIgnoredPreviewSubdir } from './画布预览.mjs';
+import { scanAbstractMoralCensorship } from './合规刻度2026.mjs';
 
 const REQUIRED_SKILLS = [
   'comic-studio',
@@ -82,7 +83,9 @@ export function checkWebHelperThresholds(rootDir, policy) {
     },
   ];
   const obsolete = [/(?<!\d)1800(?!\d)/u, /(?<!\d)2600(?!\d)/u, /(?<!\d)3600(?!\d)/u, /(?<!\d)600\s*[–—~～-]\s*1000(?!\d)/u, /(?<!\d)1200\s*[–—~～-]\s*2400(?!\d)/u];
+  const checkedFiles = new Set();
   for (const spec of specs) {
+    checkedFiles.add(spec.file);
     const abs = join(rootDir, 'docs', spec.file);
     if (!existsSync(abs)) continue;
     const text = normalizeNumberText(readFileSync(abs, 'utf8'));
@@ -94,6 +97,17 @@ export function checkWebHelperThresholds(rootDir, policy) {
     for (const re of obsolete) {
       const m = text.match(re);
       if (m) problems.push(`docs/${spec.file} 仍含已废止的旧提示词预算口径: ${m[0]}`);
+    }
+  }
+  const docsDir = join(rootDir, 'docs');
+  if (existsSync(docsDir)) {
+    for (const ent of readdirSync(docsDir, { withFileTypes: true })) {
+      if (!ent.isFile() || !ent.name.endsWith('助手_SKILL.md') || checkedFiles.has(ent.name)) continue;
+      const text = normalizeNumberText(readFileSync(join(docsDir, ent.name), 'utf8'));
+      for (const re of obsolete) {
+        const m = text.match(re);
+        if (m) problems.push(`docs/${ent.name} 仍含已废止的旧提示词预算口径: ${m[0]}`);
+      }
     }
   }
   return problems;
@@ -171,7 +185,8 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
   const limits = {
     skillMaxBytes: opts.skillMaxBytes ?? 9000,
     refMaxBytes: opts.refMaxBytes ?? 6000,
-    totalMaxBytes: opts.totalMaxBytes ?? 52000,
+    assetsMaxBytes: opts.assetsMaxBytes ?? 6000,
+    totalMaxBytes: opts.totalMaxBytes ?? 28000,
     agentsMaxBytes: opts.agentsMaxBytes ?? 6000,
     recordMaxBytes: opts.recordMaxBytes ?? 10240,
     dupMinLen: opts.dupMinLen ?? 26,
@@ -209,6 +224,9 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
     }
     if (/^[^/]+\/references\/[^/]+\.md$/.test(rel) && bytes > limits.refMaxBytes) {
       issues.push(`reference 超限 (${bytes} B > ${limits.refMaxBytes} B): .agents/skills/${rel}`);
+    }
+    if (/^[^/]+\/assets\/[^/]+\.md$/.test(rel) && bytes > limits.assetsMaxBytes) {
+      issues.push(`asset 模板超限 (${bytes} B > ${limits.assetsMaxBytes} B): .agents/skills/${rel}`);
     }
   }
   if (totalBytes > limits.totalMaxBytes) {
@@ -296,6 +314,25 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
     for (const p of checkWebHelperThresholds(rootDir, policy)) issues.push(p);
   }
 
+  // 3b. 2026 反自我阉割门禁：现役 Skill、网页盲审助手与外置资料卡严禁写入“禁低俗擦边/禁性感/禁暴力”等宽泛道德词
+  const antiCensorDocs = [
+    ...allSkillFiles.filter(p => p.endsWith('.md')),
+    ...walkFiles(join(rootDir, 'docs')).filter(p => p.endsWith('助手_SKILL.md')),
+    ...walkFiles(join(rootDir, '工作室', '资料来源')).filter(p => {
+      if (!p.endsWith('.md')) return false;
+      const rel = relative(rootDir, p).replace(/\\/g, '/');
+      return !rel.includes('/已退役/') && !rel.endsWith('创作方法出处.md');
+    }),
+  ];
+  for (const absRuleDoc of antiCensorDocs) {
+    const cleanRuleBody = readFileSync(absRuleDoc, 'utf8').replace(/`{3,}[\s\S]*?`{3,}/gu, '');
+    const moralHits = scanAbstractMoralCensorship(cleanRuleBody);
+    if (moralHits.length > 0) {
+      const relRule = relative(rootDir, absRuleDoc).replace(/\\/g, '/');
+      issues.push(`反自我阉割门禁拦截 (${relRule}) 含宽泛道德禁令词: ${moralHits.join('、')}`);
+    }
+  }
+
   for (const nested of findNestedAgentsFiles(rootDir)) {
     issues.push(`存在未纳入治理的嵌套 AGENTS.md（目录约定请并入剧目补充或视觉取用文档）: ${nested}`);
   }
@@ -321,6 +358,13 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
   const dnlTable = join(retiredRoot, 'DO-NOT-LOAD', 'assets', '取用表.md');
   if (!existsSync(dnlTable) || statSync(dnlTable).size > 240 || !readFileSync(dnlTable, 'utf8').includes('剪辑取用表.md')) {
     issues.push('DO-NOT-LOAD/assets/取用表.md 必须替换为指向 comic-audio 剪辑取用表的一句话指针');
+  }
+  const codexRetiredSkills = walkFiles(join(retiredRoot, 'Codex接入_DO-NOT-LOAD', 'skills')).filter(p => p.endsWith('SKILL.md'));
+  for (const rSkill of codexRetiredSkills) {
+    const fm = parseFrontmatter(readFileSync(rSkill, 'utf8'));
+    if (fm.name && !fm.name.startsWith('DO-NOT-LOAD-')) {
+      issues.push(`已退役 Codex Skill frontmatter name 未加 DO-NOT-LOAD- 隔离前缀: ${relative(rootDir, rSkill).replace(/\\/g, '/')}`);
+    }
   }
 
   // 5. 现役参数化同步门禁与退役脚本核查
@@ -465,6 +509,7 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
     join(retiredRoot, 'DO-NOT-LOAD', 'SKILL.md'),
     join(retiredRoot, 'DO-NOT-LOAD', 'assets', '取用表.md'),
     join(retiredRoot, '校验脚本退役说明.md'),
+    ...walkFiles(join(retiredRoot, 'Codex接入_DO-NOT-LOAD')).filter(p => p.endsWith('.md')),
   ])].filter(p => existsSync(p));
 
   const anchorCache = new Map();
@@ -477,7 +522,9 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
 
   for (const absDoc of docCandidates) {
     const rawDocText = readFileSync(absDoc, 'utf8');
-    const docText = rawDocText.replace(/```[\s\S]*?```/gu, '');
+    const docText = rawDocText
+      .replace(/`{3,}[\s\S]*?`{3,}/gu, '')
+      .replace(/`[^`\r\n]+`/gu, '');
     const relDoc = relative(rootDir, absDoc).replace(/\\/g, '/');
     const isRetired = relDoc.includes('已退役/');
     for (const m of docText.matchAll(/\[[^\]]+\]\(<([^>]+)>\)|\[[^\]]+\]\(((?:[^()\s]|\([^()]*\))+)\)/gu)) {
@@ -551,7 +598,7 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
   // 7. 跨文件重复规则检测
   const seenSentences = new Map();
   const duplicates = [];
-  const dupScanFiles = [
+  const dupScanFiles = [...new Set([
     ...allSkillFiles.filter(p => {
       if (!p.endsWith('.md')) return false;
       const rel = relative(skillsRoot, p).replace(/\\/g, '/');
@@ -559,16 +606,24 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
     }),
     join(rootDir, 'AGENTS.md'),
     join(rootDir, '工作室', '制作工作流.md'),
+    join(rootDir, '配置', '模型路由策略.md'),
+    join(rootDir, 'docs', '新剧接入指南.md'),
+    join(rootDir, 'docs', '1080p-upscale-spec.md'),
+    join(rootDir, 'docs', '工具与声画运维手册.md'),
+    ...templateDocs,
+    ...sourceDocs,
     join(retiredRoot, 'DO-NOT-LOAD', 'SKILL.md'),
     join(retiredRoot, 'DO-NOT-LOAD', 'assets', '取用表.md'),
-  ].filter(p => existsSync(p));
+  ])].filter(p => existsSync(p));
 
   for (const abs of dupScanFiles) {
     const rel = relative(rootDir, abs).replace(/\\/g, '/');
-    const body = readFileSync(abs, 'utf8').replace(/^---[\s\S]*?---/, '');
+    const body = readFileSync(abs, 'utf8')
+      .replace(/^---[\s\S]*?---/, '')
+      .replace(/`{3,}[\s\S]*?`{3,}/gu, '');
     for (const rawLine of body.split(/\r?\n/)) {
-      if (/^#{1,6}\s|^```|^\|[\s-|]+\|$/.test(rawLine.trim())) continue;
-      for (const piece of rawLine.split(/[。！？\n]/)) {
+      if (/^#{1,6}\s|^`{3,}|^\|[\s-:|]+\|$/.test(rawLine.trim())) continue;
+      for (const piece of rawLine.split(/[。！？；;\n]/)) {
         const norm = normalizeSentence(piece);
         if (norm.length < limits.dupMinLen) continue;
         if (!seenSentences.has(norm)) {
@@ -696,7 +751,7 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
 
 if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))) {
   const report = auditContextGovernance(resolve('.'));
-  console.log(`Skill 树总计: ${report.totalBytes} B / 52000 B | 文件数: ${report.fileSizes.length} | 问题数: ${report.issues.length}`);
+  console.log(`Skill 树总计: ${report.totalBytes} B / 28000 B | 文件数: ${report.fileSizes.length} | 问题数: ${report.issues.length}`);
   if (!report.ok) {
     for (const item of report.issues) console.error('FAIL:', item);
     process.exit(1);

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -25,6 +26,7 @@ import {
   compileOiiOiiPromptTags,
   DEFAULT_EPISODE_CANVAS_RE,
   DEFAULT_LEAKED_META_RE,
+  findFragmentSecondRanges,
   isClear4ViewPath,
   isEpisodeOrActiveVideoCanvas,
   sha256Text,
@@ -38,7 +40,7 @@ import {
 import { canonicalCanvasHash, checkToonflowWriteGuard, guardToonflowMcpWrite } from '../源码/Toonflow写前校验.mjs';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
-const BASE = path.join(ROOT, '工作室', '测试');
+const BASE = os.tmpdir();
 const PNG_1X1 = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGPY8h8AAmoBtHh2bkwAAAAASUVORK5CYII=',
   'base64',
@@ -966,7 +968,7 @@ test('guardToonflowMcpWrite 忽略顶层 VueFlow 瞬态字段并按 20 节点分
         if (name === 'getCanvasNodes') {
           assert.ok(arg.args.nodeIds.length <= 20);
           assert.deepEqual(arg.args.fields, ['type', 'position', 'ports', 'data', 'outputs']);
-          assert.equal(arg.args.textLimit, 20000);
+          assert.equal(arg.args.textLimit, 4000);
           const subset = nodes
             .filter(n => arg.args.nodeIds.includes(n.id))
             .map(n => ({ ...n, selected: true, dragging: false, measured: { width: 200, height: 100 }, zIndex: 99 }));
@@ -1167,7 +1169,14 @@ test('排雷专项：isClear4ViewPath 三层判定、元词不误杀、剧集画
     const brokenOiioii = verifyAllSync({ toonsDir, offline: true });
     assert.equal(brokenOiioii.允许手点, false);
     assert.match(brokenOiioii.错误.join('\n'), /Missing oiioii_drafts_result\.json/);
+    assert.equal(Object.prototype.hasOwnProperty.call(JSON.parse(JSON.stringify(brokenOiioii)), 'warnings'), false, 'JSON 序列化仅输出中文「警告」键不重复输出 warnings');
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
   }
+
+  // 5. 碎秒表时间段提取按原文保序去重（动作段与声音段复现同一时窗不重复报两遍）
+  assert.deepEqual(
+    findFragmentSecondRanges('【动作】0.0—0.6 秒起势，9.3—10.0 秒收势。【声音】0.0—0.6 秒风声，9.3—10.0 秒落定。'),
+    ['0.0—0.6 秒', '9.3—10.0 秒'],
+  );
 });

@@ -1,6 +1,6 @@
 ---
-name: dsh-model-dispatch
-description: 为本地 GPT/Codex 通过 DSH Crew 选择并委派独立分析、方案、审读或代码辅助任务。仅调用 grok1 分组内的 DeepSeek、Gemini、Claude，Claude 优先 Opus 5.5；DSH 不调用 GPT。用户提到 DSH、多模型分工或第二模型复核时使用，不用于操作画布或代替正式业务入口。
+name: DO-NOT-LOAD-dsh-model-dispatch
+description: "[已退役归档·勿自动加载] 历史 Codex DSH Crew 委派说明。"
 allow_implicit_invocation: false
 metadata:
   version: "1.0.4"

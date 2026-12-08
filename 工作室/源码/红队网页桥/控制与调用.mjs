@@ -315,19 +315,25 @@ export async function withSerialCooldownLock(
       acquired = true;
     } catch (err) {
       if (err?.code !== 'EEXIST') throw err;
+      let observedText = null;
       try {
-        const raw = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+        observedText = fs.readFileSync(lockPath, 'utf8');
+        const raw = JSON.parse(observedText);
         const age = Date.now() - Number(raw?.createdAt || 0);
         const dead = raw?.pid ? !isProcessAlive(Number(raw.pid)) : false;
         if (dead || age > staleLockMs) {
-          fs.rmSync(lockPath, { force: true });
+          if (fs.existsSync(lockPath) && fs.readFileSync(lockPath, 'utf8') === observedText) {
+            fs.rmSync(lockPath, { force: true });
+          }
           continue;
         }
       } catch {
         try {
           const stat = fs.statSync(lockPath);
           if (Date.now() - stat.mtimeMs > staleLockMs) {
-            fs.rmSync(lockPath, { force: true });
+            if (observedText === null || (fs.existsSync(lockPath) && fs.readFileSync(lockPath, 'utf8') === observedText)) {
+              fs.rmSync(lockPath, { force: true });
+            }
             continue;
           }
         } catch {}
@@ -452,13 +458,112 @@ export async function withSerialCooldownLock(
   }
 }
 
+const SENSITIVE_ENV_KEY_RE = /(?:API_KEY|UPSTREAM_KEY|SECRET|PASSWORD|PRIVATE_KEY|TOKEN|CREDENTIAL|COOKIE)/iu;
+const FORBIDDEN_SECRET_FILENAME_RE = /^(?:\.env(?:\..+)?|\.npmrc|\.netrc|\.pypirc|\.git-credentials|mcp_config\.json|credentials\.json|cookies\.(?:json|sqlite|txt)|id_(?:rsa|ed25519|ecdsa))$/iu;
+const FORBIDDEN_SECRET_EXT_RE = /\.(?:key|pem|p12|pfx|har|kdbx)$/iu;
+const TEXT_ATTACHMENT_SCAN_RE = /\.(?:txt|md|json|jsonl|ya?ml|toml|ini|cfg|conf|env|js|mjs|cjs|ts|ps1|sh|log|bak|html|htm|xml|csv|tsv)$/iu;
+const OUTBOUND_SECRET_CONTENT_PATTERNS = [
+  ['PEM 私钥', /-----BEGIN [A-Z ]*PRIVATE KEY-----/u],
+  ['OpenAI/兼容 API Key', /\bsk-[A-Za-z0-9_-]{20,}\b/u],
+  ['Google API Key', /\bAIza[0-9A-Za-z_-]{30,}\b/u],
+  ['GitHub Token', /\bgh[pousr]_[A-Za-z0-9]{24,}\b/u],
+  ['Bearer JWT 令牌', /\bBearer\s+eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/u],
+  ['上游生图或平台密钥', /\b(?:TOONFLOW_IMAGE_UPSTREAM_KEY|OIIOII_TOKEN|TOONFLOW_MCP_TOKEN)\s*[:=]\s*["']?[A-Za-z0-9._-]{12,}/u],
+  ['通用密钥字段赋值', /["']?(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret)["']?\s*[:=]\s*["'][A-Za-z0-9._-]{20,}["']/iu],
+  ['MCP 十六进制令牌', /"mcp"\s*:\s*\{[\s\S]{0,600}?"token"\s*:\s*"[0-9a-f]{32,}"/iu],
+];
+
+function decodeBufferVariantsForSecretScan(buf) {
+  if (!buf || buf.length === 0) return [];
+  const variants = [buf.toString('utf8')];
+  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
+    variants.push(buf.subarray(2).toString('utf16le'));
+  } else if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
+    const swapped = Buffer.allocUnsafe(buf.length - 2);
+    for (let i = 2; i + 1 < buf.length; i += 2) {
+      swapped[i - 2] = buf[i + 1];
+      swapped[i - 1] = buf[i];
+    }
+    variants.push(swapped.toString('utf16le'));
+  } else {
+    let nulCount = 0;
+    const sampleLen = Math.min(buf.length, 4096);
+    for (let i = 0; i < sampleLen; i++) if (buf[i] === 0) nulCount++;
+    if (nulCount >= sampleLen * 0.15) {
+      variants.push(buf.toString('utf16le'));
+      variants.push(Buffer.from(buf.filter(b => b !== 0)).toString('utf8'));
+    }
+  }
+  return variants;
+}
+
+export function assertNoOutboundSecrets({ prompt = '', filePaths = [] } = {}) {
+  const checkText = (text, label) => {
+    const cleaned = String(text || '').replace(/REDACTED-OFFLINE-PREFLIGHT-DUMMY/gu, '');
+    for (const [kind, re] of OUTBOUND_SECRET_CONTENT_PATTERNS) {
+      if (re.test(cleaned)) {
+        const err = new Error(`红队网页桥安全拦截：禁止向外部网页端发送疑似${kind}（来源：${label}）。`);
+        err.code = 'OUTBOUND_SECRET_BLOCKED';
+        throw err;
+      }
+    }
+  };
+
+  checkText(prompt, '外发提示词正文');
+
+  for (const fp of filePaths || []) {
+    const base = path.basename(fp);
+    const ext = path.extname(fp).toLowerCase();
+    if (FORBIDDEN_SECRET_FILENAME_RE.test(base) || FORBIDDEN_SECRET_EXT_RE.test(ext)) {
+      const err = new Error(`红队网页桥安全拦截：禁止上传敏感配置或密钥文件 "${base}"。`);
+      err.code = 'OUTBOUND_SECRET_BLOCKED';
+      throw err;
+    }
+    if (TEXT_ATTACHMENT_SCAN_RE.test(base) && fs.existsSync(fp)) {
+      const st = fs.statSync(fp);
+      if (st.isFile() && st.size > 0) {
+        if (st.size <= 4 * 1024 * 1024) {
+          const rawBuf = fs.readFileSync(fp);
+          for (const txt of decodeBufferVariantsForSecretScan(rawBuf)) {
+            checkText(txt, `附件 ${base}`);
+          }
+        } else {
+          const fd = fs.openSync(fp, 'r');
+          try {
+            const chunkSize = 1024 * 1024;
+            const overlap = 4096;
+            const buf = Buffer.allocUnsafe(chunkSize + overlap);
+            let offset = 0;
+            while (offset < st.size) {
+              const bytesRead = fs.readSync(fd, buf, 0, Math.min(buf.length, st.size - offset), offset);
+              if (bytesRead <= 0) break;
+              for (const txt of decodeBufferVariantsForSecretScan(buf.subarray(0, bytesRead))) {
+                checkText(txt, `附件 ${base}`);
+              }
+              offset += chunkSize;
+            }
+          } finally {
+            fs.closeSync(fd);
+          }
+        }
+      }
+    }
+  }
+}
+
 /**
  * 轻量零依赖 MCP Stdio 客户端（标准 JSON-RPC 2.0 换行分帧），直连 @ferrianes/gemini-mcp。
  */
 export function createMcpStdioClient({ command, args = [], env = {}, initTimeoutMs = 15000 } = {}) {
+  const safeBaseEnv = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (k.startsWith('GEMINI_MCP_') || !SENSITIVE_ENV_KEY_RE.test(k)) {
+      safeBaseEnv[k] = v;
+    }
+  }
   const child = spawn(command, args, {
     stdio: ['pipe', 'pipe', 'pipe'],
-    env: { ...process.env, ...env },
+    env: { ...safeBaseEnv, ...env },
     windowsHide: true,
   });
 
@@ -624,9 +729,9 @@ export function createMcpStdioClient({ command, args = [], env = {}, initTimeout
 
 /**
  * 通过 @ferrianes/gemini-mcp 执行一次极简低噪盲审发送：
- * 1) 彻底不调用 gemini_usage 查额度；默认跳过 gemini_status 菜单探测、不切模型/思考深度下拉菜单、不自动删历史对话，
+ * 1) 彻底不调用 gemini_usage 查额度；默认跳过 gemini_status 菜单探测、沿用已选模型、自动锁定 High 最高思考深度（传 --思考深度 keep 可跳过）、不自动删历史对话，
  *    将整轮浏览器动作压至最低（只做新开空白对话 + 填词发送），避免高频机械操作触发系统异常拦截；
- * 2) 仅显式传入 --模型、--思考深度 或 deleteAfterChat: true（CLI --自动清理）时才执行对应附加动作；
+ * 2) 显式传入 --模型、--思考深度 或 deleteAfterChat: true（CLI --自动清理）时按指定档位执行；
  * 3) 支持纯文本 gemini_chat 与带文件 gemini_upload_and_ask。
  */
 export async function requestReviewViaMcp(
@@ -694,6 +799,7 @@ export async function requestReviewViaMcp(
   const skipOnBlocked = Boolean(payload?.skipOnBlocked);
   const clipId = String(payload?.clipId || '').trim() || 'unknown';
   const deferDeleteUntilAfterRetry = deleteAfterChat && allowFreshRetry;
+  assertNoOutboundSecrets({ prompt, filePaths });
   const toolName = filePaths.length > 0 ? 'gemini_upload_and_ask' : 'gemini_chat';
   const toolArgs = {
     prompt,
@@ -742,6 +848,12 @@ export async function requestReviewViaMcp(
       { timeoutMs: timeoutMs + 60000 },
     );
     const freshReply = extractReply(freshResult);
+    const freshChatId = (typeof freshResult === 'object' && freshResult?.chat_id) || null;
+    if (deleteAfterChat && firstChatId && freshChatId !== firstChatId) {
+      try {
+        await client.callTool('gemini_delete_chat', { chat_id: firstChatId }, { timeoutMs: 30000 });
+      } catch { /* best-effort cleanup of first failed chat */ }
+    }
     if (freshReply.trim()) {
       rawResult = freshResult;
       reply = freshReply;
@@ -885,7 +997,7 @@ function resolveAttachmentPaths(rawAttachments) {
       out.push(wholeAbs);
       continue;
     }
-    for (const part of whole.split(/[;,]/)) {
+    for (const part of whole.split(';')) {
       const clean = part.trim();
       if (!clean) continue;
       const abs = path.isAbsolute(clean) ? clean : path.resolve(studioRoot, clean);
@@ -941,10 +1053,16 @@ function psQuote(value) {
 
 async function launchDedicatedLoginBrowser() {
   const mcpCfg = loadGeminiMcpConfig();
-  const browserExe = mcpCfg.env.GEMINI_MCP_BROWSER || DEFAULT_EDGE_EXE;
-  const userDataDir = mcpCfg.env.GEMINI_MCP_USER_DATA_DIR || DEFAULT_PROFILE_DIR;
-  const profileDir = mcpCfg.env.GEMINI_MCP_PROFILE || 'Profile 1';
-  const cdpPort = String(mcpCfg.env.GEMINI_MCP_CDP_PORT || '9333');
+  const browserExe = String(mcpCfg.env.GEMINI_MCP_BROWSER || DEFAULT_EDGE_EXE).trim();
+  const userDataDir = String(mcpCfg.env.GEMINI_MCP_USER_DATA_DIR || DEFAULT_PROFILE_DIR).trim();
+  const profileDir = String(mcpCfg.env.GEMINI_MCP_PROFILE || 'Profile 1').trim();
+  const portNum = parseNumericFlag(mcpCfg.env.GEMINI_MCP_CDP_PORT || '9333', 'GEMINI_MCP_CDP_PORT', 9333, { min: 1, max: 65535 });
+  const cdpPort = String(Math.trunc(portNum));
+  for (const [lbl, val] of [['GEMINI_MCP_BROWSER', browserExe], ['GEMINI_MCP_USER_DATA_DIR', userDataDir], ['GEMINI_MCP_PROFILE', profileDir]]) {
+    if (/["\r\n]/u.test(val)) {
+      throw new Error(`配置项 ${lbl} 含非法引号或换行符: ${val}`);
+    }
+  }
 
   try {
     const res = await fetch(`http://127.0.0.1:${cdpPort}/json/version`, { signal: AbortSignal.timeout(1200) });
@@ -993,7 +1111,7 @@ async function launchDedicatedLoginBrowser() {
     profileDir,
     cdpPort: Number(cdpPort),
     url: DEFAULT_GEMINI_URL,
-    nextStep: '请在新弹出的独立浏览器窗口中登录 Google 账号并选好最强高配模型（如 4 Carbon / 4 Argon / Pro），登录完成后跑 status 验证即可。',
+    nextStep: '请在新弹出的独立浏览器窗口中登录 Google 账号并选好最强高配模型（如 4 Carbon / 4 Neon / Pro），登录完成后跑 status 验证即可。',
   };
 }
 
@@ -1037,6 +1155,7 @@ async function review(values) {
     script: values['剧本'] ? readTextFile(values['剧本'], '剧本').text : '',
     storyboard: values['分镜'] ? readTextFile(values['分镜'], '分镜').text : '',
   });
+  assertNoOutboundSecrets({ prompt: fullPrompt, filePaths });
 
   const cooldownMs = parseNumericFlag(values['冷却'], '冷却', DEFAULT_COOLDOWN_MS, { min: 0 });
   const timeoutSec = parseNumericFlag(values['超时'], '超时', 300, { min: 20 });

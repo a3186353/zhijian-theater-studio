@@ -10,6 +10,8 @@ import {
   runExec,
   withGpuSerialLock,
 } from './环境与锁.mjs';
+import { buildAtempoChain } from './剪辑精修.mjs';
+import { computeTimelineMediaDigest } from './编译与分流.mjs';
 
 function loadManifest(manifestPath) {
   if (!fs.existsSync(manifestPath)) return { schemaVersion: '1.0', entries: {} };
@@ -134,8 +136,15 @@ async function normalizeSingleVideo({
   const targetW = Number(timeline.width || 1920);
   const targetH = Number(timeline.height || 1080);
   const targetFps = Number(timeline.fps || 24);
-  const inSec = Math.max(0, Number(v.in ?? 0));
-  const outSec = Math.min(probe.duration, Number(v.out ?? probe.duration));
+  const spdForTrim = Math.max(1, Number(v.speed ?? 1) || 1);
+  const audioLead = !v.muted ? Math.max(0, Number(v.audioLeadSec ?? 0)) * spdForTrim : 0;
+  const audioTail = !v.muted ? Math.max(0, Number(v.audioTailSec ?? 0)) * spdForTrim : 0;
+  const rawVIn = Number(v.in ?? 0);
+  if (v.out !== undefined && Number(v.out) <= rawVIn) {
+    throw new Error(`镜头 ${shot.id} 视频裁切范围非法: out(${v.out}) <= in(${rawVIn})`);
+  }
+  const inSec = Math.max(0, rawVIn - audioLead);
+  const outSec = Math.min(probe.duration, Number(v.out ?? probe.duration) + audioTail);
   const needWindowTrim = probe.duration - (outSec - inSec) > 4.0 && outSec > inSec;
   const trimStart = needWindowTrim
     ? Math.max(0, Number((Math.floor(Math.max(0, inSec - 0.5) * targetFps) / targetFps).toFixed(6)))
@@ -147,7 +156,7 @@ async function normalizeSingleVideo({
   const isNativeTrue1080p = /(?:^|[\\/._-])(?:magi[-_]?2?|veo[-_]?3?)(?:[\\/._-]|$)|magi(?![cgn])|veo/iu.test(String(v.src || ''));
   const shouldForceUpscale = !isLowRes && tier === 'master' && (
     v.forceUpscale === true
-    || (forceShotIds.has(shot.id) && !isNativeTrue1080p)
+    || forceShotIds.has(shot.id)
     || (forceAll && !isNativeTrue1080p)
     || (forceUpscaleFlag && !isNativeTrue1080p && probe.bitRate > 0 && probe.bitRate < 4_500_000)
   );
@@ -208,21 +217,29 @@ async function normalizeSingleVideo({
   if (reusableTopazMutedDiff) {
     const reusedAbs = path.join(projDir, reusableTopazMutedDiff.outputRel);
     const keepAudio = !v.muted && probe.hasAudio;
+    const remuxTmpAbs = path.join(
+      projDir,
+      '.pipeline-cache',
+      'media',
+      `.tmp_remux_${process.pid}_${Date.now()}_${cacheKey}.mp4`,
+    );
     const remuxArgs = ['-y', '-hide_banner', '-i', reusedAbs];
     if (!keepAudio) {
-      remuxArgs.push('-map', '0:v:0', '-c:v', 'copy', '-an', outAbs);
+      remuxArgs.push('-map', '0:v:0', '-c:v', 'copy', '-an', remuxTmpAbs);
     } else {
       const reusedStart = Number(reusableTopazMutedDiff.sourceOffset ?? reusableTopazMutedDiff.trimStart ?? 0);
       const reusedDur = Number(reusableTopazMutedDiff.duration || 0);
-      const afParts = [];
-      if (reusedStart > 0 || (reusedDur > 0 && reusedStart + reusedDur < probe.duration - 0.01)) {
-        const endSec = reusedDur > 0 ? Math.min(probe.duration, reusedStart + reusedDur) : probe.duration;
-        afParts.push(`atrim=start=${reusedStart.toFixed(6)}:end=${endSec.toFixed(6)}`, 'asetpts=PTS-STARTPTS');
-      } else {
-        afParts.push('asetpts=PTS-STARTPTS');
-      }
+      const rawTrimEnd = Number(reusableTopazMutedDiff.trimEnd);
+      const trimCap = (Number.isFinite(rawTrimEnd) && rawTrimEnd > reusedStart)
+        ? Math.min(probe.duration, rawTrimEnd)
+        : probe.duration;
+      const endSec = reusedDur > 0 ? Math.min(trimCap, reusedStart + reusedDur) : trimCap;
+      const afParts = [
+        `atrim=start=${reusedStart.toFixed(6)}:end=${Math.max(reusedStart + 0.001, endSec).toFixed(6)}`,
+        'asetpts=PTS-STARTPTS',
+      ];
       if (reusedDur > 0) {
-        afParts.push(`apad=pad_dur=0.25`, `atrim=0:${reusedDur.toFixed(6)}`);
+        afParts.push('apad=pad_dur=0.50', `atrim=0:${reusedDur.toFixed(6)}`);
       }
       remuxArgs.push(
         '-i', srcAbs,
@@ -230,10 +247,15 @@ async function normalizeSingleVideo({
         '-c:v', 'copy',
         '-af', afParts.join(','),
         '-ar', '48000', '-ac', '2', '-c:a', 'aac', '-b:a', '192k',
-        outAbs,
+        remuxTmpAbs,
       );
     }
-    await execFn(bins.ffmpeg, remuxArgs, { env: bins.env });
+    try {
+      await execFn(bins.ffmpeg, remuxArgs, { env: bins.env });
+      fs.renameSync(remuxTmpAbs, outAbs);
+    } finally {
+      fs.rmSync(remuxTmpAbs, { force: true });
+    }
     const outProbe = probeMedia(bins.ffprobe, outAbs, bins.env);
     const outSha = 文件摘要(outAbs).sha256;
     const entry = {
@@ -266,68 +288,69 @@ async function normalizeSingleVideo({
 
   let sourceForNorm = srcAbs;
   let tempUpscaledMov = null;
+  const tmpOutAbs = path.join(path.dirname(outAbs), `.tmp_${process.pid}_${path.basename(outAbs)}`);
   let trimAppliedBeforeTopaz = false;
   let topazDroppedTailSec = 0;
   let topazAudioTrim = null;
   let topazExpectedDurSec = 0;
   let movProbeDuration = 0;
 
-  if ((isLowRes || shouldForceUpscale) && tier === 'master') {
-    if (!bins.topazFfmpeg || !fs.existsSync(bins.topazFfmpeg)) {
-      throw new Error(`--档位 master 需要本机 Topaz Video AI ffmpeg.exe，但未找到: ${bins.topazFfmpeg || 'null'}`);
-    }
-    tempUpscaledMov = path.join(cacheDir, `tmp_tvai_${cacheKey}.mov`);
-    const startFrame = needWindowTrim && probe.fps > 0 ? Math.round(trimStart * probe.fps) : 0;
-    const endFrame = needWindowTrim && probe.fps > 0 ? Math.round(trimEnd * probe.fps) : 0;
-    const expectedSrcFrames = needWindowTrim && probe.fps > 0
-      ? Math.max(0, endFrame - startFrame)
-      : (probe.videoFrames || 0);
-    if (needWindowTrim) {
-      topazAudioTrim = probe.fps > 0
-        ? {
-            start: Number((startFrame / probe.fps).toFixed(6)),
-            end: Number((endFrame / probe.fps).toFixed(6)),
-          }
-        : { start: trimStart, end: trimEnd };
-      topazExpectedDurSec = Math.max(0, Number((topazAudioTrim.end - topazAudioTrim.start).toFixed(6)));
-    } else {
-      topazExpectedDurSec = expectedSrcFrames > 0 && probe.fps > 0
-        ? Number((expectedSrcFrames / probe.fps).toFixed(6))
-        : probe.duration;
-    }
-    await withGpuSerialLock(gpuLockPath, `topaz:${shot.id}`, async () => {
-      const topazPreTrim = needWindowTrim
-        ? (probe.fps > 0
-          ? `trim=start_frame=${startFrame}:end_frame=${endFrame},setpts=PTS-STARTPTS,`
-          : `trim=start=${trimStart}:end=${trimEnd},setpts=PTS-STARTPTS,`)
-        : '';
-      // 假 1080p 进 tvai_up=scale=2 前必须先做等比 2/3 还原，防止直接扩成 4K 爆显存
-      const preRestoreScale = !isLowRes && shouldForceUpscale
-        ? 'scale=trunc(iw/3)*2:trunc(ih/3)*2:flags=area,'
-        : '';
-      trimAppliedBeforeTopaz = needWindowTrim;
-      const topazArgs = [
-        '-y', '-hide_banner',
-        '-i', srcAbs,
-        '-vf', `${topazPreTrim}${preRestoreScale}tvai_up=model=prob-4:scale=2:device=0:vram=0.9:download=0:estimate=0,scale=${targetW}:${targetH}:flags=lanczos`,
-        '-c:v', 'prores_ks', '-profile:v', '3', '-pix_fmt', 'yuv422p10le',
-        '-an',
-        tempUpscaledMov,
-      ];
-      await execFn(bins.topazFfmpeg, topazArgs, { env: bins.env });
-    });
-    const movProbe = probeMedia(bins.ffprobe, tempUpscaledMov, bins.env);
-    movProbeDuration = movProbe.duration || 0;
-    if (expectedSrcFrames > 0 && movProbe.videoFrames > 0) {
-      const diffFrames = expectedSrcFrames - movProbe.videoFrames;
-      if (diffFrames >= 1 && diffFrames <= 2) {
-        topazDroppedTailSec = diffFrames / (probe.fps || targetFps);
-      }
-    }
-    sourceForNorm = tempUpscaledMov;
-  }
-
   try {
+    if ((isLowRes || shouldForceUpscale) && tier === 'master') {
+      if (!bins.topazFfmpeg || !fs.existsSync(bins.topazFfmpeg)) {
+        throw new Error(`--档位 master 需要本机 Topaz Video AI ffmpeg.exe，但未找到: ${bins.topazFfmpeg || 'null'}`);
+      }
+      tempUpscaledMov = path.join(cacheDir, `tmp_tvai_${cacheKey}.mov`);
+      const startFrame = needWindowTrim && probe.fps > 0 ? Math.round(trimStart * probe.fps) : 0;
+      const endFrame = needWindowTrim && probe.fps > 0 ? Math.round(trimEnd * probe.fps) : 0;
+      const expectedSrcFrames = needWindowTrim && probe.fps > 0
+        ? Math.max(0, endFrame - startFrame)
+        : (probe.videoFrames || 0);
+      if (needWindowTrim) {
+        topazAudioTrim = probe.fps > 0
+          ? {
+              start: Number((startFrame / probe.fps).toFixed(6)),
+              end: Number((endFrame / probe.fps).toFixed(6)),
+            }
+          : { start: trimStart, end: trimEnd };
+        topazExpectedDurSec = Math.max(0, Number((topazAudioTrim.end - topazAudioTrim.start).toFixed(6)));
+      } else {
+        topazExpectedDurSec = expectedSrcFrames > 0 && probe.fps > 0
+          ? Number((expectedSrcFrames / probe.fps).toFixed(6))
+          : probe.duration;
+      }
+      await withGpuSerialLock(gpuLockPath, `topaz:${shot.id}`, async () => {
+        const topazPreTrim = needWindowTrim
+          ? (probe.fps > 0
+            ? `trim=start_frame=${startFrame}:end_frame=${endFrame},setpts=PTS-STARTPTS,`
+            : `trim=start=${trimStart}:end=${trimEnd},setpts=PTS-STARTPTS,`)
+          : '';
+        // 假 1080p 进 tvai_up=scale=2 前必须先做等比 2/3 还原，防止直接扩成 4K 爆显存
+        const preRestoreScale = !isLowRes && shouldForceUpscale
+          ? 'scale=trunc(iw/3)*2:trunc(ih/3)*2:flags=area,'
+          : '';
+        trimAppliedBeforeTopaz = needWindowTrim;
+        const topazArgs = [
+          '-y', '-hide_banner',
+          '-i', srcAbs,
+          '-vf', `${topazPreTrim}${preRestoreScale}tvai_up=model=prob-4:scale=2:device=0:vram=0.9:download=0:estimate=0,scale=${targetW}:${targetH}:flags=lanczos`,
+          '-c:v', 'prores_ks', '-profile:v', '3', '-pix_fmt', 'yuv422p10le',
+          '-an',
+          tempUpscaledMov,
+        ];
+        await execFn(bins.topazFfmpeg, topazArgs, { env: bins.env });
+      });
+      const movProbe = probeMedia(bins.ffprobe, tempUpscaledMov, bins.env);
+      movProbeDuration = movProbe.duration || 0;
+      if (expectedSrcFrames > 0 && movProbe.videoFrames > 0) {
+        const diffFrames = expectedSrcFrames - movProbe.videoFrames;
+        if (diffFrames >= 1 && diffFrames <= 2) {
+          topazDroppedTailSec = diffFrames / (probe.fps || targetFps);
+        }
+      }
+      sourceForNorm = tempUpscaledMov;
+    }
+
     const keepAudio = !v.muted && probe.hasAudio;
     const muxSourceAudio = Boolean(tempUpscaledMov && keepAudio);
     const ffArgs = ['-y', '-hide_banner', '-i', sourceForNorm];
@@ -384,10 +407,14 @@ async function normalizeSingleVideo({
       }
       ffArgs.push('-ar', '48000', '-ac', '2', '-c:a', 'aac', '-b:a', '192k');
     }
-    ffArgs.push(outAbs);
+    ffArgs.push(tmpOutAbs);
 
     await execFn(bins.ffmpeg, ffArgs, { env: bins.env });
+    fs.renameSync(tmpOutAbs, outAbs);
   } finally {
+    if (fs.existsSync(tmpOutAbs)) {
+      fs.rmSync(tmpOutAbs, { force: true });
+    }
     if (tempUpscaledMov && fs.existsSync(tempUpscaledMov)) {
       fs.rmSync(tempUpscaledMov, { force: true });
     }
@@ -438,6 +465,9 @@ async function normalizeSingleAudio({ projDir, manifest, item, role, bins }) {
   }
 
   const inSec = Math.max(0, Number(item.in ?? 0));
+  if (item.out !== undefined && Number(item.out) <= inSec) {
+    throw new Error(`音频 ${item.id || item.src} 裁切范围非法: out(${item.out}) <= in(${inSec})`);
+  }
   const outSec = Math.min(probe.duration, Number(item.out ?? probe.duration));
   const speed = Number(item.speed ?? 1) || 1;
   const autoLevel = Boolean(item.autoLevel);
@@ -459,11 +489,13 @@ async function normalizeSingleAudio({ projDir, manifest, item, role, bins }) {
 
   const outRel = `.pipeline-cache/media/a_${cacheKey}.wav`;
   const outAbs = path.join(projDir, outRel);
+  const tmpOutAbs = `${outAbs}.tmp.${process.pid}.wav`;
+  const tmpLeveled = `${outAbs}.lvl.${process.pid}.wav`;
   fs.mkdirSync(path.dirname(outAbs), { recursive: true });
 
   const afParts = [];
   if (Math.abs(speed - 1) > 0.001) {
-    afParts.push(`atempo=${Math.max(0.5, Math.min(2.0, speed)).toFixed(4)}`);
+    afParts.push(...buildAtempoChain(speed));
   }
 
   const rawArgs = [
@@ -473,25 +505,30 @@ async function normalizeSingleAudio({ projDir, manifest, item, role, bins }) {
     '-i', srcAbs,
     ...(afParts.length ? ['-af', afParts.join(',')] : []),
     '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s24le',
-    outAbs,
+    tmpOutAbs,
   ];
-  await runExec(bins.ffmpeg, rawArgs, { env: bins.env });
-
-  let loud = await measureLoudnessAsync(bins.ffmpeg, outAbs, bins.env);
-  if (autoLevel && loud.integratedLufs !== null && Number.isFinite(loud.integratedLufs) && loud.integratedLufs > -50) {
-    const gainDb = Math.max(-18, Math.min(18, -16.0 - loud.integratedLufs));
-    if (Math.abs(gainDb) > 0.4) {
-      const tmpLeveled = outAbs + '.lvl.wav';
-      await runExec(bins.ffmpeg, [
-        '-y', '-hide_banner',
-        '-i', outAbs,
-        '-af', `volume=${gainDb.toFixed(2)}dB,alimiter=limit=0.891:level=disabled`,
-        '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s24le',
-        tmpLeveled,
-      ], { env: bins.env });
-      fs.renameSync(tmpLeveled, outAbs);
-      loud = await measureLoudnessAsync(bins.ffmpeg, outAbs, bins.env);
+  let loud = null;
+  try {
+    await runExec(bins.ffmpeg, rawArgs, { env: bins.env });
+    loud = await measureLoudnessAsync(bins.ffmpeg, tmpOutAbs, bins.env);
+    if (autoLevel && loud.integratedLufs !== null && Number.isFinite(loud.integratedLufs) && loud.integratedLufs > -50) {
+      const gainDb = Math.max(-18, Math.min(18, -16.0 - loud.integratedLufs));
+      if (Math.abs(gainDb) > 0.4) {
+        await runExec(bins.ffmpeg, [
+          '-y', '-hide_banner',
+          '-i', tmpOutAbs,
+          '-af', `volume=${gainDb.toFixed(2)}dB,alimiter=limit=0.891:level=disabled`,
+          '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s24le',
+          tmpLeveled,
+        ], { env: bins.env });
+        fs.renameSync(tmpLeveled, tmpOutAbs);
+        loud = await measureLoudnessAsync(bins.ffmpeg, tmpOutAbs, bins.env);
+      }
     }
+    fs.renameSync(tmpOutAbs, outAbs);
+  } finally {
+    if (fs.existsSync(tmpOutAbs)) fs.rmSync(tmpOutAbs, { force: true });
+    if (fs.existsSync(tmpLeveled)) fs.rmSync(tmpLeveled, { force: true });
   }
 
   const outProbe = probeMedia(bins.ffprobe, outAbs, bins.env);
@@ -605,6 +642,7 @@ export async function 标准化媒体(ctx, req = {}) {
 
   manifest.lastTier = tier;
   manifest.lastTimelineSha256 = 文件摘要(timelinePath).sha256;
+  manifest.lastMediaDigest = computeTimelineMediaDigest(projDir, timeline, ctx?.dir);
   manifest.resolvedRefs = resolvedRefs;
   saveManifest(manifestPath, manifest);
 

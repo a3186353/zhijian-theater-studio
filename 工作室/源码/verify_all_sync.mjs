@@ -3,8 +3,21 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { orderIncomingEdges, resolveSourceOutput, runOiioii } from './build_oiioii_workspace.mjs';
+import { extractSegFromLabel, isNodeNonEmptyOrSubmitted, orderIncomingEdges, resolveSourceOutput, runOiioii } from './build_oiioii_workspace.mjs';
 import { DEFAULT_PROMPT_POLICY, 统计提示词分段预算, 格式化分段超限明细 } from './镜头正文.mjs';
+import {
+  evaluateStageAssetRules,
+  extractShotStageMetadata,
+  inferEpisodeAndChapterContext,
+  isHeadlessMannequinAsset,
+  naturalCompare,
+  parseEpisodeNumber,
+} from './连戏与批处理门禁.mjs';
+import {
+  scanClass1SpecialSubjects,
+  scanConcreteTextDeadlines,
+  scanConcreteVisualDeadlines,
+} from './合规刻度2026.mjs';
 
 /** 单节点参考音频（音色样音）总长上限，唯一真源：配置/提示词策略.json 「参考音频总长上限秒」。 */
 export const MAX_REF_AUDIO_SECONDS = Number(DEFAULT_PROMPT_POLICY.参考音频总长上限秒) || 15.0;
@@ -32,8 +45,10 @@ export function validatePromptLength(label, promptText, errors, warnings, limits
 }
 
 const BUILTIN_LEAKED_META_WORDS = Object.freeze([
-  '后期', '剪辑', '安全区', '角标', '观众字幕', '付费语音', '画外观众', '直播画外', '校正', '旧标题', '旧版', '样音', '复读',
-  '不生字幕', '仅取音色', '左栏面特', '正侧背定体态', '确保字迹', '严禁', '绝不', '切勿', '防污染', '干净底图', '实心白块', '黑条边栏',
+  '后期安全区', '后期贴图', '后期合成', '后期叠', '后期压字', '后期配音', '后期剪辑', '剪辑拼接', '安全区留白', '字幕安全区',
+  'LIVE角标', '台标角标', '直播角标', '观众字幕', '付费语音', '画外观众', '直播画外', '色彩校正', '畸变校正', '旧标题残留',
+  '旧版提示词', '旧版设定', '样音', '台词复读', '不生字幕', '仅取音色', '左栏面特', '正侧背定体态', '确保字迹',
+  '严禁生成', '严禁出现', '绝不生成', '切勿生成', '禁止生成', '防污染', '干净底图', '实心白块', '黑条边栏',
   '直播蓝框', '眼部自发光', '蜡像感', '塑料蜡像', '起势预载', '发力逼近', '接触释放', '余力传导', '制动收势', '制动接招',
 ]);
 
@@ -46,8 +61,8 @@ export const LEAKED_META_WORDS = Object.freeze(
     : BUILTIN_LEAKED_META_WORDS).map(s => String(s).trim()).filter(Boolean),
 );
 
-// 结构型元词（含上下文判定，无法用纯词表表达）：2D 飘字、无任何X、不生成X、作为段落标签的「空当/强调」。
-const STRUCTURAL_LEAKED_META_SOURCE = String.raw`2D\s*飘字|无任何(?:字幕|文字|水印|角标|台标|UI|贴片|边框|画外)|不生成(?:字幕|文字|UI|角标|音效|BGM)|(?:[【\[（(]\s*(?:[^】\]）)\r\n]{0,16}[|｜\s·\-—])?(?:空当|强调)\s*[】\]）)]|[|｜]\s*(?:空当|强调)(?:\s*[|｜:：—\-】\]）)\r\n]|$)|(?:^|[\r\n;；。\s【\[（(]|(?:\d+|[①②③④⑤⑥⑦])[.)、．\s]*)(?:\*{1,2})?(?:空当|强调)(?:\*{1,2})?\s*[:：|｜])`;
+// 结构型元词（含上下文判定，无法用纯词表表达）：2D 飘字、无任何字幕/水印/UI、画面无任何文字、留安全区、严禁穿模/变形等、不生成X、作为段落标签的「空当/强调」。
+const STRUCTURAL_LEAKED_META_SOURCE = String.raw`2D\s*飘字|(?:留|留出|预留|顶部|底部|四周|边缘|角落)[^，。；\n]{0,6}安全区|(?:严禁|禁止|切勿|绝不)(?:穿模|变形|崩坏|崩脸|多手|多指|乱切|切镜|叠字|字幕|水印|角标|UI|贴图)|无任何(?:字幕|水印|角标|台标|UI|贴片|边框|画外)|(?:画面|屏幕|四周|顶底|边缘|角落|镜头|全片)[^，。；\n]{0,8}无任何文字|不生成(?:字幕|文字|UI|角标|音效|BGM)|(?:[【\[（(]\s*(?:[^】\]）)\r\n]{0,16}[|｜\s·\-—])?(?:空当|强调)\s*[】\]）)]|[|｜]\s*(?:空当|强调)(?:\s*[|｜:：—\-】\]）)\r\n]|$)|(?:^|[\r\n;；。\s【\[（(]|(?:\d+|[①②③④⑤⑥⑦])[.)、．\s]*)(?:\*{1,2})?(?:空当|强调)(?:\*{1,2})?\s*[:：|｜])`;
 
 export const DEFAULT_LEAKED_META_RE = new RegExp(
   `${LEAKED_META_WORDS.map(escapeRegexLiteral).join('|')}|${STRUCTURAL_LEAKED_META_SOURCE}`,
@@ -64,13 +79,20 @@ const FRAGMENT_MIN_SPAN = Number(DEFAULT_PROMPT_POLICY.碎秒最小跨度秒) ||
  * 规则来自 配置/提示词策略.json 「碎秒表正则」「碎秒最小跨度秒」；返回命中原文数组。
  */
 export function findFragmentSecondRanges(text, { source = FRAGMENT_RANGE_SOURCE, minSpan = FRAGMENT_MIN_SPAN } = {}) {
+  const seen = new Set();
   const hits = [];
+  const cleaned = stripDialogueQuotes(String(text ?? ''))
+    .replace(/(?:持续|定格|维持|悬停|停留|微顿|停顿|喘息|屏息|凝滞|静默|留白|约|大约|精剪取|裁取|截取)\s*\d+(?:\.\d+)?\s*[–—~～\-]\s*\d+(?:\.\d+)?\s*(?:s|秒)/gu, ' ');
   const re = new RegExp(source, 'gu');
-  for (const m of String(text ?? '').matchAll(re)) {
+  for (const m of cleaned.matchAll(re)) {
     const start = Number(m[1]);
     const end = Number(m[2]);
     if (Number.isFinite(start) && Number.isFinite(end) && end > start && end - start < minSpan) {
-      hits.push(m[0].trim());
+      const hit = m[0].trim();
+      if (!seen.has(hit)) {
+        seen.add(hit);
+        hits.push(hit);
+      }
     }
   }
   return hits;
@@ -78,15 +100,27 @@ export function findFragmentSecondRanges(text, { source = FRAGMENT_RANGE_SOURCE,
 
 export const DEFAULT_CLEAR_4VIEW_REGEX = /清晰四视图/u;
 
-export const DEFAULT_EPISODE_CANVAS_RE = /^(?!00(?:\s|_|\||｜|$|首屏|预览)|99(?:\s|_|\||｜|$)|1[1-6][A-Z]?(?:\s|_|\||｜|$))(?!.*(?:出图台|资产台|定妆|补图|关键帧|固定资产|正剧场景|四视图|审看[｜|]|母版[｜|]|预览\.json))(?:(?:0[1-9]|[1-8]\d|9[0-8])[A-Z]?[\s_｜|]+|.*制作[｜|].*(?:正剧|预告|先导|番外|试播|第\d+集|EP\d+)).*\.json$/iu;
+export const DEFAULT_EPISODE_CANVAS_RE = /^(?!00(?:\s|_|\||｜|$|首屏|预览)|99(?:\s|_|\||｜|$)(?!.*(?:第\s*\d+\s*集|EP\s*\d+)))(?!.*(?:出图台|资产台|定妆|补图|关键帧|固定资产|正剧场景|四视图|审看[｜|]|母版[｜|]|预览\.json))(?:0*[1-9]\d*[A-Z]?[\s_｜|-]+|.*制作[｜|].*(?:正剧|预告|先导|番外|试播|第\s*\d+\s*集|EP\s*\d+)).*\.json$/iu;
+
+const ARCHIVED_CANVAS_STATUS_RE = /^(?:archived|published|completed|retired|已归档|已发布|已完结|已退役)$/iu;
+
+export function isArchivedCanvas(fileName, canvasObj = null) {
+  const rel = String(fileName || '').replace(/\\/g, '/');
+  if (/(?:^|\/)(?:已完结画布|历史归档|归档|旧版|退役)\//u.test(rel)) return true;
+  if (!canvasObj || typeof canvasObj !== 'object') return false;
+  if (canvasObj.archived === true) return true;
+  const status = String(canvasObj.releaseStatus ?? canvasObj.publishStatus ?? canvasObj.status ?? '').trim();
+  return Boolean(status && ARCHIVED_CANVAS_STATUS_RE.test(status));
+}
 
 export function isEpisodeOrActiveVideoCanvas(fileName, canvasObj = null, episodeCanvasRegex = DEFAULT_EPISODE_CANVAS_RE) {
   const rel = String(fileName || '').replace(/\\/g, '/');
   const base = path.posix.basename(rel);
   if (!/\.json$/iu.test(base)) return false;
-  if (rel.startsWith('已完结画布/') || /^(?:00(?:\s|_|\||｜|$|首屏|预览)|99(?:\s|_|\||｜|$))/iu.test(base)) {
-    return false;
-  }
+  if (isArchivedCanvas(rel, canvasObj)) return false;
+  if (/^00(?:\s|_|\||｜|$|首屏|预览)/iu.test(base)) return false;
+  const is99Overview = /^99(?:\s|_|\||｜|$)/iu.test(base) && !/(?:第\s*\d+\s*集|EP\s*\d+)/iu.test(base);
+  if (is99Overview) return false;
   if (episodeCanvasRegex && episodeCanvasRegex.test(base)) return true;
   return Array.isArray(canvasObj?.nodes) && canvasObj.nodes.some(n => n?.type === 'remote-videoGenerationNode');
 }
@@ -119,7 +153,7 @@ export function isClear4ViewPath(filePath, patterns = DEFAULT_CLEAR_4VIEW_PATTER
 }
 
 export function stripDialogueQuotes(text) {
-  return String(text ?? '').replace(/“[^”]*”|"[^"]*"|「[^」]*」/gu, '');
+  return String(text ?? '').replace(/“[^”]*”|"[^"]*"|「[^」]*」|『[^』]*』/gu, '');
 }
 
 export function validateModelResolution(label, modelId, rawResolution) {
@@ -202,8 +236,40 @@ function parseJsonArraySafe(raw) {
   }
 }
 
+function groupUrisByMediaType(uris = []) {
+  const imgs = [];
+  const auds = [];
+  const vids = [];
+  const others = [];
+  for (const u of uris) {
+    const s = String(u || '');
+    if (s.startsWith('hogi://image/')) imgs.push(s);
+    else if (s.startsWith('hogi://audio/')) auds.push(s);
+    else if (s.startsWith('hogi://video/')) vids.push(s);
+    else others.push(s);
+  }
+  return [...imgs, ...auds, ...vids, ...others];
+}
+
 function findMatchingRefOrder(expectedUris, actualUris) {
   return JSON.stringify(expectedUris) === JSON.stringify(actualUris);
+}
+
+export function discoverToonflowCanvasRelPaths(toonsDir) {
+  const results = [];
+  const skipDirRe = /^(?:assets|已完结画布|OiiOii.*|Magi.*|\.git|node_modules|历史归档|归档|备份|\.pipeline-cache)$/iu;
+  function walk(absDir, relPrefix) {
+    for (const ent of fs.readdirSync(absDir, { withFileTypes: true })) {
+      if (ent.isDirectory()) {
+        if (skipDirRe.test(ent.name)) continue;
+        walk(path.join(absDir, ent.name), relPrefix ? `${relPrefix}/${ent.name}` : ent.name);
+      } else if (ent.isFile() && ent.name.endsWith('.json') && ent.name !== 'draft_content.json') {
+        results.push(relPrefix ? `${relPrefix}/${ent.name}` : ent.name);
+      }
+    }
+  }
+  walk(toonsDir, '');
+  return results.sort(naturalCompare);
 }
 
 /** Check local Toonflow JSON canvases for broken links, active tasks, {{ref}} ordering, audio duration, and prompt hash sync. */
@@ -213,6 +279,9 @@ export function checkToonflowCanvases({
   clear4ViewPatterns = DEFAULT_CLEAR_4VIEW_PATTERNS,
   leakedMetaRegex = DEFAULT_LEAKED_META_RE,
   extraLeakedMetaPatterns = [],
+  class1ExemptTerms = [],
+  stageAssetRules = [],
+  flashbackShots = null,
   maxAudioSeconds = MAX_REF_AUDIO_SECONDS,
   episodeCanvasRegex = DEFAULT_EPISODE_CANVAS_RE,
   expectedVgSpecs = null,
@@ -234,7 +303,9 @@ export function checkToonflowCanvases({
     return { ok: false, errors, warnings, tips, passes, vgDetails };
   }
 
-  const files = canvasFiles || fs.readdirSync(toonsDir).filter(f => f.endsWith('.json')).sort();
+  const autoDiscovered = !canvasFiles;
+  const files = canvasFiles || discoverToonflowCanvasRelPaths(toonsDir);
+  let scannedCanvasCount = 0;
   let brokenMedia = 0;
   let brokenText = 0;
   let brokenEdges = 0;
@@ -243,10 +314,18 @@ export function checkToonflowCanvases({
 
   for (const jf of files) {
     const absCanvas = path.join(toonsDir, jf);
-    const cv = JSON.parse(fs.readFileSync(absCanvas, 'utf8'));
+    let cv;
+    try {
+      cv = JSON.parse(fs.readFileSync(absCanvas, 'utf8'));
+    } catch (err) {
+      errors.push(`${jf}: invalid canvas JSON (${err.message})`);
+      continue;
+    }
+    if (autoDiscovered && cv?.toonflowCanvas !== true && !Array.isArray(cv?.nodes)) continue;
+    scannedCanvasCount++;
     const nodeMap = new Map((cv.nodes || []).map(n => [n.id, n]));
     const isEpCanvas = isEpisodeOrActiveVideoCanvas(jf, cv, episodeCanvasRegex);
-    const skipMediaCheck = ignoredFiles.has(jf);
+    const skipMediaCheck = ignoredFiles.has(jf) || ignoredFiles.has(path.posix.basename(String(jf).replace(/\\/g, '/')));
 
     for (const n of cv.nodes || []) {
       if (isEpCanvas && n.data?.mediaTask && ['queued', 'running', 'processing', 'pending'].includes(String(n.data.mediaTask.status || '').toLowerCase())) {
@@ -279,7 +358,7 @@ export function checkToonflowCanvases({
 
       if (isEpCanvas && n.type === 'remote-videoGenerationNode') {
         const label = String(n.data?.label || n.id);
-        const seg = label.split('｜')[0].trim();
+        const seg = extractSegFromLabel(label);
         const dur = Number(n.data?.duration);
         const prompt = String(n.data?.prompt || '');
         const promptHash = sha256Text(prompt);
@@ -325,8 +404,38 @@ export function checkToonflowCanvases({
           const hits = promptNoDlg.match(new RegExp(effectiveMetaRegex.source, 'gu')) || [];
           errors.push(`${jf} ${seg} leaked meta/negative terms: ${hits.join(',')}`);
         }
-        if (expectedVgSpecs?.[seg]) {
-          const spec = expectedVgSpecs[seg];
+        const canvasEpNum = parseEpisodeNumber(seg) ?? parseEpisodeNumber(label) ?? parseEpisodeNumber(jf);
+        const shotMeta = extractShotStageMetadata({ seg, title: label, prompt, data: n.data, canvasFile: jf });
+        const shotCtx = {
+          epNum: shotMeta.epNum ?? canvasEpNum,
+          minCh: shotMeta.minCh,
+          maxCh: shotMeta.maxCh,
+          adoptedVersion: shotMeta.adoptedVersion,
+          adoptedAssets: shotMeta.adoptedAssets,
+          isFlashbackShot: shotMeta.isFlashbackShot,
+        };
+        if (isHeadlessMannequinAsset(promptNoDlg)) {
+          errors.push(`${jf} ${seg} [无头服装人台禁送模拦截]: 提示词引用无头空气人台/衣架服装图（仅供静态换装，严禁送入视频模型）`);
+        }
+        for (const rf of refFiles) {
+          if (rf.mediaType !== 'image') continue;
+          if (isHeadlessMannequinAsset(rf.rel)) {
+            errors.push(`${jf} ${seg} [无头服装人台禁送模拦截]: 误绑「${path.posix.basename(rf.rel)}」（无头人台仅供静态换装，严禁送视频模型）`);
+          }
+          if (Array.isArray(stageAssetRules) && stageAssetRules.length > 0) {
+            const vios = evaluateStageAssetRules(rf.rel, shotCtx, stageAssetRules, {
+              seg,
+              isFlashbackShot: shotMeta.isFlashbackShot,
+              flashbackShots,
+            });
+            for (const v of vios) {
+              errors.push(`${jf} ${seg} [阶段资产穿帮拦截] (${v.currentContext}): 误绑「${path.posix.basename(rf.rel)}」（${v.reason}）`);
+            }
+          }
+        }
+        const scopedSpecKey = canvasEpNum !== null ? `ep${canvasEpNum}::${seg}` : seg;
+        const spec = expectedVgSpecs?.[scopedSpecKey] ?? expectedVgSpecs?.[seg];
+        if (spec) {
           if (spec.duration !== undefined && dur !== Number(spec.duration)) {
             errors.push(`${jf} ${seg} duration=${dur} != expected ${spec.duration}`);
           }
@@ -355,12 +464,21 @@ export function checkToonflowCanvases({
           if (fragHits.length) {
             errors.push(`${jf} ${seg} 包含跨度 < 1s 的碎秒表时间段（按动作节拍合并）: ${fragHits.join(',')}`);
           }
+          const class1Hits = scanClass1SpecialSubjects(prompt, class1ExemptTerms);
+          if (class1Hits.length) {
+            errors.push(`${jf} ${seg} 触犯一类特殊题材现实标识（防提级阻断）: ${class1Hits.join(',')}`);
+          }
+          const deadlineHits = [...scanConcreteVisualDeadlines(promptNoDlg), ...scanConcreteTextDeadlines(prompt)];
+          if (deadlineHits.length) {
+            errors.push(`${jf} ${seg} 触犯具体画面/文本死线: ${[...new Set(deadlineHits)].join(',')}`);
+          }
         }
         const allowShortInToonflow = Boolean(n.data?.allowShortSeedance || n.data?.allowShortInToonflow);
         vgDetails.push({
           canvas: jf,
           nodeId: n.id,
           seg,
+          epNum: canvasEpNum,
           duration: dur,
           modelId: modelId ? String(modelId) : null,
           allowShortInToonflow,
@@ -383,7 +501,7 @@ export function checkToonflowCanvases({
   }
 
   if (brokenMedia === 0 && brokenText === 0 && brokenEdges === 0 && activeTasks === 0 && clear4vCount === 0) {
-    passes.push(`Scanned ${files.length} Toonflow canvas(es): 0 broken media, 0 broken text, 0 broken edges, 0 active tasks.`);
+    passes.push(`Scanned ${scannedCanvasCount} Toonflow canvas(es): 0 broken media, 0 broken text, 0 broken edges, 0 active tasks.`);
   }
   return { ok: errors.length === 0, errors, warnings, tips, passes, vgDetails };
 }
@@ -396,36 +514,72 @@ export function checkOiioiiManifestAndRemote({
   uploadCache = {},
   checklistMarkdown = null,
   liveAssets = null,
+  knownWorkspaceAssetIds = null,
+  labelPrefix = '',
   balancePoints = null,
   expectedBalance = null,
   maxAudioSeconds = 15.0,
   leakedMetaRegex = DEFAULT_LEAKED_META_RE,
   extraLeakedMetaPatterns = [],
+  class1ExemptTerms = [],
   clear4ViewPatterns = DEFAULT_CLEAR_4VIEW_PATTERNS,
   bannedHudBasenames = DEFAULT_BANNED_HUD_BASENAMES,
   bannedHudUriPatterns = [],
   singleCardBasenames = DEFAULT_SINGLE_CARD_BASENAMES,
   uiMasterBasename = DEFAULT_UI_MASTER_BASENAME,
+  stageAssetRules = [],
+  flashbackShots = null,
   durationReader = wavDurationSeconds,
 } = {}) {
   const effectiveMetaRegex = buildLeakedMetaRegex(leakedMetaRegex, extraLeakedMetaPatterns);
   const bannedHudUriRegex = buildLeakedMetaRegex(/user_uploaded/i, bannedHudUriPatterns);
+  const pfx = labelPrefix ? `${labelPrefix}` : '';
+  const fmtSeg = seg => `${pfx}${seg}`;
   const errors = [];
   const warnings = [];
   const passes = [];
   const segDetails = [];
 
   if (!draftsResult || !Array.isArray(draftsResult.mapping)) {
-    errors.push('Missing oiioii_drafts_result.json mapping.');
+    errors.push(`${pfx}Missing oiioii_drafts_result.json mapping.`);
     return { ok: false, errors, warnings, passes, segDetails };
   }
+
+  for (let idx = 0; idx < draftsResult.mapping.length; idx++) {
+    const entry = draftsResult.mapping[idx];
+    if (!entry || typeof entry !== 'object') {
+      errors.push(`${pfx}oiioii_drafts_result.json mapping[${idx}] is not an object.`);
+      continue;
+    }
+    const segStr = String(entry.seg || '').trim();
+    const label = fmtSeg(segStr || entry.client_id || `mapping[${idx}]`);
+    const isRetired = entry.status === 'cancelled_empty' || entry.status === 'superseded_empty';
+    if (!segStr) {
+      errors.push(`${label}: oiioii_drafts_result.json entry missing required "seg".`);
+    }
+    if (!isRetired && !String(entry.client_id || '').trim()) {
+      errors.push(`${label}: oiioii_drafts_result.json entry missing required "client_id".`);
+    }
+    if (!String(entry.status || '').trim()) {
+      errors.push(`${label}: oiioii_drafts_result.json entry missing required "status".`);
+    }
+    if (!isRetired) {
+      const d = Number(entry.duration);
+      if (!Number.isFinite(d) || d < 4 || d > 30) {
+        errors.push(`${label}: OiiOii node duration=${entry.duration}s out of supported range [4, 30]s.`);
+      } else if (entry.status === 'empty' && d >= 20) {
+        errors.push(`${label}: OiiOii pending node duration=${d}s >= 20s (>=20s long clips must be routed to Toonflow, not OiiOii)`);
+      }
+    }
+  }
+
   if (!composition || !Array.isArray(composition.nodes)) {
-    errors.push('Missing oiioii_composition.json nodes.');
+    errors.push(`${pfx}Missing oiioii_composition.json nodes.`);
     return { ok: false, errors, warnings, passes, segDetails };
   }
 
   if (expectedBalance !== null && balancePoints !== null && balancePoints !== expectedBalance) {
-    errors.push(`OiiOii balance changed: expected ${expectedBalance}, got ${balancePoints}`);
+    errors.push(`${pfx}OiiOii balance changed: expected ${expectedBalance}, got ${balancePoints}`);
   }
 
   const compByClient = new Map(composition.nodes.map(n => [n.client_id, n]));
@@ -465,15 +619,17 @@ export function checkOiioiiManifestAndRemote({
   let pendingChecked = 0;
 
   for (const entry of draftsResult.mapping) {
-    const compNode = compByClient.get(entry.client_id);
+    if (!entry || typeof entry !== 'object') continue;
+    const segLabel = fmtSeg(String(entry.seg || '').trim() || entry.client_id || 'unknown_seg');
+    const compNode = entry.client_id ? compByClient.get(entry.client_id) : null;
     const live = liveById ? liveById.get(entry.oiioiiAssetId) : null;
 
     if (entry.status === 'cancelled_empty' || entry.status === 'superseded_empty') {
       if (liveById && live && (live.status !== 'empty' || live.uri)) {
-        errors.push(`Retired empty node ${entry.seg} (${entry.oiioiiAssetId}) unexpectedly changed: status=${live.status}`);
+        errors.push(`Retired empty node ${segLabel} (${entry.oiioiiAssetId}) unexpectedly changed: status=${live.status}`);
       }
       segDetails.push({
-        seg: entry.seg,
+        seg: segLabel,
         assetId: entry.oiioiiAssetId,
         status: entry.status,
         duration: entry.duration,
@@ -484,24 +640,28 @@ export function checkOiioiiManifestAndRemote({
     }
 
     if (!compNode) {
-      errors.push(`oiioii_composition.json missing node for ${entry.seg} (${entry.client_id})`);
+      errors.push(`${pfx}oiioii_composition.json missing node for ${entry.seg || 'unknown'} (${entry.client_id || 'missing_client_id'})`);
       continue;
+    }
+
+    if (!String(compNode.prompt || '').trim()) {
+      errors.push(`${segLabel}: empty prompt in oiioii_composition.json`);
     }
 
     if (entry.status !== 'empty') {
       let segMatched = true;
       if (liveById && !live) {
-        errors.push(`Remote OiiOii missing protected node ${entry.seg} (${entry.oiioiiAssetId})`);
+        errors.push(`Remote OiiOii missing protected node ${segLabel} (${entry.oiioiiAssetId})`);
         segMatched = false;
       } else if (liveById && live && (live.status === 'empty' || !live.uri)) {
-        errors.push(`Protected node ${entry.seg} unexpectedly reset to status=${live.status}`);
+        errors.push(`Protected node ${segLabel} unexpectedly reset to status=${live.status}`);
         segMatched = false;
       } else if (liveById && live && entry.remoteVideoUri && live.uri !== entry.remoteVideoUri) {
-        errors.push(`Protected node ${entry.seg} remote URI changed: ${live.uri} != ${entry.remoteVideoUri}`);
+        errors.push(`Protected node ${segLabel} remote URI changed: ${live.uri} != ${entry.remoteVideoUri}`);
         segMatched = false;
       }
       segDetails.push({
-        seg: entry.seg,
+        seg: segLabel,
         assetId: entry.oiioiiAssetId,
         status: entry.status,
         duration: entry.duration,
@@ -516,91 +676,141 @@ export function checkOiioiiManifestAndRemote({
     const compDur = Number(compNode.generation_config?.duration);
     const compRes = String(compNode.generation_config?.resolution || entry.resolution || '').trim();
     const compModel = compNode.generation_config?.model_version || compNode.generation_config?.mcp_method_name || entry.model || '';
-    const resErr = validateModelResolution(entry.seg, compModel, compRes);
+    const resErr = validateModelResolution(segLabel, compModel, compRes);
     if (resErr) errors.push(resErr);
     const entryDur = Number(entry.duration);
-    if (!Number.isFinite(entryDur) || entryDur >= 20) {
-      errors.push(`${entry.seg}: OiiOii pending node duration=${entryDur}s >= 20s (>=20s long clips must be routed to Toonflow, not OiiOii)`);
-    }
     if (compDur !== entryDur) {
-      errors.push(`${entry.seg}: drafts_result duration=${entryDur} != composition duration=${compDur}`);
+      errors.push(`${segLabel}: drafts_result duration=${entryDur} != composition duration=${compDur}`);
     }
 
-    const expectedRefs = entry.refUris || [];
+    const expectedRefs = Array.isArray(entry.refUris) ? entry.refUris : [];
     const compRefs = (compNode.references || []).map(r => r.uri);
+    if (!Array.isArray(entry.refUris) && compRefs.length > 0) {
+      errors.push(`${segLabel}: drafts_result entry missing refUris array for ${compRefs.length} bound reference(s)`);
+    }
     if (!findMatchingRefOrder(expectedRefs, compRefs)) {
-      errors.push(`${entry.seg}: drafts_result refUris order/count differs from oiioii_composition.json`);
+      errors.push(`${segLabel}: drafts_result refUris order/count differs from oiioii_composition.json`);
     }
 
     let audSum = 0;
+    const reverseUploadCache = new Map(Object.entries(uploadCache || {}).map(([rel, uri]) => [uri, rel]));
+    let effectiveLocalPaths = null;
     if (Array.isArray(entry.refLocalPaths)) {
-      if (entry.refLocalPaths.length !== expectedRefs.length) {
-        errors.push(`${entry.seg}: refLocalPaths count ${entry.refLocalPaths.length} != refUris count ${expectedRefs.length}`);
+      effectiveLocalPaths = entry.refLocalPaths;
+    } else if (expectedRefs.length > 0 && toonsDir) {
+      if (expectedRefs.every(u => reverseUploadCache.has(u))) {
+        effectiveLocalPaths = expectedRefs.map(u => reverseUploadCache.get(u));
+      } else {
+        errors.push(`${segLabel}: drafts_result entry missing refLocalPaths (and uploadCache has no local path mapping) for ${expectedRefs.length} bound reference(s)`);
       }
-      for (let i = 0; i < entry.refLocalPaths.length; i++) {
-        const rel = entry.refLocalPaths[i];
+    }
+    if (Array.isArray(effectiveLocalPaths)) {
+      if (effectiveLocalPaths.length !== expectedRefs.length) {
+        errors.push(`${segLabel}: refLocalPaths count ${effectiveLocalPaths.length} != refUris count ${expectedRefs.length}`);
+      }
+      for (let i = 0; i < effectiveLocalPaths.length; i++) {
+        const rel = effectiveLocalPaths[i];
         const uri = expectedRefs[i];
         if (uploadCache && Object.keys(uploadCache).length > 0 && uploadCache[rel] !== uri) {
-          errors.push(`${entry.seg}: upload cache mismatch for ${rel} (${uploadCache[rel]} != ${uri})`);
+          errors.push(`${segLabel}: upload cache mismatch for ${rel} (${uploadCache[rel]} != ${uri})`);
         }
         if (toonsDir) {
           const abs = path.resolve(toonsDir, rel);
           if (!fs.existsSync(abs)) {
-            errors.push(`${entry.seg}: missing local reference file ${rel}`);
+            errors.push(`${segLabel}: missing local reference file ${rel}`);
           } else if (uri?.startsWith('hogi://audio/')) {
             audSum += durationReader(abs);
+          }
+        }
+        if (!uri || uri.startsWith('hogi://image/')) {
+          if (isHeadlessMannequinAsset(rel)) {
+            errors.push(`${segLabel}: [无头服装人台禁送模拦截] 误绑「${path.posix.basename(String(rel).replace(/\\/g, '/'))}」（仅供静态换装，严禁送视频模型）`);
+          }
+          if (Array.isArray(stageAssetRules) && stageAssetRules.length > 0) {
+            const shotMeta = extractShotStageMetadata({
+              seg: entry.seg,
+              title: entry.title || compNode?.title || '',
+              prompt: compNode?.prompt || '',
+              data: { ...entry, ...compNode },
+              canvasFile: entry.toonflowCanvas || '',
+            });
+            const entryEpNum = shotMeta.epNum ?? parseEpisodeNumber(entry.seg) ?? parseEpisodeNumber(entry.ep) ?? parseEpisodeNumber(entry.title);
+            const shotCtx = {
+              epNum: entryEpNum,
+              minCh: shotMeta.minCh,
+              maxCh: shotMeta.maxCh,
+              adoptedVersion: shotMeta.adoptedVersion,
+              adoptedAssets: shotMeta.adoptedAssets,
+              isFlashbackShot: shotMeta.isFlashbackShot,
+            };
+            const vios = evaluateStageAssetRules(rel, shotCtx, stageAssetRules, {
+              seg: entry.seg,
+              isFlashbackShot: shotMeta.isFlashbackShot,
+              flashbackShots,
+            });
+            for (const v of vios) {
+              errors.push(`${segLabel}: [阶段资产穿帮拦截] (${v.currentContext}) 误绑「${path.posix.basename(String(rel).replace(/\\/g, '/'))}」（${v.reason}）`);
+            }
           }
         }
       }
     }
     if (audSum > maxAudSum) {
       maxAudSum = audSum;
-      maxAudSeg = entry.seg;
+      maxAudSeg = segLabel;
     }
     if (audSum > maxAudioSeconds) {
-      errors.push(`${entry.seg}: audio duration sum ${audSum.toFixed(3)}s > ${maxAudioSeconds}s`);
+      errors.push(`${segLabel}: audio duration sum ${audSum.toFixed(3)}s > ${maxAudioSeconds}s`);
     }
 
     if (normMd !== null) {
       const mdSec = mdByAssetId.get(entry.oiioiiAssetId);
       if (!mdSec) {
         if (!normMd.includes(String(compNode.prompt || '').trim())) {
-          errors.push(`${entry.seg}: prompt in oiioii_composition.json not found verbatim in checklist Markdown`);
+          errors.push(`${segLabel}: prompt in oiioii_composition.json not found verbatim in checklist Markdown`);
         }
       } else {
         if (mdSec.duration !== null && mdSec.duration !== entryDur) {
-          errors.push(`${entry.seg}: checklist Markdown duration=${mdSec.duration}s != ${entryDur}s`);
+          errors.push(`${segLabel}: checklist Markdown duration=${mdSec.duration}s != ${entryDur}s`);
         }
         if (mdSec.uris.length > 0 && !findMatchingRefOrder(expectedRefs, mdSec.uris)) {
-          errors.push(`${entry.seg}: checklist Markdown reference IDs/order mismatch`);
+          errors.push(`${segLabel}: checklist Markdown reference IDs/order mismatch`);
         }
         if (mdSec.promptHash && mdSec.promptHash !== sha256Text(compNode.prompt)) {
-          errors.push(`${entry.seg}: checklist Markdown prompt hash differs from oiioii_composition.json`);
+          errors.push(`${segLabel}: checklist Markdown prompt hash differs from oiioii_composition.json`);
         }
       }
     }
 
     const canonicalPrompt = compileOiiOiiPromptTags(compNode.prompt, expectedRefs);
     const expectedPromptHash = sha256Text(canonicalPrompt);
-    validatePromptLength(entry.seg, canonicalPrompt, errors, warnings);
+    validatePromptLength(segLabel, canonicalPrompt, errors, warnings);
     const fragHits = findFragmentSecondRanges(canonicalPrompt);
     if (fragHits.length) {
-      errors.push(`${entry.seg}: 包含跨度 < 1s 的碎秒表时间段（按动作节拍合并）: ${fragHits.join(',')}`);
+      errors.push(`${segLabel}: 包含跨度 < 1s 的碎秒表时间段（按动作节拍合并）: ${fragHits.join(',')}`);
     }
 
     const promptNoDlg = stripDialogueQuotes(canonicalPrompt);
     if (effectiveMetaRegex && effectiveMetaRegex.test(promptNoDlg)) {
       const hits = promptNoDlg.match(new RegExp(effectiveMetaRegex.source, 'gu')) || [];
-      errors.push(`${entry.seg}: leaked meta/negative terms in prompt: ${hits.join(',')}`);
+      errors.push(`${segLabel}: leaked meta/negative terms in prompt: ${hits.join(',')}`);
+    }
+    const oiioiiClass1Hits = scanClass1SpecialSubjects(canonicalPrompt, class1ExemptTerms);
+    if (oiioiiClass1Hits.length) {
+      errors.push(`${segLabel}: 触犯一类特殊题材现实标识（防提级阻断）: ${oiioiiClass1Hits.join(',')}`);
+    }
+    const oiioiiDeadlineHits = [...scanConcreteVisualDeadlines(promptNoDlg), ...scanConcreteTextDeadlines(canonicalPrompt)];
+    if (oiioiiDeadlineHits.length) {
+      errors.push(`${segLabel}: 触犯具体画面/文本死线: ${[...new Set(oiioiiDeadlineHits)].join(',')}`);
     }
 
     if (uiMasterUri && expectedRefs.includes(uiMasterUri) && expectedRefs.some(u => singleCardUris.has(u))) {
-      errors.push(`${entry.seg}: mixes ${uiMasterBasename || 'UI master'} with single-item/points card URI`);
+      errors.push(`${segLabel}: mixes ${uiMasterBasename || 'UI master'} with single-item/points card URI`);
     }
     for (const u of expectedRefs) {
-      if (clearUris.has(u)) errors.push(`${entry.seg}: uses clear 4-view URI ${u}`);
+      if (clearUris.has(u)) errors.push(`${segLabel}: uses clear 4-view URI ${u}`);
       if (bannedHudUris.has(u) || (bannedHudUriRegex && bannedHudUriRegex.test(u))) {
-        errors.push(`${entry.seg}: binds banned HUD URI ${u}`);
+        errors.push(`${segLabel}: binds banned HUD URI ${u}`);
       }
     }
 
@@ -609,42 +819,51 @@ export function checkOiioiiManifestAndRemote({
     let remoteMatched = true;
     if (liveById) {
       if (!live) {
-        errors.push(`Remote OiiOii workspace missing empty node ${entry.seg} (${entry.oiioiiAssetId})`);
+        errors.push(`Remote OiiOii workspace missing empty node ${segLabel} (${entry.oiioiiAssetId})`);
         remoteMatched = false;
       } else {
-        if (live.status !== 'empty') {
-          errors.push(`Remote ${entry.seg} (${entry.oiioiiAssetId}) status=${live.status}, expected empty`);
+        const remoteState = isNodeNonEmptyOrSubmitted(live);
+        if (live.status !== 'empty' && remoteState.nonEmpty) {
+          const outUri = typeof live.uri === 'string' && live.uri.trim() ? ` (${live.uri.trim()})` : '';
+          errors.push(
+            `Remote ${segLabel} (${entry.oiioiiAssetId}) 已出片或已提交${outUri}，本地 oiioii_drafts_result.json 仍标为 status="empty"，请同步更新台账状态`,
+          );
           remoteMatched = false;
-        }
-        const md = live.metadata || {};
-        remoteDur = Number(md['agentGen.duration']);
-        if (remoteDur !== entryDur) {
-          errors.push(`Remote ${entry.seg} duration=${remoteDur} != local ${entryDur}`);
-          remoteMatched = false;
-        }
-        const livePrompt = String(md['agentGen.prompt'] || '');
-        if (/@图片\d+|@音频\d+|@视频\d+/u.test(livePrompt)) {
-          errors.push(`Remote ${entry.seg} contains unresolved @图片/@音频/@视频 tag`);
-          remoteMatched = false;
-        }
-        remotePromptHash = sha256Text(livePrompt);
-        if (remotePromptHash !== expectedPromptHash) {
-          errors.push(`Remote ${entry.seg} prompt SHA256=${remotePromptHash.slice(0, 12)} != expected ${expectedPromptHash.slice(0, 12)}`);
-          remoteMatched = false;
-        }
-        const liveImgs = parseJsonArraySafe(md['agentGen.referenceImages']);
-        const liveAuds = parseJsonArraySafe(md['agentGen.referenceAudios']);
-        const liveVids = parseJsonArraySafe(md['agentGen.referenceVideos']);
-        const liveRefs = [...liveImgs, ...liveAuds, ...liveVids];
-        if (!findMatchingRefOrder(expectedRefs, liveRefs)) {
-          errors.push(`Remote ${entry.seg} reference IDs/order mismatch (${liveRefs.length} vs ${expectedRefs.length})`);
-          remoteMatched = false;
+        } else {
+          if (live.status !== 'empty') {
+            errors.push(`Remote ${segLabel} (${entry.oiioiiAssetId}) status=${live.status}, expected empty`);
+            remoteMatched = false;
+          }
+          const md = live.metadata || {};
+          remoteDur = Number(md['agentGen.duration']);
+          if (remoteDur !== entryDur) {
+            errors.push(`Remote ${segLabel} duration=${remoteDur} != local ${entryDur}`);
+            remoteMatched = false;
+          }
+          const livePrompt = String(md['agentGen.prompt'] || '');
+          if (/@图片\d+|@音频\d+|@视频\d+/u.test(livePrompt)) {
+            errors.push(`Remote ${segLabel} contains unresolved @图片/@音频/@视频 tag`);
+            remoteMatched = false;
+          }
+          remotePromptHash = sha256Text(livePrompt);
+          if (remotePromptHash !== expectedPromptHash) {
+            errors.push(`Remote ${segLabel} prompt SHA256=${remotePromptHash.slice(0, 12)} != expected ${expectedPromptHash.slice(0, 12)}`);
+            remoteMatched = false;
+          }
+          const liveImgs = parseJsonArraySafe(md['agentGen.referenceImages']);
+          const liveAuds = parseJsonArraySafe(md['agentGen.referenceAudios']);
+          const liveVids = parseJsonArraySafe(md['agentGen.referenceVideos']);
+          const liveRefs = [...liveImgs, ...liveAuds, ...liveVids];
+          if (!findMatchingRefOrder(groupUrisByMediaType(expectedRefs), liveRefs)) {
+            errors.push(`Remote ${segLabel} reference IDs/order mismatch (${liveRefs.length} vs ${expectedRefs.length})`);
+            remoteMatched = false;
+          }
         }
       }
     }
 
     segDetails.push({
-      seg: entry.seg,
+      seg: segLabel,
       assetId: entry.oiioiiAssetId,
       status: entry.status,
       duration: entryDur,
@@ -658,13 +877,15 @@ export function checkOiioiiManifestAndRemote({
   }
 
   if (liveById) {
-    const knownIds = new Set(draftsResult.mapping.map(m => m.oiioiiAssetId).filter(Boolean));
+    const knownIds = knownWorkspaceAssetIds instanceof Set
+      ? knownWorkspaceAssetIds
+      : new Set(draftsResult.mapping.map(m => m?.oiioiiAssetId).filter(Boolean));
     for (const [remoteId, remoteAsset] of liveById.entries()) {
       if (knownIds.has(remoteId)) continue;
       const rStatus = String(remoteAsset.status || '').toLowerCase();
       const rPrompt = String(remoteAsset.metadata?.['agentGen.prompt'] || '').trim();
       if (rStatus === 'empty' && rPrompt.length > 0) {
-        errors.push(`Unmanaged remote OiiOii empty node with non-empty prompt: ${remoteId}`);
+        errors.push(`${pfx}Unmanaged remote OiiOii empty node with non-empty prompt: ${remoteId}`);
       }
     }
   }
@@ -709,53 +930,116 @@ export function verifyAllSync({
   singleCardBasenames = DEFAULT_SINGLE_CARD_BASENAMES,
   uiMasterBasename = DEFAULT_UI_MASTER_BASENAME,
   extraLeakedMetaPatterns = [],
+  class1ExemptTerms = [],
+  stageAssetRules = [],
+  flashbackShots = null,
   ignoreMissingMediaFiles = new Set(),
 } = {}) {
   const actualOiioiiDir = oiioiiDir || path.join(toonsDir, 'OiiOii短段手点入口');
-  const shouldCheckOiioii = enableOiioii !== undefined
-    ? Boolean(enableOiioii)
-    : (Boolean(oiioiiDir) || fs.existsSync(actualOiioiiDir));
-  const draftsPath = path.join(actualOiioiiDir, 'oiioii_drafts_result.json');
-  const compPath = path.join(actualOiioiiDir, 'oiioii_composition.json');
-  const cachePath = path.join(actualOiioiiDir, 'oiioii_upload_cache.json');
-
-  const draftsResult = shouldCheckOiioii && fs.existsSync(draftsPath) ? JSON.parse(fs.readFileSync(draftsPath, 'utf8')) : null;
-  const composition = shouldCheckOiioii && fs.existsSync(compPath) ? JSON.parse(fs.readFileSync(compPath, 'utf8')) : null;
-  const uploadCache = shouldCheckOiioii && fs.existsSync(cachePath) ? JSON.parse(fs.readFileSync(cachePath, 'utf8')) : {};
-  const mdFiles = shouldCheckOiioii && fs.existsSync(actualOiioiiDir)
-    ? pickOiioiiChecklistMarkdowns(fs.readdirSync(actualOiioiiDir))
-    : [];
-  const checklistMarkdown = mdFiles.length
-    ? fs.readFileSync(path.join(actualOiioiiDir, mdFiles[0]), 'utf8')
-    : null;
-
-  let expectedVgSpecs = initialExpectedVgSpecs;
-  if (shouldCheckOiioii && !expectedVgSpecs && (draftsResult?.toonflowRemainingVgs || checklistMarkdown)) {
-    expectedVgSpecs = {};
-    const normMd = typeof checklistMarkdown === 'string' ? checklistMarkdown.replace(/\r\n/g, '\n') : '';
-    const tfSections = normMd ? normMd.split(/\n(?=### )/u).filter(s => s.startsWith('### ')) : [];
-    const vgById = new Map();
-    for (const sec of tfSections) {
-      const mHead = sec.match(/^###\s+([A-Za-z0-9_-]+)[（(]`?(\d+)s`?｜画布\s*`?\d+`?｜节点\s*`?([0-9a-f-]+)`?[）)]/u);
-      const mCode = sec.match(/```text\n([\s\S]*?)\n```/u);
-      if (mHead) {
-        vgById.set(mHead[3], {
-          seg: mHead[1],
-          duration: Number(mHead[2]),
-          promptHash: mCode ? sha256Text(mCode[1]) : null,
-        });
+  const resolvedActiveOiioii = path.resolve(actualOiioiiDir);
+  const siblingManifestDirs = [];
+  if (toonsDir && fs.existsSync(toonsDir)) {
+    for (const ent of fs.readdirSync(toonsDir, { withFileTypes: true })) {
+      if (!ent.isDirectory()) continue;
+      if (/(?:归档|历史|旧版|退役|备份)/u.test(ent.name)) continue;
+      if (/^(?:OiiOii|Magi)/iu.test(ent.name)) {
+        const candidate = path.join(toonsDir, ent.name);
+        if (path.resolve(candidate) !== resolvedActiveOiioii) {
+          siblingManifestDirs.push(candidate);
+        }
       }
     }
-    for (const vg of draftsResult?.toonflowRemainingVgs || []) {
-      const seg = String(vg.label || '').split('｜')[0].trim();
-      const fromMd = vgById.get(vg.id);
-      if (seg) {
-        expectedVgSpecs[seg] = {
-          duration: Number(vg.dur),
-          ...(fromMd?.promptHash ? { promptHash: fromMd.promptHash } : {}),
-        };
-        if (fromMd && fromMd.duration !== Number(vg.dur)) {
-          expectedVgSpecs[seg].duration = fromMd.duration; // will cross-fail if canvas != draftsResult
+  }
+  siblingManifestDirs.sort((a, b) => naturalCompare(path.basename(a), path.basename(b)));
+
+  const primaryDirShouldCheck = enableOiioii !== undefined
+    ? (Boolean(enableOiioii) && (Boolean(oiioiiDir) || fs.existsSync(actualOiioiiDir) || siblingManifestDirs.length === 0))
+    : (Boolean(oiioiiDir) || fs.existsSync(actualOiioiiDir));
+  const shouldCheckOiioii = enableOiioii === false
+    ? false
+    : (primaryDirShouldCheck || siblingManifestDirs.length > 0);
+
+  const manifestDirs = [];
+  if (primaryDirShouldCheck) manifestDirs.push(actualOiioiiDir);
+  if (enableOiioii !== false) manifestDirs.push(...siblingManifestDirs);
+
+  const manifestParseErrors = [];
+  const loadManifestBundle = (dir, isSibling) => {
+    const dirName = path.basename(dir);
+    const labelPrefix = isSibling ? `${dirName}/` : '';
+    const dPath = path.join(dir, 'oiioii_drafts_result.json');
+    const cPath = path.join(dir, 'oiioii_composition.json');
+    const uPath = path.join(dir, 'oiioii_upload_cache.json');
+    let dr = null;
+    let comp = null;
+    let cache = {};
+    let parseFailed = false;
+    if (fs.existsSync(dPath)) {
+      try {
+        dr = JSON.parse(fs.readFileSync(dPath, 'utf8'));
+      } catch (err) {
+        manifestParseErrors.push(`${labelPrefix}Invalid JSON in oiioii_drafts_result.json: ${err.message}`);
+        parseFailed = true;
+      }
+    }
+    if (fs.existsSync(cPath)) {
+      try {
+        comp = JSON.parse(fs.readFileSync(cPath, 'utf8'));
+      } catch (err) {
+        manifestParseErrors.push(`${labelPrefix}Invalid JSON in oiioii_composition.json: ${err.message}`);
+        parseFailed = true;
+      }
+    }
+    if (fs.existsSync(uPath)) {
+      try {
+        cache = JSON.parse(fs.readFileSync(uPath, 'utf8'));
+      } catch (err) {
+        manifestParseErrors.push(`${labelPrefix}Invalid JSON in oiioii_upload_cache.json: ${err.message}`);
+        parseFailed = true;
+      }
+    }
+    const mdNames = fs.existsSync(dir) ? pickOiioiiChecklistMarkdowns(fs.readdirSync(dir)) : [];
+    const mdText = mdNames.length ? fs.readFileSync(path.join(dir, mdNames[0]), 'utf8') : null;
+    return { dir, isSibling, labelPrefix, draftsResult: dr, composition: comp, uploadCache: cache, checklistMarkdown: mdText, parseFailed };
+  };
+
+  const manifestBundles = shouldCheckOiioii
+    ? manifestDirs.map(dir => loadManifestBundle(dir, path.resolve(dir) !== resolvedActiveOiioii))
+    : [];
+  const primaryBundle = manifestBundles.find(b => !b.isSibling) || manifestBundles[0] || null;
+  const draftsResult = primaryBundle?.draftsResult || null;
+
+  let expectedVgSpecs = initialExpectedVgSpecs;
+  if (shouldCheckOiioii && !expectedVgSpecs && manifestBundles.some(b => b.draftsResult?.toonflowRemainingVgs || b.checklistMarkdown)) {
+    expectedVgSpecs = {};
+    for (const bundle of manifestBundles) {
+      const normMd = typeof bundle.checklistMarkdown === 'string' ? bundle.checklistMarkdown.replace(/\r\n/g, '\n') : '';
+      const tfSections = normMd ? normMd.split(/\n(?=### )/u).filter(s => s.startsWith('### ')) : [];
+      const vgById = new Map();
+      for (const sec of tfSections) {
+        const mHead = sec.match(/^###\s+([A-Za-z0-9_-]+)[（(]`?(\d+)s`?｜画布\s*`?\d+`?｜节点\s*`?([0-9a-f-]+)`?[）)]/u);
+        const mCode = sec.match(/```text\n([\s\S]*?)\n```/u);
+        if (mHead) {
+          vgById.set(mHead[3], {
+            seg: mHead[1],
+            duration: Number(mHead[2]),
+            promptHash: mCode ? sha256Text(mCode[1]) : null,
+          });
+        }
+      }
+      for (const vg of bundle.draftsResult?.toonflowRemainingVgs || []) {
+        const seg = extractSegFromLabel(vg.label || '');
+        const fromMd = vgById.get(vg.id);
+        if (seg) {
+          const vgEp = parseEpisodeNumber(seg) ?? parseEpisodeNumber(vg.label || '') ?? parseEpisodeNumber(vg.canvas || '');
+          const key = vgEp !== null ? `ep${vgEp}::${seg}` : seg;
+          expectedVgSpecs[key] = {
+            duration: Number(vg.dur),
+            ...(fromMd?.promptHash ? { promptHash: fromMd.promptHash } : {}),
+          };
+          if (fromMd && fromMd.duration !== Number(vg.dur)) {
+            expectedVgSpecs[key].duration = fromMd.duration; // will cross-fail if canvas != draftsResult
+          }
         }
       }
     }
@@ -768,47 +1052,48 @@ export function verifyAllSync({
     episodeCanvasRegex,
     clear4ViewPatterns,
     extraLeakedMetaPatterns,
+    class1ExemptTerms,
+    stageAssetRules,
+    flashbackShots,
     ignoreMissingMediaFiles,
   });
 
-  // Collect OiiOii/external-platform segment registries from all OiiOii* folders under toonsDir + active oiioiiDir.
-  const allExternalSegs = new Set();
+  // Collect OiiOii/external-platform segment registries across all active manifest bundles.
+  // Scope bare segment IDs (like "S01" / "SEG02") by episode number so EP1's S01 never false-collides with EP12's S01.
+  const allExternalScopedSegs = new Set();
+  const allExternalUnscopedSegs = new Set();
   const allExternalNodeIds = new Set();
-  const scanManifestDirs = new Set(shouldCheckOiioii ? [actualOiioiiDir] : []);
-  if (toonsDir && fs.existsSync(toonsDir)) {
-    for (const ent of fs.readdirSync(toonsDir, { withFileTypes: true })) {
-      if (ent.isDirectory() && /^(?:OiiOii|Magi)/iu.test(ent.name)) {
-        scanManifestDirs.add(path.join(toonsDir, ent.name));
-      }
-    }
-  }
   const duplicateErrors = [];
-  const resolvedActiveOiioii = path.resolve(actualOiioiiDir);
-  for (const dir of scanManifestDirs) {
-    const p = path.join(dir, 'oiioii_drafts_result.json');
-    if (!fs.existsSync(p)) continue;
-    try {
-      const dr = JSON.parse(fs.readFileSync(p, 'utf8'));
-      const isSiblingDir = path.resolve(dir) !== resolvedActiveOiioii;
-      for (const m of dr?.mapping || []) {
-        const s = String(m.seg || '').trim();
-        if (s) allExternalSegs.add(s);
-        if (m.toonflowNodeId) allExternalNodeIds.add(m.toonflowNodeId);
-        if (isSiblingDir && m.status === 'empty') {
-          const d = Number(m.duration);
-          if (!Number.isFinite(d) || d >= 20) {
-            duplicateErrors.push(
-              `${path.basename(dir)}/${s || m.client_id}: OiiOii pending node duration=${m.duration}s >= 20s (>=20s long clips must be routed to Toonflow, not OiiOii)`,
-            );
+  for (const bundle of manifestBundles) {
+    const dr = bundle.draftsResult;
+    for (const m of dr?.mapping || []) {
+      if (!m || typeof m !== 'object') continue;
+      if (m.status === 'cancelled_empty' || m.status === 'superseded_empty') continue;
+      const s = String(m.seg || '').trim();
+      if (s) {
+        const mEp = parseEpisodeNumber(s) ?? parseEpisodeNumber(m.ep || '') ?? parseEpisodeNumber(m.toonflowCanvas || '') ?? parseEpisodeNumber(m.client_id || '');
+        if (mEp !== null) {
+          const scopedKey = `ep${mEp}::${s}`;
+          if (allExternalScopedSegs.has(scopedKey)) {
+            duplicateErrors.push(`${bundle.labelPrefix}${s}: duplicate OiiOii segment across manifests (${scopedKey}).`);
           }
+          allExternalScopedSegs.add(scopedKey);
+        } else {
+          if (allExternalUnscopedSegs.has(s)) {
+            duplicateErrors.push(`${bundle.labelPrefix}${s}: duplicate unscoped OiiOii segment across manifests.`);
+          }
+          allExternalUnscopedSegs.add(s);
         }
       }
-    } catch { /* ignore unreadable siblings; primary draftsPath checked below */ }
+      if (m.toonflowNodeId) allExternalNodeIds.add(m.toonflowNodeId);
+    }
   }
 
   // Zero duplicate generation nodes across Toonflow and OiiOii/external manifests; enforce 4..30s bounds.
   for (const vg of canvasCheck.vgDetails) {
-    if (allExternalSegs.has(vg.seg) || allExternalNodeIds.has(vg.nodeId)) {
+    const scopedMatch = vg.epNum !== null && allExternalScopedSegs.has(`ep${vg.epNum}::${vg.seg}`);
+    const unscopedMatch = allExternalUnscopedSegs.has(vg.seg) || (vg.epNum === null && parseEpisodeNumber(vg.seg) !== null && allExternalScopedSegs.has(`ep${parseEpisodeNumber(vg.seg)}::${vg.seg}`));
+    if (scopedMatch || unscopedMatch || allExternalNodeIds.has(vg.nodeId)) {
       duplicateErrors.push(
         `Duplicate video generation node for ${vg.seg}: exists in both Toonflow (${vg.canvas} node ${vg.nodeId}) and OiiOii manifest. Remove Toonflow remote-videoGenerationNode and keep only 回片槽位 / remote-videoNode.`,
       );
@@ -824,46 +1109,92 @@ export function verifyAllSync({
     }
   }
 
-  let liveAssets = null;
   let balancePoints = null;
   const remoteErrors = [];
-  if (shouldCheckOiioii && !offline && draftsResult?.workspaceId) {
-    try {
-      const bal = oiioii(['points', 'balance', '--json'], { cliJs });
-      balancePoints = bal.data?.points ?? bal.totalPoints ?? bal.points ?? bal.balance ?? null;
-      const assetsRes = oiioii(['workspace', 'assets', 'list', draftsResult.workspaceId, '--json'], { cliJs });
-      liveAssets = assetsRes.data?.assets || assetsRes.data?.items || assetsRes.items || assetsRes.assets || [];
-    } catch (err) {
-      remoteErrors.push(`OiiOii remote fetch failed: ${err.message}`);
+  const liveAssetsByWs = new Map();
+  const knownIdsByWs = new Map();
+  for (const bundle of manifestBundles) {
+    const wsId = bundle.draftsResult?.workspaceId;
+    if (!wsId) continue;
+    if (!knownIdsByWs.has(wsId)) knownIdsByWs.set(wsId, new Set());
+    const idSet = knownIdsByWs.get(wsId);
+    for (const m of bundle.draftsResult?.mapping || []) {
+      if (m?.oiioiiAssetId) idSet.add(m.oiioiiAssetId);
+    }
+  }
+  if (shouldCheckOiioii && !offline) {
+    const uniqueWsIds = [...knownIdsByWs.keys()];
+    if (uniqueWsIds.length > 0) {
+      try {
+        const bal = oiioii(['points', 'balance', '--json'], { cliJs });
+        balancePoints = bal.data?.points ?? bal.totalPoints ?? bal.points ?? bal.balance ?? null;
+      } catch (err) {
+        remoteErrors.push(`OiiOii remote fetch failed: ${err.message}`);
+      }
+      for (const wsId of uniqueWsIds) {
+        try {
+          const assetsRes = oiioii(['workspace', 'assets', 'list', wsId, '--json'], { cliJs });
+          liveAssetsByWs.set(wsId, assetsRes.data?.assets || assetsRes.data?.items || assetsRes.items || assetsRes.assets || []);
+        } catch (err) {
+          remoteErrors.push(`OiiOii remote fetch failed (${wsId}): ${err.message}`);
+        }
+      }
     }
   }
 
-  const oiioiiCheck = shouldCheckOiioii
-    ? checkOiioiiManifestAndRemote({
-      toonsDir,
-      draftsResult,
-      composition,
-      uploadCache,
-      checklistMarkdown,
-      liveAssets,
-      balancePoints,
-      durationReader,
-      clear4ViewPatterns,
-      bannedHudBasenames,
-      bannedHudUriPatterns,
-      singleCardBasenames,
-      uiMasterBasename,
-      extraLeakedMetaPatterns,
-    })
-    : { ok: true, errors: [], warnings: [], passes: ['已跳过 OiiOii 校验（未启用 OiiOii短段手点入口/）。'], segDetails: [] };
+  let oiioiiCheck;
+  if (!shouldCheckOiioii) {
+    oiioiiCheck = { ok: true, errors: [], warnings: [], passes: ['已跳过 OiiOii 校验（未启用 OiiOii短段手点入口/）。'], segDetails: [] };
+  } else {
+    const combinedErrors = [];
+    const combinedWarnings = [];
+    const combinedPasses = [];
+    const combinedSegDetails = [];
+    for (const bundle of manifestBundles) {
+      if (bundle.parseFailed) continue;
+      const wsId = bundle.draftsResult?.workspaceId;
+      const singleRes = checkOiioiiManifestAndRemote({
+        toonsDir,
+        draftsResult: bundle.draftsResult,
+        composition: bundle.composition,
+        uploadCache: bundle.uploadCache,
+        checklistMarkdown: bundle.checklistMarkdown,
+        liveAssets: wsId && liveAssetsByWs.has(wsId) ? liveAssetsByWs.get(wsId) : null,
+        knownWorkspaceAssetIds: wsId ? knownIdsByWs.get(wsId) : null,
+        labelPrefix: bundle.labelPrefix,
+        balancePoints,
+        durationReader,
+        clear4ViewPatterns,
+        bannedHudBasenames,
+        bannedHudUriPatterns,
+        singleCardBasenames,
+        uiMasterBasename,
+        extraLeakedMetaPatterns,
+        class1ExemptTerms,
+        stageAssetRules,
+        flashbackShots,
+      });
+      combinedErrors.push(...singleRes.errors);
+      combinedWarnings.push(...singleRes.warnings);
+      combinedPasses.push(...singleRes.passes.map(p => (bundle.labelPrefix ? `${bundle.labelPrefix}${p}` : p)));
+      combinedSegDetails.push(...singleRes.segDetails);
+    }
+    oiioiiCheck = {
+      ok: manifestParseErrors.length === 0 && combinedErrors.length === 0,
+      errors: combinedErrors,
+      warnings: combinedWarnings,
+      passes: combinedPasses,
+      segDetails: combinedSegDetails,
+    };
+  }
 
-  const errors = [...canvasCheck.errors, ...duplicateErrors, ...remoteErrors, ...oiioiiCheck.errors];
+  const errors = [...canvasCheck.errors, ...manifestParseErrors, ...duplicateErrors, ...remoteErrors, ...oiioiiCheck.errors];
   const warnings = [...(canvasCheck.warnings || []), ...(oiioiiCheck.warnings || [])];
   const tips = [...(canvasCheck.tips || [])];
   const passes = [...canvasCheck.passes, ...oiioiiCheck.passes];
   const ok = errors.length === 0;
 
-  return {
+  const result = {
     状态: ok ? 'checked' : 'blocked',
     允许手点: ok,
     模式: offline ? 'offline' : 'live',
@@ -879,12 +1210,13 @@ export function verifyAllSync({
     },
     通过项: passes,
     警告: warnings,
-    warnings,
     提示: tips,
     错误: errors,
     Toonflow明细: canvasCheck.vgDetails,
     OiiOii明细: oiioiiCheck.segDetails,
   };
+  Object.defineProperty(result, 'warnings', { value: warnings, enumerable: false });
+  return result;
 }
 
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;

@@ -233,7 +233,14 @@ function buildThemeCssVars(theme, tuning) {
 `;
 }
 
-const SHARED_STYLE_HEAD = `
+function resolveHudViewport(cfg) {
+  const W = Number.isFinite(Number(cfg?.width)) && Number(cfg.width) > 0 ? Math.round(Number(cfg.width)) : 1920;
+  const H = Number.isFinite(Number(cfg?.height)) && Number(cfg.height) > 0 ? Math.round(Number(cfg.height)) : 1080;
+  return { W, H, isVertical: H > W };
+}
+
+function buildSharedStyleHead(W = 1920, H = 1080) {
+  return `
 @font-face {
   font-family: "VerifiedNotoSC";
   src: url("../fonts/NotoSansSC-Bold.ttf") format("truetype");
@@ -241,8 +248,8 @@ const SHARED_STYLE_HEAD = `
 }
 * { box-sizing: border-box; margin: 0; padding: 0; }
 html, body {
-  width: 1920px;
-  height: 1080px;
+  width: ${W}px;
+  height: ${H}px;
   overflow: hidden;
   background: transparent;
   font-family: "VerifiedNotoSC", "Noto Sans SC", sans-serif;
@@ -386,16 +393,16 @@ html[data-pass="glow"] .base-box-hide {
 #fxGlowCanvas {
   position: fixed;
   inset: 0;
-  width: 1920px;
-  height: 1080px;
+  width: ${W}px;
+  height: ${H}px;
   pointer-events: none;
   z-index: 18;
 }
 #threeFxCanvas {
   position: fixed;
   inset: 0;
-  width: 1920px;
-  height: 1080px;
+  width: ${W}px;
+  height: ${H}px;
   pointer-events: none;
   z-index: 17;
 }
@@ -408,6 +415,7 @@ html.three-active .fallback-2d-stream {
   visibility: hidden !important;
 }
 `;
+}
 
 const SHARED_RUNTIME_JS = `
 const RENDER_PASS = document.documentElement.dataset.pass
@@ -935,7 +943,7 @@ function createHudParticleSystem({ seed, density, glowIntensity, rgb, goldRgb, z
   }));
 
   return function paint(ctx, t, globalAlpha, bursts = []) {
-    ctx.clearRect(0, 0, 1920, 1080);
+    ctx.clearRect(0, 0, ctx.canvas.width || 1920, ctx.canvas.height || 1080);
     if (d <= 0 || g <= 0 || (globalAlpha <= 0.005 && bursts.length === 0)) return;
     ctx.save();
     ctx.globalCompositeOperation = 'lighter';
@@ -1022,14 +1030,19 @@ async function initThreeHudEngine(canvasEl, { seed, density, glowIntensity, rgb,
   }
   if (!renderer || !renderer.getContext()) return null;
 
+  const STAGE_W = Number(canvasEl.width) || 1920;
+  const STAGE_H = Number(canvasEl.height) || 1080;
+  const HALF_W = STAGE_W * 0.5;
+  const HALF_H = STAGE_H * 0.5;
+
   renderer.setPixelRatio(1);
-  renderer.setSize(1920, 1080, false);
+  renderer.setSize(STAGE_W, STAGE_H, false);
   renderer.setClearColor(0x000000, 0);
   renderer.toneMapping = THREE.NoToneMapping;
 
   const FOV_DEG = 40;
-  const CAM_Z = 540 / Math.tan((FOV_DEG * Math.PI) / 360);
-  const camera = new THREE.PerspectiveCamera(FOV_DEG, 1920 / 1080, 10, 4500);
+  const CAM_Z = HALF_H / Math.tan((FOV_DEG * Math.PI) / 360);
+  const camera = new THREE.PerspectiveCamera(FOV_DEG, STAGE_W / STAGE_H, 10, Math.max(4500, Math.ceil(CAM_Z * 2.4)));
   camera.position.set(0, 0, CAM_Z);
   camera.lookAt(0, 0, 0);
 
@@ -1039,7 +1052,7 @@ async function initThreeHudEngine(canvasEl, { seed, density, glowIntensity, rgb,
   scene.add(baseGroup);
   scene.add(glowGroup);
 
-  const toWorld = (sx, sy, z = 0) => new THREE.Vector3(sx - 960, 540 - sy, z);
+  const toWorld = (sx, sy, z = 0) => new THREE.Vector3(sx - HALF_W, HALF_H - sy, z);
   const rgbStrToVec3 = (s, fallback = [0.35, 0.92, 1.0]) => {
     const parts = String(s || '').split(',').map(v => Number(v.trim()));
     if (parts.length === 3 && parts.every(Number.isFinite)) {
@@ -1196,18 +1209,18 @@ async function initThreeHudEngine(canvasEl, { seed, density, glowIntensity, rgb,
   const dustCol = new Float32Array(dustCount * 3);
   const cMain = rgbStrToVec3(rgb, [0.58, 0.94, 1.0]);
   const cAlt = rgbStrToVec3(altRgb, [1.0, 0.56, 0.72]);
-  const zList = (zones && zones.length) ? zones : [{ x: 0, y: 0, w: 1920, h: 1080 }];
+  const zList = (zones && zones.length) ? zones : [{ x: 0, y: 0, w: STAGE_W, h: STAGE_H }];
 
   for (let i = 0; i < dustCount; i++) {
     const z = zList[Math.floor(rng() * zList.length)];
     const u = rng();
     const v = rng();
     const depthZ = -180 + rng() * 280;
-    dustPos[i * 3 + 0] = z.x + u * z.w - 960;
-    dustPos[i * 3 + 1] = 540 - (z.y + v * z.h);
+    dustPos[i * 3 + 0] = z.x + u * z.w - HALF_W;
+    dustPos[i * 3 + 1] = HALF_H - (z.y + v * z.h);
     dustPos[i * 3 + 2] = depthZ;
-    dustZone[i * 4 + 0] = z.x - 960;
-    dustZone[i * 4 + 1] = 540 - (z.y + z.h);
+    dustZone[i * 4 + 0] = z.x - HALF_W;
+    dustZone[i * 4 + 1] = HALF_H - (z.y + z.h);
     dustZone[i * 4 + 2] = z.w;
     dustZone[i * 4 + 3] = z.h + 90;
     dustMeta[i * 4 + 0] = v;
@@ -1359,8 +1372,8 @@ async function initThreeHudEngine(canvasEl, { seed, density, glowIntensity, rgb,
         const rot = b.seedOffset || 0;
         const rx = sp.dx * Math.cos(rot) - sp.dy * Math.sin(rot);
         const ry = sp.dx * Math.sin(rot) + sp.dy * Math.cos(rot);
-        bPos[idx * 3 + 0] = (b.x - 960) + rx * travel * sx;
-        bPos[idx * 3 + 1] = (540 - b.y) + ry * travel * sy + dt * 22;
+        bPos[idx * 3 + 0] = (b.x - HALF_W) + rx * travel * sx;
+        bPos[idx * 3 + 1] = (HALF_H - b.y) + ry * travel * sy + dt * 22;
         bPos[idx * 3 + 2] = 28 + sp.dz * travel * 1.1;
         bCol[idx * 3 + 0] = col.x;
         bCol[idx * 3 + 1] = col.y;
@@ -1409,13 +1422,16 @@ async function initThreeHudEngine(canvasEl, { seed, density, glowIntensity, rgb,
 `;
 
 function safeJson(obj) {
-  return JSON.stringify(obj, null, 2).replace(/<\//g, '<\\/');
+  return JSON.stringify(obj, null, 2)
+    .replace(/<\//g, '<\\/')
+    .replace(/<!--/g, '<\\!--');
 }
 
 /**
  * 1080p deterministic public livestream HUD (v6: refined transparent cyan glass + 3D crystal globe/heart + legacy corner brackets).
  */
 export function renderLiveHudPage(cfg) {
+  const { W, H, isVertical } = resolveHudViewport(cfg);
   const liveBaseTuning = {
     glowIntensity: 1.15,
     backdropBlurPx: 9,
@@ -1458,23 +1474,23 @@ export function renderLiveHudPage(cfg) {
 <head>
 <meta charset="utf-8">
 <link rel="modulepreload" href="vendor/three.module.js">
-<style>${buildThemeCssVars(theme, tuning)}${SHARED_STYLE_HEAD}
+<style>${buildThemeCssVars(theme, tuning)}${buildSharedStyleHead(W, H)}
 html, body {
   font-family: "VerifiedNotoSC", "Noto Sans SC", "Meiryo", "Yu Gothic UI", "Segoe UI", sans-serif;
 }
 #liveLayer {
   position: fixed;
   inset: 0;
-  width: 1920px;
-  height: 1080px;
+  width: ${W}px;
+  height: ${H}px;
   opacity: 0;
   pointer-events: none;
 }
 .hud-svg {
   position: fixed;
   inset: 0;
-  width: 1920px;
-  height: 1080px;
+  width: ${W}px;
+  height: ${H}px;
   z-index: 6;
   pointer-events: none;
 }
@@ -1488,13 +1504,13 @@ html, body {
   perspective: var(--hud-persp);
   transform-style: preserve-3d;
 }
-.live-dock { top: 32px; left: 50px; }
-.telemetry-dock { top: 32px; right: 50px; }
-.danmaku-dock { left: 50px; bottom: 178px; width: 980px; height: 296px; }
+.live-dock { top: ${isVertical ? 156 : 32}px; left: ${isVertical ? 36 : 50}px; }
+.telemetry-dock { top: ${isVertical ? 236 : 32}px; right: ${isVertical ? 36 : 50}px; }
+.danmaku-dock { left: ${isVertical ? 36 : 50}px; bottom: ${isVertical ? 380 : 178}px; width: ${isVertical ? Math.max(520, W - 216) : 980}px; height: 296px; }
 .likes-dock {
   position: fixed;
-  right: 50px;
-  bottom: 42px;
+  right: ${isVertical ? 148 : 50}px;
+  bottom: ${isVertical ? 380 : 42}px;
   width: 156px;
   height: 344px;
   display: flex;
@@ -1646,12 +1662,12 @@ html, body {
 }
 .dc-tick { width: 12px; height: 3px; background: #2bc2ff; box-shadow: 0 0 9px #18a8ff; }
 .danmaku-viewport {
-  position: relative; width: 1060px; height: 256px; overflow: hidden;
+  position: relative; width: ${isVertical ? Math.max(520, W - 196) : 1060}px; height: 256px; overflow: hidden;
   -webkit-mask-image: linear-gradient(to bottom, transparent 0%, rgba(0, 0, 0, 0.06) 14%, rgba(0, 0, 0, 0.28) 30%, rgba(0, 0, 0, 0.68) 48%, rgba(0, 0, 0, 0.94) 64%, #000 76%);
   mask-image: linear-gradient(to bottom, transparent 0%, rgba(0, 0, 0, 0.06) 14%, rgba(0, 0, 0, 0.28) 30%, rgba(0, 0, 0, 0.68) 48%, rgba(0, 0, 0, 0.94) 64%, #000 76%);
 }
 .bubble {
-  position: absolute; left: 0; bottom: 0; max-width: 1040px; white-space: nowrap;
+  position: absolute; left: 0; bottom: 0; max-width: ${isVertical ? Math.max(500, W - 216) : 1040}px; white-space: nowrap;
   display: inline-flex; align-items: center; gap: 10px; padding: 8.5px 52px 8.5px 18px;
   border-radius: 14px; overflow: hidden; opacity: 0; transform-origin: left bottom;
 }
@@ -1776,8 +1792,8 @@ html, body {
 </head>
 <body>
 <div id="liveLayer">
-  <!-- Legacy 4-Corner Glowing Cyan L-Brackets (native 1080p coordinates) -->
-  <svg class="hud-svg" viewBox="0 0 1920 1080" fill="none">
+  <!-- Legacy 4-Corner Glowing Cyan L-Brackets (adaptive viewport coordinates) -->
+  <svg class="hud-svg" viewBox="0 0 ${W} ${H}" fill="none">
     <defs>
       <filter id="glowBlue" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="2.6"/></filter>
     </defs>
@@ -1797,38 +1813,38 @@ html, body {
     </g>
     <g id="cornerTR" class="corner-group">
       <g class="glow-only">
-        <path d="M 1899 82 L 1899 30 L 1887 18 L 1827 18" stroke="rgba(34,190,255,0.68)" stroke-width="4.2" filter="url(#glowBlue)"/>
-        <circle cx="1899" cy="88" r="3.8" fill="rgba(106,232,255,0.72)" filter="url(#glowBlue)"/>
+        <path d="M ${W - 21} 82 L ${W - 21} 30 L ${W - 33} 18 L ${W - 93} 18" stroke="rgba(34,190,255,0.68)" stroke-width="4.2" filter="url(#glowBlue)"/>
+        <circle cx="${W - 21}" cy="88" r="3.8" fill="rgba(106,232,255,0.72)" filter="url(#glowBlue)"/>
       </g>
       <g class="base-only">
-        <path d="M 1899 82 L 1899 30 L 1887 18 L 1827 18" stroke="#22beff" stroke-width="3.0"/>
-        <path d="M 1890 67 L 1890 34.5 L 1881 25.5 L 1845 25.5" stroke="rgba(86,216,255,0.62)" stroke-width="1.2"/>
-        <circle cx="1899" cy="88" r="2.8" fill="#6ae8ff"/>
-        <line x1="1872" y1="18" x2="1872" y2="14" stroke="rgba(140,234,255,0.65)" stroke-width="1.2"/>
-        <line x1="1862" y1="18" x2="1862" y2="14" stroke="rgba(140,234,255,0.45)" stroke-width="1.2"/>
-        <line x1="1852" y1="18" x2="1852" y2="14" stroke="rgba(140,234,255,0.65)" stroke-width="1.2"/>
+        <path d="M ${W - 21} 82 L ${W - 21} 30 L ${W - 33} 18 L ${W - 93} 18" stroke="#22beff" stroke-width="3.0"/>
+        <path d="M ${W - 30} 67 L ${W - 30} 34.5 L ${W - 39} 25.5 L ${W - 75} 25.5" stroke="rgba(86,216,255,0.62)" stroke-width="1.2"/>
+        <circle cx="${W - 21}" cy="88" r="2.8" fill="#6ae8ff"/>
+        <line x1="${W - 48}" y1="18" x2="${W - 48}" y2="14" stroke="rgba(140,234,255,0.65)" stroke-width="1.2"/>
+        <line x1="${W - 58}" y1="18" x2="${W - 58}" y2="14" stroke="rgba(140,234,255,0.45)" stroke-width="1.2"/>
+        <line x1="${W - 68}" y1="18" x2="${W - 68}" y2="14" stroke="rgba(140,234,255,0.65)" stroke-width="1.2"/>
       </g>
     </g>
     <g id="cornerBL" class="corner-group">
       <g class="glow-only">
-        <path d="M 21 998 L 21 1050 L 33 1062 L 93 1062" stroke="rgba(34,190,255,0.68)" stroke-width="4.2" filter="url(#glowBlue)"/>
-        <circle cx="21" cy="992" r="3.8" fill="rgba(106,232,255,0.72)" filter="url(#glowBlue)"/>
+        <path d="M 21 ${H - 82} L 21 ${H - 30} L 33 ${H - 18} L 93 ${H - 18}" stroke="rgba(34,190,255,0.68)" stroke-width="4.2" filter="url(#glowBlue)"/>
+        <circle cx="21" cy="${H - 88}" r="3.8" fill="rgba(106,232,255,0.72)" filter="url(#glowBlue)"/>
       </g>
       <g class="base-only">
-        <path d="M 21 998 L 21 1050 L 33 1062 L 93 1062" stroke="#22beff" stroke-width="3.0"/>
-        <path d="M 30 1013 L 30 1045.5 L 39 1054.5 L 75 1054.5" stroke="rgba(86,216,255,0.62)" stroke-width="1.2"/>
-        <circle cx="21" cy="992" r="2.8" fill="#6ae8ff"/>
+        <path d="M 21 ${H - 82} L 21 ${H - 30} L 33 ${H - 18} L 93 ${H - 18}" stroke="#22beff" stroke-width="3.0"/>
+        <path d="M 30 ${H - 67} L 30 ${H - 34.5} L 39 ${H - 25.5} L 75 ${H - 25.5}" stroke="rgba(86,216,255,0.62)" stroke-width="1.2"/>
+        <circle cx="21" cy="${H - 88}" r="2.8" fill="#6ae8ff"/>
       </g>
     </g>
     <g id="cornerBR" class="corner-group">
       <g class="glow-only">
-        <path d="M 1899 998 L 1899 1050 L 1887 1062 L 1827 1062" stroke="rgba(34,190,255,0.68)" stroke-width="4.2" filter="url(#glowBlue)"/>
-        <circle cx="1899" cy="992" r="3.8" fill="rgba(106,232,255,0.72)" filter="url(#glowBlue)"/>
+        <path d="M ${W - 21} ${H - 82} L ${W - 21} ${H - 30} L ${W - 33} ${H - 18} L ${W - 93} ${H - 18}" stroke="rgba(34,190,255,0.68)" stroke-width="4.2" filter="url(#glowBlue)"/>
+        <circle cx="${W - 21}" cy="${H - 88}" r="3.8" fill="rgba(106,232,255,0.72)" filter="url(#glowBlue)"/>
       </g>
       <g class="base-only">
-        <path d="M 1899 998 L 1899 1050 L 1887 1062 L 1827 1062" stroke="#22beff" stroke-width="3.0"/>
-        <path d="M 1890 1013 L 1890 1045.5 L 1881 1054.5 L 1845 1054.5" stroke="rgba(86,216,255,0.62)" stroke-width="1.2"/>
-        <circle cx="1899" cy="992" r="2.8" fill="#6ae8ff"/>
+        <path d="M ${W - 21} ${H - 82} L ${W - 21} ${H - 30} L ${W - 33} ${H - 18} L ${W - 93} ${H - 18}" stroke="#22beff" stroke-width="3.0"/>
+        <path d="M ${W - 30} ${H - 67} L ${W - 30} ${H - 34.5} L ${W - 39} ${H - 25.5} L ${W - 75} ${H - 25.5}" stroke="rgba(86,216,255,0.62)" stroke-width="1.2"/>
+        <circle cx="${W - 21}" cy="${H - 88}" r="2.8" fill="#6ae8ff"/>
       </g>
     </g>
   </svg>
@@ -1950,8 +1966,8 @@ html, body {
     <div id="likesCountTag" class="likes-count-tag holo-plate-surface base-box-hide"><div class="plate-bg abs-layer base-only"></div><span id="likesCountText" class="num-tabular" style="position:relative;z-index:2;">842.6万</span></div>
   </div>
 
-  <canvas id="threeFxCanvas" width="1920" height="1080"></canvas>
-  <canvas id="fxGlowCanvas" width="1920" height="1080"></canvas>
+  <canvas id="threeFxCanvas" width="${W}" height="${H}"></canvas>
+  <canvas id="fxGlowCanvas" width="${W}" height="${H}"></canvas>
 </div>
 <script type="module">
 ${SHARED_RUNTIME_JS}
@@ -2105,10 +2121,15 @@ function ensureFrames(force = false) {
 }
 
 // Outer 16% edges only: keep center 72%+ completely clean and free of particles
-const LIVE_ZONES = [
+const LIVE_ZONES = ${isVertical
+  ? `[
+  { x: 16, y: 150, w: ${Math.min(200, Math.round(W * 0.16))}, h: ${H - 300} },
+  { x: ${W - 16 - Math.min(200, Math.round(W * 0.16))}, y: 150, w: ${Math.min(200, Math.round(W * 0.16))}, h: ${H - 300} },
+]`
+  : `[
   { x: 16, y: 80, w: 250, h: 920 },
   { x: 1654, y: 80, w: 250, h: 920 },
-];
+]`};
 const paintParticles = createHudParticleSystem({
   seed: T.particleSeed,
   density: T.particleDensity * 0.75,
@@ -2345,7 +2366,7 @@ window.film = {
         if (heartRig) { heartRig.heartBaseRoot.visible = false; heartRig.heartGlowRoot.visible = false; }
         threeCtx.renderFrame(t, 0, []);
       }
-      if (RENDER_PASS !== 'base') fxCtx.clearRect(0, 0, 1920, 1080);
+      if (RENDER_PASS !== 'base') fxCtx.clearRect(0, 0, ${W}, ${H});
       return;
     }
 
@@ -2366,7 +2387,7 @@ window.film = {
         if (heartRig) { heartRig.heartBaseRoot.visible = false; heartRig.heartGlowRoot.visible = false; }
         threeCtx.renderFrame(t, 0, []);
       }
-      if (RENDER_PASS !== 'base') fxCtx.clearRect(0, 0, 1920, 1080);
+      if (RENDER_PASS !== 'base') fxCtx.clearRect(0, 0, ${W}, ${H});
       return;
     }
 
@@ -2481,7 +2502,7 @@ window.film = {
       }
     }
 
-    if (RENDER_PASS !== 'base') fxCtx.clearRect(0, 0, 1920, 1080);
+    if (RENDER_PASS !== 'base') fxCtx.clearRect(0, 0, ${W}, ${H});
 
     for (const g of winEls) {
       if (g !== activeGroup) {
@@ -2536,7 +2557,7 @@ window.film = {
           // GOLD_RIM_MOTES strictly along the outer bottom edge of active VIP card
           if (RENDER_PASS !== 'base' && cur.dt >= 0 && cur.dt < 0.95 && lc.contentOp > 0.2) {
             const ga = Math.sin((cur.dt / 0.95) * Math.PI) * 0.72 * lc.contentOp * dimMul;
-            const baseCardY = 948 + y;
+            const baseCardY = ${H - (isVertical ? 380 : 132)} + y;
             fxCtx.save();
             fxCtx.globalCompositeOperation = 'lighter';
             for (const gm of GOLD_RIM_MOTES) {
@@ -2560,8 +2581,8 @@ window.film = {
     if (threeCtx) {
       if (globeRig) {
         const gr = globeSlot.getBoundingClientRect();
-        const gx = gr.width > 10 ? (gr.left + gr.width * 0.5) : 1380;
-        const gy = gr.height > 10 ? (gr.top + gr.height * 0.5) : 66;
+        const gx = gr.width > 10 ? (gr.left + gr.width * 0.5) : ${W - 540};
+        const gy = gr.height > 10 ? (gr.top + gr.height * 0.5) : ${isVertical ? 270 : 66};
         const gPos = threeCtx.toWorld(gx, gy, 0);
         const gVis = lc.indicatorOp > 0.01;
         globeRig.globeBase.visible = gVis;
@@ -2581,8 +2602,8 @@ window.film = {
       }
       if (heartRig && TIMELINE_CFG.showLikes) {
         const rect = likeHoloBox.getBoundingClientRect();
-        const cx = rect.width > 10 ? (rect.left + rect.width * 0.5) : 1792;
-        const cy = rect.height > 10 ? (rect.top + rect.height * 0.5) : 962;
+        const cx = rect.width > 10 ? (rect.left + rect.width * 0.5) : ${W - (isVertical ? 226 : 128)};
+        const cy = rect.height > 10 ? (rect.top + rect.height * 0.5) : ${H - (isVertical ? 440 : 118)};
         const pos = threeCtx.toWorld(cx, cy, 0);
         const vis = lc.plateOp > 0.01;
         heartRig.heartBaseRoot.visible = vis;
@@ -2627,6 +2648,7 @@ window.film.frame(0);
  * 1080p deterministic private system bar / national fortune counter / score ticker / crimson warning pod.
  */
 export function renderSysBarPage(cfg) {
+  const { W, H, isVertical } = resolveHudViewport(cfg);
   const sysBarBaseTuning = {
     glowIntensity: 1.18,
     backdropBlurPx: 10,
@@ -2661,11 +2683,12 @@ export function renderSysBarPage(cfg) {
 <head>
 <meta charset="utf-8">
 <link rel="modulepreload" href="vendor/three.module.js">
-<style>${buildThemeCssVars(normalTheme, tuning)}${SHARED_STYLE_HEAD}
+<style>${buildThemeCssVars(normalTheme, tuning)}${buildSharedStyleHead(W, H)}
 .sys-stage {
   position: fixed;
-  top: 34px;
-  right: 48px;
+  top: ${isVertical ? 156 : 34}px;
+  right: ${isVertical ? 36 : 48}px;
+  max-width: ${W - (isVertical ? 72 : 96)}px;
   z-index: 12;
   perspective: var(--hud-persp);
   transform-style: preserve-3d;
@@ -2810,8 +2833,8 @@ export function renderSysBarPage(cfg) {
     <div id="sysEnergyTrack" class="sys-energy-track abs-layer base-box-hide"><div id="sysEnergyFill" class="sys-energy-fill"></div></div>
   </div>
 </div>
-<canvas id="threeFxCanvas" width="1920" height="1080"></canvas>
-<canvas id="fxGlowCanvas" width="1920" height="1080"></canvas>
+<canvas id="threeFxCanvas" width="${W}" height="${H}"></canvas>
+<canvas id="fxGlowCanvas" width="${W}" height="${H}"></canvas>
 <script type="module">
 ${SHARED_RUNTIME_JS}
 ${SHARED_THREE_JS}
@@ -2863,7 +2886,7 @@ const threeReady = initThreeHudEngine(threeCanvas, {
   glowIntensity: T.glowIntensity,
   rgb: TIMELINE_CFG.normalTheme.particleRgb,
   altRgb: TIMELINE_CFG.warnTheme.particleRgb,
-  zones: [{ x: 1360, y: 22, w: 520, h: 110 }],
+  zones: [{ x: ${Math.max(0, W - 560)}, y: ${isVertical ? 144 : 22}, w: ${Math.min(520, W - 64)}, h: 110 }],
   pass: RENDER_PASS,
 }).then(eng => {
   if (!eng) return;
@@ -3037,7 +3060,7 @@ window.film = {
         if (sysRig) { sysRig.sysBaseRoot.visible = sysRig.sysGlowRoot.visible = false; }
         threeCtx.renderFrame(t, 0, []);
       }
-      if (RENDER_PASS !== 'base') fxCtx.clearRect(0, 0, 1920, 1080);
+      if (RENDER_PASS !== 'base') fxCtx.clearRect(0, 0, ${W}, ${H});
       return;
     }
 
@@ -3056,7 +3079,7 @@ window.film = {
         if (sysRig) { sysRig.sysBaseRoot.visible = sysRig.sysGlowRoot.visible = false; }
         threeCtx.renderFrame(t, 0, []);
       }
-      if (RENDER_PASS !== 'base') fxCtx.clearRect(0, 0, 1920, 1080);
+      if (RENDER_PASS !== 'base') fxCtx.clearRect(0, 0, ${W}, ${H});
       return;
     }
 
@@ -3151,8 +3174,8 @@ window.film = {
 
     if (threeCtx && sysRig) {
       const r = iconSlot.getBoundingClientRect();
-      const ix = r.width > 4 ? (r.left + r.width * 0.5) : (1872 - bar.offsetWidth + 46);
-      const iy = r.height > 4 ? (r.top + r.height * 0.5) : 78;
+      const ix = r.width > 4 ? (r.left + r.width * 0.5) : (${W - (isVertical ? 36 : 48)} - bar.offsetWidth + 46);
+      const iy = r.height > 4 ? (r.top + r.height * 0.5) : ${isVertical ? 200 : 78};
       const pos = threeCtx.toWorld(ix, iy, 0);
       const vis = cardOp > 0.01;
       sysRig.sysBaseRoot.visible = vis;
@@ -3172,7 +3195,7 @@ window.film = {
       }
       threeCtx.renderFrame(t, 0, []);
     }
-    if (RENDER_PASS !== 'base') fxCtx.clearRect(0, 0, 1920, 1080);
+    if (RENDER_PASS !== 'base') fxCtx.clearRect(0, 0, ${W}, ${H});
   }
 };
 window.film.frame(0);
@@ -3186,6 +3209,7 @@ window.film.frame(0);
  * semantic Chinese sub-labels, and pixel-exact GLSL holographic emblem at z=0.
  */
 export function renderLocBadgePage(cfg) {
+  const { W, H, isVertical } = resolveHudViewport(cfg);
   const locBadgeBaseTuning = {
     glowIntensity: 1.20,
     backdropBlurPx: 10,
@@ -3229,11 +3253,11 @@ export function renderLocBadgePage(cfg) {
 <head>
 <meta charset="utf-8">
 <link rel="modulepreload" href="vendor/three.module.js">
-<style>${buildThemeCssVars(theme, tuning)}${SHARED_STYLE_HEAD}
+<style>${buildThemeCssVars(theme, tuning)}${buildSharedStyleHead(W, H)}
 .loc-stage {
   position: fixed;
-  top: 32px;
-  left: 50px;
+  top: ${isVertical ? 156 : 32}px;
+  left: ${isVertical ? 36 : 50}px;
   z-index: 12;
   perspective: var(--hud-persp);
   transform-style: preserve-3d;
@@ -3309,8 +3333,8 @@ export function renderLocBadgePage(cfg) {
     </span>
   </div>
 </div>
-<canvas id="threeFxCanvas" width="1920" height="1080"></canvas>
-<canvas id="fxGlowCanvas" width="1920" height="1080"></canvas>
+<canvas id="threeFxCanvas" width="${W}" height="${H}"></canvas>
+<canvas id="fxGlowCanvas" width="${W}" height="${H}"></canvas>
 <script type="module">
 ${SHARED_RUNTIME_JS}
 ${SHARED_THREE_JS}
@@ -3387,7 +3411,7 @@ const threeReady = initThreeHudEngine(threeCanvas, {
   glowIntensity: T.glowIntensity,
   rgb: TH.particleRgb,
   altRgb: TH.signalRgb,
-  zones: [{ x: 42, y: 22, w: 540, h: 104 }],
+  zones: [{ x: ${isVertical ? 32 : 42}, y: ${isVertical ? 144 : 22}, w: ${Math.min(540, W - 64)}, h: 104 }],
   pass: RENDER_PASS,
 }).then(eng => {
   if (!eng) return;
@@ -3623,7 +3647,7 @@ window.film = {
         if (locRig) { locRig.locBaseRoot.visible = locRig.locGlowRoot.visible = false; }
         threeCtx.renderFrame(t, 0, []);
       }
-      if (RENDER_PASS !== 'base') fxCtx.clearRect(0, 0, 1920, 1080);
+      if (RENDER_PASS !== 'base') fxCtx.clearRect(0, 0, ${W}, ${H});
       return;
     }
 
@@ -3642,7 +3666,7 @@ window.film = {
         if (locRig) { locRig.locBaseRoot.visible = locRig.locGlowRoot.visible = false; }
         threeCtx.renderFrame(t, 0, []);
       }
-      if (RENDER_PASS !== 'base') fxCtx.clearRect(0, 0, 1920, 1080);
+      if (RENDER_PASS !== 'base') fxCtx.clearRect(0, 0, ${W}, ${H});
       return;
     }
 
@@ -3684,8 +3708,8 @@ window.film = {
 
     if (threeCtx && locRig) {
       const r = reticleSlot.getBoundingClientRect();
-      const rx = r.width > 4 ? (r.left + r.width * 0.5) : 89;
-      const ry = r.height > 4 ? (r.top + r.height * 0.5) : 68;
+      const rx = r.width > 4 ? (r.left + r.width * 0.5) : ${isVertical ? 75 : 89};
+      const ry = r.height > 4 ? (r.top + r.height * 0.5) : ${isVertical ? 192 : 68};
       const pos = threeCtx.toWorld(rx, ry, 0);
       const vis = cardOp > 0.01;
       locRig.locBaseRoot.visible = vis;
@@ -3704,7 +3728,7 @@ window.film = {
       }
       threeCtx.renderFrame(t, 0, []);
     }
-    if (RENDER_PASS !== 'base') fxCtx.clearRect(0, 0, 1920, 1080);
+    if (RENDER_PASS !== 'base') fxCtx.clearRect(0, 0, ${W}, ${H});
   }
 };
 window.film.frame(0);
@@ -3717,6 +3741,7 @@ window.film.frame(0);
  * 1080p deterministic 2.5D static-image Ken Burns + glacial optical bokeh particle salvage overlay.
  */
 export function renderParallax25dPage(cfg) {
+  const { W, H } = resolveHudViewport(cfg);
   const tuning = resolveHudTuning(cfg.tuning);
   const theme = resolveHudTheme(cfg.theme, 'glacial');
   const cues = Array.isArray(cfg.cues) ? cfg.cues : [];
@@ -3737,19 +3762,19 @@ export function renderParallax25dPage(cfg) {
 <meta charset="utf-8">
 <link rel="modulepreload" href="vendor/three.module.js">
 ${preloadTags}
-<style>${buildThemeCssVars(theme, tuning)}${SHARED_STYLE_HEAD}
-#stage { position: fixed; inset: 0; width: 1920px; height: 1080px; overflow: hidden; opacity: 0; }
+<style>${buildThemeCssVars(theme, tuning)}${buildSharedStyleHead(W, H)}
+#stage { position: fixed; inset: 0; width: ${W}px; height: ${H}px; overflow: hidden; opacity: 0; }
 #bgImg { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; transform-origin: center center; }
 #fgImg { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; transform-origin: center center; display: none; }
-#dust { position: absolute; inset: 0; width: 1920px; height: 1080px; pointer-events: none; mix-blend-mode: screen; }
+#dust { position: absolute; inset: 0; width: ${W}px; height: ${H}px; pointer-events: none; mix-blend-mode: screen; }
 </style>
 </head>
 <body>
 <div id="stage">
   <img id="bgImg" alt="" />
   <img id="fgImg" alt="" />
-  <canvas id="threeFxCanvas" width="1920" height="1080"></canvas>
-  <canvas id="dust" width="1920" height="1080"></canvas>
+  <canvas id="threeFxCanvas" width="${W}" height="${H}"></canvas>
+  <canvas id="dust" width="${W}" height="${H}"></canvas>
 </div>
 <script type="module">
 ${SHARED_RUNTIME_JS}
@@ -3769,8 +3794,8 @@ const moteCount = Math.round(T.parallaxMoteCount * Math.max(0, T.particleDensity
 const MOTES = Array.from({ length: moteCount }, () => {
   const depth = rng();
   return {
-    x0: rng() * 1920,
-    y0: rng() * 1080,
+    x0: rng() * ${W},
+    y0: rng() * ${H},
     vx: 6 + depth * 18,
     vy: -(10 + depth * 22),
     swayAmp: 6 + depth * 15,
@@ -3789,13 +3814,24 @@ const threeReady = initThreeHudEngine(threeCanvas, {
   glowIntensity: T.glowIntensity,
   rgb: TH.particleRgb,
   altRgb: '216, 250, 255',
-  zones: [{ x: 0, y: 0, w: 1920, h: 1080 }],
+  zones: [{ x: 0, y: 0, w: ${W}, h: ${H} }],
   pass: 'combined',
 }).then(eng => { threeCtx = eng; });
 
+const preloadCuesReady = Promise.all(
+  [...new Set((TIMELINE_CFG.cues || []).flatMap(c => [c.bgSrc, c.fgSrc]).filter(Boolean))].map(src =>
+    new Promise(resolve => {
+      const img = new Image();
+      img.onload = () => (typeof img.decode === 'function' ? img.decode().catch(() => {}).finally(resolve) : resolve());
+      img.onerror = () => resolve();
+      img.src = src;
+    })
+  )
+);
+
 window.film = {
   duration: TIMELINE_CFG.duration,
-  ready: threeReady,
+  ready: Promise.all([threeReady, preloadCuesReady]),
   frame(t) {
     let active = null;
     for (const c of TIMELINE_CFG.cues) {
@@ -3825,17 +3861,17 @@ window.film = {
 
     if (threeCtx) {
       threeCtx.renderFrame(t, active.particles !== false && T.glowIntensity > 0 ? 1 : 0, []);
-      ctx.clearRect(0, 0, 1920, 1080);
+      ctx.clearRect(0, 0, ${W}, ${H});
     } else {
-      ctx.clearRect(0, 0, 1920, 1080);
+      ctx.clearRect(0, 0, ${W}, ${H});
       if (active.particles !== false && T.glowIntensity > 0) {
         ctx.save();
         ctx.globalCompositeOperation = 'lighter';
         for (const m of MOTES) {
-          const x = ((m.x0 + m.vx * t + Math.sin(t * m.swayFreq + m.phase) * m.swayAmp) % 1920 + 1920) % 1920;
-          const y = ((m.y0 + m.vy * t) % 1080 + 1080) % 1080;
+          const x = ((m.x0 + m.vx * t + Math.sin(t * m.swayFreq + m.phase) * m.swayAmp) % ${W} + ${W}) % ${W};
+          const y = ((m.y0 + m.vy * t) % ${H} + ${H}) % ${H};
           const shimmer = 0.62 + 0.38 * Math.sin(t * 2.1 + m.phase);
-          const edgeY = Math.min(1, Math.min(y, 1080 - y) / 80);
+          const edgeY = Math.min(1, Math.min(y, ${H} - y) / 80);
           drawOpticalMote(ctx, x, y, m.r, m.warm ? '148, 228, 255' : TH.particleRgb, m.a * shimmer * edgeY);
         }
         ctx.restore();
@@ -4042,4 +4078,170 @@ export function deriveHudUiSfx(overlays = []) {
   }
 
   return { cues, warnings };
+}
+
+function escapeHtmlText(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+/**
+ * 2026 成片合规硬锁 ①：每集明显位置自动挂载【AI生成制作提示标识】（自适应 16:9 / 9:16 公播安全区）。
+ */
+export function renderAiNoticePage(cfg = {}) {
+  const { W, H, isVertical } = resolveHudViewport(cfg);
+  const tuning = resolveHudTuning(cfg.tuning);
+  const theme = resolveHudTheme(cfg.theme, 'glacial');
+  const text = String(cfg.text || 'AI生成｜本片画面与声音由人工智能辅助生成').trim();
+  const cues = Array.isArray(cfg.cues) && cfg.cues.length
+    ? cfg.cues
+    : [{ start: 0, end: Number(cfg.duration || 4) }];
+  const data = {
+    duration: Number(cfg.duration || 4),
+    fps: Number(cfg.fps || 24),
+    text,
+    cues,
+    tuning,
+    theme,
+  };
+  const posStyle = isVertical
+    ? 'top: 96px; left: 40px; max-width: calc(100% - 196px);'
+    : 'top: 28px; right: 44px; max-width: 620px;';
+
+  return `<!doctype html>
+<html lang="zh-CN" data-compliance-type="ai_notice">
+<head>
+<meta charset="utf-8">
+<style>${buildThemeCssVars(theme, tuning)}${buildSharedStyleHead(W, H)}
+#aiNoticeBadge {
+  position: fixed;
+  ${posStyle}
+  padding: ${isVertical ? '9px 16px' : '8px 16px'};
+  border-radius: 6px;
+  background: rgba(10, 18, 28, 0.72);
+  border: 1px solid rgba(170, 238, 255, 0.36);
+  color: rgba(242, 252, 255, 0.96);
+  font-size: ${isVertical ? '24px' : '22px'};
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  line-height: 1.3;
+  box-shadow: 0 4px 16px rgba(0, 8, 18, 0.42);
+  pointer-events: none;
+  opacity: 0;
+}
+</style>
+</head>
+<body>
+<div id="aiNoticeBadge">${escapeHtmlText(text)}</div>
+<script type="module">
+${SHARED_RUNTIME_JS}
+const TIMELINE_CFG = ${safeJson(data)};
+const T = TIMELINE_CFG.tuning;
+const badge = document.getElementById('aiNoticeBadge');
+const fontReady = document.fonts ? document.fonts.load('700 22px VerifiedNotoSC').catch(() => {}) : Promise.resolve();
+window.film = {
+  duration: TIMELINE_CFG.duration,
+  ready: Promise.resolve(fontReady),
+  frame(t) {
+    let active = null;
+    for (const c of TIMELINE_CFG.cues) {
+      if (t >= c.start && t <= c.end) { active = c; break; }
+    }
+    if (!active) {
+      badge.style.opacity = '0';
+      return;
+    }
+    if (active.text) badge.textContent = active.text;
+    const isIntro = (t - active.start) <= 4.0;
+    const env = winEnv(t, active.start, active.end, 0.16, 0.18);
+    badge.style.opacity = (env * (isIntro ? 0.96 : 0.76)).toFixed(3);
+  }
+};
+window.film.frame(0);
+</script>
+</body>
+</html>`;
+}
+
+/**
+ * 2026 成片合规硬锁 ②：首集片头或末集片尾强制预留【编剧、导演等主创醒目署名槽位】。
+ */
+export function renderCreditsSlotPage(cfg = {}) {
+  const { W, H, isVertical } = resolveHudViewport(cfg);
+  const tuning = resolveHudTuning(cfg.tuning);
+  const theme = resolveHudTheme(cfg.theme, 'glacial');
+  const items = Array.isArray(cfg.items) && cfg.items.length
+    ? cfg.items
+    : [{ role: '编剧', name: '待填' }, { role: '导演', name: '待填' }];
+  const labelText = items.map(it => `${it.role}：${it.name}`).join('　｜　');
+  const cues = Array.isArray(cfg.cues) && cfg.cues.length
+    ? cfg.cues
+    : [{ start: Number(cfg.start ?? 0.2), end: Number(cfg.end ?? 4.2), text: labelText }];
+  const data = {
+    duration: Number(cfg.duration || 4.5),
+    fps: Number(cfg.fps || 24),
+    slot: cfg.slot || 'intro',
+    items,
+    cues,
+    tuning,
+    theme,
+  };
+
+  return `<!doctype html>
+<html lang="zh-CN" data-compliance-type="credits_slot">
+<head>
+<meta charset="utf-8">
+<style>${buildThemeCssVars(theme, tuning)}${buildSharedStyleHead(W, H)}
+#creditsSlotCard {
+  position: fixed;
+  top: ${isVertical ? '168px' : '84px'};
+  left: 50%;
+  transform: translateX(-50%);
+  padding: ${isVertical ? '12px 26px' : '11px 28px'};
+  border-radius: 8px;
+  background: rgba(10, 18, 30, 0.78);
+  border: 1.5px solid rgba(180, 244, 255, 0.48);
+  color: #ffffff;
+  font-size: ${isVertical ? '32px' : '30px'};
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  white-space: nowrap;
+  box-shadow: 0 8px 26px rgba(0, 10, 24, 0.52);
+  pointer-events: none;
+  opacity: 0;
+}
+</style>
+</head>
+<body>
+<div id="creditsSlotCard">${escapeHtmlText(labelText)}</div>
+<script type="module">
+${SHARED_RUNTIME_JS}
+const TIMELINE_CFG = ${safeJson(data)};
+const T = TIMELINE_CFG.tuning;
+const card = document.getElementById('creditsSlotCard');
+const fontReady = document.fonts ? document.fonts.load('700 30px VerifiedNotoSC').catch(() => {}) : Promise.resolve();
+window.film = {
+  duration: TIMELINE_CFG.duration,
+  ready: Promise.resolve(fontReady),
+  frame(t) {
+    let active = null;
+    for (const c of TIMELINE_CFG.cues) {
+      if (t >= c.start && t <= c.end) { active = c; break; }
+    }
+    if (!active) {
+      card.style.opacity = '0';
+      return;
+    }
+    if (active.text) card.textContent = active.text;
+    const op = winEnv(t, active.start, active.end, 0.22, 0.24);
+    card.style.opacity = op.toFixed(3);
+  }
+};
+window.film.frame(0);
+</script>
+</body>
+</html>`;
 }

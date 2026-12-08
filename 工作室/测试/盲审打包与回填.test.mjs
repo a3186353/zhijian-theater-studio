@@ -363,23 +363,38 @@ test('剧本回填：CRLF/行尾空白容错 + 单块多对替换 + 同场多块
     assert.equal(dry.应用替换项数, 4);
     assert.equal(fs.readFileSync(scriptPath, 'utf8'), origContent);
 
-    // 2) 实写模式生效，保留文末台账与原 CRLF 换行；且未传戏眼时应自动保留原场头戏眼与锚点
+    // 2) 实写模式生效，保留文末台账与原 CRLF 换行；验证部分元信息更新、紧贴标题无空行回填、多轮回填均不丢元信息且不粘连 blockquote
+    const replyPartialMeta = path.join(projDir, 'web_reply_scene_partial_meta.md');
+    fs.writeFileSync(replyPartialMeta, [
+      '<<<SCRIPT_PATCH mode="scene" scene="场 1">>>',
+      '## 场 1　异星浅滩 · 清晨',
+      '> **戏眼与三方认知差**：首轮局部更新戏眼。',
+      '田啸从浅滩哗啦提起古法竹鱼笱，顺手将竹鱼笱沉回浅滩压稳。',
+      '',
+      '**田啸〔闭口 OS〕**　才两三公斤，不够一百抽奖！',
+      '<<<END_SCRIPT_PATCH>>>',
+    ].join('\n'), 'utf8');
+    const partialRes = 回填剧本Patch(ctx, { 剧本: scriptPath, 回执: replyPartialMeta, 演练: false });
+    assert.equal(partialRes.状态, 'checked');
+
     const replyNoMeta = path.join(projDir, 'web_reply_scene_nometa.md');
     fs.writeFileSync(replyNoMeta, [
       '<<<SCRIPT_PATCH mode="scene" scene="场 1">>>',
       '## 场 1　异星浅滩 · 清晨',
-      '',
-      '田啸从浅滩哗啦提起古法竹鱼笱，顺手将竹鱼笱沉回浅滩压稳。',
+      '田啸从浅滩哗啦提起古法竹鱼笱，顺手将竹鱼笱沉回浅滩压稳并码石块。',
       '',
       '**田啸〔闭口 OS〕**　才两三公斤，不够一百抽奖！',
       '<<<END_SCRIPT_PATCH>>>',
     ].join('\n'), 'utf8');
     const keepMetaDry = 回填剧本Patch(ctx, { 剧本: scriptPath, 回执: replyNoMeta, 演练: false });
     assert.equal(keepMetaDry.状态, 'checked');
-    const afterSceneKeep = fs.readFileSync(scriptPath, 'utf8');
-    assert.ok(afterSceneKeep.includes('编剧自夸说明'), 'mode="scene" 不带戏眼时应自动保留本地原有【戏眼】');
-    assert.ok(afterSceneKeep.includes('项目专属戏剧锚点'), 'mode="scene" 不带锚点时应自动保留本地原有【戏剧锚点】');
-    assert.ok(afterSceneKeep.includes('沉回浅滩压稳'));
+    const afterSceneKeep = fs.readFileSync(scriptPath, 'utf8').replace(/\r\n/gu, '\n');
+    assert.ok(afterSceneKeep.includes('首轮局部更新戏眼'), '二轮无元信息 mode="scene" 应保留首轮更新后的【戏眼】');
+    assert.ok(afterSceneKeep.includes('项目专属戏剧锚点'), '二轮无元信息 mode="scene" 不应因首轮空行隔断丢失【戏剧锚点】');
+    assert.ok(
+      afterSceneKeep.includes('> **项目专属戏剧锚点**：自然知识点＝古法竹鱼笱；借树干遮挡突刺禁血腥入眼特写；交接标签＝`[视觉锚点：不冻浅滩竹鱼笱]`。\n\n田啸从浅滩哗啦提起古法竹鱼笱，顺手将竹鱼笱沉回浅滩压稳并码石块。'),
+      '保留的场头 > 引用块后必须带空行，严禁与首段正文粘连',
+    );
 
     // 先恢复再跑原有的多块叠加与场2替换测试
     fs.writeFileSync(scriptPath, origContent, 'utf8');

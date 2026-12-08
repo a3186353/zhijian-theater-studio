@@ -36,11 +36,11 @@ export function loadProjectOiioiiDefaults(toonsDir) {
 
 function deriveEpisodeTag(fileStr, idx) {
   const base = path.basename(fileStr, path.extname(fileStr));
-  const mEp = base.match(/\b(ep\d+)\b/iu);
+  const mEp = base.match(/(?:^|[^A-Za-z0-9])(ep\d+)(?!\d)/iu);
   if (mEp) return mEp[1].toLowerCase();
   const mZh = base.match(/第\s*0*(\d+)\s*集/u);
   if (mZh) return `ep${Number(mZh[1])}`;
-  const mNum = base.match(/^0*(\d{1,2})[\s_｜|-]/u);
+  const mNum = base.match(/^0*(\d{1,4})[\s_｜|-]/u);
   if (mNum) return `ep${Number(mNum[1])}`;
   return `ep${idx + 1}`;
 }
@@ -143,27 +143,47 @@ const EMPTY_STATUSES = new Set(['', 'empty', 'draft', 'idle', 'created', 'unsubm
 const NON_EMPTY_STATUSES = new Set([
   'queued', 'pending', 'running', 'processing', 'in_progress',
   'submitted', 'generating', 'completed', 'succeeded', 'success', 'failed', 'error',
+  'generated_adopted', 'generated_pending_review',
 ]);
+
+/**
+ * Extract canonical segment ID from multi-part labels (e.g. "② 再点出片｜EP5-FIGHT-24S｜..." -> "EP5-FIGHT-24S").
+ */
+export function extractSegFromLabel(label) {
+  const raw = String(label || '').trim();
+  if (!raw) return '';
+  const parts = raw.split('｜').map(s => s.trim()).filter(Boolean);
+  for (const part of parts) {
+    if (/^(?:EP\d+|SC\d+|SEG\d+|PJ\d+|S\d+)[A-Za-z0-9_-]*$/iu.test(part)) {
+      return part;
+    }
+  }
+  for (const part of parts) {
+    const m = part.match(/^((?:EP\d+|SC\d+|SEG\d+|PJ\d+|S\d+)[A-Za-z0-9_-]*)/iu);
+    if (m) return m[1];
+  }
+  return parts[0] || raw;
+}
 
 function sleepMs(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
-/** Execute @oiioii/cli with retry on transient network errors. */
-export function runOiioii(args, { cliJs = DEFAULT_CLI_JS, maxTries = 6 } = {}) {
+/** Execute @oiioii/cli with retry on transient network, timeout, or log-lock errors. */
+export function runOiioii(args, { cliJs = DEFAULT_CLI_JS, maxTries = 6, timeoutMs = 45000 } = {}) {
   for (let attempt = 1; attempt <= maxTries; attempt++) {
     try {
       const stdout = execFileSync(process.execPath, [cliJs, ...args], {
         encoding: 'utf8',
         maxBuffer: 10 * 1024 * 1024,
+        timeout: timeoutMs,
         windowsHide: true,
       });
       return JSON.parse(stdout);
     } catch (e) {
-      const msg = String(e?.stdout || e?.message || e);
+      const msg = [e?.stdout, e?.stderr, e?.message, e?.code].filter(Boolean).join('\n');
       if (attempt < maxTries && (
-        msg.includes('NETWORK_ERROR') || msg.includes('fetch failed') ||
-        msg.includes('ECONNRESET') || msg.includes('ETIMEDOUT') || msg.includes('UND_ERR')
+        /NETWORK_ERROR|fetch failed|ECONNRESET|ETIMEDOUT|EAI_AGAIN|UND_ERR|HttpRequestTimeoutError|AbortError|timed?\s*out/iu.test(msg)
       )) {
         sleepMs(2500 * attempt);
         continue;
@@ -448,9 +468,74 @@ function shallowEqualConfig(a = {}, b = {}) {
   return true;
 }
 
+function parseJsonArraySafe(raw) {
+  if (Array.isArray(raw)) return raw;
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function canonicalizePromptForCompare(prompt, refs = []) {
+  const imgs = [];
+  const auds = [];
+  const vids = [];
+  for (const r of refs) {
+    const uri = String(r?.uri || r || '');
+    if (uri.startsWith('hogi://image/')) imgs.push(`[Image:${uri.slice('hogi://'.length)}]`);
+    else if (uri.startsWith('hogi://audio/')) auds.push(`[Audio:${uri.slice('hogi://'.length)}]`);
+    else if (uri.startsWith('hogi://video/')) vids.push(`[Video:${uri.slice('hogi://'.length)}]`);
+  }
+  return String(prompt ?? '')
+    .replace(/@图片(\d+)/gu, (_, n) => imgs[Number(n) - 1] ?? `@图片${n}`)
+    .replace(/@音频(\d+)/gu, (_, n) => auds[Number(n) - 1] ?? `@音频${n}`)
+    .replace(/@视频(\d+)/gu, (_, n) => vids[Number(n) - 1] ?? `@视频${n}`);
+}
+
+function extractExistingNodeState(existingNode) {
+  const md = existingNode?.metadata && typeof existingNode.metadata === 'object' ? existingNode.metadata : null;
+  let existingRefs = Array.isArray(existingNode?.references) ? existingNode.references : null;
+  if (!existingRefs && md) {
+    const imgs = parseJsonArraySafe(md['agentGen.referenceImages']).map(uri => ({ kind: 'media', media_type: 'image', uri }));
+    const auds = parseJsonArraySafe(md['agentGen.referenceAudios']).map(uri => ({ kind: 'media', media_type: 'audio', uri }));
+    const vids = parseJsonArraySafe(md['agentGen.referenceVideos']).map(uri => ({ kind: 'media', media_type: 'video', uri }));
+    existingRefs = [...imgs, ...auds, ...vids];
+  }
+
+  let existingConfig = existingNode?.generation_config && typeof existingNode.generation_config === 'object'
+    ? existingNode.generation_config
+    : null;
+  if ((!existingConfig || Object.keys(existingConfig).length === 0) && md) {
+    const cfg = {};
+    if (md['agentGen.mcpMethodName']) cfg.mcp_method_name = String(md['agentGen.mcpMethodName']);
+    if (md['agentGen.modelVersion']) cfg.model_version = String(md['agentGen.modelVersion']);
+    if (md['agentGen.ratio']) cfg.ratio = String(md['agentGen.ratio']);
+    if (md['agentGen.resolution']) cfg.resolution = String(md['agentGen.resolution']);
+    if (md['agentGen.duration'] !== undefined && md['agentGen.duration'] !== null && md['agentGen.duration'] !== '') {
+      const d = Number(md['agentGen.duration']);
+      cfg.duration = Number.isFinite(d) ? d : md['agentGen.duration'];
+    }
+    if (md['agentGen.quality']) cfg.quality = String(md['agentGen.quality']);
+    existingConfig = cfg;
+  }
+
+  const existingPrompt = typeof existingNode?.prompt === 'string'
+    ? existingNode.prompt
+    : (typeof md?.['agentGen.prompt'] === 'string' ? md['agentGen.prompt'] : '');
+
+  return {
+    existingRefs: existingRefs || [],
+    existingConfig: existingConfig || {},
+    existingPrompt,
+  };
+}
+
 /** Build a safe in-place node update payload that preserves existing media bindings, config, and prompt unless empty (or `replaceEmpty=true`). */
 export function buildSafeNodeUpdate(existingNode, plannedNode, { syncPrompt = false, replaceEmpty = false } = {}) {
-  const assetId = existingNode?.assetId || existingNode?.asset_id || plannedNode?.existingAssetId;
+  const assetId = existingNode?.assetId || existingNode?.asset_id || existingNode?.id || plannedNode?.existingAssetId;
   if (!assetId) {
     return { action: 'skip_unmapped', reason: 'missing_existing_asset_id', client_id: plannedNode?.client_id };
   }
@@ -464,11 +549,7 @@ export function buildSafeNodeUpdate(existingNode, plannedNode, { syncPrompt = fa
     };
   }
 
-  const existingRefs = Array.isArray(existingNode?.references) ? existingNode.references : [];
-  const existingConfig = existingNode?.generation_config && typeof existingNode.generation_config === 'object'
-    ? existingNode.generation_config
-    : {};
-  const existingPrompt = typeof existingNode?.prompt === 'string' ? existingNode.prompt : '';
+  const { existingRefs, existingConfig, existingPrompt } = extractExistingNodeState(existingNode);
 
   const mergedReferences = mergeNodeReferences(existingRefs, plannedNode.references, { replace: replaceEmpty });
   const mergedConfig = mergeGenerationConfig(existingConfig, plannedNode.generation_config, { replace: replaceEmpty });
@@ -480,7 +561,8 @@ export function buildSafeNodeUpdate(existingNode, plannedNode, { syncPrompt = fa
 
   const refsChanged = !shallowEqualRefs(existingRefs, mergedReferences);
   const configChanged = !shallowEqualConfig(existingConfig, mergedConfig);
-  const promptChanged = shouldSetPrompt && nextPrompt !== existingPrompt;
+  const promptChanged = shouldSetPrompt
+    && canonicalizePromptForCompare(nextPrompt, mergedReferences) !== canonicalizePromptForCompare(existingPrompt, existingRefs);
 
   if (!refsChanged && !configChanged && !promptChanged) {
     return { action: 'noop', assetId, client_id: plannedNode.client_id, reason: 'already_up_to_date' };
@@ -505,8 +587,12 @@ export function buildSafeNodeUpdate(existingNode, plannedNode, { syncPrompt = fa
     }
     if ((replaceEmpty || !existingConfig.quality) && mergedConfig.quality) cliArgs.push('--quality', String(mergedConfig.quality));
   }
-  if (payload.references && payload.references.length > 0) {
-    cliArgs.push('--reference', ...payload.references.map(r => (r.kind === 'media' ? r.uri : r.asset_id)));
+  if (payload.references) {
+    if (payload.references.length > 0) {
+      cliArgs.push('--reference', ...payload.references.map(r => (r.kind === 'media' ? r.uri : r.asset_id)));
+    } else if (existingRefs.length > 0) {
+      cliArgs.push('--clear-references');
+    }
   }
   cliArgs.push('--json');
 
@@ -550,10 +636,12 @@ function buildExistingAssetLookup(remoteAssets, existingResult) {
         : [];
 
   for (const asset of assetsList) {
-    const id = asset.assetId || asset.asset_id;
+    const id = asset.assetId || asset.asset_id || asset.id;
     if (id) byAssetId.set(id, asset);
-    if (asset.client_id) byClientId.set(asset.client_id, asset);
-    if (asset.title) byTitle.set(asset.title, asset);
+    const cid = asset.client_id || asset.metadata?.['openApi.compositionClientId'];
+    if (cid) byClientId.set(cid, asset);
+    const ttl = asset.title || asset.metadata?.title;
+    if (ttl) byTitle.set(ttl, asset);
   }
 
   for (const entry of existingResult?.mapping || []) {
@@ -567,10 +655,23 @@ function buildExistingAssetLookup(remoteAssets, existingResult) {
 }
 
 function matchExistingAsset(plannedNode, lookup) {
-  return lookup.byToonflowNodeId.get(plannedNode.toonflowNodeId)
-    || lookup.byClientId.get(plannedNode.client_id)
-    || lookup.byTitle.get(plannedNode.title)
-    || null;
+  if (plannedNode.toonflowNodeId && lookup.byToonflowNodeId.has(plannedNode.toonflowNodeId)) {
+    return lookup.byToonflowNodeId.get(plannedNode.toonflowNodeId);
+  }
+  const byCid = lookup.byClientId.get(plannedNode.client_id);
+  if (byCid && (!byCid.toonflowNodeId || !plannedNode.toonflowNodeId || byCid.toonflowNodeId === plannedNode.toonflowNodeId)) {
+    return byCid;
+  }
+  const byTitle = lookup.byTitle.get(plannedNode.title);
+  if (byTitle) {
+    const titleCidPrefix = String(byTitle.client_id || byTitle.metadata?.['openApi.compositionClientId'] || '').split('_n')[0].toLowerCase();
+    const plannedEpLower = String(plannedNode.ep || '').toLowerCase();
+    const sameEpOrUnknown = !titleCidPrefix || !plannedEpLower || titleCidPrefix === plannedEpLower;
+    if (sameEpOrUnknown && (!byTitle.toonflowNodeId || !plannedNode.toonflowNodeId || byTitle.toonflowNodeId === plannedNode.toonflowNodeId)) {
+      return byTitle;
+    }
+  }
+  return null;
 }
 
 /** Scan Toonflow canvases and collect ordered media slots, prompt mappings, and unique media files. */
@@ -581,12 +682,28 @@ export function collectCompositionPlan({
   cache = {},
   dryRun = false,
   maxDurationSeconds = 19,
+  existingResult = null,
 } = {}) {
   if (!toonsDir) throw new Error('collectCompositionPlan requires toonsDir');
   const oiioiiDefaults = loadProjectOiioiiDefaults(toonsDir);
   const resolvedFiles = resolveEpisodeFiles({ files, episode, defaults: oiioiiDefaults });
   const uniqueMedia = new Map();
   const episodes = [];
+
+  const existingCidByNodeId = new Map();
+  const existingCidByEpTitle = new Map();
+  const maxExistingIdxByEp = new Map();
+  for (const m of (existingResult?.mapping || [])) {
+    if (m?.toonflowNodeId && m?.client_id) existingCidByNodeId.set(m.toonflowNodeId, m.client_id);
+    const mEpKey = String(m?.ep || String(m?.client_id || '').split('_n')[0] || '').toLowerCase();
+    if (m?.title && m?.client_id && mEpKey) existingCidByEpTitle.set(`${mEpKey}::${m.title}`, m.client_id);
+    const cidMatch = String(m?.client_id || '').match(/^([a-z0-9]+)_n(\d+)$/iu);
+    if (cidMatch) {
+      const epKey = cidMatch[1].toLowerCase();
+      const nIdx = Number(cidMatch[2]);
+      if (nIdx > (maxExistingIdxByEp.get(epKey) || 0)) maxExistingIdxByEp.set(epKey, nIdx);
+    }
+  }
 
   for (const epInfo of resolvedFiles) {
     const canvasPath = path.join(toonsDir, epInfo.file);
@@ -603,8 +720,21 @@ export function collectCompositionPlan({
       return true;
     });
     const epNodes = [];
+    const epLower = String(epInfo.ep || '').toLowerCase();
+    let nextAllocIdx = (maxExistingIdxByEp.get(epLower) || 0);
+    const usedCids = new Set();
     vgs.forEach((n, idx) => {
-      const cid = `${epInfo.ep}_n${idx + 1}`;
+      const rawTitle = String(n.data?.label || '').slice(0, 95);
+      let cid = existingCidByNodeId.get(n.id) || (rawTitle ? existingCidByEpTitle.get(`${epLower}::${rawTitle}`) : null) || null;
+      if (!cid || usedCids.has(cid)) {
+        if (maxExistingIdxByEp.has(epLower)) {
+          nextAllocIdx += 1;
+          cid = `${epInfo.ep}_n${nextAllocIdx}`;
+        } else {
+          cid = `${epInfo.ep}_n${idx + 1}`;
+        }
+      }
+      usedCids.add(cid);
       const safeTitle = String(n.data?.label || cid).slice(0, 95);
       const orderedEdges = orderIncomingEdges(n, canvas.edges || []);
       const resolvedSlots = orderedEdges.map(edge => {
@@ -637,6 +767,7 @@ export function collectCompositionPlan({
       if (/^480p$/i.test(rawResolution)) {
         throw new Error(`Forbidden 480p resolution on ${epInfo.file} node ${n.id} (${safeTitle}): 480p draft previews are banned.`);
       }
+      const defaultIsMagi2 = /^1080p$/iu.test(rawResolution);
       epNodes.push({
         client_id: cid,
         ep: epInfo.ep.toUpperCase(),
@@ -646,8 +777,8 @@ export function collectCompositionPlan({
         duration: Number(n.data?.duration),
         ratio: String(n.data?.ratio || '16:9'),
         resolution: rawResolution,
-        mcpMethodName: String(n.data?.mcpMethodName || 'generate_video_seedance25'),
-        modelVersion: String(n.data?.modelVersion || 'seedance2.5'),
+        mcpMethodName: String(n.data?.mcpMethodName || (defaultIsMagi2 ? 'generate_video_magi2' : 'generate_video_seedance25')),
+        modelVersion: String(n.data?.modelVersion || (defaultIsMagi2 ? 'magi-2' : 'seedance2.5')),
         rawPrompt,
         oiioiiPrompt,
         slotMappings,
@@ -709,17 +840,22 @@ export function collectCompositionPlan({
       });
       members.push({ client_node_id: node.client_id });
       mapping.push({
+        seg: extractSegFromLabel(node.title) || node.client_id,
         client_id: node.client_id,
         ep: node.ep,
+        status: 'empty',
         toonflowCanvas: node.toonflowCanvas,
         toonflowNodeId: node.toonflowNodeId,
         title: node.title,
         duration: node.duration,
+        resolution: node.resolution,
+        model: node.modelVersion,
         refCount: references.length,
         imageRefCount: references.filter(r => r.media_type === 'image').length,
         audioRefCount: references.filter(r => r.media_type === 'audio').length,
         videoRefCount: references.filter(r => r.media_type === 'video').length,
         refUris: references.map(r => r.uri),
+        refLocalPaths: slotMappingsWithUri.filter(s => s.mediaType !== 'text').map(s => s.rel),
         slotTags: slotMappingsWithUri.map(s => ({
           ref: `{{ref ${s.slotNumber}}}`,
           tag: s.oiioiiTag,
@@ -751,19 +887,19 @@ export function stripMigratedVgNodes({ toonsDir, mapping = [] } = {}) {
     if (!fs.existsSync(absCanvas)) continue;
     const cv = JSON.parse(fs.readFileSync(absCanvas, 'utf8'));
     const targetIds = new Set(entries.map(e => e.toonflowNodeId).filter(Boolean));
-    const targetSegs = new Set(entries.map(e => String(e.seg || e.title || '').split('｜')[0].trim()).filter(Boolean));
+    const targetSegs = new Set(entries.map(e => extractSegFromLabel(e.seg || e.title || '')).filter(Boolean));
     const removedIds = new Set();
     const nextNodes = [];
     const slotAdditions = [];
     const existingLabels = new Set((cv.nodes || []).map(n => String(n.data?.label || '')));
 
     for (const n of cv.nodes || []) {
-      const seg = String(n.data?.label || '').split('｜')[0].trim();
+      const seg = extractSegFromLabel(n.data?.label || '');
       const hasGenerated = Boolean(n.data?.outputs?.video?.value?.url || n.data?.mediaTask?.state === 'succeeded');
       if (n.type === 'remote-videoGenerationNode' && !hasGenerated && (targetIds.has(n.id) || targetSegs.has(seg))) {
         removedIds.add(n.id);
         strippedCount++;
-        const matched = entries.find(e => e.toonflowNodeId === n.id) || entries.find(e => String(e.seg || e.title || '').split('｜')[0].trim() === seg);
+        const matched = entries.find(e => e.toonflowNodeId === n.id) || entries.find(e => extractSegFromLabel(e.seg || e.title || '') === seg);
         const slotPrefix = `回片槽位｜${seg}`;
         if (![...existingLabels].some(l => l.startsWith(slotPrefix))) {
           const aidTag = matched?.oiioiiAssetId ? `（OiiOii ${matched.oiioiiAssetId.slice(0, 8)}）` : '';
@@ -837,7 +973,7 @@ export function runBuildPipeline({
   const existingResult = loadDraftsResult(actualResultPath);
 
   if (dryRun) {
-    const plan = collectCompositionPlan({ toonsDir, files: resolvedFiles, cache, dryRun: true, maxDurationSeconds });
+    const plan = collectCompositionPlan({ toonsDir, files: resolvedFiles, cache, dryRun: true, maxDurationSeconds, existingResult });
     const existingAssets = existingAssetsFile
       ? JSON.parse(fs.readFileSync(existingAssetsFile, 'utf8'))
       : null;
@@ -912,7 +1048,7 @@ export function runBuildPipeline({
     throw new Error('Cannot run --update-existing: no existing workspace ID found via --workspace-id, drafts result, or remote search.');
   }
 
-  const preScan = collectCompositionPlan({ toonsDir, files: resolvedFiles, cache, dryRun: true, maxDurationSeconds });
+  const preScan = collectCompositionPlan({ toonsDir, files: resolvedFiles, cache, dryRun: true, maxDurationSeconds, existingResult });
   if (preScan.nodes.length === 0 && hasExistingWorkspace) {
     throw new Error(
       `Deduplication lock: 0 local <=${maxDurationSeconds}s VG nodes found while OiiOii workspace ${workspaceId} already exists. `
@@ -932,12 +1068,13 @@ export function runBuildPipeline({
     sleepMs(350);
   }
 
-  const plan = collectCompositionPlan({ toonsDir, files: resolvedFiles, cache, dryRun: false, maxDurationSeconds });
+  const plan = collectCompositionPlan({ toonsDir, files: resolvedFiles, cache, dryRun: false, maxDurationSeconds, existingResult });
   const shouldStripToonflowVg = stripToonflowVg === null ? !dryRun : Boolean(stripToonflowVg);
 
   if (updateExisting) {
     const assetLookup = buildExistingAssetLookup(remoteAssets, existingResult);
     const updateResults = [];
+    const safeStripMapping = [];
     for (let i = 0; i < plan.nodes.length; i++) {
       const node = plan.nodes[i];
       const existing = matchExistingAsset(node, assetLookup);
@@ -950,13 +1087,77 @@ export function runBuildPipeline({
       }
       if (plan.mapping[i]) {
         plan.mapping[i].oiioiiAssetId = existing?.assetId || existing?.asset_id || decision.assetId || null;
+        if (decision.action !== 'skip_unmapped' && plan.mapping[i].oiioiiAssetId) {
+          safeStripMapping.push(plan.mapping[i]);
+        }
       }
       updateResults.push(decision);
     }
     const stripReport = shouldStripToonflowVg
-      ? stripMigratedVgNodes({ toonsDir, mapping: plan.mapping })
+      ? stripMigratedVgNodes({ toonsDir, mapping: safeStripMapping })
       : { strippedCount: 0, canvasesTouched: [] };
     const ptsAfter = oiioii(['points', 'balance', '--json']);
+
+    // Persist updated local composition & drafts_result manifests when nodes were updated in place
+    const appliedDecisions = updateResults.filter(d => d.action === 'update');
+    if (appliedDecisions.length > 0) {
+      const decisionByClient = new Map(appliedDecisions.map(d => [d.client_id, d]));
+      if (fs.existsSync(actualCompositionPath)) {
+        const curComp = JSON.parse(fs.readFileSync(actualCompositionPath, 'utf8'));
+        const compNodeByClient = new Map((curComp.nodes || []).map(n => [n.client_id, n]));
+        for (const pNode of plan.nodes) {
+          const dec = decisionByClient.get(pNode.client_id);
+          if (!dec) continue;
+          const existingCompNode = compNodeByClient.get(pNode.client_id);
+          if (existingCompNode) {
+            if (dec.payload?.prompt !== undefined) existingCompNode.prompt = dec.payload.prompt;
+            if (dec.payload?.generation_config) existingCompNode.generation_config = dec.payload.generation_config;
+            if (dec.payload?.references) existingCompNode.references = dec.payload.references;
+          }
+        }
+        fs.writeFileSync(actualCompositionPath, JSON.stringify(curComp, null, 2) + '\n', 'utf8');
+      }
+      if (existingResult && fs.existsSync(actualResultPath)) {
+        const uriToRel = new Map();
+        for (const [relKey, uriVal] of Object.entries(cache || {})) {
+          if (typeof uriVal === 'string' && uriVal) uriToRel.set(uriVal, relKey);
+        }
+        const draftByClient = new Map((existingResult.mapping || []).map(m => [m.client_id, m]));
+        for (let i = 0; i < plan.nodes.length; i++) {
+          const pNode = plan.nodes[i];
+          const pMapping = plan.mapping[i];
+          for (const sm of pNode.slotMappings || []) {
+            if (sm?.uri && sm?.rel) uriToRel.set(sm.uri, sm.rel);
+          }
+          const dec = decisionByClient.get(pNode.client_id);
+          const dEntry = draftByClient.get(pNode.client_id);
+          if (!dec || !dEntry) continue;
+          if (dec.payload?.generation_config?.duration !== undefined) {
+            dEntry.duration = dec.payload.generation_config.duration;
+          }
+          if (dec.payload?.generation_config?.resolution !== undefined) {
+            dEntry.resolution = dec.payload.generation_config.resolution;
+          }
+          if (dec.payload?.references) {
+            const refs = dec.payload.references;
+            dEntry.refUris = refs.map(r => r.uri);
+            dEntry.refCount = dEntry.refUris.length;
+            dEntry.imageRefCount = refs.filter(r => r.media_type === 'image' || String(r.uri || '').startsWith('hogi://image/')).length;
+            dEntry.audioRefCount = refs.filter(r => r.media_type === 'audio' || String(r.uri || '').startsWith('hogi://audio/')).length;
+            dEntry.videoRefCount = refs.filter(r => r.media_type === 'video' || String(r.uri || '').startsWith('hogi://video/')).length;
+            if (Array.isArray(dEntry.refLocalPaths)) {
+              const mappedRels = dEntry.refUris.map(u => uriToRel.get(u) || '').filter(Boolean);
+              if (mappedRels.length === dEntry.refUris.length) dEntry.refLocalPaths = mappedRels;
+            }
+            if (pMapping?.slotTags) dEntry.slotTags = pMapping.slotTags;
+          }
+        }
+        existingResult.pointsBefore = ptsBefore.data.points;
+        existingResult.pointsAfter = ptsAfter.data.points;
+        fs.writeFileSync(actualResultPath, JSON.stringify(existingResult, null, 2) + '\n', 'utf8');
+      }
+    }
+
     return {
       dryRun: false,
       mode: 'update-existing',

@@ -124,9 +124,12 @@ export function 刷新画布预览(ctx, req = {}) {
       if (pj === primaryPath) primaryCanvas = parsed;
       for (const node of parsed?.nodes || []) {
         for (const outItem of Object.values(node?.data?.outputs || {})) {
-          const u = outItem?.value?.url;
-          if (typeof u === 'string' && u) {
-            mounted.add(path.relative(tfDir, path.resolve(tfDir, u)).replace(/\\/g, '/'));
+          const vals = Array.isArray(outItem?.value) ? outItem.value : [outItem?.value];
+          for (const v of vals) {
+            const u = typeof v === 'string' ? v : v?.url;
+            if (typeof u === 'string' && u) {
+              mounted.add(path.relative(tfDir, path.resolve(tfDir, u)).replace(/\\/g, '/'));
+            }
           }
         }
       }

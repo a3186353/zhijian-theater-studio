@@ -1,19 +1,36 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { 文件摘要, 读JSON, SHA } from '../存储.mjs';
+import { 文件摘要, 读JSON, SHA, 读取项目同步规则 } from '../存储.mjs';
 
 const THREE_VENDOR_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'vendor');
 import { findStaticNotoBoldFont, probeMedia, resolveMediaBinaries, resolveTargetDir, runExec, snapToFrame } from './环境与锁.mjs';
 import {
   deriveHudUiSfx,
   ensureDefaultUiSfxWav,
+  renderAiNoticePage,
+  renderCreditsSlotPage,
   renderLiveHudPage,
   renderLocBadgePage,
   renderParallax25dPage,
   renderSysBarPage,
 } from './HUD模板.mjs';
+import {
+  buildComplianceAssContent,
+  collectMandatoryChineseSubtitleCues,
+  formatAssTime,
+  loadProjectCreditsDefaults,
+  normalizeSubtitleMatchText,
+  resolveComplianceConfig,
+  subtitleMatchesMandatoryCue,
+} from './合规固化2026.mjs';
 import { auditOpenFilmProjectDir } from '../OpenFilm体检.mjs';
+import {
+  mergeShotGrade,
+  normalizeImpactSpec,
+  normalizeTransitionSpec,
+  sanitizeSubtitlesForProHygiene,
+} from './剪辑精修.mjs';
 
 function resolveVoiceSection(trackName) {
   const t = String(trackName || '').toLowerCase();
@@ -48,24 +65,13 @@ function cleanUnusedFiles(dir, keepRelSet, rootDir) {
   }
 }
 
-function formatAssTime(sec) {
-  const s = Math.max(0, Number(sec || 0));
-  const h = Math.floor(s / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  const r = s - h * 3600 - m * 60;
-  const whole = Math.floor(r);
-  const cs = Math.min(99, Math.round((r - whole) * 100));
-  return `${h}:${String(m).padStart(2, '0')}:${String(whole).padStart(2, '0')}.${String(cs).padStart(2, '0')}`;
-}
-
 function formatVttTime(sec) {
-  const s = Math.max(0, Number(sec || 0));
-  const h = Math.floor(s / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  const r = s - h * 3600 - m * 60;
-  const whole = Math.floor(r);
-  const ms = Math.min(999, Math.round((r - whole) * 1000));
-  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(whole).padStart(2, '0')}.${String(ms).padStart(3, '0')}`;
+  const totalMs = Math.max(0, Math.round(Number(sec || 0) * 1000));
+  const h = Math.floor(totalMs / 3600000);
+  const m = Math.floor((totalMs % 3600000) / 60000);
+  const s = Math.floor((totalMs % 60000) / 1000);
+  const ms = totalMs % 1000;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(ms).padStart(3, '0')}`;
 }
 
 function formatSmpte(sec, fps) {
@@ -78,23 +84,124 @@ function formatSmpte(sec, fps) {
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}:${String(f).padStart(2, '0')}`;
 }
 
-function buildAssContent(title, subs, styleCfg = {}) {
-  const mainSize = Number(styleCfg.mainFontSize ?? 72);
-  const innerSize = Number(styleCfg.innerFontSize ?? 69);
+export function escapeFfmpegFilterPath(p) {
+  return String(p ?? '')
+    .replace(/\\/g, '/')
+    .replace(/:/g, '\\\\:')
+    .replace(/'/g, "\\\\\\'")
+    .replace(/([,;\[\]])/g, '\\$1');
+}
+
+export function computeTimelineMediaDigest(projDir, timeline, ctxDir = null) {
+  const refs = [];
+  const pushRef = (src, baseDir = projDir) => {
+    if (!src || typeof src !== 'string') return;
+    const clean = src.split('#')[0].split('?')[0].trim();
+    if (!clean || /^(?:https?:|data:)/iu.test(clean)) return;
+    const abs = path.resolve(baseDir, clean);
+    try {
+      const st = fs.statSync(abs);
+      refs.push(`${clean}:${st.size}:${Math.trunc(st.mtimeMs)}`);
+    } catch {
+      refs.push(`${clean}:missing`);
+    }
+  };
+  pushRef(timeline?.postGrade?.lut);
+  for (const sh of timeline?.shots || []) {
+    pushRef(sh?.video?.src);
+    pushRef(sh?.voice?.src);
+    pushRef(sh?.parallax?.bgSrc);
+    pushRef(sh?.parallax?.fgSrc);
+    pushRef(sh?.grade?.lut);
+  }
+  for (const items of Object.values(timeline?.audioTracks || {})) {
+    for (const it of items || []) pushRef(it?.src);
+  }
+  for (const ov of timeline?.overlays || []) {
+    pushRef(ov?.sourcePage);
+    if (ov?.type === 'legacy_reference' && typeof ov?.sourcePage === 'string') {
+      const srcPageAbs = path.resolve(projDir, ov.sourcePage.split('#')[0].split('?')[0].trim());
+      if (fs.existsSync(srcPageAbs) && fs.statSync(srcPageAbs).isFile()) {
+        try {
+          const pageHtml = fs.readFileSync(srcPageAbs, 'utf8');
+          const subRefRe = /(?:src|href|url)\s*\(\s*["']?([^"')#?]+)["']?\s*\)|(?:src|href)\s*=\s*["']([^"'#?]+)["']/giu;
+          for (const rm of pageHtml.matchAll(subRefRe)) {
+            const rawRef = (rm[1] ?? rm[2] ?? '').split('#')[0].split('?')[0].trim();
+            if (!rawRef || /^(?:https?:|data:|javascript:|mailto:|#)/i.test(rawRef)) continue;
+            pushRef(rawRef, path.dirname(srcPageAbs));
+          }
+        } catch {}
+      }
+    }
+    pushRef(ov?.openSfx);
+    pushRef(ov?.dingSfx);
+    pushRef(ov?.sfx);
+    for (const w of ov?.windows || []) {
+      pushRef(w?.openSfx);
+      for (const c of w?.comments || []) pushRef(c?.dingSfx);
+    }
+    for (const c of ov?.cues || []) {
+      pushRef(c?.src);
+      pushRef(c?.sfx);
+      pushRef(c?.bgSrc);
+      pushRef(c?.fgSrc);
+    }
+  }
+  for (const helperRel of ['./HUD模板.mjs', './合规固化2026.mjs']) {
+    const helperAbs = fileURLToPath(new URL(helperRel, import.meta.url));
+    if (fs.existsSync(helperAbs)) {
+      pushRef(path.basename(helperAbs), path.dirname(helperAbs));
+    }
+  }
+  const fontsDir = path.join(projDir, 'fonts');
+  if (fs.existsSync(fontsDir)) {
+    for (const ent of fs.readdirSync(fontsDir, { withFileTypes: true })) {
+      if (ent.isFile() && /\.(?:ttf|otf|ttc|woff2?)$/iu.test(ent.name)) {
+        pushRef(`fonts/${ent.name}`, projDir);
+      }
+    }
+  }
+  const autoUiSfxNames = ['sfx_hud_open.wav', 'sfx_data_chime_48k.wav', 'sfx_sys_chime.wav', 'sfx_sys_warn.wav', 'sfx_danmaku_ding.wav'];
+  for (const sfxName of autoUiSfxNames) {
+    if (fs.existsSync(path.join(projDir, 'raw', sfxName))) pushRef(`raw/${sfxName}`, projDir);
+  }
+  if (ctxDir) {
+    const syncRuleAbs = path.join(ctxDir, '配置', '同步规则.json');
+    if (fs.existsSync(syncRuleAbs)) pushRef('配置/同步规则.json', ctxDir);
+    for (const sfxName of autoUiSfxNames) {
+      if (fs.existsSync(path.join(ctxDir, '素材', '音效', sfxName))) {
+        pushRef(`素材/音效/${sfxName}`, ctxDir);
+      }
+    }
+  }
+  return SHA(refs.sort().join('|'));
+}
+
+export function buildAssContent(title, subs, styleCfg = {}, { width = 1920, height = 1080 } = {}) {
+  const playW = Number.isFinite(Number(width)) && Number(width) > 0 ? Math.round(Number(width)) : 1920;
+  const playH = Number.isFinite(Number(height)) && Number(height) > 0 ? Math.round(Number(height)) : 1080;
+  const isVertical = playH > playW;
+  const defMainSize = isVertical ? Math.round(playW * 0.054) : 72;
+  const defInnerSize = isVertical ? Math.round(playW * 0.051) : 69;
+  const defMarginL = isVertical ? Math.round(playW * 0.065) : 72;
+  const defMarginR = isVertical ? Math.round(playW * 0.13) : 72;
+  const defMarginV = isVertical ? Math.round(playH * 0.14) : 54;
+  const mainSize = Number(styleCfg.mainFontSize ?? defMainSize);
+  const innerSize = Number(styleCfg.innerFontSize ?? defInnerSize);
   const spacing = Number(styleCfg.spacing ?? 3);
   const mainOutline = Number(styleCfg.mainOutline ?? 5.7);
   const innerOutline = Number(styleCfg.innerOutline ?? 5.4);
   const mainShadow = Number(styleCfg.mainShadow ?? 2.7);
   const innerShadow = Number(styleCfg.innerShadow ?? 2.4);
-  const marginL = Number(styleCfg.marginL ?? 72);
-  const marginR = Number(styleCfg.marginR ?? 72);
-  const marginV = Number(styleCfg.marginV ?? 54);
+  const marginL = Number(styleCfg.marginL ?? defMarginL);
+  const marginR = Number(styleCfg.marginR ?? defMarginR);
+  const marginV = Number(styleCfg.marginV ?? defMarginV);
   const header = [
     '[Script Info]',
     `Title: ${title}`,
     'ScriptType: v4.00+',
-    'PlayResX: 1920',
-    'PlayResY: 1080',
+    `PlayResX: ${playW}`,
+    `PlayResY: ${playH}`,
     'WrapStyle: 2',
     'ScaledBorderAndShadow: yes',
     '',
@@ -108,8 +215,12 @@ function buildAssContent(title, subs, styleCfg = {}) {
   ];
   const lines = subs.map(s => {
     const style = s.style === 'inner' ? 'MobileInner' : 'MobileMain';
-    const text = String(s.text || '').replace(/\r?\n/g, '\\N');
-    return `Dialogue: 0,${formatAssTime(s.start)},${formatAssTime(s.end)},${style},,0,0,0,,${text}`;
+    const cueActor = String(s.cueId ?? s.forId ?? s.eventId ?? '').replace(/[,\r\n]/gu, '').trim();
+    let text = String(s.text || '').replace(/\r?\n/g, '\\N');
+    if (s.rawAss !== true) {
+      text = text.replace(/\{/g, '｛').replace(/\}/g, '｝');
+    }
+    return `Dialogue: 0,${formatAssTime(s.start)},${formatAssTime(s.end)},${style},${cueActor},0,0,0,,${text}`;
   });
   return [...header, ...lines].join('\n') + '\n';
 }
@@ -129,22 +240,43 @@ function escapeXml(str) {
 
 function buildFcp7Xml({ title, fps, width, height, totalFrames, solvedShots, audioClips, defects }) {
   const rateBlock = `<rate><timebase>${fps}</timebase><ntsc>FALSE</ntsc></rate>`;
-  const vItems = solvedShots.map((s, idx) => {
-    const startF = Math.round(s.at * fps);
-    const endF = Math.round((s.at + s.duration) * fps);
-    const inF = Math.round(s.clipIn * fps);
-    const outF = Math.round(s.clipOut * fps);
+  const vNodes = [];
+  solvedShots.forEach((s, idx) => {
+    const rawStartF = Math.round(s.at * fps);
+    const rawEndF = Math.round((s.at + s.duration) * fps);
+    const nextShot = solvedShots[idx + 1];
+    const inOverlapF = s.transitionIn?.overlapFrames || 0;
+    const outOverlapF = nextShot?.transitionIn?.overlapFrames || 0;
+    const inCutF = inOverlapF > 0 ? Math.floor(inOverlapF / 2) : 0;
+    const outCutF = outOverlapF > 0 ? Math.ceil(outOverlapF / 2) : 0;
+    const recStartF = rawStartF + inCutF;
+    const recEndF = Math.max(recStartF + 1, rawEndF - outCutF);
+    const inF = Math.round(s.clipIn * fps) + inCutF;
+    const outF = Math.max(inF + 1, Math.round(s.clipOut * fps) - outCutF);
     const fileUrl = pathToFileURL(s.absVideoPath).href;
     const marker = s.mode === 'defect'
-      ? `<marker><comment>${escapeXml(`[DEFECT] ${s.defectReason}`)}</comment><name>${escapeXml(s.id)}</name><in>${startF}</in><out>${endF}</out></marker>`
+      ? `<marker><comment>${escapeXml(`[DEFECT] ${s.defectReason}`)}</comment><name>${escapeXml(s.id)}</name><in>${recStartF}</in><out>${recEndF}</out></marker>`
       : '';
-    return [
+    if (inOverlapF > 0) {
+      const trStartF = rawStartF;
+      const trEndF = rawStartF + inOverlapF;
+      vNodes.push([
+        `          <transitionitem>`,
+        `            ${rateBlock}`,
+        `            <start>${trStartF}</start>`,
+        `            <end>${trEndF}</end>`,
+        `            <alignment>center</alignment>`,
+        `            <effect><name>Cross Dissolve</name><effectid>Cross Dissolve</effectid><effecttype>transition</effecttype><mediatype>video</mediatype></effect>`,
+        `          </transitionitem>`,
+      ].join('\n'));
+    }
+    vNodes.push([
       `          <clipitem id="vclip-${idx + 1}">`,
       `            <name>${escapeXml(s.id)}</name>`,
-      `            <duration>${Math.max(1, endF - startF)}</duration>`,
+      `            <duration>${Math.max(1, recEndF - recStartF)}</duration>`,
       `            ${rateBlock}`,
-      `            <start>${startF}</start>`,
-      `            <end>${endF}</end>`,
+      `            <start>${recStartF}</start>`,
+      `            <end>${recEndF}</end>`,
       `            <in>${inF}</in>`,
       `            <out>${outF}</out>`,
       `            <file id="vfile-${idx + 1}">`,
@@ -155,8 +287,9 @@ function buildFcp7Xml({ title, fps, width, height, totalFrames, solvedShots, aud
       `            </file>`,
       marker ? `            ${marker}` : '',
       `          </clipitem>`,
-    ].filter(Boolean).join('\n');
-  }).join('\n');
+    ].filter(Boolean).join('\n'));
+  });
+  const vItems = vNodes.join('\n');
 
   const trackGroups = [
     { name: 'A1_MainVoice', filter: c => c.section === 'track_vo_main' },
@@ -227,11 +360,21 @@ function buildEdlContent(title, fps, solvedShots) {
   solvedShots.forEach((s, idx) => {
     const num = String(idx + 1).padStart(3, '0');
     const reel = s.mode === 'defect' ? 'DEFECT  ' : 'AX      ';
-    const srcIn = formatSmpte(s.clipIn, fps);
-    const srcOut = formatSmpte(s.clipOut, fps);
-    const recIn = formatSmpte(s.at, fps);
-    const recOut = formatSmpte(s.at + s.duration, fps);
-    lines.push(`${num}  ${reel} V     C        ${srcIn} ${srcOut} ${recIn} ${recOut}`);
+    const nextShot = solvedShots[idx + 1];
+    const inOvF = s.transitionIn?.overlapFrames || 0;
+    const outOvF = nextShot?.transitionIn?.overlapFrames || 0;
+    const inCutSec = inOvF > 0 ? Math.floor(inOvF / 2) / fps : 0;
+    const outCutSec = outOvF > 0 ? Math.ceil(outOvF / 2) / fps : 0;
+    const effSrcIn = s.clipIn + inCutSec;
+    const effSrcOut = Math.max(effSrcIn + 1 / fps, s.clipOut - outCutSec);
+    const effRecIn = s.at + inCutSec;
+    const effRecOut = Math.max(effRecIn + 1 / fps, s.at + s.duration - outCutSec);
+    const srcIn = formatSmpte(effSrcIn, fps);
+    const srcOut = formatSmpte(effSrcOut, fps);
+    const recIn = formatSmpte(effRecIn, fps);
+    const recOut = formatSmpte(effRecOut, fps);
+    const transCol = inOvF > 0 ? `D    ${String(inOvF).padStart(3, '0')}` : 'C        ';
+    lines.push(`${num}  ${reel} V     ${transCol} ${srcIn} ${srcOut} ${recIn} ${recOut}`);
     lines.push(`* FROM CLIP NAME: ${s.id}${s.mode === 'defect' ? ` [DEFECT: ${s.defectReason}]` : ''}`);
   });
   return lines.join('\n') + '\n';
@@ -251,7 +394,7 @@ async function generateDefectPlaceholder({ projDir, shot, fps, width, height, bi
   ].join('\n');
   fs.writeFileSync(txtAbs, label, 'utf8');
 
-  const txtRel = path.relative(projDir, txtAbs).replace(/\\/g, '/');
+  const txtRel = escapeFfmpegFilterPath(path.relative(projDir, txtAbs));
   const fontOpt = hasFont ? 'fontfile=fonts/NotoSansSC-Bold.ttf:' : '';
   const vf = `drawtext=${fontOpt}textfile=${txtRel}:fontcolor=white:fontsize=38:line_spacing=16:x=(w-text_w)/2:y=(h-text_h)/2:box=1:boxcolor=0x000000AA:boxborderw=24`;
 
@@ -326,12 +469,17 @@ export async function 编译时间线(ctx, req = {}) {
   const parallaxCues = [];
 
   let cursorFrame = 0;
+  let unshiftedCursorFrame = 0;
+  let totalTransitionOverlapFrames = 0;
+  let firstTransitionUnshiftedAt = Infinity;
+  const compileWarnings = [];
 
   for (const shot of timeline.shots || []) {
     const vRef = resolvedVideos[shot.id];
     const vEntryAbs = vRef?.outputRel ? path.join(projDir, vRef.outputRel) : null;
     const rawVideoAbs = shot.video?.src ? path.resolve(projDir, shot.video.src) : null;
     const useVideoAbs = (vEntryAbs && fs.existsSync(vEntryAbs)) ? vEntryAbs : rawVideoAbs;
+    const usedNormVideo = Boolean(vEntryAbs && useVideoAbs === vEntryAbs);
 
     const aKey = shot.voice?.id || `${shot.id}_voice`;
     const aRef = resolvedAudios[aKey];
@@ -365,14 +513,14 @@ export async function 编译时间线(ctx, req = {}) {
     const padPre = Number(shot.padPre || 0);
     const padPost = Number(shot.padPost || 0);
     const rawIn = Number(shot.video?.in ?? 0);
-    const sourceOffset = Number(vRef?.sourceOffset || 0);
-    const timeScale = Number(vRef?.timeScale || 1);
+    const sourceOffset = usedNormVideo ? Number(vRef?.sourceOffset || 0) : 0;
+    const timeScale = usedNormVideo ? Number(vRef?.timeScale || 1) : 1;
 
     let vProbeDur = 0;
     let videoAvailDur = 0;
     let videoExists = Boolean(useVideoAbs && fs.existsSync(useVideoAbs));
     if (videoExists) {
-      vProbeDur = vRef?.duration ?? probeMedia(bins.ffprobe, useVideoAbs, bins.env).duration;
+      vProbeDur = (usedNormVideo ? vRef?.duration : null) ?? probeMedia(bins.ffprobe, useVideoAbs, bins.env).duration;
       const adjIn = Math.max(0, (rawIn - sourceOffset) * timeScale);
       const rawOut = shot.video?.out !== undefined
         ? Math.min(vProbeDur, (Number(shot.video.out) - sourceOffset) * timeScale)
@@ -395,8 +543,32 @@ export async function 编译时间线(ctx, req = {}) {
     )
       ? Math.max(1, Math.floor(rawTargetDur * fps + 1e-6))
       : roundedFrames;
-    const startFrame = cursorFrame;
+    const prevSolved = solvedShots.length > 0 ? solvedShots[solvedShots.length - 1] : null;
+    const rawTransition = prevSolved ? normalizeTransitionSpec(shot.transitionIn) : null;
+    let transitionIn = null;
+    let overlapFrames = 0;
+    if (rawTransition && prevSolved) {
+      const wantOverlap = Math.round(rawTransition.durationSec * fps);
+      const maxOverlap = Math.min(Math.floor(prevSolved.durationFrames / 2), Math.floor(durationFrames / 2));
+      overlapFrames = Math.min(wantOverlap, maxOverlap);
+      if (overlapFrames >= 1) {
+        transitionIn = {
+          rawType: rawTransition.rawType,
+          xfadeType: rawTransition.xfadeType,
+          durationSec: Number((overlapFrames / fps).toFixed(6)),
+          overlapFrames,
+        };
+      }
+    }
+    const startFrame = Math.max(0, cursorFrame - overlapFrames);
     const endFrame = startFrame + durationFrames;
+    const unshiftedStartFrame = unshiftedCursorFrame;
+    const unshiftedEndFrame = unshiftedStartFrame + durationFrames;
+    const cumShiftFrames = Math.max(0, unshiftedStartFrame - startFrame);
+    if (overlapFrames > 0) {
+      totalTransitionOverlapFrames += overlapFrames;
+      firstTransitionUnshiftedAt = Math.min(firstTransitionUnshiftedAt, Number((unshiftedStartFrame / fps).toFixed(6)));
+    }
     const at = Number((startFrame / fps).toFixed(6));
     const duration = Number((durationFrames / fps).toFixed(6));
     const endAt = Number((endFrame / fps).toFixed(6));
@@ -507,6 +679,27 @@ export async function 编译时间线(ctx, req = {}) {
       }
     }
 
+    const normalizeRelWin = (rw) => {
+      if (!rw) return null;
+      const ws = Array.isArray(rw) ? Number(rw[0]) : Number(rw.start);
+      const we = Array.isArray(rw) ? Number(rw[1]) : Number(rw.end);
+      if (!Number.isFinite(ws) || !Number.isFinite(we) || we <= ws) return null;
+      const cs = Math.max(0, Number(ws.toFixed(6)));
+      const ce = Math.min(duration, Number(we.toFixed(6)));
+      return ce > cs ? { start: cs, end: ce } : null;
+    };
+    const shotReplaceWindows = [];
+    for (const rw of (Array.isArray(shot.video?.replaceWindows) ? shot.video.replaceWindows : [])) {
+      const nw = normalizeRelWin(rw);
+      if (nw) shotReplaceWindows.push(nw);
+    }
+    if (shot.voice?.replaceWindow) {
+      const nw = normalizeRelWin(shot.voice.replaceWindow);
+      if (nw) shotReplaceWindows.push(nw);
+    }
+
+    const mergedGrade = mode === 'direct' ? mergeShotGrade(timeline.postGrade, shot.grade) : null;
+    const normImpact = mode === 'direct' ? normalizeImpactSpec(shot.impact, { fps, durationFrames }) : null;
     solvedShots.push({
       id: shot.id,
       mode,
@@ -514,6 +707,10 @@ export async function 编译时间线(ctx, req = {}) {
       defectReason,
       scene: shot.scene ?? shot.sceneId ?? shot.location ?? null,
       silentOk: Boolean(shot.silentOk),
+      shortOk: Boolean(shot.shortOk),
+      longHoldOk: Boolean(shot.longHoldOk),
+      colorJumpOk: Boolean(shot.colorJumpOk),
+      transitionOk: Boolean(shot.transitionOk),
       startFrame,
       endFrame,
       durationFrames,
@@ -527,13 +724,35 @@ export async function 编译时间线(ctx, req = {}) {
       clipOut,
       speed: mode === 'defect' || mode === 'parallax' ? 1 : speed,
       muted: mode === 'defect' || mode === 'parallax' ? true : Boolean(shot.video?.muted ?? true),
+      ambientOnly: Boolean(shot.video?.ambientOnly || shot.danmakuOverlapOk),
+      replaceWindows: shotReplaceWindows,
       volume: Number(shot.video?.volume ?? 1),
+      unshiftedAt: Number((unshiftedStartFrame / fps).toFixed(6)),
+      unshiftedEndAt: Number((unshiftedEndFrame / fps).toFixed(6)),
+      cumShiftSec: Number((cumShiftFrames / fps).toFixed(6)),
+      ...(shot.video?.audioLeadSec !== undefined ? { audioLeadSec: Number(shot.video.audioLeadSec) } : {}),
+      ...(shot.video?.audioTailSec !== undefined ? { audioTailSec: Number(shot.video.audioTailSec) } : {}),
+      ...(shot.video?.audioFadeIn !== undefined ? { audioFadeIn: Number(shot.video.audioFadeIn) } : {}),
+      ...(shot.video?.audioFadeOut !== undefined ? { audioFadeOut: Number(shot.video.audioFadeOut) } : {}),
+      ...(shot.video?.audioPreset ? { audioPreset: String(shot.video.audioPreset) } : {}),
+      ...(shot.video?.audioPan !== undefined ? { audioPan: Number(shot.video.audioPan) } : {}),
+      ...(shot.video?.audioAf ? { audioAf: String(shot.video.audioAf) } : {}),
+      ...(shot.video?.duckTrigger !== undefined ? { duckTrigger: Boolean(shot.video.duckTrigger) } : {}),
+      ...(shot.video?.antiClick !== undefined ? { antiClick: Boolean(shot.video.antiClick) } : {}),
+      ...(shot.video?.antiClickMs !== undefined ? { antiClickMs: Number(shot.video.antiClickMs) } : {}),
+      ...(mergedGrade ? { grade: mergedGrade } : {}),
+      ...(mode === 'direct' && shot.transform ? { transform: shot.transform } : {}),
+      ...(normImpact ? { impact: normImpact } : {}),
+      ...(shot.fadeIn !== undefined ? { fadeIn: Number(shot.fadeIn) } : {}),
+      ...(shot.fadeOut !== undefined ? { fadeOut: Number(shot.fadeOut) } : {}),
+      ...(transitionIn ? { transitionIn } : {}),
       voiceRel: null,
       voiceAbs: null,
     });
 
     if (audioExists) {
-      const voiceRel = `assets/aud_${shot.id}_vo.wav`;
+      const voiceExt = (!usedNormAudio && useAudioAbs) ? (path.extname(useAudioAbs).toLowerCase() || '.wav') : '.wav';
+      const voiceRel = `assets/aud_${shot.id}_vo${voiceExt}`;
       const voiceDst = path.join(projDir, voiceRel);
       copyIfChanged(useAudioAbs, voiceDst);
       keepAssetRels.add(voiceRel);
@@ -555,23 +774,50 @@ export async function 编译时间线(ctx, req = {}) {
         speed: voiceSpeed,
         sourceSpeed: voiceSourceSpeed,
         volume: Number(shot.voice?.volume ?? 1),
+        ...(shot.voice?.fadeIn !== undefined ? { fadeIn: Number(shot.voice.fadeIn) } : {}),
+        ...(shot.voice?.fadeOut !== undefined ? { fadeOut: Number(shot.voice.fadeOut) } : {}),
+        ...(shot.voice?.preset ? { preset: String(shot.voice.preset) } : {}),
+        ...(shot.voice?.pan !== undefined ? { pan: Number(shot.voice.pan) } : {}),
+        ...(shot.voice?.af ? { af: String(shot.voice.af) } : {}),
+        ...(shot.voice?.duckTrigger !== undefined ? { duckTrigger: Boolean(shot.voice.duckTrigger) } : {}),
+        ...(shot.voice?.antiClick !== undefined ? { antiClick: Boolean(shot.voice.antiClick) } : {}),
+        ...(shot.voice?.antiClickMs !== undefined ? { antiClickMs: Number(shot.voice.antiClickMs) } : {}),
       });
 
-      if (shot.voice?.text) {
+      if (shot.voice?.text || shot.voice?.zhText || shot.voice?.zhSubtitle) {
         autoSubs.push({
           start: voiceAt,
           end: Number((voiceAt + voiceDur).toFixed(6)),
-          text: shot.voice.text,
+          text: String(shot.voice.zhText ?? shot.voice.zhSubtitle ?? shot.voice.text),
           style: /内心|OS/i.test(shot.voice.style || '') ? 'inner' : 'main',
         });
       }
     }
 
     cursorFrame = endFrame;
+    unshiftedCursorFrame = unshiftedEndFrame;
   }
 
   const totalFrames = Math.max(1, cursorFrame);
   const totalDuration = Number((cursorFrame / fps).toFixed(6));
+  const compensateAbsForTr = Boolean(timeline.compensateAbsoluteAtForTransitions);
+  let unanchoredPostTransitionCount = 0;
+  const shiftAbsoluteTimestamp = (rawSec, itemOptIn = false) => {
+    if (!Number.isFinite(rawSec) || totalTransitionOverlapFrames <= 0) return rawSec;
+    if (!compensateAbsForTr && !itemOptIn) {
+      if (rawSec >= firstTransitionUnshiftedAt - 1e-4) unanchoredPostTransitionCount++;
+      return rawSec;
+    }
+    let matchedShift = 0;
+    for (const s of solvedShots) {
+      if (rawSec >= (s.unshiftedAt ?? s.at) - 1e-6) {
+        matchedShift = Number(s.cumShiftSec || 0);
+      } else {
+        break;
+      }
+    }
+    return Math.max(0, Number((rawSec - matchedShift).toFixed(6)));
+  };
 
   const shotById = new Map(solvedShots.map(s => [s.id, s]));
   const toFiniteOpt = (v) => (v === undefined || v === null || v === '' ? NaN : Number(v));
@@ -584,10 +830,20 @@ export async function 编译时间线(ctx, req = {}) {
   // Extra audio tracks (danmakuVoices, sfx, ambience, bgm, vo_extra) with optional anchorShotId + offsetSec
   const bucketToSection = {
     vo_extra: 'track_vo_main',
+    voice: 'track_vo_main',
+    track_vo_main: 'track_vo_main',
+    vo_cosmic: 'track_vo_cosmic',
+    track_vo_cosmic: 'track_vo_cosmic',
     danmakuVoices: 'track_vo_danmaku',
+    track_vo_danmaku: 'track_vo_danmaku',
+    track_vo_dm: 'track_vo_danmaku',
     sfx: 'track_sfx',
+    track_sfx: 'track_sfx',
     ambience: 'track_ambience',
+    track_amb: 'track_ambience',
+    track_ambience: 'track_ambience',
     bgm: 'track_bgm',
+    track_bgm: 'track_bgm',
   };
   for (const [bucket, items] of Object.entries(timeline.audioTracks || {})) {
     for (const item of items || []) {
@@ -617,8 +873,11 @@ export async function 编译时间线(ctx, req = {}) {
       const safeId = (item.id || path.basename(item.src, path.extname(item.src))).replace(/[^a-zA-Z0-9_-]/g, '_');
       const itemLabel = `外挂音频 ${item.id || safeId}`;
       const explicitAnchor = item.anchorShotId ?? null;
-      const absAt = toFiniteOpt(item.at);
-      const anchorId = explicitAnchor || (!Number.isFinite(absAt) ? (item.shotId ?? null) : null);
+      const rawAbsAt = toFiniteOpt(item.at ?? item.startSec ?? item.start);
+      const anchorId = explicitAnchor || (!Number.isFinite(rawAbsAt) ? (item.shotId ?? null) : null);
+      const absAt = !anchorId && Number.isFinite(rawAbsAt)
+        ? shiftAbsoluteTimestamp(rawAbsAt, Boolean(item.compensateTransitionShift))
+        : rawAbsAt;
       let resolvedAt = Number.isFinite(absAt) ? absAt : 0;
       if (anchorId) {
         const anchorShot = lookupAnchorShot(anchorId, itemLabel);
@@ -638,12 +897,27 @@ export async function 编译时间线(ctx, req = {}) {
       }
       if (effDur <= 1e-6) continue;
 
-      const rel = `assets/${bucket}_${safeId}.wav`;
+      const itemExt = (!usedNorm && useAbs) ? (path.extname(useAbs).toLowerCase() || '.wav') : '.wav';
+      const rel = `assets/${bucket}_${safeId}${itemExt}`;
       const dst = path.join(projDir, rel);
       copyIfChanged(useAbs, dst);
       keepAssetRels.add(rel);
 
       const section = item.track ? resolveVoiceSection(item.track) : (bucketToSection[bucket] || 'track_sfx');
+      if (item.replaceWindow && anchorId && shotById.has(anchorId)) {
+        const targetShot = shotById.get(anchorId);
+        const rw = item.replaceWindow;
+        const ws = Array.isArray(rw) ? Number(rw[0]) : Number(rw.start ?? (resolvedAt - targetShot.at));
+        const we = Array.isArray(rw) ? Number(rw[1]) : Number(rw.end ?? (ws + effDur));
+        if (Number.isFinite(ws) && Number.isFinite(we) && we > ws) {
+          const cs = Math.max(0, Number(ws.toFixed(6)));
+          const ce = Math.min(targetShot.duration, Number(we.toFixed(6)));
+          if (ce > cs) {
+            targetShot.replaceWindows = targetShot.replaceWindows || [];
+            targetShot.replaceWindows.push({ start: cs, end: ce });
+          }
+        }
+      }
       audioEvents.push({
         id: item.id || safeId,
         section,
@@ -657,6 +931,14 @@ export async function 编译时间线(ctx, req = {}) {
         sourceSpeed,
         ...(anchorId ? { anchorShotId: anchorId } : {}),
         volume: Number(item.volume ?? 1),
+        ...(item.fadeIn !== undefined ? { fadeIn: Number(item.fadeIn) } : {}),
+        ...(item.fadeOut !== undefined ? { fadeOut: Number(item.fadeOut) } : {}),
+        ...(item.preset ? { preset: String(item.preset) } : {}),
+        ...(item.pan !== undefined ? { pan: Number(item.pan) } : {}),
+        ...(item.af ? { af: String(item.af) } : {}),
+        ...(item.duckTrigger !== undefined ? { duckTrigger: Boolean(item.duckTrigger) } : {}),
+        ...(item.antiClick !== undefined ? { antiClick: Boolean(item.antiClick) } : {}),
+        ...(item.antiClickMs !== undefined ? { antiClickMs: Number(item.antiClickMs) } : {}),
       });
     }
   }
@@ -674,14 +956,20 @@ export async function 编译时间线(ctx, req = {}) {
       ? lookupAnchorShot(explicitAnchorEnd, `${ovLabel} (endAnchor)`)
       : (endShotId ? shotById.get(endShotId) : null);
 
-    const rawStart = toFiniteOpt(cue.start);
+    const rawStartUnshifted = toFiniteOpt(cue.start);
+    const rawStart = (!explicitAnchorStart && Number.isFinite(rawStartUnshifted))
+      ? shiftAbsoluteTimestamp(rawStartUnshifted, Boolean(cue.compensateTransitionShift))
+      : rawStartUnshifted;
     let start = rawStart;
     if ((explicitAnchorStart || !Number.isFinite(rawStart)) && startShot) {
       const startOff = Number(cue.offsetSec ?? cue.offsetStart ?? cue.offsetIn ?? 0);
       start = Math.max(0, Number((startShot.at + startOff).toFixed(6)));
     }
 
-    const rawEnd = toFiniteOpt(cue.end);
+    const rawEndUnshifted = toFiniteOpt(cue.end);
+    const rawEnd = (!explicitAnchorStart && !explicitAnchorEnd && Number.isFinite(rawEndUnshifted))
+      ? shiftAbsoluteTimestamp(rawEndUnshifted, Boolean(cue.compensateTransitionShift))
+      : rawEndUnshifted;
     const cueDur = toFiniteOpt(cue.duration ?? cue.durationSec);
     const hasOffsetEnd = cue.offsetEnd !== undefined || cue.offsetOut !== undefined;
     const clampToEnd = cue.clampToShotEnd === true
@@ -769,7 +1057,9 @@ export async function 编译时间线(ctx, req = {}) {
               return { ...c, at: Math.max(0, Number((cShot.at + relAt).toFixed(6))) };
             }
             const rawCommentAt = toFiniteOpt(c.at);
-            if (Number.isFinite(rawCommentAt)) return { ...c, at: rawCommentAt };
+            if (Number.isFinite(rawCommentAt)) {
+              return { ...c, at: shiftAbsoluteTimestamp(rawCommentAt, Boolean(c.compensateTransitionShift)) };
+            }
             const cShot = c.shotId ? shotById.get(c.shotId) : wShot;
             const anchor = Number.isFinite(rw.start) ? rw.start : (cShot?.at ?? 0);
             const relAt = Number(c.offsetSec ?? c.offsetAt ?? 0);
@@ -818,16 +1108,48 @@ export async function 编译时间线(ctx, req = {}) {
   }
 
   const overlayPages = [];
+  const complianceFilmPages = [];
   const overlayRenderSpecs = [];
-  const syncRulePath = ctx?.dir ? path.join(ctx.dir, '配置', '同步规则.json') : null;
-  let hudDefaults = {};
-  if (syncRulePath && fs.existsSync(syncRulePath)) {
-    try {
-      hudDefaults = 读JSON(syncRulePath)?.hudDefaults || {};
-    } catch { /* optional project defaults */ }
-  }
+  const hudDefaults = 读取项目同步规则(ctx?.dir)?.hudDefaults || {};
+  const syncRuleCredits = loadProjectCreditsDefaults(ctx?.dir);
+  const complianceResolved = resolveComplianceConfig(timeline, {
+    projDir,
+    syncRuleCredits,
+    totalDuration,
+  });
   for (let i = 0; i < overlaysInput.length; i++) {
     const ov = overlaysInput[i];
+    if (ov.type === 'ai_notice' || ov.type === 'credits_slot') {
+      const isAi = ov.type === 'ai_notice';
+      const pageId = ov.id || (isAi ? 'ov_ai_notice' : 'ov_credits_slot');
+      const pageRel = `pages/${pageId}.html`;
+      const htmlStr = isAi
+        ? renderAiNoticePage({
+            ...ov,
+            text: complianceResolved.aiNoticeText,
+            cues: [complianceResolved.aiNoticeWindow],
+            duration: totalDuration,
+            fps,
+            width,
+            height,
+          })
+        : renderCreditsSlotPage({
+            ...ov,
+            slot: complianceResolved.creditsSlot,
+            items: complianceResolved.creditItems,
+            cues: [complianceResolved.creditsWindow],
+            duration: totalDuration,
+            fps,
+            width,
+            height,
+          });
+      const pageAbs = path.join(projDir, pageRel);
+      fs.mkdirSync(path.dirname(pageAbs), { recursive: true });
+      fs.writeFileSync(pageAbs, htmlStr, 'utf8');
+      keepPageRels.add(pageRel);
+      complianceFilmPages.push({ id: pageId, src: pageRel, at: 0, complianceType: ov.type, pageHash: SHA(htmlStr) });
+      continue;
+    }
     if (ov.type === 'legacy_reference' && ov.sourcePage) {
       const srcPageAbs = path.resolve(projDir, ov.sourcePage);
       if (fs.existsSync(srcPageAbs)) {
@@ -873,28 +1195,28 @@ export async function 编译时间线(ctx, req = {}) {
     let htmlStr = null;
     let windows = [];
     if (ov.type === 'live_hud') {
-      htmlStr = renderLiveHudPage({ ...hudDefaults, ...ov, duration: totalDuration, fps });
+      htmlStr = renderLiveHudPage({ ...hudDefaults, ...ov, duration: totalDuration, fps, width, height });
       windows = (ov.windows || []).map(w => ({
         start: Number(w.start),
         end: Number(w.end),
         backdropBlurPx: w.tuning?.backdropBlurPx ?? ov.tuning?.backdropBlurPx,
       }));
     } else if (ov.type === 'sys_bar') {
-      htmlStr = renderSysBarPage({ ...hudDefaults, ...ov, duration: totalDuration, fps });
+      htmlStr = renderSysBarPage({ ...hudDefaults, ...ov, duration: totalDuration, fps, width, height });
       windows = (ov.cues || []).map(c => ({
         start: Number(c.start),
         end: Number(c.end),
         backdropBlurPx: c.tuning?.backdropBlurPx ?? ov.tuning?.backdropBlurPx,
       }));
     } else if (ov.type === 'loc_badge') {
-      htmlStr = renderLocBadgePage({ ...ov, duration: totalDuration, fps });
+      htmlStr = renderLocBadgePage({ ...ov, duration: totalDuration, fps, width, height });
       windows = (ov.cues || []).map(c => ({
         start: Number(c.start),
         end: Number(c.end),
         backdropBlurPx: c.tuning?.backdropBlurPx ?? ov.tuning?.backdropBlurPx,
       }));
     } else if (ov.type === 'parallax_25d') {
-      htmlStr = renderParallax25dPage({ ...ov, duration: totalDuration, fps });
+      htmlStr = renderParallax25dPage({ ...ov, duration: totalDuration, fps, width, height });
       windows = (ov.cues || []).map(c => ({
         start: Number(c.start),
         end: Number(c.end),
@@ -1021,7 +1343,45 @@ export async function 编译时间线(ctx, req = {}) {
       duration: dur,
       speed: 1,
       volume: cue.volume,
+      antiClick: false,
     });
+  }
+
+  // Auto-mount 2026 mandatory compliance overlays (AI generation notice every episode + main-creator credits slot on Ep1/Finale)
+  if (complianceResolved.aiNoticeEnabled && !complianceFilmPages.some(p => p.complianceType === 'ai_notice')) {
+    const pageId = 'ov_ai_notice';
+    const pageRel = `pages/${pageId}.html`;
+    const htmlStr = renderAiNoticePage({
+      text: complianceResolved.aiNoticeText,
+      cues: [complianceResolved.aiNoticeWindow],
+      duration: totalDuration,
+      fps,
+      width,
+      height,
+    });
+    const pageAbs = path.join(projDir, pageRel);
+    fs.mkdirSync(path.dirname(pageAbs), { recursive: true });
+    fs.writeFileSync(pageAbs, htmlStr, 'utf8');
+    keepPageRels.add(pageRel);
+    complianceFilmPages.push({ id: pageId, src: pageRel, at: 0, complianceType: 'ai_notice', pageHash: SHA(htmlStr) });
+  }
+  if (complianceResolved.creditsEnabled && !complianceFilmPages.some(p => p.complianceType === 'credits_slot')) {
+    const pageId = 'ov_credits_slot';
+    const pageRel = `pages/${pageId}.html`;
+    const htmlStr = renderCreditsSlotPage({
+      slot: complianceResolved.creditsSlot,
+      items: complianceResolved.creditItems,
+      cues: [complianceResolved.creditsWindow],
+      duration: totalDuration,
+      fps,
+      width,
+      height,
+    });
+    const pageAbs = path.join(projDir, pageRel);
+    fs.mkdirSync(path.dirname(pageAbs), { recursive: true });
+    fs.writeFileSync(pageAbs, htmlStr, 'utf8');
+    keepPageRels.add(pageRel);
+    complianceFilmPages.push({ id: pageId, src: pageRel, at: 0, complianceType: 'credits_slot', pageHash: SHA(htmlStr) });
   }
 
   // Cleanup orphan assets/pages from earlier builds
@@ -1039,8 +1399,12 @@ export async function 编译时间线(ctx, req = {}) {
     'track_ambience',
     'track_bgm',
   ];
-  const overlaySectionHtml = overlayPages.length
-    ? `<section id="layer_overlays">\n${overlayPages.map(p => `  <iframe id="${p.id}" src="${p.src}" at="${Number(p.at ?? 0).toFixed(3)}"></iframe>`).join('\n')}\n</section>\n`
+  const allFilmOverlayIframes = [...overlayPages, ...complianceFilmPages];
+  const overlaySectionHtml = allFilmOverlayIframes.length
+    ? `<section id="layer_overlays">\n${allFilmOverlayIframes.map(p => {
+        const compAttr = p.complianceType ? ` data-compliance="${p.complianceType}"` : '';
+        return `  <iframe id="${p.id}" src="${p.src}" at="${Number(p.at ?? 0).toFixed(3)}"${compAttr}></iframe>`;
+      }).join('\n')}\n</section>\n`
     : '';
   const mainVideoHtml = [
     '<section id="track_main_picture">',
@@ -1048,7 +1412,12 @@ export async function 编译时间线(ctx, req = {}) {
       const spdAttr = Math.abs(s.speed - 1) > 0.001 ? ` speed="${s.speed}"` : '';
       const audAttr = s.muted ? ' muted' : ` volume="${s.volume}"`;
       const silentAttr = s.silentOk ? ' data-silent-ok="true"' : '';
-      return `  <video id="${s.id}" src="${s.assetRel}#t=${s.clipIn.toFixed(3)},${s.clipOut.toFixed(3)}" at="${s.at.toFixed(3)}"${spdAttr}${audAttr}${silentAttr}></video>`;
+      const ambientAttr = s.ambientOnly ? ' data-ambient-only="true"' : '';
+      const trAttr = s.transitionIn ? ` data-transition-in="${s.transitionIn.rawType}:${s.transitionIn.durationSec}"` : '';
+      const rwAttr = Array.isArray(s.replaceWindows) && s.replaceWindows.length > 0
+        ? ` data-replace-windows="${s.replaceWindows.map(w => `${Number(w.start).toFixed(3)}-${Number(w.end).toFixed(3)}`).join(',')}"`
+        : '';
+      return `  <video id="${s.id}" src="${s.assetRel}#t=${s.clipIn.toFixed(3)},${s.clipOut.toFixed(3)}" at="${s.at.toFixed(3)}"${spdAttr}${audAttr}${silentAttr}${ambientAttr}${trAttr}${rwAttr}></video>`;
     }),
     '</section>',
   ].join('\n');
@@ -1056,9 +1425,10 @@ export async function 编译时间线(ctx, req = {}) {
   const audioSectionsHtml = sectionOrder.map(sec => {
     const items = audioEvents.filter(a => a.section === sec);
     if (!items.length) return '';
-    return `<section id="${sec}">\n${items.map(a =>
-      `  <audio id="${a.id}" src="${a.srcRel}#t=${a.in.toFixed(3)},${a.out.toFixed(3)}" at="${a.at.toFixed(3)}" volume="${a.volume.toFixed(2)}"></audio>`
-    ).join('\n')}\n</section>`;
+    return `<section id="${sec}">\n${items.map(a => {
+      const spdAttr = Math.abs((a.speed ?? 1) - 1) > 0.001 ? ` speed="${a.speed}"` : '';
+      return `  <audio id="${a.id}" src="${a.srcRel}#t=${a.in.toFixed(3)},${a.out.toFixed(3)}" at="${a.at.toFixed(3)}"${spdAttr} volume="${a.volume.toFixed(2)}"></audio>`;
+    }).join('\n')}\n</section>`;
   }).filter(Boolean).join('\n');
 
   const filmHtml = `<!doctype html>
@@ -1080,15 +1450,97 @@ ${audioSectionsHtml}
   const resolvedManualSubs = (timeline.subtitles || [])
     .map((sub, idx) => resolveCueWindow(sub, null, 'subtitle', false, `字幕 #${idx + 1}`))
     .filter(sub => Number.isFinite(sub.start) && Number.isFinite(sub.end) && sub.end > sub.start);
-  const finalSubs = (resolvedManualSubs.length ? resolvedManualSubs : autoSubs)
-    .slice()
-    .sort((a, b) => a.start - b.start);
+  const baseSubs = (resolvedManualSubs.length ? resolvedManualSubs : autoSubs).slice();
+  // Auto-fill standard Chinese subtitles when foreignSigns / lyricCues / dialect voice provide zhText
+  const shotWinById = new Map(solvedShots.map(s => [s.id, { start: s.at, end: s.endAt }]));
+  const mandatoryCues = collectMandatoryChineseSubtitleCues(timeline, shotWinById, {
+    resolvedAudioEvents: audioEvents,
+    shiftAbsoluteTimestamp,
+  });
+  for (const reqCue of mandatoryCues) {
+    if (!reqCue.zhText) continue;
+    const cueSpan = Math.max(0.05, reqCue.end - reqCue.start);
+    const effectiveReqSpan = Math.max(0.1, cueSpan - Math.min(0.30, cueSpan * 0.22));
+    const computeMatchedCover = () => {
+      const ovs = [];
+      for (const s of baseSubs) {
+        if (!subtitleMatchesMandatoryCue(s, reqCue)) continue;
+        const os = Math.max(reqCue.start, s.start);
+        const oe = Math.min(reqCue.end, s.end);
+        if (oe > os) ovs.push([os, oe]);
+      }
+      ovs.sort((a, b) => a[0] - b[0]);
+      const merged = [];
+      for (const [s, e] of ovs) {
+        const last = merged[merged.length - 1];
+        if (last && s <= last[1] + 0.16) last[1] = Math.max(last[1], e);
+        else merged.push([s, e]);
+      }
+      return merged.reduce((acc, [s, e]) => acc + (e - s), 0);
+    };
+    if (computeMatchedCover() + 1e-4 >= effectiveReqSpan) continue;
+
+    const overlappingHost = baseSubs.find(
+      s => Math.min(reqCue.end, s.end) - Math.max(reqCue.start, s.start) >= cueSpan * 0.65,
+    );
+    const bindId = reqCue.eventId || reqCue.sourceId;
+    if (overlappingHost && normalizeSubtitleMatchText(overlappingHost.text)) {
+      const hostOv = Math.min(reqCue.end, overlappingHost.end) - Math.max(reqCue.start, overlappingHost.start);
+      const nextStart = Math.min(overlappingHost.start, reqCue.start);
+      const nextEnd = Math.max(overlappingHost.end, reqCue.end);
+      const collidesNeighbor = baseSubs.some(
+        other => other !== overlappingHost && Math.min(nextEnd, other.end) - Math.max(nextStart, other.start) > 0.02,
+      );
+      overlappingHost.text = `${overlappingHost.text}\\N${reqCue.zhText}`;
+      if (!overlappingHost.cueId) overlappingHost.cueId = bindId;
+      if (hostOv + 1e-4 < effectiveReqSpan) {
+        if (!collidesNeighbor) {
+          overlappingHost.start = nextStart;
+          overlappingHost.end = nextEnd;
+        } else {
+          if (overlappingHost.start - reqCue.start > 0.18) {
+            baseSubs.push({
+              start: reqCue.start,
+              end: overlappingHost.start - 0.04,
+              text: reqCue.zhText,
+              cueId: bindId,
+              style: 'main',
+            });
+          }
+          if (reqCue.end - overlappingHost.end > 0.18) {
+            baseSubs.push({
+              start: overlappingHost.end + 0.04,
+              end: reqCue.end,
+              text: reqCue.zhText,
+              cueId: bindId,
+              style: 'main',
+            });
+          }
+        }
+      }
+    } else {
+      baseSubs.push({
+        start: reqCue.start,
+        end: reqCue.end,
+        text: reqCue.zhText,
+        cueId: bindId,
+        style: 'main',
+      });
+    }
+  }
+  const rawFinalSubs = baseSubs.sort((a, b) => a.start - b.start);
+  const shotCutPoints = solvedShots.slice(1).filter(s => !s.transitionIn).map(s => s.at);
+  const finalSubs = sanitizeSubtitlesForProHygiene(rawFinalSubs, {
+    cutPoints: shotCutPoints,
+    fps,
+    options: timeline.subtitleOptions || null,
+  });
   const exportsDir = path.join(projDir, 'exports');
   fs.mkdirSync(exportsDir, { recursive: true });
   const epBase = timeline.episodeId || path.basename(projDir);
   const assRel = `exports/${epBase}_1080p_手机字幕.ass`;
   const vttRel = `exports/${epBase}_1080p_手机字幕.vtt`;
-  fs.writeFileSync(path.join(projDir, assRel), buildAssContent(timeline.title || epBase, finalSubs, timeline.subtitleStyle || {}), 'utf8');
+  fs.writeFileSync(path.join(projDir, assRel), buildAssContent(timeline.title || epBase, finalSubs, timeline.subtitleStyle || {}, { width, height }), 'utf8');
   fs.writeFileSync(path.join(projDir, vttRel), buildVttContent(finalSubs), 'utf8');
 
   // Defect handoff pack (Markdown + CSV + JSON + clips + FCP7 XML + EDL)
@@ -1099,7 +1551,8 @@ ${audioSectionsHtml}
 
   for (const d of defects) {
     if (d.voiceAbs && fs.existsSync(d.voiceAbs)) {
-      copyIfChanged(d.voiceAbs, path.join(clipsDir, `${d.id}_voice.wav`));
+      const vExt = path.extname(d.voiceAbs) || '.wav';
+      copyIfChanged(d.voiceAbs, path.join(clipsDir, `${d.id}_voice${vExt}`));
     }
     if (d.rawVideoAbs && fs.existsSync(d.rawVideoAbs)) {
       copyIfChanged(d.rawVideoAbs, path.join(clipsDir, `${d.id}_raw${path.extname(d.rawVideoAbs)}`));
@@ -1114,7 +1567,7 @@ ${audioSectionsHtml}
     smpteIn: formatSmpte(d.at, fps),
     smpteOut: formatSmpte(d.endAt, fps),
     reason: d.defectReason,
-    voiceClip: d.voiceAbs ? `clips/${d.id}_voice.wav` : '',
+    voiceClip: d.voiceAbs ? `clips/${d.id}_voice${path.extname(d.voiceAbs) || '.wav'}` : '',
     rawVideoClip: d.rawVideoAbs && fs.existsSync(d.rawVideoAbs) ? `clips/${d.id}_raw${path.extname(d.rawVideoAbs)}` : '',
   }));
   fs.writeFileSync(path.join(defectDir, 'defect_manifest.json'), JSON.stringify(defectManifest, null, 2) + '\n', 'utf8');
@@ -1157,10 +1610,25 @@ ${audioSectionsHtml}
   );
   fs.writeFileSync(path.join(defectDir, 'timeline.edl'), buildEdlContent(timeline.title || epBase, fps, solvedShots), 'utf8');
 
+  let complianceAssRel = null;
+  const complianceAssText = buildComplianceAssContent({
+    title: timeline.title || epBase,
+    width,
+    height,
+    complianceResolved,
+  });
+  if (complianceAssText) {
+    complianceAssRel = '.pipeline-cache/compliance_overlays.ass';
+    const complianceAssAbs = path.join(projDir, complianceAssRel);
+    fs.mkdirSync(path.dirname(complianceAssAbs), { recursive: true });
+    fs.writeFileSync(complianceAssAbs, complianceAssText, 'utf8');
+  }
+
   // Persist compiled_plan.json for renderer
   const compiledPlan = {
     schemaVersion: '1.0',
     timelineSha256: 文件摘要(timelinePath).sha256,
+    mediaDigest: computeTimelineMediaDigest(projDir, timeline, ctx?.dir),
     episodeId: epBase,
     title: timeline.title || epBase,
     fps,
@@ -1169,11 +1637,16 @@ ${audioSectionsHtml}
     totalDuration,
     totalFrames,
     loudnessTargetLufs: Number(timeline.loudnessTargetLufs ?? -14),
+    audioMix: timeline.audioMix || null,
+    postGrade: timeline.postGrade || null,
     assRel,
     vttRel,
+    complianceAssRel,
+    compliance2026: complianceResolved,
     solvedShots,
     audioEvents,
     overlayPages,
+    complianceFilmPages,
     overlayRenderSpecs,
     locBadgeCues,
     subtitleCount: finalSubs.length,
@@ -1182,9 +1655,20 @@ ${audioSectionsHtml}
   fs.mkdirSync(path.dirname(compiledPlanPath), { recursive: true });
   fs.writeFileSync(compiledPlanPath, JSON.stringify(compiledPlan, null, 2) + '\n', 'utf8');
 
-  const qcReport = auditOpenFilmProjectDir(projDir);
-  if (qcReport.状态 !== 'passed') {
-    throw new Error(`编译后 OpenFilm 体检未通过: ${qcReport.错误.join('; ')}`);
+  if (totalTransitionOverlapFrames > 0 && unanchoredPostTransitionCount > 0 && !compensateAbsForTr) {
+    const cumSec = (totalTransitionOverlapFrames / fps).toFixed(3);
+    compileWarnings.push(
+      `叠化转场绝对时码偏移提示: 本集 transitionIn 累计重叠缩短时间轴 ${cumSec}s，发现 ${unanchoredPostTransitionCount} 处转场后事件使用未绑 anchorShotId 的绝对秒数（若按未叠化粗剪秒数填写，请改绑 anchorShotId + offsetSec 或在 timeline.json 顶层开启 compensateAbsoluteAtForTransitions: true）`,
+    );
+  }
+
+  let qcWarnings = [];
+  if (!req.跳过体检) {
+    const qcReport = auditOpenFilmProjectDir(projDir, { tier: req.档位 });
+    if (qcReport.状态 !== 'passed') {
+      throw new Error(`编译后 OpenFilm 体检未通过: ${qcReport.错误.join('; ')}`);
+    }
+    qcWarnings = qcReport.警告;
   }
 
   return {
@@ -1201,6 +1685,6 @@ ${audioSectionsHtml}
     自动UI音效数: uiSfxCues.length,
     字幕条数: finalSubs.length,
     交接包目录: defectDir,
-    体检警告: [...uiWarnings, ...qcReport.警告],
+    体检警告: [...compileWarnings, ...uiWarnings, ...qcWarnings],
   };
 }

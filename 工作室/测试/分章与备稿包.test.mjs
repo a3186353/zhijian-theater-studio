@@ -139,7 +139,7 @@ test('分章导出、批量建章、编剧备稿包防剧透切片与设定同�
       'utf8',
     );
 
-    fs.writeFileSync(path.join(roleDir, '01_林野.md'), '---\nname: "林野"\n---\n# 林野｜静态卡\n> 统一归口 [STATE-001](../STATE-001.md)\n\n| 字段 | 内容 |\n| --- | --- |\n| **身份定位** | 男主；Ch31获得折叠堡垒绝密能力。 |\n', 'utf8');
+    fs.writeFileSync(path.join(roleDir, '01_林野.md'), '---\nname: "林野"\n---\n# 林野｜静态卡\n> 统一归口 [STATE-001](../STATE-001.md)\n\n| 字段 | 内容 |\n| --- | --- |\n| **身份定位** | 男主（参见 [主线](../PLOT-001_主线.md#主线)）；Ch31获得折叠堡垒绝密能力。 |\n', 'utf8');
     fs.writeFileSync(path.join(roleDir, '02_阿青.md'), '# 阿青｜静态卡\n女二。', 'utf8');
     fs.writeFileSync(path.join(roleDir, '03_反派大妖.md'), '# 反派大妖｜静态卡\n第10章出场。', 'utf8');
 
@@ -153,6 +153,8 @@ test('分章导出、批量建章、编剧备稿包防剧透切片与设定同�
     assert.ok(pack.命中高潮预警.some(w => w.includes('第 2 章')));
 
     const packMd = fs.readFileSync(path.join(project, '生产过程/制作准备/EP2备稿.md'), 'utf8');
+    assert.match(packMd, /^## 【必看预警】命中「先问后写」关键高潮\/大场面$/m);
+    assert.match(packMd, /^> - 须主动提请用户定调：写实还是爽燃$/m);
     assert.match(packMd, /零点上传/);
     assert.match(packMd, /基础识别第1章取得/);
     assert.doesNotMatch(packMd, /超凡一击第48章取得/);
@@ -173,11 +175,17 @@ test('分章导出、批量建章、编剧备稿包防剧透切片与设定同�
     assert.match(packMd, /\[L5\] 林野与阿青在山洞里生起火堆。/);
     assert.doesNotMatch(packMd, /\*\*\[\*\*1\*\*/);
     assert.doesNotMatch(packMd, /STATE-001\)\r?\n/);
+    assert.match(packMd, /\[主线\]\(\.\.\/\.\.\/制作资料\/剧情与设定\/PLOT-001_主线\.md#主线\)/, '备稿包拼接后应自动将设定内相对链接重写为相对输出目录的路径');
     assert.doesNotMatch(packMd, /折叠堡垒绝密能力/, '角色卡内超过maxCh的后期剧透必须被屏蔽');
     assert.match(packMd, /仅供下集衔接防撞车/);
-    // 未命中 --上集 时严禁静默兜底最后一行
-    const packMissState = cli('编剧 备稿包', ['--章', '2', '--上集', 'EP99']);
-    assert.match(packMissState.备稿正文, /已拒绝静默兜底最后一行/);
+    // 未命中 --上集 时严禁静默兜底最后一行并直接硬阻断出包
+    const missRes = spawnSync(
+      process.execPath,
+      [path.join(temp, '工作室/入口/工作室.mjs'), '编剧', '备稿包', '--项目', id, '--json', '--章', '2', '--上集', 'EP99'],
+      { cwd: base, encoding: 'utf8' },
+    );
+    assert.equal(missRes.status, 1, '非首集未精确命中上集必须以退出码 1 硬阻断');
+    assert.match(missRes.stderr || missRes.stdout, /已拒绝静默兜底最后一行/);
 
     // 5. 验证 PLOT-001 多版本去重、第 3 列章节高潮识别，以及 WORLD-001 表格/样例 [第N章] 防剧透
     fs.writeFileSync(
@@ -208,13 +216,27 @@ test('分章导出、批量建章、编剧备稿包防剧透切片与设定同�
     );
     fs.writeFileSync(
       path.join(settingDir, 'PLOT-001_剧情主线_2.0.0.md'),
-      '# 主线 v2\n\n| 编号 | 对应集数锚点 | 原著章节与高潮 / 大场面 | 已有资产基础 | 须主动提请主人定调的问题 |\n| --- | --- | --- | --- | --- |\n| **NEW2** | **EP02** | **第 2 章《新版五列山洞高潮》** | 无 | 五列识别验证 |\n',
+      [
+        '# 主线 v2',
+        '',
+        '| 编号 | 对应集数锚点 | 原著章节与高潮 / 大场面 | 已有资产基础 | 须主动提请主人定调的问题 |',
+        '| --- | --- | --- | --- | --- |',
+        '| **NEW2** | **EP02** | **第 2 章《新版五列山洞高潮》** | 无 | 灯色待定；**【场景裁定】** 使用原山洞 |',
+        '| **Q2** | **EP02** | **第 2 章《山洞反打》** | 无 | **【最终裁定】** 保留山洞，洞外是否下雨？ |',
+        '| **Q2B** | **EP02** | **第 2 章《山洞灯效》** | 无 | **【场景已定调】** 使用原山洞；灯色待定。 |',
+        '| **LOCK4** | **EP04** | **第 4 章《营地转折》** | 无 | **【雨夜方案裁定】** 保留窗光与台词「谁在门外？」。 |',
+      ].join('\n'),
       'utf8',
     );
     const packV2 = cli('编剧 备稿包', ['--章', '2', '--上集', 'EP01', '--输出', '生产过程/制作准备/EP2备稿V2.md']);
     assert.ok(packV2.命中高潮预警.some(w => w.includes('新版五列山洞高潮') && w.includes('EP02')));
     assert.ok(!packV2.命中高潮预警.some(w => w.includes('旧版山洞')));
     const packV2Md = fs.readFileSync(path.join(project, '生产过程/制作准备/EP2备稿V2.md'), 'utf8');
+    assert.match(packV2Md, /^## 【必看预警】命中「先问后写」关键高潮\/大场面$/m);
+    const mixedLabel = '> - 部分已裁定／其余待定调（已裁定项直接执行，未裁定项须提请用户定调）：';
+    assert.ok(packV2Md.split('\n').includes(mixedLabel + '灯色待定；**【场景裁定】** 使用原山洞'));
+    assert.ok(packV2Md.split('\n').includes(mixedLabel + '**【最终裁定】** 保留山洞，洞外是否下雨？'));
+    assert.ok(packV2Md.split('\n').includes(mixedLabel + '**【场景已定调】** 使用原山洞；灯色待定。'));
     assert.doesNotMatch(packV2Md, /高危目标 310kg/);
     assert.doesNotMatch(packV2Md, /第12章大后期 9999 分/);
     assert.match(packV2Md, /第1章初始 0 分/);
@@ -290,7 +312,15 @@ test('分章导出、批量建章、编剧备稿包防剧透切片与设定同�
       '# Ch004 第4章 遇险\n\n<!-- ORIGINAL_BODY_START -->\n第4章 遇险\n直播间里的主持紧急播报现场。\n',
       'utf8',
     );
+    fs.writeFileSync(
+      path.join(settingDir, 'STATE-001_状态.md'),
+      '# 状态\n\n| 集 | 入 | 出 | 集末外观与道具结余 |\n| --- | --- | --- | --- |\n| **第 1 集** | 开篇 | 入林 | 旧铁勺在手 |\n| **第 3 集** | 远行 | 抵营 | 火把在手 |\n',
+      'utf8',
+    );
     const packCh4 = cli('编剧 备稿包', ['--章', '4', '--上集', 'EP03']);
+    assert.match(packCh4.备稿正文, /^## 【必看基准】已锁定拍板关键高潮\/大场面$/m);
+    assert.match(packCh4.备稿正文, /^> - 已锁定拍板裁定（直接按此执行，勿重复请示）：\*\*【雨夜方案裁定】\*\* 保留窗光与台词「谁在门外？」。$/m);
+    assert.doesNotMatch(packCh4.备稿正文, /【必看预警】|须主动提请用户定调/);
     assert.ok(packCh4.命中角色.includes('高菁菁'), `expected 高菁菁 in ${JSON.stringify(packCh4.命中角色)}`);
     assert.match(packCh4.备稿正文, /T3 规则条款|T3规则已生效/);
     assert.doesNotMatch(packCh4.备稿正文, /第五章后期禁止泄漏条目/);

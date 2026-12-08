@@ -434,7 +434,7 @@ function splitFourViewOutputs({ origPath, blurPath, outDir, prefix, cols, W, H, 
     execFileSync(ffmpeg, [
       '-y', '-v', 'error',
       '-i', s.src,
-      '-vf', `crop=${s.crop.w}:${s.crop.h}:${s.crop.x}:${s.crop.y}`,
+      '-vf', `format=rgb24,crop=${s.crop.w}:${s.crop.h}:${s.crop.x}:${s.crop.y}`,
       '-frames:v', '1',
       s.file,
     ]);
@@ -500,6 +500,17 @@ export function makeVideoSafeFourView({
   }
   const absIn = path.resolve(inputPath);
   const absOut = path.resolve(outputPath || defaultOutputPath(absIn));
+  const normCmp = p => (process.platform === 'win32' ? p.toLowerCase() : p);
+  let realIn = absIn;
+  let realOut = absOut;
+  try { realIn = fs.realpathSync(absIn); } catch {}
+  if (fs.existsSync(absOut)) {
+    try { realOut = fs.realpathSync(absOut); } catch {}
+  }
+  const isSameFile = normCmp(absIn) === normCmp(absOut) || normCmp(realIn) === normCmp(realOut);
+  if (isSameFile) {
+    throw new Error(`输出路径禁止与输入原图相同（防止覆盖或异常回滚误删清晰四视图母版）: ${absOut}`);
+  }
   const { ffmpeg, ffprobe } = resolveMediaTools();
   const { width: W, height: H } = probeImageSize(absIn, ffprobe);
   const origRgb = decodeRgb24(absIn, ffmpeg);
@@ -513,6 +524,10 @@ export function makeVideoSafeFourView({
   const filterComplex = `split[a][b];[b]gblur=sigma=${usedSigma}[blur];color=c=black:s=${W}x${H}:r=1,format=gray,geq=lum='${lumExpr}'[mask];[blur][mask]alphamerge[bmask];[a][bmask]overlay=shortest=1:format=rgb`;
 
   fs.mkdirSync(path.dirname(absOut), { recursive: true });
+  const tmpOut = path.join(
+    path.dirname(absOut),
+    `.tmp_4view_${process.pid}_${Date.now()}_${path.basename(absOut)}`,
+  );
   let diff;
   try {
     execFileSync(ffmpeg, [
@@ -520,14 +535,14 @@ export function makeVideoSafeFourView({
       '-i', absIn,
       '-filter_complex', filterComplex,
       '-frames:v', '1',
-      absOut,
+      tmpOut,
     ]);
 
-    const outSizeInfo = probeImageSize(absOut, ffprobe);
+    const outSizeInfo = probeImageSize(tmpOut, ffprobe);
     if (outSizeInfo.width !== W || outSizeInfo.height !== H) {
       throw new Error(`分辨率漂移: ${W}x${H} -> ${outSizeInfo.width}x${outSizeInfo.height}`);
     }
-    const outRgb = decodeRgb24(absOut, ffmpeg);
+    const outRgb = decodeRgb24(tmpOut, ffmpeg);
     diff = verifyPixelDiff(origRgb, outRgb, W, H, plan);
     if (diff.leftMaxDiff !== 0 || diff.backMaxDiff !== 0) {
       throw new Error(`保护区像素受损! leftMaxDiff=${diff.leftMaxDiff}, backMaxDiff=${diff.backMaxDiff}`);
@@ -535,9 +550,9 @@ export function makeVideoSafeFourView({
     if (diff.frontChanged === 0 || diff.sideChanged === 0) {
       throw new Error(`目标小脸未生效! frontChanged=${diff.frontChanged}, sideChanged=${diff.sideChanged}`);
     }
-  } catch (err) {
-    fs.rmSync(absOut, { force: true });
-    throw err;
+    fs.renameSync(tmpOut, absOut);
+  } finally {
+    fs.rmSync(tmpOut, { force: true });
   }
 
   if (previewPath) {

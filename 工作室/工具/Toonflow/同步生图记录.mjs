@@ -115,8 +115,14 @@ function safeIdentifier(value) {
 
 function upstreamId(record) {
   const receipt = record.checkpoint?.providerData;
-  if (record.request?.providerId !== 'apiMart' || receipt?.kind !== 'media' || receipt.mediaType !== 'image'
-    || receipt.model !== record.request.modelId || !['1', '2'].includes(receipt.region)) return '';
+  const isApiMart = record.request?.providerId === 'apiMart'
+    && receipt?.kind === 'media'
+    && receipt.mediaType === 'image'
+    && receipt.model === record.request.modelId
+    && ['1', '2'].includes(receipt.region);
+  const isLocalResumable = (record.request?.providerId === 'newApiImageResumable' || typeof receipt?.brokerUrl === 'string')
+    && typeof receipt?.taskId === 'string';
+  if (!isApiMart && !isLocalResumable) return '';
   const value = receipt.taskId;
   return typeof value === 'string' && /^[a-z0-9][a-z0-9_-]{0,127}$/i.test(value) && !/^sk-/i.test(value) ? value : '';
 }

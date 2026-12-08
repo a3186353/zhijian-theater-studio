@@ -9,6 +9,10 @@ if (-not $Workspace) {
     throw "请通过 -Workspace 传入当前剧目的 Toonflow 工作区目录，例如：-Workspace '项目\<编号>\生产过程\制作准备\Toonflow工作区'"
 }
 $workspacePath = (Resolve-Path -LiteralPath $Workspace).ProviderPath
+$resolvedRealWorkspace = & node.exe -e "console.log(require('node:fs').realpathSync(process.argv[1]))" $workspacePath 2>$null
+if ($LASTEXITCODE -eq 0 -and $resolvedRealWorkspace) {
+    $workspacePath = $resolvedRealWorkspace.Trim()
+}
 $installPath = (Resolve-Path -LiteralPath $InstallRoot).ProviderPath
 $binPath = Join-Path $installPath 'app\bin'
 $startupExe = Join-Path $installPath 'app\Resources\app\startupLauncher.exe'
@@ -32,8 +36,9 @@ function Get-ToonflowLauncher {
 # 同一工作区的同步器共用一个临时互斥锁。启动进程退出时系统会释放锁。
 $sha256 = [System.Security.Cryptography.SHA256]::Create()
 try {
+    $normWorkspaceKeySource = $workspacePath.TrimEnd('\', '/').ToLowerInvariant()
     $workspaceKey = [BitConverter]::ToString($sha256.ComputeHash(
-        [Text.Encoding]::UTF8.GetBytes($workspacePath.ToLowerInvariant())
+        [Text.Encoding]::UTF8.GetBytes($normWorkspaceKeySource)
     )).Replace('-', '')
 } finally {
     $sha256.Dispose()

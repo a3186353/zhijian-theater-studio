@@ -1,6 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+
+const STORAGE_REPO_ROOT = fileURLToPath(new URL('../../', import.meta.url));
 
 export class 工作室错误 extends Error {
   constructor(代码, 消息, 详情 = {}) {
@@ -32,8 +35,76 @@ export function 本地路径(base, relative) {
   }
   return current;
 }
+export function 安全输出路径(projectDir, outSpec) {
+  const raw = String(outSpec ?? '').trim();
+  if (!raw) return null;
+  if (!path.isAbsolute(raw)) return 本地路径(projectDir, raw);
+  const abs = path.resolve(raw);
+  const relToRepo = path.relative(STORAGE_REPO_ROOT, abs).replace(/\\/g, '/');
+  if (!relToRepo.startsWith('..') && !path.isAbsolute(relToRepo)) {
+    const parts = relToRepo.split('/').filter(Boolean);
+    const topLower = (parts[0] || '').toLowerCase();
+    if (parts.length <= 1 || ['.git', '.agents', '工作室', '配置', 'docs'].includes(topLower)) {
+      throw Error(`输出路径禁止覆写仓库受控代码或规则目录：${relToRepo}`);
+    }
+  }
+  return abs;
+}
+
 export function 读JSON(file) {
   return JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/u, ''));
+}
+
+/**
+ * 统一解析项目内相对输入路径（自动兼容绝对路径、`./` 前缀与 `项目/<编号>/...` 带前缀相对路径）。
+ */
+export function 解析项目输入路径(projectDir, inputPath, emptyMessage = '请指定有效的文件路径。') {
+  if (!inputPath || !String(inputPath).trim()) throw Error(emptyMessage);
+  const raw = String(inputPath).trim();
+  if (path.isAbsolute(raw)) return path.resolve(raw);
+  const norm = raw.replace(/\\/g, '/').replace(/^\.\//u, '');
+  const projPrefix = `项目/${path.basename(projectDir)}/`;
+  if (norm.toLowerCase().startsWith(projPrefix.toLowerCase())) {
+    return 本地路径(projectDir, norm.slice(projPrefix.length));
+  }
+  return 本地路径(projectDir, raw);
+}
+
+/**
+ * 无状态提取文本中所有匹配正则的去重结果（自动补齐 `g` 标志，不污染原正则 `lastIndex`）。
+ */
+export function collectUniqueMatches(text, re) {
+  const src = String(text ?? '');
+  if (!src || !re) return [];
+  const seen = new Set();
+  const out = [];
+  const globalRe = new RegExp(re.source, re.flags.includes('g') ? re.flags : `${re.flags}g`);
+  for (const m of src.matchAll(globalRe)) {
+    const s = m[0].trim();
+    if (s && !seen.has(s)) {
+      seen.add(s);
+      out.push(s);
+    }
+  }
+  return out;
+}
+
+/**
+ * 统一读取 `项目/<编号>/配置/同步规则.json`（`strict: true` 时 JSON 语法损坏直接抛错）。
+ */
+export function 读取项目同步规则(projectDir, { strict = false } = {}) {
+  if (!projectDir) return {};
+  const policyPath = path.join(projectDir, '配置', '同步规则.json');
+  if (!fs.existsSync(policyPath)) return {};
+  try {
+    const parsed = 读JSON(policyPath);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch (err) {
+    if (strict) {
+      throw new Error(`项目同步规则 JSON 解析失败 (${policyPath}): ${err.message}`);
+    }
+    return {};
+  }
 }
 export function 文件摘要(file) {
   if (!fs.lstatSync(file).isFile()) throw Error('需要普通文件：' + file);

@@ -1,8 +1,25 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { 本地路径, SHA } from './存储.mjs';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { 本地路径, SHA, 安全输出路径 } from './存储.mjs';
 import { 登记, 保存, 精确版本, 采用版本 } from './资产.mjs';
+import {
+  analyzeLedgerRowLifecycle,
+  collectUnlockedCampStages,
+  compareAssetIds,
+  containsFutureChapterRef,
+  detectShadowSettingFiles,
+  extractChapterRanges,
+  isPreFilledUnshotStateRow,
+  loadAdoptedStateLedger,
+  matchesEpisodeBoundary,
+  naturalCompare,
+  parseEpisodeNumber,
+  parseZhOrArabicInt,
+  resolvePrevEpisodeFromLedger,
+  validateStateLedgerSchema,
+  ZH_OR_ARABIC_NUM_PATTERN,
+} from './连戏与批处理门禁.mjs';
 
 const REPO_ROOT = fileURLToPath(new URL('../../', import.meta.url));
 
@@ -10,21 +27,74 @@ function 解析知识卡编号列表(spec) {
   if (spec == null || String(spec).trim() === '') return [];
   const nums = [];
   const seen = new Set();
-  for (const raw of String(spec).split(/[,，\s]+/u)) {
-    const clean = raw.trim().replace(/^卡/u, '');
-    if (!clean) continue;
-    const m = clean.match(/^0*(\d+)$/u);
+  const normalized = String(spec)
+    .replace(/卡\s+(?=\d)/gu, '卡')
+    .replace(/(\d)\s*([—\-–~至])\s*(?:卡\s*)?(?=\d)/gu, '$1$2');
+  for (const raw of normalized.split(/[,，、;；\s]+/u)) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const clean = trimmed.replace(/^卡\s*/u, '');
+    if (!clean) throw Error(`无效的知识卡编号: ${raw}`);
+    const m = clean.match(/^0*(\d+)(?:[—\-–~至]0*(\d+))?$/u);
     if (!m) throw Error(`无效的知识卡编号: ${raw}`);
-    const id = `卡 ${String(Number(m[1])).padStart(2, '0')}`;
-    if (!seen.has(id)) {
+    const start = Number(m[1]);
+    const end = m[2] !== undefined ? Number(m[2]) : start;
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 1 || end < start || end - start > 60) {
+      throw Error(`无效的知识卡编号范围: ${raw}`);
+    }
+    for (let n = start; n <= end; n++) {
+      const id = `卡 ${String(n).padStart(2, '0')}`;
+      if (seen.has(id)) {
+        throw Error(`显式 --挑卡 包含重复知识卡编号: ${id}`);
+      }
       seen.add(id);
-      nums.push({ num: Number(m[1]), label: id });
+      nums.push({ num: n, label: id });
     }
   }
   return nums;
 }
 
-function 提取按需知识卡(ctxDir, spec) {
+function 重写嵌入相对链接(markdown, sourceDirAbs, targetDirAbs) {
+  if (!markdown || !sourceDirAbs || !targetDirAbs) return markdown;
+  const srcRoot = path.resolve(sourceDirAbs);
+  const dstRoot = path.resolve(targetDirAbs);
+  if (srcRoot === dstRoot) return markdown;
+  const crossDrive = path.parse(srcRoot).root.toLowerCase() !== path.parse(dstRoot).root.toLowerCase();
+
+  return String(markdown).replace(
+    /(```[\s\S]*?```|`[^`\n]+`)|(!?\[[^\]]*\])\((?:<([^>\n]+)>|((?:[^()\s\n]|\([^()\n]*\))+))(\s+(?:"[^"\n]*"|'[^'\n]*'))?\)/gu,
+    (full, codeSpan, prefix, angleTarget, plainTarget, titleSuffix = '') => {
+      if (codeSpan) return full;
+      const rawTarget = (angleTarget ?? plainTarget ?? '').trim();
+      if (
+        !rawTarget
+        || rawTarget.startsWith('#')
+        || rawTarget.startsWith('/')
+        || /^(?:[a-z][a-z0-9+.-]*:|\/\/)/iu.test(rawTarget)
+      ) {
+        return full;
+      }
+      const hashIdx = rawTarget.indexOf('#');
+      const filePartRaw = hashIdx >= 0 ? rawTarget.slice(0, hashIdx) : rawTarget;
+      const anchorSuffix = hashIdx >= 0 ? rawTarget.slice(hashIdx) : '';
+      if (!filePartRaw || /^[a-z]:[\\/]/iu.test(filePartRaw)) return full;
+      let decoded = filePartRaw;
+      try { decoded = decodeURIComponent(filePartRaw); } catch { /* keep raw */ }
+      if (/^[a-z]:[\\/]/iu.test(decoded)) return full;
+      const absTarget = path.resolve(srcRoot, decoded);
+      let nextRel = crossDrive
+        ? pathToFileURL(absTarget).href
+        : path.relative(dstRoot, absTarget).replace(/\\/g, '/');
+      if (!nextRel) nextRel = path.basename(absTarget);
+      if (angleTarget !== undefined || /[\s()]/u.test(nextRel)) {
+        return `${prefix}(<${nextRel}${anchorSuffix}>${titleSuffix})`;
+      }
+      return `${prefix}(${nextRel}${anchorSuffix}${titleSuffix})`;
+    },
+  );
+}
+
+export function 提取按需知识卡(ctxDir, spec, targetDirAbs = null, { strict = true } = {}) {
   const targets = 解析知识卡编号列表(spec);
   if (!targets.length) return { picked: [], missing: [], sections: [] };
   const candidateRoots = [
@@ -34,7 +104,13 @@ function 提取按需知识卡(ctxDir, spec) {
     path.join(path.resolve(process.cwd(), '../..'), '工作室', '资料来源', '知识库'),
   ];
   const kbRoot = candidateRoots.find(d => fs.existsSync(d));
-  if (!kbRoot) return { picked: [], missing: targets.map(t => t.label), sections: [] };
+  if (!kbRoot) {
+    const missing = targets.map(t => t.label);
+    if (strict && missing.length > 0) {
+      throw Error(`显式 --挑卡 找不到知识库目录，未命中知识卡：${missing.join('、')}`);
+    }
+    return { picked: [], missing, sections: [] };
+  }
 
   const files = [];
   for (const ent of fs.readdirSync(kbRoot, { withFileTypes: true })) {
@@ -53,20 +129,23 @@ function 提取按需知识卡(ctxDir, spec) {
 
   const cardMap = new Map();
   for (const fileAbs of files.sort()) {
+    const relSource = path.relative(kbRoot, fileAbs).replace(/\\/g, '/');
     const raw = fs.readFileSync(fileAbs, 'utf8');
     const blocks = raw.split(/(?=^###\s+)/gmu);
     for (const block of blocks) {
       const hm = block.match(/^###\s+卡\s*0*(\d+)\b/u);
       if (hm) {
         const num = Number(hm[1]);
-        if (!cardMap.has(num)) {
-          // 截断至下一个 ## 章节标题前，避免带入后续分类头
-          const cleanBlock = block.split(/\r?\n(?=##\s)/u)[0].trim();
-          cardMap.set(num, {
-            source: path.relative(kbRoot, fileAbs).replace(/\\/g, '/'),
-            content: cleanBlock,
-          });
+        if (cardMap.has(num)) {
+          throw Error(`知识库存在重号卡片定义：卡 ${String(num).padStart(2, '0')}（${cardMap.get(num).source} 与 ${relSource}）`);
         }
+        // 截断至下一个 ## 章节标题前，避免带入后续分类头
+        const cleanBlock = block.split(/\r?\n(?=##\s)/u)[0].trim();
+        cardMap.set(num, {
+          fileAbs,
+          source: relSource,
+          content: cleanBlock,
+        });
       }
     }
   }
@@ -78,11 +157,15 @@ function 提取按需知识卡(ctxDir, spec) {
     const hit = cardMap.get(t.num);
     if (hit) {
       picked.push(t.label);
-      sections.push(`> 来源：\`工作室/资料来源/知识库/${hit.source}\`\n\n${hit.content}`);
+      const cardBody = targetDirAbs ? 重写嵌入相对链接(hit.content, path.dirname(hit.fileAbs), targetDirAbs) : hit.content;
+      sections.push(`> 来源：\`工作室/资料来源/知识库/${hit.source}\`\n\n${cardBody}`);
     } else {
       missing.push(t.label);
       sections.push(`> [未找到知识卡：${t.label}]`);
     }
+  }
+  if (strict && missing.length > 0) {
+    throw Error(`显式 --挑卡 存在未命中知识卡：${missing.join('、')}（已阻断出包，请核对卡号）`);
   }
   return { picked, missing, sections };
 }
@@ -106,7 +189,7 @@ function 解析目标章列表(spec) {
 }
 
 function 解析分章正文文件(filePath) {
-  const raw = fs.readFileSync(filePath, 'utf8');
+  const raw = fs.readFileSync(filePath, 'utf8').replace(/\r\n/gu, '\n');
   const marker = '<!-- ORIGINAL_BODY_START -->\n';
   const idx = raw.indexOf(marker);
   if (idx === -1) throw Error('分章文件缺少 ORIGINAL_BODY_START 标记：' + filePath);
@@ -161,30 +244,76 @@ function 选取最新版本文件(files) {
   return [...groups.values()].map(g => g.file).sort((a, b) => a.name.localeCompare(b.name));
 }
 
-function 提取世界观阶段(worldText, maxCh) {
+function 提取世界观阶段(worldText, maxCh, { forScreenwriter = false, minCh = 1 } = {}) {
   const lines = worldText.split(/\r?\n/u);
   const out = [];
   const blocked = [];
   let inStageTable = false;
+  let isScheduleTable = false;
   let tableHeaderSeen = false;
+  let skipScreenwriterSection = false;
 
-  const hasChapterRef = text => /(?:第\s*)?\d+\s*章|\bCh\s*\d+\b/iu.test(text);
-  const 句子包含未解锁章 = sentence => {
-    for (const m of sentence.matchAll(/第\s*(\d+)(?:\s*[—\-–~至]\s*(\d+))?\s*章/gu)) {
-      if (Number(m[1]) > maxCh) return true;
+  const stripNegatedNotReached = str => String(str ?? '')
+    .replace(new RegExp(`(?:尚未|仍未|还未|未)(?:到|至|进入|达|解锁)\\s*(?:第\\s*${ZH_OR_ARABIC_NUM_PATTERN}\\s*章|Ch\\s*0*\\d+)`, 'giu'), '');
+
+  const hasChapterRef = text => extractChapterRanges(text, { stripNegated: true }).length > 0;
+  const 句子包含未解锁章 = sentence => containsFutureChapterRef(sentence, maxCh);
+  const 预清理未解锁括号块 = rawText => {
+    let stripped = 0;
+    let cur = String(rawText ?? '');
+    // 先由内向外剥离含未解锁章号的嵌套/带句号圆括号块，防止 split('。') 从括号中间劈断留下半截“每块能量20发...）。"
+    const parenRe = /（(?:[^（）]|（[^（）]*）)*）|\((?:[^()]|\([^()]*\))*\)/gu;
+    cur = cur.replace(parenRe, full => {
+      if (!句子包含未解锁章(full)) return full;
+      const inner = full.slice(1, -1);
+      const parts = inner.split(/[；;]/u);
+      if (parts.length > 1) {
+        const kept = parts.filter(p => {
+          if (句子包含未解锁章(p)) {
+            stripped++;
+            return false;
+          }
+          return Boolean(p.trim());
+        });
+        return kept.length ? `${full[0]}${kept.join('；')}${full[full.length - 1]}` : '';
+      }
+      stripped++;
+      return '';
+    });
+    return { text: cur, stripped };
+  };
+  const 按顶层顿号或拆分 = clause => {
+    const outParts = [];
+    let depth = 0;
+    let buf = '';
+    for (let idx = 0; idx < clause.length; idx++) {
+      const ch = clause[idx];
+      if (ch === '（' || ch === '(') {
+        depth++;
+        buf += ch;
+      } else if (ch === '）' || ch === ')') {
+        depth = Math.max(0, depth - 1);
+        buf += ch;
+      } else if (depth === 0 && ch === '、') {
+        if (buf) outParts.push(buf);
+        outParts.push('、');
+        buf = '';
+      } else if (depth === 0 && ch === '或' && (idx === 0 || /\s/u.test(clause[idx - 1]) || /\s/u.test(clause[idx + 1] || ''))) {
+        if (buf) outParts.push(buf);
+        outParts.push('或');
+        buf = '';
+      } else {
+        buf += ch;
+      }
     }
-    for (const m of sentence.matchAll(/(\d+)\s*章/gu)) {
-      if (Number(m[1]) > maxCh) return true;
-    }
-    for (const m of sentence.matchAll(/\bCh\s*(\d+)(?:\s*[—\-–~-]\s*(\d+))?\b/giu)) {
-      if (Number(m[1]) > maxCh) return true;
-    }
-    return false;
+    if (buf) outParts.push(buf);
+    return outParts;
   };
   const 过滤散文段 = rawPara => {
-    const sentences = rawPara.split('。');
+    const pre = 预清理未解锁括号块(rawPara);
+    const sentences = pre.text.split('。');
     const kept = [];
-    let strippedCount = 0;
+    let strippedCount = pre.stripped;
     for (const s of sentences) {
       if (!s) continue;
       if (句子包含未解锁章(s)) {
@@ -193,7 +322,7 @@ function 提取世界观阶段(worldText, maxCh) {
         for (const c of clauses) {
           if (!c) continue;
           if (句子包含未解锁章(c)) {
-            const subParts = c.split(/(\s*或\s*|、)/u);
+            const subParts = 按顶层顿号或拆分(c);
             const keptSubs = [];
             let subStripped = false;
             let skipNextSep = false;
@@ -233,12 +362,29 @@ function 提取世界观阶段(worldText, maxCh) {
   };
 
   for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
+    let line = lines[i];
     const trimmed = line.trim();
+    if (forScreenwriter) {
+      const hm = trimmed.match(/^(#{2,3})\s+(.+)$/u);
+      if (hm) {
+        skipScreenwriterSection = /(?:^画风取用|^UI四类权限与声音|^1\.\s*三档分级标准表|五层人声.*单核接力|听感分层|乒乓球式.*剪辑)/u.test(hm[2].trim());
+      }
+      if (skipScreenwriterSection) continue;
+      if (trimmed === '---' || /^(?:<a\s+id=|> \*\*20\d{2}-\d{2}-\d{2}\s*升级为|文学设定取自冻结候选|3\.\s*\*\*宇宙意志、服装资产硬锁|为防止高频上传)/u.test(trimmed)) continue;
+      if (/(?:highpass=f=|lowshelf=g=|track_vo_danmaku|\|\s*\*\*视觉色系\*\*\s*\||\|\s*\*\*前期核验账本\*\*\s*\||^\s*-\s*\*(?:样例|示例)（)/u.test(trimmed)) continue;
+      line = line
+        .replace(/[（(]`[^`\n]+\.(?:wav|png|mp4)`[^）)\n]*[）)]/giu, '')
+        .replace(/（\*\*注\*\*：[^）]*已最终裁定[^）]*）/gu, '')
+        .replace(/[（(][^）)\n]*(?:HUD|L-Cut|低通漏音|玄幻法阵|柔收隐去|送模模糊|四视图)[^）)\n]*[）)]/gu, '')
+        .replace(/；\*\*读屏阶段允许高半透 UI[^|]*/gu, '')
+        .replace(/；?黑牙猪等狩猎\/打斗戏以受击反应[^。]*拍板/gu, '')
+        .replace(/；?而\*\*筷子防穿模[\s\S]*$/u, '。');
+    }
     if (trimmed.startsWith('|')) {
       const cells = trimmed.split('|').slice(1, -1).map(s => s.trim());
       if (cells.length >= 2 && /^(时点|起始章|章节|原著节点|节点)/u.test(cells[0])) {
         inStageTable = true;
+        isScheduleTable = cells.some(c => /排期|视觉拍法|返还内容/u.test(c));
         tableHeaderSeen = false;
         out.push(line);
         continue;
@@ -251,13 +397,19 @@ function 提取世界观阶段(worldText, maxCh) {
       if (inStageTable) {
         const first = cells[0] ?? '';
         const cleanFirst = first.replace(/\*\*/gu, '').trim();
-        const cm = cleanFirst.match(/^第\s*0*(\d+)(?:\s*[—\-–~至]\s*(\d+))?\s*章/u)
-          ?? cleanFirst.match(/^Ch\s*0*(\d+)(?:\s*[—\-–~+至-]\s*(\d+))?/iu)
-          ?? cleanFirst.match(/^0*(\d+)(?:\s*[-–~]\s*(\d+))?$/u);
-        if (cm) {
-          const startCh = Number(cm[1]);
-          if (startCh > maxCh) {
+        const zhStageRe = new RegExp(`^第\\s*(${ZH_OR_ARABIC_NUM_PATTERN})(?:\\s*[—\\-–~至]\\s*第?\\s*(${ZH_OR_ARABIC_NUM_PATTERN}))?\\s*章`, 'u');
+        const zhM = cleanFirst.match(zhStageRe);
+        const cm = cleanFirst.match(/^Ch\s*0*(\d+)(?:\s*[—\-–~+至-]\s*(?:Ch\s*)?0*(\d+))?/iu)
+          ?? cleanFirst.match(/^0*(\d+)(?:\s*[-–~]\s*0*(\d+))?$/u);
+        if (zhM || cm) {
+          const startCh = zhM ? parseZhOrArabicInt(zhM[1]) : Number(cm[1]);
+          const rawEnd = zhM ? (zhM[2] !== undefined ? parseZhOrArabicInt(zhM[2]) : undefined) : (cm[2] !== undefined ? Number(cm[2]) : undefined);
+          const endCh = rawEnd !== undefined && rawEnd !== null ? rawEnd : (/\+/u.test(cleanFirst) ? Infinity : startCh);
+          if (startCh !== null && startCh > maxCh) {
             blocked.push(cleanFirst);
+            continue;
+          }
+          if (forScreenwriter && isScheduleTable && endCh !== null && endCh < minCh) {
             continue;
           }
         }
@@ -336,54 +488,118 @@ function 提取角色名称集合(fileName, content) {
   return [...names];
 }
 
-function 筛选出场角色卡(roleDirAbs, combinedText, explicitRoles) {
+function 提取角色首现章号(content) {
+  const fm = content.match(/^---\r?\n([\s\S]*?)\r?\n---/u);
+  if (!fm) return null;
+  const m = fm[1].match(/^first_chapter\s*:\s*0*(\d+)\b/mu);
+  return m ? Number(m[1]) : null;
+}
+
+const CREATURE_MEAT_ONLY_RE = /(?:黑牙猪|野猪|老猪|变异猪|巨蜥|风翼鹰|雷纹鳄|龙鱼|长尾鱼|斑星鱼|飞花鸡|烈阳虎|利齿虎|莽角牛|黑湮豹)$/u;
+
+function 统计角色去重出场次数(aliases, combinedText, isCreatureCard = false) {
+  const valid = [...new Set((aliases || []).filter(a => a && a.length >= 2))]
+    .sort((a, b) => b.length - a.length);
+  if (!valid.length) return 0;
+  const parts = valid.map(alias => {
+    const esc = alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (isCreatureCard || CREATURE_MEAT_ONLY_RE.test(alias)) {
+      return `(?<!比)${esc}(?!(?:的)?(?:熏|烤|冻|生|熟|卤|腌)?[肉皮油骨血牙汤排干膏筋肚肝肠腿]|(?:还|更)[大小重快猛])`;
+    }
+    return esc;
+  });
+  const unionRe = new RegExp(`(?:${parts.join('|')})`, 'gu');
+  return [...combinedText.matchAll(unionRe)].length;
+}
+
+function 筛选出场角色卡(roleDirAbs, combinedText, explicitRoles, maxCh = Infinity, { skipWorldDuplicates = false } = {}) {
   if (!fs.existsSync(roleDirAbs)) return { selected: [], allNames: [] };
   const files = fs.readdirSync(roleDirAbs).filter(n => n.endsWith('.md')).sort();
   const want = explicitRoles
     ? (Array.isArray(explicitRoles) ? explicitRoles : String(explicitRoles).split(/[,，]/u)).map(s => s.trim()).filter(Boolean)
     : null;
+  const mentionsBothParents = !want && /(?:爸妈|父母|爹娘|二老|老两口|一家三口|一家四口)/u.test(combinedText);
 
   const selected = [];
   const allNames = [];
   for (const name of files) {
     const content = fs.readFileSync(path.join(roleDirAbs, name), 'utf8').trim();
     const aliases = 提取角色名称集合(name, content);
+    const firstCh = 提取角色首现章号(content);
+    if (!want && Number.isFinite(maxCh) && firstCh !== null && firstCh > maxCh) {
+      continue;
+    }
+    const isCreatureCard = /重要生物静态卡|\|\s*\*\*生物定位\*\*\s*\|/u.test(content);
+    const isSystemMechCard = /^(?:宇宙意志|系统|系统小向导)$/u.test(aliases[0] ?? '');
     allNames.push(aliases[0] ?? name);
+    if (!want && skipWorldDuplicates && isSystemMechCard) {
+      continue;
+    }
+    const isParentCard = mentionsBothParents && aliases.some(a => /(?:父|母|爸|妈)$/u.test(a) || /^(?:田父|田母)/u.test(a));
+    const isLeadCard = /^01_/u.test(name);
+    const mentionCount = 统计角色去重出场次数(aliases, combinedText, isCreatureCard);
     const hit = want
       ? want.some(w => aliases.some(a => a === w || a.includes(w) || w.includes(a)) || name.includes(w))
-      : aliases.some(a => a.length >= 2 && combinedText.includes(a));
-    if (hit) selected.push({ file: name, aliases, content });
+      : (isParentCard || mentionCount > 0);
+    if (hit) {
+      const compact = !want && !isLeadCard && (isSystemMechCard || mentionCount < 15);
+      selected.push({ file: name, aliases, content, mentionCount, compact });
+    }
   }
   return { selected, allNames };
 }
 
-function 清洗角色卡正文(raw, maxCh = Infinity) {
+function 清洗角色卡正文(raw, maxCh = Infinity, { forScreenwriter = false, compact = false } = {}) {
   const stripped = raw
     .replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n*/u, '')
-    .replace(/^>[^\n]*STATE-001[^\n]*\n\n?/gmu, '')
+    .replace(/^>(?!\s*(?:⚠️|注意|\*\*原著笔误|.*笔误|.*\d{4}-\d{2}-\d{2}.*本名))[^\n]*STATE-001[^\n]*\n\n?/gmu, '')
+    .replace(/^(>[^\n]*?(?:⚠️|注意|笔误|本名)[^\n]*?)[\s。；，]*[^。；，\n]*STATE-001[^\n]*$/gmu, '$1')
     .trim();
-  if (!Number.isFinite(maxCh)) return stripped;
+  if (!Number.isFinite(maxCh) && !forScreenwriter) return stripped;
   const out = [];
   for (const line of stripped.split(/\r?\n/u)) {
     const t = line.trim();
     if (t.startsWith('|')) {
       const cells = t.split('|').slice(1, -1).map(s => s.trim());
-      if (cells.length >= 2 && !cells.every(c => /^:?-{2,}:?$/u.test(c))) {
-        const nextCells = cells.map(c => {
-          const parts = c.split(/<br\s*\/?>/giu);
-          const cleanParts = parts
-            .map(p => 过滤台账单元格未来剧透(p, maxCh))
-            .filter(p => p && !p.startsWith(`[> 第 ${maxCh} 章已屏蔽]`));
-          return cleanParts.length ? cleanParts.join('<br>') : `[> 第 ${maxCh} 章已屏蔽]`;
-        });
-        out.push(`| ${nextCells.join(' | ')} |`);
+      if (cells.length === 2 && forScreenwriter && (/^字段$/u.test(cells[0].replace(/\*\*/gu, '')) || cells.every(c => /^:?-{2,}:?$/u.test(c)))) {
         continue;
       }
-    } else if (含未来章节引用(line, maxCh)) {
+      if (cells.length >= 2 && !cells.every(c => /^:?-{2,}:?$/u.test(c))) {
+        const cleanField = cells[0].replace(/\*\*/gu, '').trim();
+        if (forScreenwriter && /(?:分阶段)?定妆|声线\s*ID|资产\s*ID|视觉参考|视觉定妆/iu.test(cleanField)) {
+          continue;
+        }
+        if (forScreenwriter && compact && /可检查底线|物理与行为底线|互称与关系/u.test(cleanField)) {
+          continue;
+        }
+        const nextCells = cells.map((c, idx) => {
+          if (idx === 0) return c;
+          const parts = c.split(/<br\s*\/?>/giu);
+          const cleanParts = parts
+            .map(p => (Number.isFinite(maxCh) ? 过滤台账单元格未来剧透(p, maxCh) : p))
+            .map(p => (forScreenwriter
+              ? p
+                .replace(/[；;，,。（(]*[^；;。，,（）()\n]*(?:第?二季|首季禁用)[^；;。\n]*[）)]?/gu, '')
+                .replace(/：\s*(?:EP\d+|新?\s*第\s*\d+\s*集)[^<]*$/u, '')
+                .trim()
+              : p))
+            .filter(p => p && !/^[①②③④⑤⑥⑦⑧⑨\s。；，、]*$/u.test(p) && (!Number.isFinite(maxCh) || !p.startsWith(`[> 第 ${maxCh} 章已屏蔽]`)));
+          if (!cleanParts.length) return Number.isFinite(maxCh) ? `[> 第 ${maxCh} 章已屏蔽]` : '';
+          return forScreenwriter ? cleanParts.join('；') : cleanParts.join('<br>');
+        });
+        if (forScreenwriter && cells.length === 2) {
+          out.push(`- ${nextCells[0]}：${nextCells[1]}`);
+        } else {
+          out.push(`| ${nextCells.join(' | ')} |`);
+        }
+        continue;
+      }
+    } else if (Number.isFinite(maxCh) && 含未来章节引用(line, maxCh)) {
       const filtered = 过滤台账单元格未来剧透(line, maxCh);
       if (filtered && !filtered.startsWith(`[> 第 ${maxCh} 章已屏蔽]`)) out.push(filtered);
       continue;
     }
+    if (forScreenwriter && /(?:第?二季|首季禁用)/u.test(t) && t.startsWith('-')) continue;
     out.push(line);
   }
   return out.join('\n').trim();
@@ -391,28 +607,51 @@ function 清洗角色卡正文(raw, maxCh = Infinity) {
 
 function 提取索引卡(indexDirAbs, minCh, maxCh) {
   if (!fs.existsSync(indexDirAbs)) return [];
+  const windowMin = Math.max(1, minCh - 1);
   const windowMax = maxCh + 2;
   const cards = [];
-  for (const name of fs.readdirSync(indexDirAbs).filter(n => n.endsWith('.md')).sort()) {
+  const splitHeadingRe = new RegExp(`(?=^###\\s*第\\s*${ZH_OR_ARABIC_NUM_PATTERN}\\s*章)`, 'gmu');
+  const matchHeadingRe = new RegExp(`^###\\s*第\\s*(${ZH_OR_ARABIC_NUM_PATTERN})\\s*章(.*)$`, 'mu');
+  for (const name of fs.readdirSync(indexDirAbs).filter(n => n.endsWith('.md')).sort(naturalCompare)) {
     const raw = fs.readFileSync(path.join(indexDirAbs, name), 'utf8').trim();
-    const sections = raw.split(/(?=^###\s*第\s*0*\d+\s*章)/gm);
+    const sections = raw.split(splitHeadingRe);
     const kept = [];
     const chNos = [];
+    let foldedPastCount = 0;
     let foldedCount = 0;
     for (const sec of sections) {
-      const hm = sec.match(/^###\s*第\s*0*(\d+)\s*章(.*)$/mu);
+      const hm = sec.match(matchHeadingRe);
       if (!hm) {
-        kept.push(sec.trimEnd());
+        const cleanHead = sec
+          .split(/\r?\n/u)
+          .filter(l => !/^>\s*覆盖原著第/u.test(l.trim()))
+          .join('\n')
+          .trimEnd();
+        if (cleanHead) kept.push(cleanHead);
         continue;
       }
-      const ch = Number(hm[1]);
-      if (ch <= windowMax) {
+      const ch = parseZhOrArabicInt(hm[1]);
+      if (ch === null) continue;
+      if (ch < windowMin) {
+        foldedPastCount++;
+      } else if (ch <= windowMax) {
         chNos.push(ch);
+        const clipBullet = s => (s.length > 140 ? `${s.slice(0, 138)}…` : s);
         if (ch > maxCh) {
-          const rest = sec.slice(hm[0].length);
-          kept.push(`### 第${hm[1]}章${hm[2]}【下集衔接防撞车预警：严禁提前写出或透支道具】${rest.trimEnd()}`);
+          const restLines = sec.slice(hm[0].length).trim().split(/\r?\n/u).filter(Boolean).slice(0, 1).map(clipBullet);
+          const briefRest = restLines.length ? `\n${restLines.join('\n')}` : '';
+          kept.push(`### 第${hm[1]}章${hm[2]}【下集衔接防撞车预警：严禁提前写出或透支道具】${briefRest}`);
+        } else if (ch < minCh) {
+          const restLines = sec.slice(hm[0].length).trim().split(/\r?\n/u).filter(Boolean).slice(0, 1).map(clipBullet);
+          const briefRest = restLines.length ? `\n${restLines.join('\n')}` : '';
+          kept.push(`### 第${hm[1]}章${hm[2]}【上集已拍前情锚点】${briefRest}`);
         } else {
-          kept.push(sec.trimEnd());
+          // 目标章已有下方 100% 无损带行号原文，索引卡仅提取伏笔/状态/注意要点（最多 2 行），免全文剧情复读两遍
+          const allRest = sec.slice(hm[0].length).trim().split(/\r?\n/u).filter(Boolean);
+          const keyLines = allRest.filter(l => /伏笔|暗线|状态|锚点|禁区|注意|结余|道具/u.test(l));
+          const picked = (keyLines.length ? keyLines : allRest).slice(0, 2).map(clipBullet);
+          const briefRest = picked.length ? `\n${picked.join('\n')}` : '';
+          kept.push(`### 第${hm[1]}章${hm[2]}${briefRest}`);
         }
       } else {
         foldedCount++;
@@ -421,92 +660,62 @@ function 提取索引卡(indexDirAbs, minCh, maxCh) {
     if (!chNos.length) continue;
     const cMin = Math.min(...chNos);
     const cMax = Math.max(...chNos);
-    const overlaps = cMax >= minCh && cMin <= windowMax;
-    const adjacent = (minCh - cMax >= 1 && minCh - cMax <= 2) || (cMin - maxCh >= 1 && cMin - maxCh <= 2);
-    if (overlaps || adjacent) {
-      if (foldedCount > 0) {
-        kept.push(`> [已自动折叠远期章节索引（>第 ${windowMax} 章）：共 ${foldedCount} 章，防止提前剧透]`);
-      }
-      cards.push({ file: name, range: [cMin, cMax], overlaps, content: kept.join('\n\n').trim() });
+    if (foldedPastCount > 0) {
+      kept.splice(1, 0, `> [已自动折叠早期已拍章节索引（<第 ${windowMin} 章）：共 ${foldedPastCount} 章]`);
     }
+    if (foldedCount > 0) {
+      kept.push(`> [已自动折叠远期章节索引（>第 ${windowMax} 章）：共 ${foldedCount} 章，防止提前剧透]`);
+    }
+    cards.push({ file: name, range: [cMin, cMax], overlaps: true, content: kept.join('\n\n').trim() });
   }
   return cards;
 }
 
-function 提取上集状态(stateText, prevEp, minCh = 1) {
-  const lines = stateText.split(/\r?\n/u);
-  const tables = [];
-  let cur = null;
-  for (const line of lines) {
-    if (line.trim().startsWith('|')) {
-      if (!cur) cur = [];
-      cur.push(line);
-    } else if (cur) {
-      tables.push(cur);
-      cur = null;
-    }
-  }
-  if (cur) tables.push(cur);
-  // 优先找包含「集末」的现行连续性表，其次「知情」，否则取最后一个非空表
-  const targetTable = tables.find(t => t[0].includes('集末')) ?? tables.find(t => t[0].includes('知情')) ?? tables.at(-1);
-  if (!targetTable || targetTable.length < 3) return stateText.trim();
-  const header = targetTable.slice(0, 2);
-  const dataRows = targetTable.slice(2);
-  if (prevEp) {
-    const epNumM = String(prevEp).match(/(\d+)/u);
-    const epNum = epNumM ? Number(epNumM[1]) : null;
-    const matched = dataRows.filter(row => {
-      const firstCell = (row.split('|')[1] ?? '').replace(/\*\*/gu, '');
-      const primary = firstCell.split(/[*(（]/u)[0].trim();
-      if (primary.includes(prevEp)) return true;
-      if (epNum !== null) {
-        const rm = primary.match(/第\s*0*(\d+)\s*集|EP\s*0*(\d+)/iu);
-        if (rm && Number(rm[1] ?? rm[2]) === epNum) return true;
-      }
-      return false;
-    });
-    if (matched.length) return [...header, ...matched].join('\n');
-    const fallbackMatched = dataRows.filter(row => {
-      const firstCell = (row.split('|')[1] ?? '').replace(/\*\*/gu, '').split(/[*(（]/u)[0];
-      return firstCell.includes(prevEp);
-    });
-    if (fallbackMatched.length) return [...header, ...fallbackMatched].join('\n');
-    return `> ⚠️ 未在 STATE 表主标题中精确匹配到上集「${prevEp}」（为防串集已拒绝静默兜底最后一行，请核对 \`--上集\` 参数或更新 STATE 表）。`;
-  }
-  if (minCh <= 1) return '> 本备稿从第 1 章开篇起步，无上集状态。';
-  return '> ⚠️ 未提供 `--上集` 参数（为防串集已拒绝静默兜底 STATE 最后一行，请传入 `--上集` 如 `EP04` 或 `第4集`）。';
+function 格式化已校验上集状态表(parsedLedger, matchedRow, { forScreenwriter = false } = {}) {
+  const dropVerColIdx = forScreenwriter
+    ? parsedLedger.headerCells.findIndex(c => /现行剧本版本|剧本版本|工程状态/u.test(c))
+    : -1;
+  const rows = [...parsedLedger.rawHeaderLines, matchedRow.raw];
+  if (dropVerColIdx < 0) return rows.join('\n');
+  return rows.map(r => {
+    const cells = r.trim().split('|').slice(1, -1).map(s => s.trim()).filter((_, idx) => idx !== dropVerColIdx);
+    return `| ${cells.join(' | ')} |`;
+  }).join('\n');
 }
 
 function 提取台账首现章号(cell) {
   const text = String(cell ?? '').replace(/\*\*/gu, '').trim();
-  const explicit = text.match(/Ch\s*0*(\d+)|第\s*0*(\d+)\s*章/iu);
-  if (explicit) return Number(explicit[1] ?? explicit[2]);
+  const ranges = extractChapterRanges(text, { stripNegated: false });
+  if (ranges.length) return ranges[0][0];
   const plain = text.match(/^\s*0*(\d+)\b/u) ?? text.match(/(\d+)/u);
-  return plain ? Number(plain[1]) : null;
+  if (plain) return Number(plain[1]);
+  const zhPlain = parseZhOrArabicInt(text);
+  return zhPlain && zhPlain > 0 ? zhPlain : null;
 }
 
 function 含未来章节引用(text, maxCh) {
-  for (const m of String(text ?? '').matchAll(/Ch\s*0*(\d+)|第\s*0*(\d+)\s*章/giu)) {
-    const n = Number(m[1] ?? m[2]);
-    if (Number.isFinite(n) && n > maxCh) return true;
-  }
-  return false;
+  return containsFutureChapterRef(text, maxCh);
 }
 
 function 过滤台账单元格未来剧透(cell, maxCh) {
   if (!含未来章节引用(cell, maxCh)) return cell;
   // 1. 先剔除括号内指向未来章节的补充说明
   let cleaned = String(cell).replace(/[（(][^）)]*[）)]/gu, m => (含未来章节引用(m, maxCh) ? '' : m));
-  // 2. 将跨未来范围（如 Ch16–Ch20 / 第16—20章，起点<=maxCh且终点>maxCh）截断为已解锁起点
-  cleaned = cleaned.replace(
-    /(Ch\s*0*(\d+)|第\s*0*(\d+)\s*章)\s*[—\-–~至]\s*(?:Ch\s*0*(\d+)|第?\s*0*(\d+)\s*章?)/giu,
-    (full, startExpr, chA, zhA, chB, zhB) => {
-      const s = Number(chA ?? zhA);
-      const e = Number(chB ?? zhB);
-      if (s <= maxCh && e > maxCh) return startExpr;
-      return full;
-    },
-  );
+  // 2. 将跨未来范围（如 Ch16–20 / 第十六—二十章，起点<=maxCh且终点>maxCh）截断为已解锁起点
+  const zhSpanRe = new RegExp(`第\\s*(${ZH_OR_ARABIC_NUM_PATTERN})\\s*章?\\s*[—\\-–~至-]\\s*第?\\s*(${ZH_OR_ARABIC_NUM_PATTERN})\\s*章`, 'gu');
+  cleaned = cleaned
+    .replace(
+      /\b(Ch\s*0*(\d+))\s*[—\-–~至-]\s*(?:Ch\s*)?0*(\d+)\b/giu,
+      (full, startExpr, chA, chB) => (Number(chA) <= maxCh && Number(chB) > maxCh ? startExpr : full),
+    )
+    .replace(
+      zhSpanRe,
+      (full, zhA, zhB) => {
+        const a = parseZhOrArabicInt(zhA);
+        const b = parseZhOrArabicInt(zhB);
+        return a !== null && b !== null && a <= maxCh && b > maxCh ? `第${a}章` : full;
+      },
+    );
   if (!含未来章节引用(cleaned, maxCh)) {
     return cleaned.trim() || `[> 第 ${maxCh} 章已屏蔽]`;
   }
@@ -537,16 +746,25 @@ function 过滤台账单元格未来剧透(cell, maxCh) {
   return result || `[> 第 ${maxCh} 章已屏蔽]`;
 }
 
-function 提取按章过滤台账(tableText, maxCh, itemLabel = '道具/生物') {
+function 提取按章过滤台账(tableText, maxCh, itemLabel = '道具/生物', { forScreenwriter = false, minCh = 1, combinedText = '' } = {}) {
   const lines = tableText.split(/\r?\n/u);
   const out = [];
   const blockedChapters = [];
   let inTable = false;
   let chColIdx = -1;
+  let nameColIdx = -1;
+  let dropColSet = new Set();
   let sepSeen = false;
+  const foldedEarlyNames = [];
+  const retiredEarlyNames = [];
+  let unlockedCampStages = new Map();
 
-  for (const line of lines) {
+  const dropMarkedCols = arr => (dropColSet.size ? arr.filter((_, idx) => !dropColSet.has(idx)) : arr);
+
+  for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+    const line = lines[lineIdx];
     const trimmed = line.trim();
+    if (forScreenwriter && /^>\s*本台账为/u.test(trimmed)) continue;
     if (trimmed.startsWith('|')) {
       const cells = trimmed.split('|').slice(1, -1).map(s => s.trim());
       if (!inTable) {
@@ -554,14 +772,30 @@ function 提取按章过滤台账(tableText, maxCh, itemLabel = '道具/生物')
         if (idx !== -1) {
           inTable = true;
           chColIdx = idx;
+          nameColIdx = cells.findIndex(c => /名称|道具|场景/u.test(c));
           sepSeen = false;
+          foldedEarlyNames.length = 0;
+          retiredEarlyNames.length = 0;
+          let tableEnd = lineIdx + 1;
+          while (tableEnd < lines.length && lines[tableEnd].trim().startsWith('|')) tableEnd++;
+          unlockedCampStages = collectUnlockedCampStages(lines.slice(lineIdx + 1, tableEnd), {
+            chColIdx,
+            nameColIdx,
+            upToCh: minCh,
+          });
+          dropColSet = new Set();
+          if (forScreenwriter) {
+            cells.forEach((c, cIdx) => {
+              if (/视觉参考|视觉资产|资产号|定妆参考|参考图|镜头可用面/iu.test(c)) dropColSet.add(cIdx);
+            });
+          }
         }
-        out.push(line);
+        out.push(dropColSet.size ? `| ${dropMarkedCols(cells).join(' | ')} |` : line);
         continue;
       }
       if (!sepSeen && cells.every(c => /^:?-{2,}:?$/u.test(c))) {
         sepSeen = true;
-        out.push(line);
+        out.push(dropColSet.size ? `| ${dropMarkedCols(cells).join(' | ')} |` : line);
         continue;
       }
       if (inTable && chColIdx >= 0) {
@@ -571,13 +805,52 @@ function 提取按章过滤台账(tableText, maxCh, itemLabel = '道具/生物')
           blockedChapters.push(`第${chNum}章`);
           continue;
         }
+        // 必须先剥离 >maxCh 的未来剧透，再评估当前生命周期（严防“已在第25章耗尽”在第10集提前杀死现役道具）
         const filteredCells = cells.map(c => 过滤台账单元格未来剧透(c, maxCh));
-        const changed = filteredCells.some((c, idx) => c !== cells[idx]);
-        out.push(changed ? `| ${filteredCells.join(' | ')} |` : line);
+        if (forScreenwriter && minCh >= 5 && chNum !== null && chNum < minCh) {
+          const fullNameCell = (nameColIdx >= 0 ? filteredCells[nameColIdx] : '').replace(/\*\*/gu, '').trim();
+          const rawName = fullNameCell.split(/[（(/]/u)[0].trim();
+          const isCreatureRow = /异兽|猛兽|生物/u.test(fullNameCell) || CREATURE_MEAT_ONLY_RE.test(rawName);
+          const mentionedNow = rawName && rawName.length >= 2 && 统计角色去重出场次数([rawName], combinedText, isCreatureRow) > 0;
+          if (!mentionedNow) {
+            const lifecycle = analyzeLedgerRowLifecycle({
+              rawName,
+              fullNameCell,
+              filteredCells,
+              minCh,
+              maxCh,
+              unlockedCampStages,
+            });
+            if (rawName) {
+              if (lifecycle.isRetired) {
+                // 仅把确属已迁离营地或淘汰武器的防穿帮项放入退场提醒（忽略纯一次性食材/过场野兽免撑长上下文）
+                if (!isCreatureRow && /迁离|弃离|阶段|退居备用|搬前|折断|损毁|报废|淘汰/u.test(lifecycle.retireReason)) {
+                  retiredEarlyNames.push(`${rawName}（${lifecycle.retireReason}）`);
+                }
+              } else {
+                foldedEarlyNames.push(rawName);
+              }
+            }
+            continue;
+          }
+        }
+        const keptCells = dropMarkedCols(filteredCells);
+        const changed = dropColSet.size > 0 || filteredCells.some((c, idx) => c !== cells[idx]);
+        out.push(changed ? `| ${keptCells.join(' | ')} |` : line);
         continue;
       }
       out.push(line);
     } else {
+      if (inTable && foldedEarlyNames.length) {
+        out.push('');
+        out.push(`> 早期已解锁常驻${itemLabel}速查：${foldedEarlyNames.join('；')}`);
+        foldedEarlyNames.length = 0;
+      }
+      if (inTable && retiredEarlyNames.length) {
+        out.push('');
+        out.push(`> ⛔ 已退场/禁混用历史${itemLabel}（严禁在当前集复活穿帮）：${retiredEarlyNames.join('；')}`);
+        retiredEarlyNames.length = 0;
+      }
       if (inTable && blockedChapters.length) {
         const uniq = [...new Set(blockedChapters)];
         out.push('');
@@ -589,6 +862,14 @@ function 提取按章过滤台账(tableText, maxCh, itemLabel = '道具/生物')
       out.push(line);
     }
   }
+  if (inTable && foldedEarlyNames.length) {
+    out.push('');
+    out.push(`> 早期已解锁常驻${itemLabel}速查：${foldedEarlyNames.join('；')}`);
+  }
+  if (inTable && retiredEarlyNames.length) {
+    out.push('');
+    out.push(`> ⛔ 已退场/禁混用历史${itemLabel}（严禁在当前集复活穿帮）：${retiredEarlyNames.join('；')}`);
+  }
   if (inTable && blockedChapters.length) {
     const uniq = [...new Set(blockedChapters)];
     out.push('');
@@ -597,8 +878,8 @@ function 提取按章过滤台账(tableText, maxCh, itemLabel = '道具/生物')
   return out.join('\n').trim();
 }
 
-function 提取道具台账(propText, maxCh) {
-  return 提取按章过滤台账(propText, maxCh, '道具/生物');
+function 提取道具台账(propText, maxCh, opts = {}) {
+  return 提取按章过滤台账(propText, maxCh, '道具/生物', opts);
 }
 
 function 提取高潮预警(plotText, minCh, maxCh) {
@@ -665,10 +946,64 @@ function 提取高潮预警(plotText, minCh, maxCh) {
   return warnings;
 }
 
+function 判定高潮定调状态(问题) {
+  const text = 问题.trim().replace(/^\*\*\s*/u, '');
+  const unquoted = text.replace(/「[^」]*」|『[^』]*』|“[^”]*”|"[^"]*"/gu, '');
+  const hasRuling = /【[^】]*(?:裁定|已拍板|已定调)[^】]*】|最终裁定|已裁定|已拍板|已定调/u.test(text);
+  const startsWithRuling = /^(?:【[^】]*(?:裁定|已拍板|已定调)[^】]*】|(?:最终裁定|已裁定|已拍板|已定调))/u.test(text);
+  const hasPending = /[？?]|部分(?:已)?(?:裁定|拍板|定调)|待定|待拍板|待确认|待裁定|未定|是否/u.test(unquoted);
+  if (startsWithRuling && !hasPending) {
+    return '已锁定';
+  }
+  if (hasRuling) {
+    return '部分已裁定';
+  }
+  return '待定调';
+}
+
+function 解析主源设定文件列表(ctx, settingDirAbs, assetType, fallbackPattern) {
+  const adoptedMap = new Map();
+  if (ctx?.db) {
+    try {
+      const rows = ctx.db.prepare(`
+        SELECT c.资产编号, c.版本号, a.类型
+        FROM 采用 c
+        JOIN 资产 a ON a.编号 = c.资产编号
+        WHERE a.类型 = ?
+        ORDER BY c.资产编号
+      `).all(assetType);
+      for (const row of rows) {
+        const snap = 精确版本(ctx, row.资产编号, row.版本号);
+        const sf = snap.body?.data?.source_file;
+        if (!sf || snap.body?.data?.format !== 'markdown') continue;
+        const normRel = String(sf).replace(/\\/g, '/');
+        if (!fallbackPattern.test(path.posix.basename(normRel))) continue;
+        const abs = 本地路径(ctx.dir, normRel);
+        if (fs.existsSync(abs)) {
+          adoptedMap.set(row.资产编号, { name: path.basename(abs), abs, rel: normRel });
+        }
+      }
+    } catch {
+      // ignore read fallback when uninitialized mock ctx has no full schema
+    }
+  }
+  if (adoptedMap.size > 0) {
+    const srcRelMap = new Map([...adoptedMap.entries()].map(([id, info]) => [id, info.rel]));
+    const shadowErrs = detectShadowSettingFiles(ctx.dir, srcRelMap, { strictAllGroups: false });
+    if (shadowErrs.length > 0) {
+      throw Error(shadowErrs.join('；'));
+    }
+    return [...adoptedMap.values()];
+  }
+  return 选取最新版本文件(匹配文件前缀(settingDirAbs, fallbackPattern));
+}
+
 export function 生成备稿包(ctx, r) {
   const chapters = 解析目标章列表(r.章);
   const minCh = chapters[0];
   const maxCh = chapters[chapters.length - 1];
+  const outAbs = r.输出 ? 本地路径(ctx.dir, r.输出) : null;
+  const outDirAbs = outAbs ? path.dirname(outAbs) : ctx.dir;
 
   const splitRootRel = '制作资料/原著分章';
   const bodyDirAbs = 本地路径(ctx.dir, splitRootRel + '/正文');
@@ -683,36 +1018,77 @@ export function 生成备稿包(ctx, r) {
   });
 
   const combinedText = chEntries.map(c => c.body).join('\n');
-  const indexCards = 提取索引卡(本地路径(ctx.dir, splitRootRel + '/索引卡'), minCh, maxCh);
+  const indexDirAbs = 本地路径(ctx.dir, splitRootRel + '/索引卡');
+  const indexCards = 提取索引卡(indexDirAbs, minCh, maxCh);
 
   const settingDirAbs = 本地路径(ctx.dir, '制作资料/剧情与设定');
-  const worldFiles = 选取最新版本文件(匹配文件前缀(settingDirAbs, /^WORLD-.*\.md$/iu));
+  const worldFiles = 解析主源设定文件列表(ctx, settingDirAbs, 'WORLD', /^WORLD-.*\.md$/iu);
   const worldSections = [];
   const blockedWorldChapters = [];
   for (const wf of worldFiles) {
     const raw = fs.readFileSync(wf.abs, 'utf8');
-    const { text, blocked } = 提取世界观阶段(raw, maxCh);
-    worldSections.push(`### 来源：${wf.name}\n\n${text}`);
+    const { text, blocked } = 提取世界观阶段(raw, maxCh, { forScreenwriter: true, minCh });
+    worldSections.push(`### 来源：${wf.name}\n\n${重写嵌入相对链接(text, path.dirname(wf.abs), outDirAbs)}`);
     blockedWorldChapters.push(...blocked);
   }
 
   const roleDirAbs = path.join(settingDirAbs, '角色');
-  const { selected: roleCards, allNames: availableRoles } = 筛选出场角色卡(roleDirAbs, combinedText, r.角色);
+  const { selected: roleCards, allNames: availableRoles } = 筛选出场角色卡(roleDirAbs, combinedText, r.角色, maxCh, {
+    skipWorldDuplicates: worldFiles.length > 0,
+  });
 
-  const stateFiles = 选取最新版本文件(匹配文件前缀(settingDirAbs, /^STATE-.*\.md$/iu));
-  const stateSnippets = stateFiles.map(sf => `### 来源：${sf.name}\n\n${提取上集状态(fs.readFileSync(sf.abs, 'utf8'), r.上集, minCh)}`);
-
-  const propFiles = 选取最新版本文件(匹配文件前缀(settingDirAbs, /^PROP.*\.md$/iu));
-  const propSnippets = propFiles.map(pf => `### 来源：${pf.name}\n\n${提取道具台账(fs.readFileSync(pf.abs, 'utf8'), maxCh)}`);
-
-  const locFiles = 选取最新版本文件(匹配文件前缀(settingDirAbs, /^LOC_.*\.md$/iu));
-  const locSnippets = locFiles.map(lf => `### 来源：${lf.name}\n\n${提取按章过滤台账(fs.readFileSync(lf.abs, 'utf8'), maxCh, '场景/营地阶段')}`);
-
-  const plotFiles = 选取最新版本文件(匹配文件前缀(settingDirAbs, /^PLOT-.*\.md$/iu));
+  const plotFiles = 解析主源设定文件列表(ctx, settingDirAbs, 'PLOT', /^PLOT-.*\.md$/iu);
+  const plotTexts = plotFiles.map(pf => fs.readFileSync(pf.abs, 'utf8'));
   const warnings = [];
-  for (const pf of plotFiles) {
-    warnings.push(...提取高潮预警(fs.readFileSync(pf.abs, 'utf8'), minCh, maxCh));
+  for (let idx = 0; idx < plotFiles.length; idx++) {
+    const pf = plotFiles[idx];
+    const plotDir = path.dirname(pf.abs);
+    for (const w of 提取高潮预警(plotTexts[idx], minCh, maxCh)) {
+      warnings.push({
+        ...w,
+        已有资产: 重写嵌入相对链接(w.已有资产, plotDir, outDirAbs),
+        待定调问题: 重写嵌入相对链接(w.待定调问题, plotDir, outDirAbs),
+      });
+    }
   }
+
+  let inferredPrevEpHint = r.上集 ?? null;
+  if (!inferredPrevEpHint && minCh > 1 && plotTexts.length > 0) {
+    const epStartMap = 提取集数到起始章映射(plotTexts);
+    const orderedEps = [...epStartMap.entries()].sort((a, b) => a[0] - b[0]);
+    const curIdx = orderedEps.findIndex(([, startCh]) => startCh === minCh);
+    if (curIdx > 0) {
+      inferredPrevEpHint = `EP${orderedEps[curIdx - 1][0]}`;
+    }
+  }
+
+  const stateBundle = loadAdoptedStateLedger(ctx, { allowLegacyCompact: true });
+  const prevStateResolved = resolvePrevEpisodeFromLedger(stateBundle, {
+    prevEpHint: inferredPrevEpHint,
+    currentEpNum: null,
+    minCh,
+  });
+  const stateSnippets = [];
+  if (prevStateResolved.hasLedger) {
+    if (prevStateResolved.isFirstEpisode) {
+      stateSnippets.push(`### 来源：${prevStateResolved.entry.name}\n\n> 本备稿从第 1 章开篇起步，无上集状态。`);
+    } else if (prevStateResolved.matchedRow) {
+      const formatted = 格式化已校验上集状态表(prevStateResolved.entry.parsed, prevStateResolved.matchedRow, { forScreenwriter: true });
+      stateSnippets.push(
+        `### 来源：${prevStateResolved.entry.name}\n\n${重写嵌入相对链接(formatted, prevStateResolved.entry.sourceDirAbs, outDirAbs)}`,
+      );
+    }
+  }
+
+  const propFiles = 解析主源设定文件列表(ctx, settingDirAbs, 'PROP', /^PROP.*\.md$/iu);
+  const propSnippets = propFiles.map(pf => (
+    `### 来源：${pf.name}\n\n${重写嵌入相对链接(提取道具台账(fs.readFileSync(pf.abs, 'utf8'), maxCh, { forScreenwriter: true, minCh, combinedText }), path.dirname(pf.abs), outDirAbs)}`
+  ));
+
+  const locFiles = 解析主源设定文件列表(ctx, settingDirAbs, 'LOC', /^LOC_.*\.md$/iu);
+  const locSnippets = locFiles.map(lf => (
+    `### 来源：${lf.name}\n\n${重写嵌入相对链接(提取按章过滤台账(fs.readFileSync(lf.abs, 'utf8'), maxCh, '场景/营地阶段', { forScreenwriter: true, minCh, combinedText }), path.dirname(lf.abs), outDirAbs)}`
+  ));
 
   const parts = [
     `# ${ctx.id} 编剧精准备稿包｜第 ${chapters.join('、')} 章`,
@@ -725,14 +1101,23 @@ export function 生成备稿包(ctx, r) {
   ];
 
   if (warnings.length) {
-    parts.push('## 【必看预警】命中「先问后写」关键高潮/大场面', '');
-    for (const w of warnings) {
+    const labeledWarnings = warnings.map(w => ({ ...w, 定调状态: 判定高潮定调状态(w.待定调问题) }));
+    const 全部锁定 = labeledWarnings.every(w => w.定调状态 === '已锁定');
+    const 定调标签 = {
+      已锁定: '已锁定拍板裁定（直接按此执行，勿重复请示）',
+      部分已裁定: '部分已裁定／其余待定调（已裁定项直接执行，未裁定项须提请用户定调）',
+      待定调: '须主动提请用户定调',
+    };
+    parts.push(全部锁定
+      ? '## 【必看基准】已锁定拍板关键高潮/大场面'
+      : '## 【必看预警】命中「先问后写」关键高潮/大场面', '');
+    for (const w of labeledWarnings) {
       const cleanId = w.编号.replaceAll('**', '').trim();
       const cleanEp = String(w.集数锚点 || '').replaceAll('**', '').trim();
       const cleanTitle = w.章节与高潮.replaceAll('**', '').trim();
       parts.push(`> **[${cleanId}${cleanEp ? ` · ${cleanEp}` : ''}] ${cleanTitle}**`);
       if (w.已有资产) parts.push(`> - 已有资产基础：${w.已有资产}`);
-      if (w.待定调问题) parts.push(`> - 须主动提请用户定调：${w.待定调问题}`);
+      if (w.待定调问题) parts.push(`> - ${定调标签[w.定调状态]}：${w.待定调问题}`);
       parts.push('');
     }
   }
@@ -745,7 +1130,25 @@ export function 生成备稿包(ctx, r) {
 
   parts.push('## 三、本场出场角色静态卡', '');
   if (roleCards.length) {
-    for (const rc of roleCards) parts.push(清洗角色卡正文(rc.content, maxCh), '');
+    const fullCards = roleCards.filter(rc => !rc.compact || !/^\|/mu.test(rc.content));
+    const cameoCards = roleCards.filter(rc => rc.compact && /^\|/mu.test(rc.content));
+    for (const rc of fullCards) {
+      parts.push(重写嵌入相对链接(清洗角色卡正文(rc.content, maxCh, { forScreenwriter: true, compact: false }), roleDirAbs, outDirAbs), '');
+    }
+    if (cameoCards.length) {
+      parts.push('### 本章次要登场/提及角色速查', '');
+      for (const rc of cameoCards) {
+        const cleaned = 重写嵌入相对链接(清洗角色卡正文(rc.content, maxCh, { forScreenwriter: true, compact: true }), roleDirAbs, outDirAbs);
+        const lines = cleaned.split(/\r?\n/u).map(s => s.trim()).filter(Boolean);
+        const title = (lines.find(l => l.startsWith('#')) || rc.aliases[0] || rc.file).replace(/^#+\s*/u, '').split(/[｜|]/u)[0].trim();
+        const note = lines.find(l => l.startsWith('>'));
+        const bullets = lines
+          .filter(l => l.startsWith('- '))
+          .map(l => l.replace(/^-\s*\*\*([^*]+)\*\*：/u, '$1：').split(/[；。]/u)[0].trim());
+        parts.push(`- **${title}**${note ? `（${note.replace(/^>\s*/u, '')}）` : ''}：${bullets.join('｜')}`);
+      }
+      parts.push('');
+    }
   } else {
     parts.push(`> 目标章正文未自动匹配到角色名，可通过 \`--角色\` 指定。可用静态卡：${availableRoles.join('、') || '暂无'}。`, '');
   }
@@ -763,7 +1166,7 @@ export function 生成备稿包(ctx, r) {
   if (indexCards.length) {
     parts.push(`> ⚠️ 注意：第 ${maxCh + 1}–${maxCh + 2} 章索引仅供下集衔接防撞车，严禁在本集提前写出或透支道具！`, '');
     for (const ic of indexCards) {
-      parts.push(`### ${ic.file}（Ch${ic.range[0]}–Ch${ic.range[1]}）`, '', ic.content, '');
+      parts.push(`### ${ic.file}（Ch${ic.range[0]}–Ch${ic.range[1]}）`, '', 重写嵌入相对链接(ic.content, indexDirAbs, outDirAbs), '');
     }
   } else {
     parts.push('> 暂缺对应卷索引卡，建议按 `工作室/模板/逐章索引卡.md` 补齐。', '');
@@ -779,15 +1182,14 @@ export function 生成备稿包(ctx, r) {
     parts.push(numbered, '');
   }
 
-  const pickedKb = r.挑卡 ? 提取按需知识卡(ctx.dir, r.挑卡) : { picked: [], missing: [], sections: [] };
+  const pickedKb = r.挑卡 ? 提取按需知识卡(ctx.dir, r.挑卡, outDirAbs) : { picked: [], missing: [], sections: [] };
   if (pickedKb.sections.length) {
     parts.push('## 附：按需挑卡切片', '');
     parts.push(...pickedKb.sections.flatMap(s => [s, '']));
   }
 
   const markdown = parts.join('\n');
-  if (r.输出) {
-    const outAbs = 本地路径(ctx.dir, r.输出);
+  if (outAbs) {
     fs.mkdirSync(path.dirname(outAbs), { recursive: true });
     fs.writeFileSync(outAbs, markdown, 'utf8');
   }
@@ -811,14 +1213,127 @@ export function 生成备稿包(ctx, r) {
   };
 }
 
-export function 同步设定入库(ctx, r) {
-  if (!Array.isArray(r.条目) || !r.条目.length) throw Error('条目须为非空数组。');
+function bumpNextUnusedPatchVersion(ctx, assetId, currentVer) {
+  const existing = new Set(
+    ctx.db.prepare('SELECT 版本号 FROM 版本 WHERE 资产编号=?').all(assetId).map((v) => String(v.版本号)),
+  );
+  const m = String(currentVer || '1.0.0').match(/^(\d+)\.(\d+)\.(\d+)(.*)$/);
+  if (!m) {
+    let n = 1;
+    while (existing.has(`${currentVer}.${n}`)) n += 1;
+    return `${currentVer}.${n}`;
+  }
+  const major = Number(m[1]);
+  const minor = Number(m[2]);
+  let patch = Number(m[3]) + 1;
+  const suffix = m[4] || '';
+  while (existing.has(`${major}.${minor}.${patch}${suffix}`)) patch += 1;
+  return `${major}.${minor}.${patch}${suffix}`;
+}
+
+const AUTO_SYNC_SETTING_TYPES = new Set(['WORLD', 'PLOT', 'STATE', 'PROP', 'LOC', 'CHAR']);
+
+export function 同步设定入库(ctx, r = {}) {
+  let entries = r?.条目;
+  if (entries === undefined) {
+    const adoptedRows = ctx.db.prepare(`
+      SELECT c.资产编号, c.版本号, a.类型
+      FROM 采用 c
+      JOIN 资产 a ON a.编号 = c.资产编号
+      ORDER BY c.资产编号
+    `).all();
+    const candidates = new Map();
+    const changedSet = new Set();
+    for (const row of adoptedRows) {
+      const snap = 精确版本(ctx, row.资产编号, row.版本号);
+      const isExplicitSettingReport = row.类型 === 'REPORT' && snap.body?.source_kind === '制作设定';
+      if (!AUTO_SYNC_SETTING_TYPES.has(row.类型) && !isExplicitSettingReport) continue;
+      const sf = snap.body?.data?.source_file;
+      if (!sf || snap.body?.data?.format !== 'markdown') continue;
+      if (snap.body?.source_kind && snap.body.source_kind !== '制作设定') continue;
+      const abs = 本地路径(ctx.dir, sf);
+      if (!fs.existsSync(abs)) continue;
+      const diskSha = SHA(fs.readFileSync(abs));
+      candidates.set(row.资产编号, { row, snap, sf, diskSha });
+      if (diskSha !== snap.body?.data?.sha256) changedSet.add(row.资产编号);
+    }
+    const adoptedSourceFiles = new Map([...candidates.entries()].map(([aid, item]) => [aid, item.sf]));
+    const shadowErrs = detectShadowSettingFiles(ctx.dir, adoptedSourceFiles);
+    if (shadowErrs.length > 0) {
+      throw Error(shadowErrs.join('；'));
+    }
+    // 级联标记引用了已变更设定的上游采用设定，防止库内遗留过期 refs
+    let cascaded = true;
+    while (cascaded) {
+      cascaded = false;
+      for (const [aid, item] of candidates.entries()) {
+        if (changedSet.has(aid)) continue;
+        const refs = Array.isArray(item.snap.body?.refs) ? item.snap.body.refs : [];
+        if (refs.some((ref) => changedSet.has(ref?.asset_id))) {
+          changedSet.add(aid);
+          cascaded = true;
+        }
+      }
+    }
+    if (!changedSet.size) {
+      return { 处理条数: 0, 明细: [], 说明: '已采用设定与磁盘完全一致，无需更新。' };
+    }
+    const nextVerById = new Map();
+    for (const aid of changedSet) {
+      const item = candidates.get(aid);
+      nextVerById.set(aid, bumpNextUnusedPatchVersion(ctx, aid, item.row.版本号));
+    }
+    // 按被引用优先拓扑排序，确保下游采用版本先行落库后再更新上游引用方
+    const orderedIds = [];
+    const visiting = new Set();
+    const visited = new Set();
+    const visit = (aid) => {
+      if (visited.has(aid)) return;
+      if (visiting.has(aid)) throw Error(`设定引用存在循环依赖：${aid}`);
+      visiting.add(aid);
+      const item = candidates.get(aid);
+      for (const ref of item?.snap.body?.refs || []) {
+        if (changedSet.has(ref?.asset_id)) visit(ref.asset_id);
+      }
+      visiting.delete(aid);
+      visited.add(aid);
+      orderedIds.push(aid);
+    };
+    for (const aid of changedSet) visit(aid);
+
+    entries = orderedIds.map((aid) => {
+      const item = candidates.get(aid);
+      const prevRefs = Array.isArray(item.snap.body?.refs) ? item.snap.body.refs : [];
+      const nextRefs = prevRefs.map((ref) => (
+        nextVerById.has(ref?.asset_id) ? { ...ref, version: nextVerById.get(ref.asset_id) } : ref
+      ));
+      return {
+        资产编号: aid,
+        标题: item.snap.body?.title,
+        文件: item.sf,
+        版本号: nextVerById.get(aid),
+        refs: nextRefs,
+        _prevBody: item.snap.body,
+        采用: true,
+        依据: '自动同步磁盘已变更的采用设定',
+      };
+    });
+  } else if (!Array.isArray(entries) || !entries.length) {
+    throw Error('条目须为非空数组。');
+  }
   const results = [];
-  for (const entry of r.条目) {
+  for (const entry of entries) {
     const fileRel = String(entry.文件 ?? '').replaceAll('\\', '/');
     const bytes = fs.readFileSync(本地路径(ctx.dir, fileRel));
     const sha256 = SHA(bytes);
     const content = bytes.toString('utf8');
+    const isStateSetting = entry.类型 === 'STATE' || /^STATE-/iu.test(path.posix.basename(fileRel)) || (entry.资产编号 && /-STATE-\d+$/iu.test(entry.资产编号));
+    if (isStateSetting) {
+      const stateCheck = validateStateLedgerSchema(content);
+      if (!stateCheck.ok) {
+        throw Error(`STATE 状态库入库拦截 (${fileRel})：${stateCheck.errors.join('；')}`);
+      }
+    }
 
     let assetId = entry.资产编号 ?? null;
     let newlyRegistered = false;
@@ -847,16 +1362,21 @@ export function 同步设定入库(ctx, r) {
       }
     } else {
       const assetRow = ctx.db.prepare('SELECT 类型, 标题 FROM 资产 WHERE 编号=?').get(assetId);
+      const prevBody = entry._prevBody && typeof entry._prevBody === 'object' ? entry._prevBody : null;
+      const prevData = prevBody?.data && typeof prevBody.data === 'object' && !Array.isArray(prevBody.data)
+        ? prevBody.data
+        : {};
       const body = {
-        schema_version: 1,
+        ...(prevBody || {}),
+        schema_version: prevBody?.schema_version ?? 1,
         project_id: ctx.id,
         asset_id: assetId,
         version: ver,
         type: assetRow.类型,
-        title: entry.标题 ?? assetRow.标题,
-        source_kind: '制作设定',
-        refs: entry.refs ?? [],
-        data: { format: 'markdown', source_file: fileRel, sha256, content },
+        title: entry.标题 ?? prevBody?.title ?? assetRow.标题,
+        source_kind: prevBody?.source_kind ?? '制作设定',
+        refs: entry.refs ?? entry.依赖 ?? entry.引用 ?? prevBody?.refs ?? [],
+        data: { ...prevData, format: 'markdown', source_file: fileRel, sha256, content },
       };
       保存(ctx, { 资产编号: assetId, 版本号: ver, 资产正文对象: body });
     }
@@ -873,13 +1393,124 @@ export function 同步设定入库(ctx, r) {
     }
     results.push({ 资产编号: assetId, 版本号: ver, 新登记: newlyRegistered, 保存状态: saveState, 采用状态: adoptedState });
   }
+
+  // 当显式传入 条目 推进了某项采用设定时，自动级联推进引用了该设定旧版的下游采用制作设定，防止库内残留过期 refs
+  const adoptedUpdates = new Map(
+    results.filter(x => x.采用状态 === '已采用').map(x => [x.资产编号, x.版本号]),
+  );
+  if (r?.条目 !== undefined && adoptedUpdates.size > 0) {
+    const allAdopted = ctx.db.prepare('SELECT 资产编号, 版本号 FROM 采用 ORDER BY 资产编号').all();
+    const downstream = new Map();
+    for (const row of allAdopted) {
+      if (adoptedUpdates.has(row.资产编号)) continue;
+      const snap = 精确版本(ctx, row.资产编号, row.版本号);
+      const sf = snap.body?.data?.source_file;
+      if (!sf || snap.body?.data?.format !== 'markdown') continue;
+      if (snap.body?.source_kind && snap.body.source_kind !== '制作设定') continue;
+      const abs = 本地路径(ctx.dir, sf);
+      if (!fs.existsSync(abs)) continue;
+      downstream.set(row.资产编号, { row, snap, sf });
+    }
+    const needCascade = new Set();
+    let more = true;
+    while (more) {
+      more = false;
+      for (const [aid, item] of downstream.entries()) {
+        if (needCascade.has(aid)) continue;
+        const refs = Array.isArray(item.snap.body?.refs) ? item.snap.body.refs : [];
+        if (refs.some(ref => (adoptedUpdates.has(ref?.asset_id) && adoptedUpdates.get(ref.asset_id) !== ref?.version) || needCascade.has(ref?.asset_id))) {
+          needCascade.add(aid);
+          more = true;
+        }
+      }
+    }
+    if (needCascade.size > 0) {
+      const nextVerById = new Map(adoptedUpdates);
+      for (const aid of needCascade) {
+        nextVerById.set(aid, bumpNextUnusedPatchVersion(ctx, aid, downstream.get(aid).row.版本号));
+      }
+      const ordered = [];
+      const visiting = new Set();
+      const visited = new Set();
+      const visit = aid => {
+        if (visited.has(aid)) return;
+        if (visiting.has(aid)) throw Error(`设定引用存在循环依赖：${aid}`);
+        visiting.add(aid);
+        for (const ref of downstream.get(aid)?.snap.body?.refs || []) {
+          if (needCascade.has(ref?.asset_id)) visit(ref.asset_id);
+        }
+        visiting.delete(aid);
+        visited.add(aid);
+        ordered.push(aid);
+      };
+      for (const aid of needCascade) visit(aid);
+      for (const aid of ordered) {
+        const item = downstream.get(aid);
+        const bytes = fs.readFileSync(本地路径(ctx.dir, item.sf));
+        const newVer = nextVerById.get(aid);
+        const nextRefs = (item.snap.body?.refs || []).map(ref => (
+          nextVerById.has(ref?.asset_id) ? { ...ref, version: nextVerById.get(ref.asset_id) } : ref
+        ));
+        const body = {
+          ...item.snap.body,
+          version: newVer,
+          refs: nextRefs,
+          data: { ...(item.snap.body?.data || {}), format: 'markdown', source_file: item.sf, sha256: SHA(bytes), content: bytes.toString('utf8') },
+        };
+        保存(ctx, { 资产编号: aid, 版本号: newVer, 资产正文对象: body });
+        采用版本(ctx, { 资产编号: aid, 版本号: newVer, 依据: '上游采用设定变更自动级联同步' });
+        results.push({ 资产编号: aid, 版本号: newVer, 新登记: false, 保存状态: '新保存版本(级联)', 采用状态: '已采用' });
+      }
+    }
+  }
+
   return { 处理条数: results.length, 明细: results };
+}
+
+function 提取集数到起始章映射(plotTexts = []) {
+  const epMap = new Map();
+  const inlinePairRe = /(?:新\s*)?(?:EP\s*0*(\d+)|第\s*0*(\d+)\s*集)[`'"]*\s*[=：:]\s*[`'"]*(?:Ch\s*0*(\d+)|第\s*0*(\d+))/giu;
+  for (const txt of plotTexts) {
+    for (const line of String(txt || '').split(/\r?\n/u)) {
+      const t = line.trim();
+      if (!t.startsWith('|')) continue;
+      for (const pm of t.matchAll(inlinePairRe)) {
+        const pEp = Number(pm[1] ?? pm[2]);
+        const pCh = Number(pm[3] ?? pm[4]);
+        if (Number.isFinite(pEp) && Number.isFinite(pCh)) {
+          const prev = epMap.get(pEp);
+          if (prev === undefined || pCh < prev) epMap.set(pEp, pCh);
+        }
+      }
+      const cells = t.split('|').slice(1, -1).map(s => s.replace(/\*\*/gu, '').trim());
+      if (cells.length < 3) continue;
+      let epNum = null;
+      let startCh = null;
+      for (const c of cells) {
+        if (epNum === null) {
+          const em = c.match(/(?:新\s*)?第\s*0*(\d+)\s*集|\bEP\s*0*(\d+)\b/iu);
+          if (em && !/[—\-–~至]/u.test(c.slice(em.index, em.index + em[0].length + 4))) {
+            epNum = Number(em[1] ?? em[2]);
+          }
+        }
+        if (startCh === null) {
+          const cm = c.match(/Ch\s*0*(\d+)|第\s*0*(\d+)\s*(?:[—\-–~至]\s*0*\d+\s*)?章/iu);
+          if (cm) startCh = Number(cm[1] ?? cm[2]);
+        }
+      }
+      if (epNum !== null && startCh !== null) {
+        const prev = epMap.get(epNum);
+        if (prev === undefined || startCh < prev) epMap.set(epNum, startCh);
+      }
+    }
+  }
+  return epMap;
 }
 
 /**
  * 仅用于只读设定快照 --最大章 截断：按行过滤 STATE-*.md 中大于 maxCh 的后续记录与单元格剧透。
  */
-function 过滤状态表至最大章(stateText, maxCh) {
+function 过滤状态表至最大章(stateText, maxCh, { epStartChMap = null } = {}) {
   const lines = stateText.split(/\r?\n/u);
   const out = [];
   let inTable = false;
@@ -887,6 +1518,8 @@ function 过滤状态表至最大章(stateText, maxCh) {
   let sepSeen = false;
   let chColIdx = -1;
   let maskedRows = 0;
+  let lastEpNum = null;
+  let lastRowCh = 0;
 
   const flushMaskedNote = () => {
     if (maskedRows > 0) {
@@ -904,6 +1537,8 @@ function 过滤状态表至最大章(stateText, maxCh) {
         inTable = true;
         headerSeen = true;
         sepSeen = false;
+        lastEpNum = null;
+        lastRowCh = 0;
         chColIdx = cells.findIndex(c => /原著覆盖|原著章节|章节|原著出现|首次出现|出现章|起始章|\bCh\b/iu.test(c));
         if (chColIdx === -1) {
           chColIdx = cells.findIndex(c => /节点|时点/iu.test(c));
@@ -916,16 +1551,30 @@ function 过滤状态表至最大章(stateText, maxCh) {
         out.push(line);
         continue;
       }
-      const probeCells = chColIdx >= 0 ? [cells[chColIdx] ?? '', cells[0] ?? ''] : cells;
+      const firstPrimary = String(cells[0] ?? '').replace(/\*\*/gu, '').split(/[*(（]/u)[0].trim();
+      const rowEpNum = parseEpisodeNumber(firstPrimary);
+
+      const probeCells = chColIdx >= 0 ? [cells[chColIdx] ?? '', cells[0] ?? ''] : [cells[0] ?? '', cells[1] ?? ''];
       let rowStartCh = null;
       for (const pc of probeCells) {
-        const clean = String(pc).replace(/\*\*/gu, '').trim();
-        const m = clean.match(/Ch\s*0*(\d+)(?:\s*[—\-–~至]\s*(?:Ch\s*)?0*\d+)?|第\s*0*(\d+)(?:\s*[—\-–~至]\s*0*\d+)?\s*章/iu);
-        if (m) {
-          rowStartCh = Number(m[1] ?? m[2]);
+        const ranges = extractChapterRanges(String(pc).replace(/\*\*/gu, ''), { stripNegated: true });
+        if (ranges.length) {
+          rowStartCh = ranges[0][0];
           break;
         }
       }
+      if (rowStartCh === null && rowEpNum !== null) {
+        if (epStartChMap && epStartChMap.has(rowEpNum)) {
+          rowStartCh = epStartChMap.get(rowEpNum);
+        } else if (lastEpNum !== null && rowEpNum > lastEpNum) {
+          rowStartCh = Math.max(rowEpNum, lastRowCh + (rowEpNum - lastEpNum));
+        } else {
+          rowStartCh = rowEpNum;
+        }
+      }
+      if (rowEpNum !== null) lastEpNum = rowEpNum;
+      if (rowStartCh !== null) lastRowCh = Math.max(lastRowCh, rowStartCh);
+
       if (rowStartCh !== null && rowStartCh > maxCh) {
         maskedRows += 1;
         continue;
@@ -940,6 +1589,8 @@ function 过滤状态表至最大章(stateText, maxCh) {
       headerSeen = false;
       sepSeen = false;
       chColIdx = -1;
+      lastEpNum = null;
+      lastRowCh = 0;
       flushMaskedNote();
     }
     if (trimmed && 含未来章节引用(line, maxCh)) {
@@ -975,16 +1626,17 @@ export function 导出设定快照(ctx, r = {}) {
     SELECT a.编号 AS asset_id, a.类型 AS type, a.标题 AS title, c.版本号 AS version, c.时间UTC AS adopted_at
     FROM 采用 c
     JOIN 资产 a ON a.编号 = c.资产编号
-    ORDER BY a.类型, a.编号
-  `).all();
+  `).all().sort((a, b) => naturalCompare(a.type, b.type) || compareAssetIds(a.asset_id, b.asset_id));
 
   const settingDirAbs = 本地路径(ctx.dir, '制作资料/剧情与设定');
   const voiceDirAbs = 本地路径(ctx.dir, '制作资料/声音');
   const docEntries = [];
   const blockedChaptersSet = new Set();
 
-  const collectLatest = (dirAbs, regex, label, transform) => {
-    const files = 选取最新版本文件(匹配文件前缀(dirAbs, regex));
+  const collectLatest = (dirAbs, regex, label, transform, assetType = null) => {
+    const files = assetType
+      ? 解析主源设定文件列表(ctx, dirAbs, assetType, regex)
+      : 选取最新版本文件(匹配文件前缀(dirAbs, regex));
     for (const f of files) {
       const raw = fs.readFileSync(f.abs, 'utf8').replace(/^\uFEFF/u, '').trim();
       const body = transform ? transform(raw, f) : raw;
@@ -997,28 +1649,40 @@ export function 导出设定快照(ctx, r = {}) {
     }
   };
 
+  const latestPlotsForMap = maxCh === null
+    ? []
+    : 解析主源设定文件列表(ctx, settingDirAbs, 'PLOT', /^PLOT-.*\.md$/iu).map(f => fs.readFileSync(f.abs, 'utf8'));
+  const epStartChMap = maxCh === null ? null : 提取集数到起始章映射(latestPlotsForMap);
+
   collectLatest(settingDirAbs, /^WORLD-.*\.md$/iu, '世界观与公私规则', raw => {
     if (maxCh === null) return raw;
     const { text, blocked } = 提取世界观阶段(raw, maxCh);
     for (const b of blocked) blockedChaptersSet.add(b);
     return text;
-  });
+  }, 'WORLD');
   collectLatest(settingDirAbs, /^PLOT-.*\.md$/iu, '主线剧情与高潮规划', raw => {
     if (maxCh === null) return raw;
-    const rowFiltered = 过滤状态表至最大章(raw, maxCh);
+    const rowFiltered = 过滤状态表至最大章(raw, maxCh, { epStartChMap });
     const { text, blocked } = 提取世界观阶段(rowFiltered, maxCh);
     for (const b of blocked) blockedChaptersSet.add(b);
     return text;
-  });
-  collectLatest(settingDirAbs, /^STATE-.*\.md$/iu, '分集状态与数值结余', raw => (
-    maxCh === null ? raw : 过滤状态表至最大章(raw, maxCh)
-  ));
+  }, 'PLOT');
+  const stateLedger = loadAdoptedStateLedger(ctx);
+  for (const st of stateLedger.entries) {
+    const raw = String(st.content || '').replace(/^\uFEFF/u, '').trim();
+    docEntries.push({
+      label: '分集状态与数值结余',
+      rel: st.rel || `制作资料/剧情与设定/${st.name}`,
+      name: st.name,
+      body: maxCh === null ? raw : 过滤状态表至最大章(raw, maxCh, { epStartChMap }),
+    });
+  }
   collectLatest(settingDirAbs, /^PROP.*\.md$/iu, '道具装备与生物台账', raw => (
     maxCh === null ? raw : 提取道具台账(raw, maxCh)
-  ));
+  ), 'PROP');
   collectLatest(settingDirAbs, /^LOC_.*\.md$/iu, '场景与营地台账', raw => (
     maxCh === null ? raw : 提取按章过滤台账(raw, maxCh, '场景/营地阶段')
-  ));
+  ), 'LOC');
 
   const roleDirAbs = path.join(settingDirAbs, '角色');
   if (fs.existsSync(roleDirAbs)) {
@@ -1084,7 +1748,7 @@ export function 导出设定快照(ctx, r = {}) {
   const fullMarkdown = `${bodyWithoutHash}\n---\n\n- **快照内容 SHA-256**：\`${snapshotSha}\`\n`;
 
   const outRel = r.输出 ? String(r.输出).trim() : '生产过程/制作准备/网页端同步/项目只读设定快照.md';
-  const outAbs = path.isAbsolute(outRel) ? path.resolve(outRel) : 本地路径(ctx.dir, outRel);
+  const outAbs = 安全输出路径(ctx.dir, outRel);
   fs.mkdirSync(path.dirname(outAbs), { recursive: true });
   fs.writeFileSync(outAbs, fullMarkdown, 'utf8');
 

@@ -1,32 +1,35 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { orderIncomingEdges } from './build_oiioii_workspace.mjs';
+import { extractSegFromLabel, orderIncomingEdges, resolveSourceOutput } from './build_oiioii_workspace.mjs';
+import { resolveMediaTools } from './制作送模四视图.mjs';
 import {
   buildLeakedMetaRegex,
   DEFAULT_EPISODE_CANVAS_RE,
   DEFAULT_LEAKED_META_RE,
+  discoverToonflowCanvasRelPaths,
   isEpisodeOrActiveVideoCanvas,
   MAX_REF_AUDIO_SECONDS,
   stripDialogueQuotes,
   validateModelResolution,
   wavDurationSeconds,
 } from './verify_all_sync.mjs';
+import { parseEpisodeNumber } from './连戏与批处理门禁.mjs';
 
 export { buildLeakedMetaRegex, DEFAULT_LEAKED_META_RE };
 
 function discoverActiveEpisodeCanvases(workspaceDir, episodeCanvasRegex = DEFAULT_EPISODE_CANVAS_RE) {
   if (!workspaceDir || !fs.existsSync(workspaceDir)) return [];
-  return fs.readdirSync(workspaceDir)
-    .filter(name => /\.json$/iu.test(name))
-    .filter(name => {
+  return discoverToonflowCanvasRelPaths(workspaceDir)
+    .filter(relPath => {
       try {
-        const parsed = JSON.parse(fs.readFileSync(path.join(workspaceDir, name), 'utf8'));
-        return isEpisodeOrActiveVideoCanvas(name, parsed, episodeCanvasRegex);
+        const parsed = JSON.parse(fs.readFileSync(path.join(workspaceDir, relPath), 'utf8'));
+        return isEpisodeOrActiveVideoCanvas(relPath, parsed, episodeCanvasRegex);
       } catch {
-        return episodeCanvasRegex ? episodeCanvasRegex.test(name) : false;
+        return isEpisodeOrActiveVideoCanvas(relPath, null, episodeCanvasRegex);
       }
     })
     .sort();
@@ -113,9 +116,21 @@ export async function runNewApiVideoPreflight({
   episodeCanvasRegex = DEFAULT_EPISODE_CANVAS_RE,
   leakedMetaRegex = DEFAULT_LEAKED_META_RE,
   extraLeakedMetaPatterns = [],
+  durationReader = null,
   runNegativeCheck = true,
 } = {}) {
   if (!workspaceDir) throw new Error('runNewApiVideoPreflight requires workspaceDir');
+  const readAudioSec = typeof durationReader === 'function'
+    ? durationReader
+    : (abs) => {
+        if (path.extname(abs).toLowerCase() === '.wav') return wavDurationSeconds(abs);
+        const { ffprobe } = resolveMediaTools();
+        const out = execFileSync(ffprobe, [
+          '-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', abs,
+        ], { encoding: 'utf8', timeout: 15000, windowsHide: true });
+        const sec = Number(String(out).trim());
+        return Number.isFinite(sec) ? sec : 0;
+      };
   const effectiveMetaRegex = buildLeakedMetaRegex(leakedMetaRegex, extraLeakedMetaPatterns);
   const activeProvider = provider
     || (providerPath ? await loadProviderFromFile(providerPath) : null)
@@ -132,21 +147,79 @@ export async function runNewApiVideoPreflight({
   const results = [];
   let totalNodes = 0;
 
-  const siblingOiioiiSegs = new Set();
+  const siblingOiioiiScopedSegs = new Set();
+  const siblingOiioiiUnscopedSegs = new Set();
   const siblingOiioiiNodeIds = new Set();
   if (fs.existsSync(workspaceDir)) {
     for (const ent of fs.readdirSync(workspaceDir, { withFileTypes: true })) {
-      if (!ent.isDirectory() || !/^OiiOii/u.test(ent.name)) continue;
-      const drPath = path.join(workspaceDir, ent.name, 'oiioii_drafts_result.json');
-      if (!fs.existsSync(drPath)) continue;
-      try {
-        const dr = JSON.parse(fs.readFileSync(drPath, 'utf8'));
-        for (const m of dr.mapping || []) {
-          if (m.toonflowNodeId) siblingOiioiiNodeIds.add(m.toonflowNodeId);
-          const mSeg = String(m.seg || m.title || '').split('｜')[0].trim();
-          if (mSeg) siblingOiioiiSegs.add(mSeg);
+      if (!ent.isDirectory() || !/^(?:oiioii|magi)/iu.test(ent.name)) continue;
+      if (/归档|历史|备份|淘汰|废弃/iu.test(ent.name)) continue;
+      const subDir = path.join(workspaceDir, ent.name);
+      const drPath = path.join(subDir, 'oiioii_drafts_result.json');
+      const compPath = path.join(subDir, 'oiioii_composition.json');
+      const cachePath = path.join(subDir, 'oiioii_upload_cache.json');
+      const hasAnyManifest = fs.existsSync(drPath) || fs.existsSync(compPath) || fs.existsSync(cachePath);
+      if (!hasAnyManifest) continue;
+
+      let dr = null;
+      let comp = null;
+      if (fs.existsSync(drPath)) {
+        try {
+          dr = JSON.parse(fs.readFileSync(drPath, 'utf8'));
+        } catch (err) {
+          throw new Error(`PREFLIGHT BLOCKED on ${ent.name}/oiioii_drafts_result.json: Invalid JSON (${err.message})`);
         }
-      } catch { /* skip unreadable manifest */ }
+      }
+      if (fs.existsSync(compPath)) {
+        try {
+          comp = JSON.parse(fs.readFileSync(compPath, 'utf8'));
+        } catch (err) {
+          throw new Error(`PREFLIGHT BLOCKED on ${ent.name}/oiioii_composition.json: Invalid JSON (${err.message})`);
+        }
+      }
+      if (fs.existsSync(cachePath)) {
+        try {
+          JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+        } catch (err) {
+          throw new Error(`PREFLIGHT BLOCKED on ${ent.name}/oiioii_upload_cache.json: Invalid JSON (${err.message})`);
+        }
+      }
+      if (!dr || !Array.isArray(dr.mapping)) {
+        throw new Error(`PREFLIGHT BLOCKED on ${ent.name}: Missing oiioii_drafts_result.json mapping.`);
+      }
+      const compByClient = comp && Array.isArray(comp.nodes)
+        ? new Map(comp.nodes.map(n => [n?.client_id, n]))
+        : null;
+      const dirEp = parseEpisodeNumber(ent.name);
+      for (let idx = 0; idx < dr.mapping.length; idx++) {
+        const m = dr.mapping[idx];
+        if (!m || typeof m !== 'object') {
+          throw new Error(`PREFLIGHT BLOCKED on ${ent.name}: mapping[${idx}] is not an object.`);
+        }
+        const rawSeg = String(m.seg || '').trim();
+        const isRetired = m.status === 'cancelled_empty' || m.status === 'superseded_empty';
+        if (!rawSeg || !String(m.status || '').trim() || (!isRetired && !String(m.client_id || '').trim())) {
+          throw new Error(
+            `PREFLIGHT BLOCKED on ${ent.name} :: ${rawSeg || `mapping[${idx}]`}: incomplete OiiOii manifest entry (missing seg, status, or client_id).`,
+          );
+        }
+        if (isRetired) continue;
+        if (compByClient) {
+          const compNode = compByClient.get(m.client_id);
+          if (!compNode || !String(compNode.prompt || '').trim()) {
+            throw new Error(
+              `PREFLIGHT BLOCKED on ${ent.name} :: ${rawSeg}: missing or empty prompt in oiioii_composition.json for ${m.client_id}.`,
+            );
+          }
+        }
+        if (m.toonflowNodeId) siblingOiioiiNodeIds.add(m.toonflowNodeId);
+        const mSeg = extractSegFromLabel(rawSeg || m.title || '');
+        if (mSeg) {
+          const ep = parseEpisodeNumber(mSeg) ?? parseEpisodeNumber(rawSeg) ?? dirEp;
+          if (ep !== null) siblingOiioiiScopedSegs.add(`ep${ep}::${mSeg}`);
+          else siblingOiioiiUnscopedSegs.add(mSeg);
+        }
+      }
     }
   }
 
@@ -160,38 +233,79 @@ export async function runNewApiVideoPreflight({
 
       for (const vg of vgNodes) {
         totalNodes++;
+        const hasGenerated = Boolean(vg.data?.outputs?.video?.value?.url || vg.data?.mediaTask?.state === 'succeeded');
+        const short = extractSegFromLabel(vg.data?.label || vg.label || '');
+        const dur = Number(vg.data?.duration);
+        let modelTuple = vg.data?.model;
+        if (typeof modelTuple === 'string') {
+          try { modelTuple = JSON.parse(modelTuple); } catch { /* keep raw model string */ }
+        }
+        const modelId = Array.isArray(modelTuple) ? modelTuple[1] : modelTuple;
+
         const incomingEdges = orderIncomingEdges(vg, canvas.edges || []);
         const images = [];
         const audios = [];
         const videos = [];
         const refOrder = [];
         let textCount = 0;
+        let skipHistoricalArchiveNode = false;
 
         for (const edge of incomingEdges) {
           const src = nodeMap.get(edge.source);
-          if (!src) throw new Error(`Broken edge ${edge.id} -> missing source ${edge.source} in ${canvasName}`);
-          const handle = edge.sourceHandle || (src.type?.includes('audio') ? 'audio' : src.type?.includes('video') ? 'video' : src.type?.includes('text') ? 'text' : 'image');
+          if (!src) {
+            if (hasGenerated) { skipHistoricalArchiveNode = true; break; }
+            throw new Error(`Broken edge ${edge.id} -> missing source ${edge.source} in ${canvasName}`);
+          }
+          let handle = edge.sourceHandle || (src.type?.includes('audio') ? 'audio' : src.type?.includes('video') ? 'video' : src.type?.includes('text') ? 'text' : 'image');
+          let resolvedFromOut = null;
+          if (handle === 'out' || !['audio', 'image', 'video', 'text'].includes(handle)) {
+            try {
+              resolvedFromOut = resolveSourceOutput(src, edge, vg.data?.label || vg.id);
+              handle = resolvedFromOut.mediaType;
+            } catch (e) {
+              if (hasGenerated) { skipHistoricalArchiveNode = true; break; }
+              throw new Error(`Unexpected handle ${edge.sourceHandle} on ${vg.data?.label || vg.id}: ${e.message}`);
+            }
+          }
           if (handle === 'audio') {
-            const rel = src.data?.outputs?.audio?.value?.url || src.data?.audio?.url;
-            if (!rel) throw new Error(`Audio node ${src.id} (${src.data?.label || ''}) has no audio path`);
+            const rel = resolvedFromOut?.rel || src.data?.outputs?.audio?.value?.url || src.data?.audio?.url;
+            if (!rel) {
+              if (hasGenerated) { skipHistoricalArchiveNode = true; break; }
+              throw new Error(`Audio node ${src.id} (${src.data?.label || ''}) has no audio path`);
+            }
+            if (/^(?:https?|hogi):\/\//iu.test(rel)) {
+              if (hasGenerated) { skipHistoricalArchiveNode = true; break; }
+              throw new Error(`PREFLIGHT BLOCKED on ${canvasName} :: ${vg.data?.label || vg.id}: remote audio URL not readable offline (${rel}).`);
+            }
             const abs = path.isAbsolute(rel) ? rel : path.join(workspaceDir, rel);
+            if (!fs.existsSync(abs)) {
+              if (hasGenerated) { skipHistoricalArchiveNode = true; break; }
+            }
             const bytes = new Uint8Array(fs.readFileSync(abs));
             if (bytes.byteLength > MAX_AUDIO_BYTES) {
               throw new Error(`PREFLIGHT BLOCKED on ${canvasName} :: ${vg.data?.label || vg.id}: audio ${rel} exceeds 50 MiB (${bytes.byteLength} bytes).`);
             }
-            const dur = path.extname(abs).toLowerCase() === '.wav' ? wavDurationSeconds(abs) : 0;
+            const durSec = readAudioSec(abs);
             const idx = audios.length;
             audios.push({
               type: 'binary',
               data: bytes,
               mimeType: src.data?.outputs?.audio?.value?.mimeType || mimeFromPath(abs),
-              duration: dur,
+              duration: durSec,
             });
             refOrder.push({ type: 'audio', index: idx });
           } else if (handle === 'image') {
-            const rel = src.data?.outputs?.image?.value?.url || src.data?.image?.url;
-            if (!rel) throw new Error(`Image node ${src.id} (${src.data?.label || ''}) has no image path`);
+            const rel = resolvedFromOut?.rel || src.data?.outputs?.image?.value?.url || src.data?.image?.url;
+            if (!rel) {
+              if (hasGenerated) { skipHistoricalArchiveNode = true; break; }
+              throw new Error(`Image node ${src.id} (${src.data?.label || ''}) has no image path`);
+            }
+            if (/^(?:https?|hogi):\/\//iu.test(rel)) {
+              if (hasGenerated) { skipHistoricalArchiveNode = true; break; }
+              throw new Error(`PREFLIGHT BLOCKED on ${canvasName} :: ${vg.data?.label || vg.id}: remote image URL not readable offline (${rel}).`);
+            }
             const abs = path.isAbsolute(rel) ? rel : path.join(workspaceDir, rel);
+            if (!fs.existsSync(abs) && hasGenerated) { skipHistoricalArchiveNode = true; break; }
             if (/\.webp$/i.test(abs)) {
               throw new Error(`PREFLIGHT BLOCKED on ${canvasName} :: ${vg.data?.label || vg.id}: .webp image forbidden (${rel}). Convert to PNG/JPG first.`);
             }
@@ -207,9 +321,17 @@ export async function runNewApiVideoPreflight({
             });
             refOrder.push({ type: 'image', index: idx });
           } else if (handle === 'video') {
-            const rel = src.data?.outputs?.video?.value?.url || src.data?.video?.url;
-            if (!rel) throw new Error(`Video node ${src.id} (${src.data?.label || ''}) has no video path`);
+            const rel = resolvedFromOut?.rel || src.data?.outputs?.video?.value?.url || src.data?.video?.url;
+            if (!rel) {
+              if (hasGenerated) { skipHistoricalArchiveNode = true; break; }
+              throw new Error(`Video node ${src.id} (${src.data?.label || ''}) has no video path`);
+            }
+            if (/^(?:https?|hogi):\/\//iu.test(rel)) {
+              if (hasGenerated) { skipHistoricalArchiveNode = true; break; }
+              throw new Error(`PREFLIGHT BLOCKED on ${canvasName} :: ${vg.data?.label || vg.id}: remote video URL not readable offline (${rel}).`);
+            }
             const abs = path.isAbsolute(rel) ? rel : path.join(workspaceDir, rel);
+            if (!fs.existsSync(abs) && hasGenerated) { skipHistoricalArchiveNode = true; break; }
             const bytes = new Uint8Array(fs.readFileSync(abs));
             if (bytes.byteLength > MAX_VIDEO_BYTES) {
               throw new Error(`PREFLIGHT BLOCKED on ${canvasName} :: ${vg.data?.label || vg.id}: video ${rel} exceeds 90 MiB (${bytes.byteLength} bytes).`);
@@ -229,11 +351,35 @@ export async function runNewApiVideoPreflight({
           }
         }
 
-        const modelTuple = typeof vg.data?.model === 'string' ? JSON.parse(vg.data.model) : vg.data?.model;
-        const modelId = Array.isArray(modelTuple) ? modelTuple[1] : modelTuple;
-        const short = (vg.data?.label || vg.label || '').split('｜')[0];
-        const dur = Number(vg.data?.duration);
-        const hasGenerated = Boolean(vg.data?.outputs?.video?.value?.url || vg.data?.mediaTask?.state === 'succeeded');
+        const vgEp = parseEpisodeNumber(short || '') ?? parseEpisodeNumber(vg.data?.label || '') ?? parseEpisodeNumber(canvasName);
+        const dupSegHit = short && (
+          siblingOiioiiUnscopedSegs.has(short)
+          || (vgEp !== null && siblingOiioiiScopedSegs.has(`ep${vgEp}::${short}`))
+        );
+        if (siblingOiioiiNodeIds.has(vg.id) || dupSegHit) {
+          throw new Error(
+            `PREFLIGHT BLOCKED on ${canvasName} :: ${short} (${vg.id}): duplicate video generation node also exists in OiiOii manifest.`,
+          );
+        }
+        if (skipHistoricalArchiveNode) {
+          results.push({
+            canvas: path.basename(canvasName).slice(0, 2),
+            short,
+            id: vg.id,
+            duration: vg.data?.duration,
+            genAudio: Boolean(vg.data?.generateAudio),
+            mode: vg.data?.mode,
+            imgs: images.length,
+            auds: audios.length,
+            audDurSum: 0,
+            atImgCount: 0,
+            atAudCount: 0,
+            submittedModel: String(modelId || ''),
+            submittedSeconds: String(vg.data?.duration ?? ''),
+            status: 'PASS_GENERATED_ARCHIVED',
+          });
+          continue;
+        }
         const rawResolution = String(vg.data?.resolution || '').trim();
         if (!hasGenerated) {
           const resErr = validateModelResolution(`${canvasName} :: ${short} (${vg.id})`, modelId, rawResolution);
@@ -243,11 +389,6 @@ export async function runNewApiVideoPreflight({
               `PREFLIGHT BLOCKED on ${canvasName} :: ${short} (${vg.id}): duration=${vg.data?.duration}s out of supported range [4, 30]s.`,
             );
           }
-        }
-        if (siblingOiioiiNodeIds.has(vg.id) || (short && siblingOiioiiSegs.has(short))) {
-          throw new Error(
-            `PREFLIGHT BLOCKED on ${canvasName} :: ${short} (${vg.id}): duplicate video generation node also exists in OiiOii manifest.`,
-          );
         }
         const audDurSum = audios.reduce((s, a) => s + a.duration, 0);
         if (audDurSum > maxAudioSeconds) {

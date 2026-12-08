@@ -3,6 +3,7 @@ import path from 'node:path';
 import { 分章原文 } from './小说分章.mjs';
 import { 本地路径, SHA, JSON字节, 发布文件组 } from './存储.mjs';
 import { 登记, 保存, 精确版本, 采用版本 } from './资产.mjs';
+import { naturalCompare, parseZhOrArabicInt, ZH_OR_ARABIC_NUM_PATTERN } from './连戏与批处理门禁.mjs';
 
 export function 导入(ctx, r, 预演) {
   const source = String(r.来源相对路径 ?? '').replaceAll('\\', '/');
@@ -130,11 +131,13 @@ function 核对章节正文(ctx, id, version, expected) {
 function 扫描索引卡覆盖(indexDirAbs) {
   const covered = new Map();
   if (!fs.existsSync(indexDirAbs)) return covered;
-  for (const name of fs.readdirSync(indexDirAbs).sort()) {
+  const headingRe = new RegExp(`^###\\s*第\\s*(${ZH_OR_ARABIC_NUM_PATTERN})\\s*章`, 'gmu');
+  for (const name of fs.readdirSync(indexDirAbs).sort(naturalCompare)) {
     if (!name.endsWith('.md')) continue;
     const text = fs.readFileSync(path.join(indexDirAbs, name), 'utf8');
-    for (const m of text.matchAll(/^###\s*第\s*0*(\d+)\s*章/gm)) {
-      covered.set(Number(m[1]), `索引卡/${name}`);
+    for (const m of text.matchAll(headingRe)) {
+      const chNo = parseZhOrArabicInt(m[1]);
+      if (chNo !== null && chNo > 0) covered.set(chNo, `索引卡/${name}`);
     }
   }
   return covered;
@@ -175,7 +178,7 @@ export function 导出分章(ctx, r = {}) {
     const chNo = i + 1;
     const slice = bytes.subarray(part.起始字节, part.结束字节);
     if (SHA(slice) !== part.SHA256) throw Error('导出分章时检测到字节校验失败：片段 ' + part.序号);
-    const bodyText = decoder.decode(slice);
+    const bodyText = decoder.decode(slice).replace(/^\uFEFF/u, '');
     const chInfo = chMap.get(part.序号) ?? null;
     if (chInfo) chCount++;
     if (chInfo?.adopted) adoptedCount++;
@@ -209,10 +212,11 @@ export function 导出分章(ctx, r = {}) {
 
   const chapterNumAnomalies = [];
   let prevDocNum = null;
+  const titleChRe = new RegExp(`^第\\s*(${ZH_OR_ARABIC_NUM_PATTERN})\\s*章`, 'u');
   for (let i = 0; i < chapterParts.length; i++) {
     const title = chapterParts[i].标题;
-    const m = title.match(/^第\s*(\d+)\s*章/u);
-    const docNum = m ? Number(m[1]) : null;
+    const m = title.match(titleChRe);
+    const docNum = m ? parseZhOrArabicInt(m[1]) : null;
     if (docNum !== null && prevDocNum !== null && docNum !== prevDocNum + 1) {
       chapterNumAnomalies.push(`章序 #${i + 1}（\`Ch${String(i + 1).padStart(3, '0')}.md\`）原著标题为「${title}」（紧接第 ${prevDocNum} 章之后，属原稿自身标号跳变/倒挂，非程序误切）`);
     }

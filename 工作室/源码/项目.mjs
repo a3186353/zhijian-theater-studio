@@ -51,6 +51,7 @@ export function 初始化(root, options) {
       '来源/待接入',
       '文档/操作请求',
       '制作资料/剧本',
+      '制作资料/原著分章/索引卡',
       '制作资料/剧情与设定/角色',
       '制作资料/视觉底座',
       '制作资料/声音',
@@ -94,17 +95,19 @@ export function 初始化(root, options) {
         '',
         '> 本文件记录本剧特有的画风锁、单集节奏与声画特规；通用制作规则见根目录 `AGENTS.md`。',
         '',
-        '## 1. 视觉底座与画风锁（首次定妆前拍板锁定）',
+        '## 1. 题材安全区与视觉画风锁（首次定妆前拍板锁定）',
         '',
-        '- **整体画风**：`<例：UE5 半写实 3D CG / 国风厚涂 2.5D / 赛博霓虹动漫>`',
+        '- **三类微短剧安全区**：`<架空科幻 / 异界求生 / 奇幻探险（剥离现实涉政/军事/公安/司法/民族/宗教设定，锁 <30 万元三类自审通道）>`',
+        '- **反限流钩子母题**：`<生死倒计时危机 / 稀缺资源博弈 / 巨物或异星高反差奇观（剧名简介禁堆霸总/重生/逆袭/甜宠/穿越）>`',
+        '- **整体画风与材质**：`<例：对标《灵笼》《剑星》高颜值半写实 3D CG，死锁 UE5 干净零做旧 PBR 材质与 16:9 标准四视图>`',
         '- **核心色调与光影弧线**：`<主色温 / 对比色 / 标志性环境光>`',
-        '- **画面硬禁项**：`<例：禁廉价塑胶感、禁水印乱字>`',
+        '- **具体物理死线**：`<仅拦露点走光、脱离逻辑恶俗怼胸臀裆偷窥、鲜红人血喷溅与开膛破肚；保护机能曲线与异兽非红体液爽感>`',
         '',
         '## 2. 单集时长与改编口径',
         '',
         '- **目标平台与画幅**：`<抖音/红果 · 16:9 横屏 或 9:16 竖屏 · 1080p @ 24fps>`',
-        '- **单集时长与断章**：`<例：2–3 分钟，前 15s 强钩子，集末留更大危机断章>`',
-        '- **双阶演进分界**：`<EP01–05 引流快节奏 A 轨为主；EP06+ 展开期按戏眼升格 B 轨>`',
+        '- **单集时长与断章**：`<例：90–140s（重大高潮可扩至 150s），前 15s 强钩子，集末留更大危机断章>`',
+        '- **双阶演进分界**：`<按场景功能判轨：信息推进走 A 轨；核心戏眼/生死搏杀/情绪核弹无论第几集均走 B 轨>`',
         '',
         '## 3. 角色定妆与声线约束',
         '',
@@ -122,18 +125,43 @@ export function 运行项目(root, id, 写入, callback) {
   const dir = 项目目录(root, id);
   const db = 开库(dir, !写入);
   const 本次新目录 = [];
+  const rollbackOnError = () => {
+    if (db.isTransaction) {
+      // 在 SQLite 写锁释放前撤回本次新发布的目录，防止并发进程获锁后新写目录被无锁误删。
+      for (const relative of 本次新目录.splice(0).reverse()) {
+        try { fs.rmSync(本地路径(dir, relative), { recursive: true, force: true }); } catch {}
+      }
+      try { db.exec('ROLLBACK'); } catch {}
+    }
+  };
+  let asyncPending = false;
   try {
     db.exec(写入 ? 'BEGIN IMMEDIATE' : 'BEGIN');
     const info = db.prepare('SELECT 编号,名称,UUID FROM 项目').get();
     if (info?.编号 !== id) throw Error('数据库项目编号与显式选择不符。');
     const result = callback({ db, dir, id, name: info.名称, uuid: info.UUID, 本次新目录 });
+    if (result && typeof result.then === 'function') {
+      asyncPending = true;
+      return result.then(
+        val => {
+          try {
+            db.exec('COMMIT');
+            return val;
+          } catch (commitErr) {
+            rollbackOnError();
+            throw commitErr;
+          }
+        },
+        err => { rollbackOnError(); throw err; },
+      ).finally(() => { db.close(); });
+    }
     db.exec('COMMIT');
     return result;
   } catch (error) {
     // 在 SQLite 写锁释放前撤回本次新发布的目录，复用的目录不在该集合。
-    if (db.isTransaction) for (const relative of 本次新目录.reverse()) {
-      fs.rmSync(本地路径(dir, relative), { recursive: true, force: true });
-    }
+    rollbackOnError();
     throw error;
-  } finally { db.close(); }
+  } finally {
+    if (!asyncPending) db.close();
+  }
 }

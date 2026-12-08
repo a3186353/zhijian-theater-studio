@@ -1,7 +1,7 @@
 # 1080p 后期超分定版规范（720p 视频本体超分 + 1080p UI/字幕重渲染）
 
 - **状态**：已定版（实测通过，全工作室后续 1080p 成片母版通用规范；实测对比数据基于 `IP004` 第 1 集样本，已完结早期 720p 成片保持不动）
-- **核心原则**：**只超分 720p 纯净视频本体到 `1920×1080`（1.5×），严禁携带 OpenFilm HUD 叠加层或硬字幕直接喂给超分模型；超分结束后再在 `1080p` 画布下重新渲染 UI/HUD 与矢量字幕。**
+- **核心原则**：**只超分 720p 纯净视频本体到短边 `1080p`（横屏 `1920×1080` 或竖屏 `1080×1920`，1.5×），严禁携带 OpenFilm HUD 叠加层或硬字幕直接喂给超分模型；超分结束后再在对应 `1080p` 画布下重新渲染矢量 UI/HUD 与静态黑体字幕。**
 
 ---
 
@@ -100,6 +100,7 @@ openfilm render <ui_only_film.html> <start-end> --alpha --scale 1.5 --fps <24|30
   - `MobileMain`：`Fontname=Noto Sans SC`，`Fontsize=72`（内心独白建议 `69`），`Bold=-1`，`Spacing=3`，`Outline=5.7`，`Shadow=2.7`，`MarginL=72`，`MarginR=72`，`MarginV=54`
     - 字体文件：静态 `NotoSansSC-Bold.ttf`（由 `NotoSansSC-VF.ttf` 经 `fontTools.varLib.instancer wght=700` 派生，SIL OFL 1.1 免费商用），建议存放在通用 `素材库/字体/` 或项目 `交付/OpenFilm工程/<UI模板工程>/fonts/`；禁止仅给 `libass` 喂 VF 文件（`libass 0.17.5` 经 `fontsdir` 或 DirectWrite 加载 VF 均会回落到 `NotoSansSC-Thin`，2026-11-27 实测）。`fontsdir` 建议在工作目录下使用相对路径（如 `fonts`）以避开 Windows 盘符冒号转义；首次压制加 `-loglevel verbose` 确认 `fontselect` 命中 `NotoSansSC-Bold`（2026-11-27 1 帧 `1920×1080` 实测通过：字重扎实无粘连、无缺字、描边与阴影锐利）。
   - 使用 `-vf "ass=<subs_1080p.ass>:fontsdir=fonts"` 烧录并压制 `-c:v libx264 -crf 15 -preset medium -pix_fmt yuv420p -c:a copy`。
+- **`9:16` 竖屏 `1080×1920` 短剧兼容口径**：Topaz 超采样末尾改为 `,scale=1080:1920:flags=lanczos`；ASS 样式由编译管线自动切换为 `PlayResX: 1080`、`PlayResY: 1920`、`Fontsize=58`（内心 `55`）、`MarginL=70`、`MarginR=140`、`MarginV=269`（右侧留足 `13% / 140px` 避开抖音/红果头像点赞栏与底部文案区，四类 HUD 叠层同步切 `1080×1920` 自适应视口）。
 
 <a id="upscale-pitfalls"></a>
 ### 3.4 批量超分防坑检查（实测必过）

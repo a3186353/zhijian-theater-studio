@@ -35,6 +35,7 @@ async function main() {
   const brokerUrl = `http://127.0.0.1:${parsePort(brokerPort)}`;
   if (new URL(brokerUrl).port === String(port)) throw new Error('两个服务须使用不同端口');
   const install = await realpath(requestedInstall);
+  await mkdir(path.dirname(requestedSandbox), { recursive: true });
   const sandbox = path.join(await realpath(path.dirname(requestedSandbox)), path.basename(requestedSandbox));
   if (isWithin(install, sandbox) || isWithin(sandbox, install)) throw new Error('隔离目录须独立于现有 Toonflow 安装');
 
@@ -58,7 +59,7 @@ async function main() {
     'Z==="image"?await U.generateImage(U.id==="newApiImageResumable"?{...P,taskId:B?.taskId}:P):await U.generateVideo(P)');
 
   const data = path.join(sandbox, 'data');
-  const workspace = path.join(data, 'workspaces', '小悦生图断线续查验收');
+  const workspace = path.join(data, 'workspaces', 'Toonflow生图断线续查验收');
   const nodeSources = path.join(sandbox, 'nodes');
   const toolSources = path.join(sandbox, 'tools');
   const serverFile = path.join(sandbox, '隔离服务.mjs');

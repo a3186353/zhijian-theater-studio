@@ -27,7 +27,7 @@ type Job = { taskId?: string; state?: string; error?: string; result?: { data?: 
 const modelId = "gpt-image-2.6-sunburst";
 const defaultBrokerUrl = "http://127.0.0.1:51964";
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
-const maxRequestBytes = 20 * 1024 * 1024;
+const maxRequestBytes = 80 * 1024 * 1024;
 const presets: Record<string, string> = {
   "1:1": "1024x1024", "3:2": "1152x768", "2:3": "768x1152", "4:3": "1152x864", "3:4": "864x1152",
   "16:9": "1280x720", "9:16": "720x1280", "21:9": "1344x576", "9:21": "576x1344", "5:4": "1120x896", "4:5": "896x1120",

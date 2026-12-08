@@ -159,7 +159,13 @@ export async function withGpuSerialLock(
           }
         }
         if (stillSame) {
-          fs.rmSync(lockFilePath, { force: true });
+          try {
+            fs.rmSync(lockFilePath, { force: true });
+          } catch (rmErr) {
+            if (rmErr?.code !== 'ENOENT' && rmErr?.code !== 'EPERM' && rmErr?.code !== 'EBUSY') {
+              throw rmErr;
+            }
+          }
         }
         continue;
       }
@@ -205,7 +211,7 @@ export function probeMedia(ffprobeBin, filePath, env = process.env) {
     '-show_format',
     '-show_streams',
     filePath,
-  ], { encoding: 'utf8', env });
+  ], { encoding: 'utf8', env, timeout: 15000, windowsHide: true });
 
   const info = JSON.parse(stdout || '{}');
   const streams = Array.isArray(info.streams) ? info.streams : [];

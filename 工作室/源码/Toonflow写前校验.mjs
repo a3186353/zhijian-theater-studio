@@ -4,6 +4,8 @@ import { fileURLToPath } from 'node:url';
 import { SHA, 文件摘要, 读JSON } from './存储.mjs';
 
 const TRANSIENT_DATA_KEYS = new Set(['selected', 'dragging', 'resizing', 'measured']);
+export const MCP_GET_NODES_TEXT_LIMIT = 4000;
+const MCP_GET_NODES_VALUE_LIMIT = 100;
 
 function sortDeep(value) {
   if (Array.isArray(value)) return value.map(sortDeep);
@@ -25,8 +27,12 @@ function normalizeNode(node) {
   if (rawNode.ports !== undefined && rawData.handles === undefined) {
     rawData.handles = rawNode.ports;
   }
-  if (rawNode.outputs !== undefined && rawData.outputs === undefined) {
-    rawData.outputs = rawNode.outputs;
+  const hasNonEmptyDataOutputs = rawData.outputs && typeof rawData.outputs === 'object' && Object.keys(rawData.outputs).length > 0;
+  if (rawNode.outputs !== undefined && !hasNonEmptyDataOutputs) {
+    const topOutputs = rawNode.outputs;
+    if (rawData.outputs === undefined || (topOutputs && typeof topOutputs === 'object' && Object.keys(topOutputs).length > 0)) {
+      rawData.outputs = topOutputs;
+    }
   }
   return sortDeep({
     id: rawNode.id ?? '',
@@ -46,15 +52,29 @@ function normalizeEdge(edge) {
   });
 }
 
-/** Compute deterministic SHA-256 hash over persistent Toonflow nodes & edges (disk or MCP memory). */
+/** Compute deterministic SHA-256 hash over full persistent Toonflow nodes & edges (never truncates content). */
 export function canonicalCanvasHash(canvas) {
-  const nodes = (canvas?.nodes || []).map(normalizeNode).sort((a, b) => String(a.id).localeCompare(String(b.id)));
+  const nodes = (canvas?.nodes || []).map(n => normalizeNode(n)).sort((a, b) => String(a.id).localeCompare(String(b.id)));
   const edges = (canvas?.edges || []).map(normalizeEdge).sort((a, b) => String(a.id).localeCompare(String(b.id)));
+  const seenNodes = new Set();
+  const duplicateNodeIds = [];
+  for (const n of nodes) {
+    if (seenNodes.has(n.id)) duplicateNodeIds.push(n.id);
+    seenNodes.add(n.id);
+  }
+  const seenEdges = new Set();
+  const duplicateEdgeIds = [];
+  for (const e of edges) {
+    if (seenEdges.has(e.id)) duplicateEdgeIds.push(e.id);
+    seenEdges.add(e.id);
+  }
   const payload = JSON.stringify({ nodes, edges });
   return {
     sha256: SHA(payload),
     nodeCount: nodes.length,
     edgeCount: edges.length,
+    duplicateNodeIds: [...new Set(duplicateNodeIds)],
+    duplicateEdgeIds: [...new Set(duplicateEdgeIds)],
     nodesById: new Map(nodes.map(n => [n.id, n])),
     edgesById: new Map(edges.map(e => [e.id, e])),
   };
@@ -93,10 +113,36 @@ function diffGraphs(diskGraph, memGraph) {
   };
 }
 
+function collectUnresolvedTruncations(memoryCanvas) {
+  const hits = [];
+  if (memoryCanvas?.hasMore) {
+    hits.push('memoryCanvas.hasMore=true');
+  }
+  if (memoryCanvas?.truncated) {
+    const topCount = Array.isArray(memoryCanvas.truncated) ? memoryCanvas.truncated.length : 1;
+    if (topCount > 0) hits.push('memoryCanvas.truncated');
+  }
+  for (const node of memoryCanvas?.nodes || []) {
+    if (!node?.truncated) continue;
+    if (Array.isArray(node.truncated)) {
+      for (const t of node.truncated) {
+        const p = Array.isArray(t?.path) ? t.path.join('.') : String(t?.path || 'unknown');
+        hits.push(`${node.id || 'unknown'}:${p}`);
+      }
+    } else if (typeof node.truncated === 'object') {
+      const keys = Object.keys(node.truncated);
+      if (keys.length > 0) hits.push(`${node.id || 'unknown'}:${keys.join(',')}`);
+    } else {
+      hits.push(`${node.id || 'unknown'}:truncated`);
+    }
+  }
+  return hits;
+}
+
 /**
  * Toonflow MCP pre-write guard:
- * Reads disk JSON hash + canonical graph hash and compares with Toonflow in-memory state.
- * Blocks and prompts before any MCP write if any divergence is detected.
+ * Reads disk JSON hash + full canonical graph hash and compares with Toonflow in-memory state.
+ * Blocks and prompts before any MCP write if any divergence or unresolved field truncation is detected.
  */
 export function checkToonflowWriteGuard({ diskPath, memoryCanvas, expectedDiskSha256 = null } = {}) {
   if (!diskPath || !fs.existsSync(diskPath)) {
@@ -108,7 +154,18 @@ export function checkToonflowWriteGuard({ diskPath, memoryCanvas, expectedDiskSh
     };
   }
   const { sha256: diskFileSha256 } = 文件摘要(diskPath);
-  const diskJson = 读JSON(diskPath);
+  let diskJson;
+  try {
+    diskJson = 读JSON(diskPath);
+  } catch (err) {
+    return {
+      状态: 'blocked',
+      允许写入: false,
+      结论: '磁盘画布 JSON 语法损坏',
+      提示: `写前拦截：磁盘画布 JSON 解析失败（${err?.message || String(err)}），请修复后再写入。`,
+      diskFileSha256,
+    };
+  }
   if (文件摘要(diskPath).sha256 !== diskFileSha256) {
     return {
       状态: 'blocked',
@@ -138,8 +195,29 @@ export function checkToonflowWriteGuard({ diskPath, memoryCanvas, expectedDiskSh
     };
   }
 
+  const unresolvedTruncations = collectUnresolvedTruncations(memoryCanvas);
+  if (unresolvedTruncations.length > 0) {
+    return {
+      状态: 'blocked',
+      允许写入: false,
+      结论: 'Toonflow 内存读回存在被截断字段且无法完整补读',
+      提示: `写前拦截：检测到未补齐的截断字段（${unresolvedTruncations.slice(0, 8).join('、')}），禁止以截断文本冒充全量哈希放行写入。`,
+      diskFileSha256,
+      截断字段: unresolvedTruncations,
+    };
+  }
+
   const diskGraph = canonicalCanvasHash(diskJson);
   const memGraph = canonicalCanvasHash(memoryCanvas);
+  if (diskGraph.duplicateNodeIds.length || memGraph.duplicateNodeIds.length || diskGraph.duplicateEdgeIds.length || memGraph.duplicateEdgeIds.length) {
+    return {
+      状态: 'blocked',
+      允许写入: false,
+      结论: (diskGraph.duplicateNodeIds.length || memGraph.duplicateNodeIds.length) ? '画布存在重复节点 ID' : '画布存在重复连线 ID',
+      提示: `写前拦截：检测到重复 ID（磁盘节点: ${diskGraph.duplicateNodeIds.join(',') || '无'}，内存节点: ${memGraph.duplicateNodeIds.join(',') || '无'}；磁盘连线: ${diskGraph.duplicateEdgeIds.join(',') || '无'}，内存连线: ${memGraph.duplicateEdgeIds.join(',') || '无'}），请先排重。`,
+      diskFileSha256,
+    };
+  }
   if (diskGraph.sha256 !== memGraph.sha256) {
     return {
       状态: 'blocked',
@@ -184,15 +262,143 @@ function parseMcpToolResponse(res, toolName) {
   return res || {};
 }
 
+function mapTruncatedPathSegments(pathVal) {
+  if (Array.isArray(pathVal) && pathVal.length > 0) {
+    return pathVal.map(s => String(s));
+  }
+  if (typeof pathVal === 'string' && pathVal.trim()) {
+    return pathVal.trim().split('.').filter(Boolean);
+  }
+  return null;
+}
+
+function getValueAtNodePath(node, segs) {
+  let cur = node;
+  for (let i = 0; i < segs.length; i++) {
+    if (cur == null || typeof cur !== 'object') return undefined;
+    const key = segs[i];
+    if (i === 0 && key === 'ports' && !Object.hasOwn(cur, 'ports') && cur.data && Object.hasOwn(cur.data, 'handles')) {
+      cur = cur.data.handles;
+    } else {
+      cur = cur[key];
+    }
+  }
+  return cur;
+}
+
+function setValueAtNodePath(node, segs, nextVal) {
+  let cur = node;
+  for (let i = 0; i < segs.length - 1; i++) {
+    const key = segs[i];
+    if (i === 0 && key === 'ports' && !Object.hasOwn(cur, 'ports') && cur.data && Object.hasOwn(cur.data, 'handles')) {
+      cur = cur.data;
+      segs = ['handles', ...segs.slice(1)];
+      i = -1;
+      continue;
+    }
+    if (cur[key] == null || typeof cur[key] !== 'object') cur[key] = {};
+    cur = cur[key];
+  }
+  const lastKey = segs[segs.length - 1];
+  if (segs.length === 1 && lastKey === 'ports' && !Object.hasOwn(cur, 'ports') && cur.data && Object.hasOwn(cur.data, 'handles')) {
+    cur.data.handles = nextVal;
+  } else {
+    cur[lastKey] = nextVal;
+  }
+}
+
+async function hydrateTruncatedNodeFields({ node, mcpCall, target, maxPages = 200 }) {
+  if (!node?.truncated) return { ok: true };
+  if (!Array.isArray(node.truncated)) {
+    return { ok: false, reason: `节点 ${node?.id || 'unknown'} 返回无法解析的截断标记` };
+  }
+  const clone = structuredClone(node);
+  for (const item of clone.truncated) {
+    const segs = mapTruncatedPathSegments(item?.path);
+    const total = Number(item?.total);
+    let nextOffset = Number(item?.nextOffset);
+    if (!segs || !Number.isFinite(nextOffset) || nextOffset < 0) {
+      return { ok: false, reason: `节点 ${clone.id} 截断项缺少可续读 path/nextOffset` };
+    }
+    let current = getValueAtNodePath(clone, segs);
+    const isStringField = typeof current === 'string' || current === undefined;
+    const isArrayField = Array.isArray(current);
+    if (!isStringField && !isArrayField) {
+      return { ok: false, reason: `节点 ${clone.id} 路径 ${segs.join('.')} 类型不支持分段拼接` };
+    }
+    if (current === undefined) current = '';
+    let guardSteps = 0;
+    while (Number.isFinite(nextOffset) && (!Number.isFinite(total) || nextOffset < total)) {
+      if (++guardSteps > maxPages) {
+        return { ok: false, reason: `节点 ${clone.id} 路径 ${segs.join('.')} 分段补读超过安全页数上限 (${maxPages})` };
+      }
+      const queryArgs = isArrayField
+        ? { nodeIds: [clone.id], path: segs, valueOffset: nextOffset, valueLimit: MCP_GET_NODES_VALUE_LIMIT }
+        : { nodeIds: [clone.id], path: segs, textOffset: nextOffset, textLimit: MCP_GET_NODES_TEXT_LIMIT };
+      const res = await mcpCall('tools/call', {
+        name: 'getCanvasNodes',
+        arguments: { target, args: queryArgs },
+      });
+      const parsed = parseMcpToolResponse(res, 'getCanvasNodes');
+      const hitNode = (parsed.nodes || []).find(n => n?.id === clone.id) || parsed.nodes?.[0];
+      if (!hitNode) {
+        return { ok: false, reason: `节点 ${clone.id} 路径 ${segs.join('.')} 分段补读未返回节点数据` };
+      }
+      const chunk = Object.hasOwn(hitNode, 'value') ? hitNode.value : getValueAtNodePath(hitNode, segs);
+      if (isArrayField) {
+        if (!Array.isArray(chunk) || chunk.length === 0) {
+          return { ok: false, reason: `节点 ${clone.id} 路径 ${segs.join('.')} 数组补读在 offset=${nextOffset} 中断` };
+        }
+        current = [...current, ...chunk];
+      } else {
+        if (typeof chunk !== 'string' || chunk.length === 0) {
+          return { ok: false, reason: `节点 ${clone.id} 路径 ${segs.join('.')} 文本补读在 offset=${nextOffset} 中断` };
+        }
+        current = current + chunk;
+      }
+      const moreEntry = Array.isArray(hitNode.truncated)
+        ? hitNode.truncated.find(t => Array.isArray(t?.path) && t.path.join('\0') === segs.join('\0')) || hitNode.truncated[0]
+        : null;
+      if (moreEntry && Number.isFinite(Number(moreEntry.nextOffset))) {
+        if (Number(moreEntry.nextOffset) <= nextOffset) {
+          return { ok: false, reason: `节点 ${clone.id} 路径 ${segs.join('.')} 续读游标未前进 (${nextOffset})` };
+        }
+        nextOffset = Number(moreEntry.nextOffset);
+      } else {
+        const curLen = isArrayField ? current.length : current.length;
+        if (Number.isFinite(total) && curLen < total) {
+          nextOffset = curLen;
+        } else {
+          break;
+        }
+      }
+    }
+    const finalLen = isArrayField ? current.length : current.length;
+    if (Number.isFinite(total) && finalLen < total) {
+      return { ok: false, reason: `节点 ${clone.id} 路径 ${segs.join('.')} 补读后长度 ${finalLen} < total ${total}` };
+    }
+    setValueAtNodePath(clone, segs, current);
+  }
+  delete clone.truncated;
+  return { ok: true, node: clone };
+}
+
 /**
  * Live MCP helper: fetches paginated node IDs (`findCanvasNodes`), batches `<= 20` IDs to `getCanvasNodes`
- * with `type/position/ports/data/outputs`, fetches `getCanvasEdges`, reads disk JSON,
- * and runs `checkToonflowWriteGuard` before returning permission to mutate canvas.
+ * with `type/position/ports/data/outputs` (respecting MCP `textLimit <= 4000` and continuing any `truncated`
+ * paths until 100% hydrated, or blocking immediately if unresolvable), fetches `getCanvasEdges`, reads disk JSON,
+ * and runs full-content `checkToonflowWriteGuard`.
  */
 export async function guardToonflowMcpWrite({ diskPath, mcpCall, target, expectedDiskSha256 = null }) {
+  const MAX_PAGES = 200;
   const nodeIds = [];
+  const seenFindCursors = new Set();
   let findCursor = null;
+  let findPageCount = 0;
   do {
+    if (++findPageCount > MAX_PAGES) {
+      throw new Error(`Toonflow MCP findCanvasNodes 分页超过安全上限 (${MAX_PAGES} 页)，疑似游标死循环`);
+    }
     const res = await mcpCall('tools/call', {
       name: 'findCanvasNodes',
       arguments: { target, args: { ...(findCursor ? { cursor: findCursor } : {}) } },
@@ -201,33 +407,85 @@ export async function guardToonflowMcpWrite({ diskPath, mcpCall, target, expecte
     for (const item of (parsed.nodes || [])) {
       if (item?.id) nodeIds.push(item.id);
     }
-    findCursor = parsed.hasMore ? parsed.nextCursor : null;
+    const next = parsed.hasMore ? parsed.nextCursor : null;
+    if (next && seenFindCursors.has(next)) {
+      throw new Error(`Toonflow MCP findCanvasNodes 返回重复游标 "${next}"，已阻断死循环`);
+    }
+    if (next) seenFindCursors.add(next);
+    findCursor = next;
   } while (findCursor);
 
-  const nodes = [];
+  const rawNodes = [];
   for (let i = 0; i < nodeIds.length; i += 20) {
     const chunk = nodeIds.slice(i, i + 20);
-    const res = await mcpCall('tools/call', {
-      name: 'getCanvasNodes',
-      arguments: {
-        target,
-        args: { nodeIds: chunk, fields: ['type', 'position', 'ports', 'data', 'outputs'], textLimit: 20000 },
-      },
-    });
-    const parsed = parseMcpToolResponse(res, 'getCanvasNodes');
-    nodes.push(...(parsed.nodes || []));
+    const seenNodeCursors = new Set();
+    let nodeCursor = null;
+    let nodePageCount = 0;
+    do {
+      if (++nodePageCount > MAX_PAGES) {
+        throw new Error(`Toonflow MCP getCanvasNodes 分页超过安全上限 (${MAX_PAGES} 页)，疑似游标死循环`);
+      }
+      const res = await mcpCall('tools/call', {
+        name: 'getCanvasNodes',
+        arguments: {
+          target,
+          args: {
+            nodeIds: chunk,
+            fields: ['type', 'position', 'ports', 'data', 'outputs'],
+            textLimit: MCP_GET_NODES_TEXT_LIMIT,
+            ...(nodeCursor ? { cursor: nodeCursor } : {}),
+          },
+        },
+      });
+      const parsed = parseMcpToolResponse(res, 'getCanvasNodes');
+      rawNodes.push(...(parsed.nodes || []));
+      const next = parsed.hasMore ? parsed.nextCursor : null;
+      if (next && seenNodeCursors.has(next)) {
+        throw new Error(`Toonflow MCP getCanvasNodes 返回重复游标 "${next}"，已阻断死循环`);
+      }
+      if (next) seenNodeCursors.add(next);
+      nodeCursor = next;
+    } while (nodeCursor);
+  }
+
+  const nodes = [];
+  for (const rawNode of rawNodes) {
+    if (rawNode?.truncated) {
+      const hydrated = await hydrateTruncatedNodeFields({ node: rawNode, mcpCall, target, maxPages: MAX_PAGES });
+      if (!hydrated.ok) {
+        return {
+          状态: 'blocked',
+          允许写入: false,
+          结论: 'Toonflow 内存节点字段被截断且无法补读',
+          提示: `写前拦截：${hydrated.reason}。为防长文本尾部差异漏检，已拒绝写入。`,
+        };
+      }
+      nodes.push(hydrated.node);
+    } else {
+      nodes.push(rawNode);
+    }
   }
 
   const edges = [];
+  const seenEdgeCursors = new Set();
   let edgeCursor = null;
+  let edgePageCount = 0;
   do {
+    if (++edgePageCount > MAX_PAGES) {
+      throw new Error(`Toonflow MCP getCanvasEdges 分页超过安全上限 (${MAX_PAGES} 页)，疑似游标死循环`);
+    }
     const res = await mcpCall('tools/call', {
       name: 'getCanvasEdges',
       arguments: { target, args: { ...(edgeCursor ? { cursor: edgeCursor } : {}) } },
     });
     const parsed = parseMcpToolResponse(res, 'getCanvasEdges');
     edges.push(...(parsed.edges || []));
-    edgeCursor = parsed.hasMore ? parsed.nextCursor : null;
+    const next = parsed.hasMore ? parsed.nextCursor : null;
+    if (next && seenEdgeCursors.has(next)) {
+      throw new Error(`Toonflow MCP getCanvasEdges 返回重复游标 "${next}"，已阻断死循环`);
+    }
+    if (next) seenEdgeCursors.add(next);
+    edgeCursor = next;
   } while (edgeCursor);
 
   return checkToonflowWriteGuard({ diskPath, memoryCanvas: { nodes, edges }, expectedDiskSha256 });
