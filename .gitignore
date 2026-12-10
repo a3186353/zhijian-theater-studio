@@ -22,3 +22,4 @@ __pycache__/
 *.pfx
 /.ref_repos/
 /studio-workbench/
+/studio-workbench.zip

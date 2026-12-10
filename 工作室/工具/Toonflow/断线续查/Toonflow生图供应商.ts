@@ -226,7 +226,7 @@ export default {
     this.signal?.throwIfAborted();
     const brokerUrl = brokerOrigin(this.config.brokerUrl || defaultBrokerUrl);
     const body = JSON.stringify(imagePayload(request));
-    if (new TextEncoder().encode(body).byteLength > maxRequestBytes) throw new Error("生图请求超过 20 MiB，请减少参考图体积");
+    if (new TextEncoder().encode(body).byteLength > maxRequestBytes) throw new Error("生图请求超过 80 MiB，请减少参考图体积");
     const receipt = { taskId, brokerUrl };
     await this.saveTaskData(receipt);
     const signal = waitSignal(this.signal);

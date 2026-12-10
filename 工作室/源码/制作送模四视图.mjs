@@ -122,21 +122,46 @@ function detectFourColumns(rgb, W, H, bg) {
 
   const valid = merged.filter(([a, b]) => b - a >= W * 0.04);
   if (valid.length === 4) {
-    return valid.map(([x1, x2]) => ({ x1, x2 }));
+    const res = valid.map(([x1, x2]) => ({ x1, x2 }));
+    res.usedFallback = false;
+    return res;
   }
 
-  // Fallback standard 4-column layout ratios when portrait/props touch column edges.
-  return [
-    { x1: 0, x2: Math.floor(W * 0.36) },
-    { x1: Math.floor(W * 0.37), x2: Math.floor(W * 0.56) },
-    { x1: Math.floor(W * 0.57), x2: Math.floor(W * 0.76) },
-    { x1: Math.floor(W * 0.77), x2: W - 1 },
+  // Fallback: locate actual low-density valleys in 3 split windows before falling back to fixed ratios.
+  const findValley = (loRatio, hiRatio, defaultRatio) => {
+    const lo = Math.max(4, Math.floor(W * loRatio));
+    const hi = Math.min(W - 5, Math.floor(W * hiRatio));
+    if (lo > hi) return Math.floor(W * defaultRatio);
+    let bestX = Math.floor(W * defaultRatio);
+    let bestVal = Infinity;
+    const center = (lo + hi) / 2;
+    for (let x = lo; x <= hi; x++) {
+      const score = colCounts[x] + Math.abs(x - center) * 0.01;
+      if (score < bestVal) {
+        bestVal = score;
+        bestX = x;
+      }
+    }
+    return bestX;
+  };
+  const v1 = findValley(0.21, 0.39, 0.36);
+  const v2 = Math.max(v1 + 16, findValley(0.45, 0.61, 0.56));
+  const v3 = Math.max(v2 + 16, findValley(0.68, 0.83, 0.76));
+  const fallback = [
+    { x1: 0, x2: Math.max(1, v1 - 1) },
+    { x1: Math.min(W - 4, v1 + 1), x2: Math.max(v1 + 2, v2 - 1) },
+    { x1: Math.min(W - 3, v2 + 1), x2: Math.max(v2 + 2, v3 - 1) },
+    { x1: Math.min(W - 2, v3 + 1), x2: W - 1 },
   ];
+  fallback.usedFallback = true;
+  return fallback;
 }
 
 function isSkinPixel(r, g, b) {
   const max = Math.max(r, g, b);
   const min = Math.min(r, g, b);
+  // 排除极高饱和纯金/明黄发色（g 接近 r 且 b 极低），降低金发误吸进肤色框的风险
+  if (g > r * 0.86 && b < 85 && (r - b) > 100) return false;
   return r > 90 && g > 40 && b > 20 && (max - min) > 12 && r > g && r > b && (r - g) >= 6 && (r - b) >= 14;
 }
 
@@ -298,6 +323,7 @@ export function computeFaceBlurPlan(rgb, W, H, options = {}) {
   return {
     bg,
     cols,
+    usedColumnFallback: Boolean(cols.usedFallback),
     protectLeftEndX,
     protectRightStartX,
     sideDir,
@@ -387,16 +413,22 @@ export function computeSplitCrops(cols, W, H) {
   if (!Array.isArray(cols) || cols.length !== 4) {
     throw new Error('需要 4 栏边界才能拆出单图。');
   }
+  const preferEven = W % 2 === 0 && W >= 16;
   const cuts = [];
   for (let i = 0; i < 3; i++) {
     const minCut = Math.max(i + 1, cols[i].x2 + 1);
     const maxCut = Math.min(W - (3 - i), cols[i + 1].x1);
     let cut = Math.round((cols[i].x2 + 1 + cols[i + 1].x1) / 2);
+    if (preferEven) cut = Math.round(cut / 2) * 2;
     if (minCut <= maxCut) {
       cut = Math.max(minCut, Math.min(maxCut, cut));
+      if (preferEven && cut % 2 !== 0) {
+        if (cut + 1 <= maxCut) cut += 1;
+        else if (cut - 1 >= minCut) cut -= 1;
+      }
     } else {
-      const prev = i > 0 ? cuts[i - 1] + 1 : 1;
-      cut = Math.max(prev, Math.min(W - (3 - i), cut));
+      const prev = i > 0 ? cuts[i - 1] + (preferEven ? 2 : 1) : (preferEven ? 2 : 1);
+      cut = Math.max(prev, Math.min(W - (3 - i) * (preferEven ? 2 : 1), cut));
     }
     cuts.push(cut);
   }
@@ -409,7 +441,7 @@ export function computeSplitCrops(cols, W, H) {
   return crops;
 }
 
-function splitFourViewOutputs({ origPath, blurPath, outDir, prefix, cols, W, H, ffmpeg, ffprobe, blurSplitFaces = false }) {
+function splitFourViewOutputs({ origPath, blurPath, outDir, prefix, cols, W, H, ffmpeg, ffprobe, blurSplitFaces = false, neutralBg = false }) {
   const crops = computeSplitCrops(cols, W, H);
   fs.mkdirSync(outDir, { recursive: true });
   const specs = [
@@ -430,6 +462,7 @@ function splitFourViewOutputs({ origPath, blurPath, outDir, prefix, cols, W, H, 
   ];
   const files = {};
   const sizes = {};
+  const neutralFiles = {};
   for (const s of specs) {
     execFileSync(ffmpeg, [
       '-y', '-v', 'error',
@@ -443,10 +476,136 @@ function splitFourViewOutputs({ origPath, blurPath, outDir, prefix, cols, W, H, 
       throw new Error(`单图裁切尺寸异常 (${s.key}): ${sz.width}x${sz.height} != ${s.crop.w}x${s.crop.h}`);
     }
     const bytes = fs.statSync(s.file).size;
+    const minEdgePx = Math.min(sz.width, sz.height);
     files[s.key] = s.file;
-    sizes[s.key] = { width: sz.width, height: sz.height, bytes, sizeMiB: Number((bytes / (1024 * 1024)).toFixed(2)) };
+    sizes[s.key] = {
+      width: sz.width,
+      height: sz.height,
+      minEdgePx,
+      belowMinDim300: minEdgePx < 300,
+      bytes,
+      sizeMiB: Number((bytes / (1024 * 1024)).toFixed(2)),
+    };
+
+    if (neutralBg) {
+      // 导出真 18% 中性灰底（#7F7F7F）、偶数分辨率且消除抗锯齿发丝白边的送模副本：
+      // 自适应识别单图实测亮底色，对连通背景及抗锯齿半透明白混色边缘做连续 alpha 去白边合成（不误伤人物眼白与面部内区）
+      const padW = Math.ceil(Math.max(s.crop.w, s.crop.h * 0.65) / 2) * 2;
+      const padH = Math.ceil(s.crop.h / 2) * 2;
+      const ox = Math.floor((padW - s.crop.w) / 2);
+      const oy = Math.floor((padH - s.crop.h) / 2);
+      const nFile = s.file.replace(/\.png$/iu, '_中性灰送模.png');
+      const w = s.crop.w;
+      const h = s.crop.h;
+      const rawRgb = execFileSync(ffmpeg, [
+        '-v', 'error', '-i', s.file, '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1',
+      ], { maxBuffer: Math.max(16 * 1024 * 1024, w * h * 4) });
+      const bg = detectBackgroundColor(rawRgb, w, h);
+      const bgMin = Math.min(bg[0], bg[1], bg[2]);
+      const useAdaptiveBg = bgMin >= 195;
+      const refBg = useAdaptiveBg ? bg : [255, 255, 255];
+      const bgDist = (idx) => {
+        const p = idx * 3;
+        return Math.max(
+          Math.abs(rawRgb[p] - refBg[0]),
+          Math.abs(rawRgb[p + 1] - refBg[1]),
+          Math.abs(rawRgb[p + 2] - refBg[2]),
+        );
+      };
+      const visited = new Uint8Array(w * h);
+      const queue = new Int32Array(w * h);
+      let qHead = 0;
+      let qTail = 0;
+      const CORE_BG_DIST = 22;
+      const HALO_MAX_DIST = 78;
+      const enqueue = (x, y) => {
+        const idx = y * w + x;
+        if (visited[idx] || bgDist(idx) > CORE_BG_DIST) return;
+        visited[idx] = 1;
+        queue[qTail++] = idx;
+      };
+      for (let x = 0; x < w; x++) { enqueue(x, 0); enqueue(x, h - 1); }
+      for (let y = 1; y < h - 1; y++) { enqueue(0, y); enqueue(w - 1, y); }
+      while (qHead < qTail) {
+        const idx = queue[qHead++];
+        const x = idx % w;
+        const y = (idx - x) / w;
+        if (x > 0) enqueue(x - 1, y);
+        if (x + 1 < w) enqueue(x + 1, y);
+        if (y > 0) enqueue(x, y - 1);
+        if (y + 1 < h) enqueue(x, y + 1);
+      }
+      // 额外吸收下半身/手臂叉腰围出的闭合纯底色小空隙（仅限 y > 0.28H 以绝对保护眼白与牙齿）
+      const safeHollowY = Math.floor(h * 0.28);
+      for (let y = safeHollowY; y < h; y++) {
+        const rowOff = y * w;
+        for (let x = 0; x < w; x++) {
+          const idx = rowOff + x;
+          if (!visited[idx] && bgDist(idx) <= 8) visited[idx] = 1;
+        }
+      }
+      // 计算紧邻背景边界 2px 内的抗锯齿消白边带（halo mask）
+      const nearBgRing = new Uint8Array(w * h);
+      for (let y = 0; y < h; y++) {
+        const rowOff = y * w;
+        for (let x = 0; x < w; x++) {
+          const idx = rowOff + x;
+          if (visited[idx]) continue;
+          let touchesBg = false;
+          for (let dy = -2; dy <= 2 && !touchesBg; dy++) {
+            const ny = y + dy;
+            if (ny < 0 || ny >= h) continue;
+            for (let dx = -2; dx <= 2; dx++) {
+              const nx = x + dx;
+              if (nx >= 0 && nx < w && visited[ny * w + nx]) {
+                touchesBg = true;
+                break;
+              }
+            }
+          }
+          if (touchesBg) nearBgRing[idx] = 1;
+        }
+      }
+      const outRgb = Buffer.alloc(padW * padH * 3, 0x7F);
+      for (let y = 0; y < h; y++) {
+        const rowSrc = y * w;
+        const rowDst = (y + oy) * padW + ox;
+        for (let x = 0; x < w; x++) {
+          const idx = rowSrc + x;
+          if (visited[idx]) continue;
+          const sp = idx * 3;
+          const dp = (rowDst + x) * 3;
+          let r = rawRgb[sp];
+          let g = rawRgb[sp + 1];
+          let b = rawRgb[sp + 2];
+          if (nearBgRing[idx]) {
+            const d = bgDist(idx);
+            if (d < HALO_MAX_DIST) {
+              const alpha = Math.max(0.08, Math.min(1, (d - CORE_BG_DIST * 0.5) / (HALO_MAX_DIST - CORE_BG_DIST * 0.5)));
+              const unmix = (c, bgC) => Math.max(0, Math.min(255, Math.round((c - (1 - alpha) * bgC) / alpha)));
+              const fgR = unmix(r, refBg[0]);
+              const fgG = unmix(g, refBg[1]);
+              const fgB = unmix(b, refBg[2]);
+              r = Math.round(fgR * alpha + 0x7F * (1 - alpha));
+              g = Math.round(fgG * alpha + 0x7F * (1 - alpha));
+              b = Math.round(fgB * alpha + 0x7F * (1 - alpha));
+            }
+          }
+          outRgb[dp] = r;
+          outRgb[dp + 1] = g;
+          outRgb[dp + 2] = b;
+        }
+      }
+      execFileSync(ffmpeg, [
+        '-y', '-v', 'error',
+        '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-s', `${padW}x${padH}`, '-i', 'pipe:0',
+        '-frames:v', '1',
+        nFile,
+      ], { input: outRgb });
+      neutralFiles[s.key] = nFile;
+    }
   }
-  return { dir: outDir, prefix, crops, files, sizes };
+  return { dir: outDir, prefix, crops, files, sizes, ...(neutralBg ? { neutralFiles } : {}) };
 }
 
 function buildCropPreview(origPath, outPath, previewPath, W, H, plan, ffmpeg) {
@@ -492,6 +651,7 @@ export function makeVideoSafeFourView({
   previewPath = null,
   split = false,
   blurSplitFaces = false,
+  neutralBg = false,
   splitDir = null,
   splitPrefix = null,
 } = {}) {
@@ -575,6 +735,7 @@ export function makeVideoSafeFourView({
       ffmpeg,
       ffprobe,
       blurSplitFaces: Boolean(blurSplitFaces),
+      neutralBg: Boolean(neutralBg),
     });
   }
 
@@ -590,6 +751,9 @@ export function makeVideoSafeFourView({
     sizeOver10MiB: bytes >= DEFAULT_MAX_BYTES,
     sigma: usedSigma,
     sideDir: plan.sideDir,
+    warnings: plan.usedColumnFallback
+      ? ['四栏投影存在粘连，已回退默认比例切分（请肉眼检查裁切边是否擦到手肘/发梢）']
+      : [],
     frontEllipse: plan.front,
     sideEllipse: plan.side,
     protectedBounds: { leftMaxX: plan.protectLeftEndX, backMinX: plan.protectRightStartX },
@@ -611,6 +775,7 @@ function runCli() {
       preview: { type: 'string' },
       split: { type: 'boolean' },
       'blur-split-faces': { type: 'boolean' },
+      'neutral-bg': { type: 'boolean' },
       'split-dir': { type: 'string' },
       'split-prefix': { type: 'string' },
       json: { type: 'boolean' },
@@ -633,6 +798,7 @@ function runCli() {
     previewPath: values.preview || null,
     split: Boolean(values.split),
     blurSplitFaces: Boolean(values['blur-split-faces']),
+    neutralBg: Boolean(values['neutral-bg']),
     splitDir: values['split-dir'] || null,
     splitPrefix: values['split-prefix'] || null,
   });

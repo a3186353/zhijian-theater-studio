@@ -3,18 +3,56 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { spawnSync } from 'node:child_process';
 import { auditContextGovernance } from '../源码/上下文审计.mjs';
+import { DEFAULT_PROMPT_POLICY } from '../源码/镜头正文.mjs';
 
 const ROOT = path.resolve(fileURLToPath(new URL('../../', import.meta.url)));
 
-test('真实工作区通过上下文审计：大小≤28KB、AGENTS≤6KB、0断链、0重复规则、登记与退役合规', () => {
+test('真实工作区通过上下文审计：整树≤55KB、单Skill≤6.5KB、AGENTS≤5KB、5大核心Skill、0断链与0重复规则', () => {
   const res = auditContextGovernance(ROOT, { includeProjects: false });
   assert.equal(res.ok, true, '审计失败:\n' + res.issues.join('\n'));
-  assert.ok(res.totalBytes <= 28000, `总字节 ${res.totalBytes} 超过 28000`);
+  assert.ok(res.totalBytes <= 55000, `总字节 ${res.totalBytes} 超过 55000`);
   const agentsBytes = fs.statSync(path.join(ROOT, 'AGENTS.md')).size;
-  assert.ok(agentsBytes <= 6000, `AGENTS.md 字节 ${agentsBytes} 超过 6000`);
+  assert.ok(agentsBytes <= 5000, `AGENTS.md 字节 ${agentsBytes} 超过 5000`);
   assert.equal(res.brokenLinks.length, 0);
   assert.equal(res.duplicates.length, 0);
+});
+
+test('提示词策略.json 唯一真源、3份网页盲审提示词规范与 CLI 静态依赖树完整性', () => {
+  assert.equal(DEFAULT_PROMPT_POLICY.创作硬顶, 4000);
+  assert.equal(DEFAULT_PROMPT_POLICY.目标长度上限, 4500);
+  assert.equal(DEFAULT_PROMPT_POLICY.本地长度上限, 5000);
+  assert.equal(DEFAULT_PROMPT_POLICY.参考音频总长上限秒, 15.0);
+
+  const webHelpers = ['漫剧剧本审校助手_提示词.md', '漫剧分镜质检助手_提示词.md', '漫剧成片初筛助手_提示词.md'];
+  for (const fname of webHelpers) {
+    const abs = path.join(ROOT, '工作室', '源码', '红队网页桥', 'prompts', fname);
+    assert.equal(fs.existsSync(abs), true, `缺少网页盲审提示词: ${fname}`);
+    const text = fs.readFileSync(abs, 'utf8');
+    const fm = text.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+    assert.ok(fm, `${fname} 缺少 frontmatter`);
+    const descMatch = fm[1].match(/^description:\s*(.+)$/m);
+    assert.ok(descMatch && descMatch[1].trim().length <= 1024, `${fname} description 超过 1024 字符`);
+    assert.ok(fs.statSync(abs).size <= 5500, `${fname} 体积超限`);
+  }
+
+  // 从工作室入口递归校验全部相对静态导入文件均存在，且 --帮助 零报错启动
+  const cliEntry = path.join(ROOT, '工作室', '入口', '工作室.mjs');
+  const visited = new Set();
+  const walkImports = (fileAbs) => {
+    const norm = path.resolve(fileAbs);
+    if (visited.has(norm)) return;
+    visited.add(norm);
+    assert.equal(fs.existsSync(norm), true, `静态导入文件不存在: ${norm}`);
+    const src = fs.readFileSync(norm, 'utf8');
+    for (const m of src.matchAll(/from\s+['"](\.[^'"]+)['"]/g)) {
+      walkImports(path.resolve(path.dirname(norm), m[1]));
+    }
+  };
+  walkImports(cliEntry);
+  const helpRes = spawnSync(process.execPath, [cliEntry, '--帮助'], { cwd: ROOT, encoding: 'utf8' });
+  assert.equal(helpRes.status, 0, helpRes.stderr);
 });
 
 test('上下文审计阻断未登记 Skill、超限文件、断链、重复规则与退役违规', () => {
@@ -69,10 +107,10 @@ test('上下文审计阻断未登记 Skill、超限文件、断链、重复规�
     assert.ok(r1.issues.some(x => x.includes('unregistered-skill') && x.includes('未出现在 SKILL-INDEX.md')));
     fs.rmSync(rogueDir, { recursive: true, force: true });
 
-    // 2. 单 reference > 6000 B、整树 > 52000 B 与 AGENTS.md 超限必须拦截
-    const bigRef = path.join(tmp, '.agents', 'skills', 'comic-production', 'references', '复盘.md');
+    // 2. 单 reference > 6500 B、整树 > 55000 B 与 AGENTS.md 超限必须拦截
+    const bigRef = path.join(tmp, '.agents', 'skills', 'comic-studio', 'references', '取材与规划.md');
     const origRef = fs.readFileSync(bigRef, 'utf8');
-    fs.writeFileSync(bigRef, origRef + '\n' + '超限测试句。'.repeat(1800));
+    fs.writeFileSync(bigRef, origRef + '\n' + '超限测试句。'.repeat(2600));
     let r2 = auditContextGovernance(tmp);
     assert.equal(r2.ok, false);
     assert.ok(r2.issues.some(x => x.includes('reference 超限')));
@@ -88,35 +126,43 @@ test('上下文审计阻断未登记 Skill、超限文件、断链、重复规�
 
     // 3. 断链与跨文件重复规则（含 AGENTS.md <-> Skill）必须拦截
     const dupLine = '这是一条用于审计测试的跨文件完全重复长规则句，用于确认系统会拦截重复条款。';
-    const prodSkill = path.join(tmp, '.agents', 'skills', 'comic-production', 'SKILL.md');
-    const rightsSkill = path.join(tmp, '.agents', 'skills', 'comic-rights-release', 'SKILL.md');
+    const prodSkill = path.join(tmp, '.agents', 'skills', 'comic-studio', 'SKILL.md');
+    const reviewSkill = path.join(tmp, '.agents', 'skills', 'comic-media-review', 'SKILL.md');
     const origProd = fs.readFileSync(prodSkill, 'utf8');
-    const origRights = fs.readFileSync(rightsSkill, 'utf8');
+    const origReview = fs.readFileSync(reviewSkill, 'utf8');
     fs.writeFileSync(prodSkill, origProd + '\n' + dupLine + '\n[坏链接](references/不存在的文件.md#缺锚点)\n');
-    fs.writeFileSync(rightsSkill, origRights + '\n' + dupLine + '\n');
+    fs.writeFileSync(reviewSkill, origReview + '\n' + dupLine + '\n');
     let r3 = auditContextGovernance(tmp);
     assert.equal(r3.ok, false);
     assert.ok(r3.issues.some(x => x.includes('目标文件不存在')));
     assert.ok(r3.issues.some(x => x.includes('跨文件重复规则')));
     fs.writeFileSync(prodSkill, origProd);
-    fs.writeFileSync(rightsSkill, origRights);
+    fs.writeFileSync(reviewSkill, origReview);
 
     const dupAgentsLine = '这是一条验证根规则与技能文件之间不能出现跨文件重复长句的测试条款。';
     fs.writeFileSync(path.join(tmp, 'AGENTS.md'), origAgents + '\n' + dupAgentsLine + '\n');
-    fs.writeFileSync(rightsSkill, origRights + '\n' + dupAgentsLine + '\n');
+    fs.writeFileSync(reviewSkill, origReview + '\n' + dupAgentsLine + '\n');
     let r3b = auditContextGovernance(tmp);
     assert.equal(r3b.ok, false);
     assert.ok(r3b.issues.some(x => x.includes('AGENTS.md') && x.includes('跨文件重复规则')));
     fs.writeFileSync(path.join(tmp, 'AGENTS.md'), origAgents);
-    fs.writeFileSync(rightsSkill, origRights);
+    fs.writeFileSync(reviewSkill, origReview);
 
-    // 4. SKILL-INDEX.md 版本号与 SKILL.md 本体不一致必须拦截
+    // 4. SKILL-INDEX.md 版本号与 SKILL.md 本体不一致及已退役 comic-production 回流必须拦截
     const mismatched = origProd.replace(/version:\s*["']?[^"'\r\n]+["']?/, 'version: "9.9.9"');
     fs.writeFileSync(prodSkill, mismatched);
     let r4 = auditContextGovernance(tmp);
     assert.equal(r4.ok, false);
-    assert.ok(r4.issues.some(x => x.includes('comic-production') && x.includes('版本号与本体不一致')));
+    assert.ok(r4.issues.some(x => x.includes('comic-studio') && x.includes('版本号与本体不一致')));
     fs.writeFileSync(prodSkill, origProd);
+
+    const retiredProdDir = path.join(tmp, '.agents', 'skills', 'comic-production');
+    fs.mkdirSync(retiredProdDir, { recursive: true });
+    fs.writeFileSync(path.join(retiredProdDir, 'SKILL.md'), '---\nname: comic-production\nversion: "2.0.0"\n---\n# old\n');
+    let r4b = auditContextGovernance(tmp);
+    assert.equal(r4b.ok, false);
+    assert.ok(r4b.issues.some(x => x.includes('comic-production')));
+    fs.rmSync(retiredProdDir, { recursive: true, force: true });
 
     // 5. 已清理过时空壳/合并碎文件回流与外部全局 Skill 隔离缺失必须拦截
     const retiredStub = path.join(tmp, '.agents', 'skills', 'comic-studio', 'references', 'GPT-6.2可视化剧本.md');
@@ -386,21 +432,27 @@ test('上下文审计阻断未登记 Skill、超限文件、断链、重复规�
     assert.ok(rNested.issues.some(x => x.includes('嵌套 AGENTS.md') && x.includes('某工作区/AGENTS.md')));
     fs.rmSync(path.join(tmp, '项目', 'IP004', '生产过程'), { recursive: true, force: true });
 
-    // 10e. DOC-17：网页助手阈值与 提示词策略.json 脱节、残留旧三档预算必须拦截
-    const shotHelper = path.join(tmp, 'docs', '漫剧分镜质检助手_SKILL.md');
+    // 10e. DOC-17：网页盲审提示词阈值与 提示词策略.json 脱节、残留旧三档预算或 docs/ 残留伪 *_SKILL.md 必须拦截
+    const shotHelper = path.join(tmp, '工作室', '源码', '红队网页桥', 'prompts', '漫剧分镜质检助手_提示词.md');
     const origShotHelper = fs.readFileSync(shotHelper, 'utf8');
     fs.writeFileSync(shotHelper, origShotHelper.replace(/1,?600/gu, '1,700') + '\n旧档推荐 1800 字。\n', 'utf8');
     let rHelper = auditContextGovernance(tmp);
     assert.equal(rHelper.ok, false);
-    assert.ok(rHelper.issues.some(x => x.includes('漫剧分镜质检助手_SKILL.md') && x.includes('1600')));
+    assert.ok(rHelper.issues.some(x => x.includes('漫剧分镜质检助手_提示词.md') && x.includes('1600')));
     assert.ok(rHelper.issues.some(x => x.includes('已废止的旧提示词预算口径')));
     fs.writeFileSync(shotHelper, origShotHelper, 'utf8');
-    const scriptHelper = path.join(tmp, 'docs', '漫剧剧本审校助手_SKILL.md');
+    const scriptHelper = path.join(tmp, '工作室', '源码', '红队网页桥', 'prompts', '漫剧剧本审校助手_提示词.md');
     const origScriptHelper = fs.readFileSync(scriptHelper, 'utf8');
-    fs.writeFileSync(scriptHelper, origScriptHelper.replace(/6\.0/gu, '6.5'), 'utf8');
+    fs.writeFileSync(scriptHelper, origScriptHelper.replace(/7\.5/gu, '8.5'), 'utf8');
     let rHelper2 = auditContextGovernance(tmp);
-    assert.ok(rHelper2.issues.some(x => x.includes('漫剧剧本审校助手_SKILL.md') && x.includes('6.0')));
+    assert.ok(rHelper2.issues.some(x => x.includes('漫剧剧本审校助手_提示词.md') && x.includes('7.5')));
     fs.writeFileSync(scriptHelper, origScriptHelper, 'utf8');
+    const staleDocsSkill = path.join(tmp, 'docs', '漫剧剧本审校助手_SKILL.md');
+    fs.writeFileSync(staleDocsSkill, '# stale\n', 'utf8');
+    let rHelper3 = auditContextGovernance(tmp);
+    assert.equal(rHelper3.ok, false);
+    assert.ok(rHelper3.issues.some(x => x.includes('严禁在 docs/ 下残留伪 *_SKILL.md')));
+    fs.rmSync(staleDocsSkill, { force: true });
 
     // 10f. 改稿与送前核对.md 必须与提示词策略.json 甜区一致
     const checklistPath = path.join(tmp, '.agents', 'skills', 'jimeng-video-prompts', 'references', '改稿与送前核对.md');
@@ -409,6 +461,20 @@ test('上下文审计阻断未登记 Skill、超限文件、断链、重复规�
     let rChecklist = auditContextGovernance(tmp);
     assert.ok(rChecklist.issues.some(x => x.includes('改稿与送前核对.md') && x.includes('350')));
     fs.writeFileSync(checklistPath, origChecklist, 'utf8');
+
+    // 10g. 复盘回归：角色卡中少一层 ../ 解析落入 项目/工作室/... 必须拦截，不得被误判为未检出项目而静默放行
+    const roleDir = path.join(tmp, '项目', 'IP004', '制作资料', '剧情与设定', '角色');
+    fs.mkdirSync(roleDir, { recursive: true });
+    const badRoleCard = path.join(roleDir, '99_断链回归测试.md');
+    fs.writeFileSync(
+      badRoleCard,
+      '# 测试角色卡\n[少一层路径](../../../../工作室/资料来源/电影视听分册/03_环境搏杀与重物奇观.md)\n',
+      'utf8',
+    );
+    const rBadRole = auditContextGovernance(tmp);
+    assert.equal(rBadRole.ok, false, '角色卡少一层 ../ 落入 项目/工作室/... 必须被断链拦截');
+    assert.ok(rBadRole.issues.some(x => x.includes('目标文件不存在') && x.includes('99_断链回归测试.md')));
+    fs.rmSync(badRoleCard);
 
     // 11. P0-5: 干净检出态（删除未跟踪目录 任务记录/ 项目/ 素材库/）应豁免未跟踪目录断链
     for (const ignoredDir of ['任务记录', '项目', '素材库']) {

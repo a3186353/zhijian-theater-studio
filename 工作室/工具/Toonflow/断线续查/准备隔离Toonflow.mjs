@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { cp, copyFile, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
+import { cp, copyFile, lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -22,8 +22,29 @@ function parsePort(value) {
 }
 
 function isWithin(parent, candidate) {
-  const relative = path.relative(parent, candidate);
+  const normParent = process.platform === 'win32' ? path.resolve(parent).toLowerCase() : path.resolve(parent);
+  const normCandidate = process.platform === 'win32' ? path.resolve(candidate).toLowerCase() : path.resolve(candidate);
+  const relative = path.relative(normParent, normCandidate);
   return relative === '' || (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith(`..${path.sep}`));
+}
+
+async function resolveTargetViaExistingAncestor(targetAbs) {
+  const resolved = path.resolve(targetAbs);
+  const missingSegments = [];
+  let cur = resolved;
+  while (true) {
+    try {
+      await lstat(cur);
+      const realBase = await realpath(cur);
+      return path.join(realBase, ...missingSegments.reverse());
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err;
+      const parent = path.dirname(cur);
+      if (parent === cur) return resolved;
+      missingSegments.push(path.basename(cur));
+      cur = parent;
+    }
+  }
 }
 
 async function main() {
@@ -35,6 +56,10 @@ async function main() {
   const brokerUrl = `http://127.0.0.1:${parsePort(brokerPort)}`;
   if (new URL(brokerUrl).port === String(port)) throw new Error('两个服务须使用不同端口');
   const install = await realpath(requestedInstall);
+  const prevalidatedSandbox = await resolveTargetViaExistingAncestor(requestedSandbox);
+  if (isWithin(install, prevalidatedSandbox) || isWithin(prevalidatedSandbox, install)) {
+    throw new Error('隔离目录须独立于现有 Toonflow 安装');
+  }
   await mkdir(path.dirname(requestedSandbox), { recursive: true });
   const sandbox = path.join(await realpath(path.dirname(requestedSandbox)), path.basename(requestedSandbox));
   if (isWithin(install, sandbox) || isWithin(sandbox, install)) throw new Error('隔离目录须独立于现有 Toonflow 安装');

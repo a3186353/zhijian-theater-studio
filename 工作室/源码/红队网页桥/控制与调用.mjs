@@ -5,6 +5,7 @@ import readline from 'node:readline';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { 安全输出路径 } from '../存储.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const studioRoot = path.resolve(here, '..', '..', '..');
@@ -196,7 +197,9 @@ export function compactPromptForWeb(raw) {
     .trim();
   const lines = normalized.split('\n');
   const blankCount = lines.filter(l => l.trim() === '').length;
-  if (normalized.length > 8000 && blankCount > 40) {
+  // 剧本/分镜/Patch 模板带有 Markdown 标题、台词声态或协议锚点，必须保留段落单空行，防回填 SEARCH 因空行被压而失配
+  const hasStructuredBlocks = /(?:^|\n)(?:#{1,3}\s+|\*\*[^*\n]+〔[^〕\n]+〕|<<<|【(?:参考资产|时间线与动作|镜头))/u.test(normalized);
+  if (!hasStructuredBlocks && normalized.length > 8000 && blankCount > 40) {
     return lines.filter(l => l.trim() !== '').join('\n');
   }
   return normalized;
@@ -460,7 +463,7 @@ export async function withSerialCooldownLock(
 
 const SENSITIVE_ENV_KEY_RE = /(?:API_KEY|UPSTREAM_KEY|SECRET|PASSWORD|PRIVATE_KEY|TOKEN|CREDENTIAL|COOKIE)/iu;
 const FORBIDDEN_SECRET_FILENAME_RE = /^(?:\.env(?:\..+)?|\.npmrc|\.netrc|\.pypirc|\.git-credentials|mcp_config\.json|credentials\.json|cookies\.(?:json|sqlite|txt)|id_(?:rsa|ed25519|ecdsa))$/iu;
-const FORBIDDEN_SECRET_EXT_RE = /\.(?:key|pem|p12|pfx|har|kdbx)$/iu;
+const FORBIDDEN_SECRET_EXT_RE = /\.(?:key|pem|p12|pfx|har|kdbx|sqlite3?(?:-(?:wal|shm|journal))?|db(?:-(?:wal|shm|journal))?|wal|shm|journal)$/iu;
 const TEXT_ATTACHMENT_SCAN_RE = /\.(?:txt|md|json|jsonl|ya?ml|toml|ini|cfg|conf|env|js|mjs|cjs|ts|ps1|sh|log|bak|html|htm|xml|csv|tsv)$/iu;
 const OUTBOUND_SECRET_CONTENT_PATTERNS = [
   ['PEM 私钥', /-----BEGIN [A-Z ]*PRIVATE KEY-----/u],
@@ -497,7 +500,7 @@ function decodeBufferVariantsForSecretScan(buf) {
   return variants;
 }
 
-export function assertNoOutboundSecrets({ prompt = '', filePaths = [] } = {}) {
+export function assertNoOutboundSecrets({ prompt = '', filePaths = [], inlineSourcePaths = [] } = {}) {
   const checkText = (text, label) => {
     const cleaned = String(text || '').replace(/REDACTED-OFFLINE-PREFLIGHT-DUMMY/gu, '');
     for (const [kind, re] of OUTBOUND_SECRET_CONTENT_PATTERNS) {
@@ -509,16 +512,31 @@ export function assertNoOutboundSecrets({ prompt = '', filePaths = [] } = {}) {
     }
   };
 
-  checkText(prompt, '外发提示词正文');
-
-  for (const fp of filePaths || []) {
+  const validateReferencedPath = fp => {
     const base = path.basename(fp);
     const ext = path.extname(fp).toLowerCase();
+    const normFp = String(fp || '').replace(/\\/g, '/');
     if (FORBIDDEN_SECRET_FILENAME_RE.test(base) || FORBIDDEN_SECRET_EXT_RE.test(ext)) {
       const err = new Error(`红队网页桥安全拦截：禁止上传敏感配置或密钥文件 "${base}"。`);
       err.code = 'OUTBOUND_SECRET_BLOCKED';
       throw err;
     }
+    if (/(?:^|\/)(?:来源\/(?:待接入|小说接入|原稿)|制作资料\/原著(?:全本|原文)|冻结快照\/[^/]*-CH-)(?:\/|$)/u.test(normFp)) {
+      const err = new Error(`红队网页桥安全拦截：禁止将未切片脱敏的原著全本源文件 "${base}" 直接外发，请使用「盲审 导出剧本 --拆附件目录」按章切片出站。`);
+      err.code = 'OUTBOUND_SECRET_BLOCKED';
+      throw err;
+    }
+    return { base, ext };
+  };
+
+  checkText(prompt, '外发提示词正文');
+
+  for (const srcFp of inlineSourcePaths || []) {
+    if (srcFp) validateReferencedPath(srcFp);
+  }
+
+  for (const fp of filePaths || []) {
+    const { base } = validateReferencedPath(fp);
     if (TEXT_ATTACHMENT_SCAN_RE.test(base) && fs.existsSync(fp)) {
       const st = fs.statSync(fp);
       if (st.isFile() && st.size > 0) {
@@ -1144,18 +1162,39 @@ async function review(values) {
     throw new Error('请至少提供一句 --提示 / --提示文件，或通过 --剧本、--分镜、--备稿包、--原著、--附件 指定待审材料');
   }
 
+  const inlineSourcePaths = ['提示文件', '原著', '备稿包', '剧本', '分镜']
+    .map(k => values[k])
+    .filter(Boolean)
+    .map(p => path.resolve(String(p).trim()));
+  // 先校验内联输入路径黑名单，防止 --原著 传入全本原稿或 --提示文件 传入敏感配置文件
+  assertNoOutboundSecrets({ prompt: '', filePaths: [], inlineSourcePaths });
+
   const header = values['提示文件']
     ? readTextFile(values['提示文件'], '自定义提示词').text
     : (values['提示'] ? String(values['提示']).trim() : DEFAULT_REDTEAM_PROMPT);
 
+  const novelObj = values['原著'] ? readTextFile(values['原著'], '原著') : null;
+  if (novelObj && novelObj.text.length > 150000) {
+    const err = new Error(`红队网页桥安全拦截：--原著 文本长度 ${novelObj.text.length} 字超出单集切片上限 150,000 字（疑似传入原著全本），请按本集覆盖章切片出站。`);
+    err.code = 'OUTBOUND_SECRET_BLOCKED';
+    throw err;
+  }
+
   const fullPrompt = buildNaturalReviewPrompt({
     header,
-    novel: values['原著'] ? readTextFile(values['原著'], '原著').text : '',
+    novel: novelObj ? novelObj.text : '',
     prepPack: values['备稿包'] ? readTextFile(values['备稿包'], '备稿包').text : '',
     script: values['剧本'] ? readTextFile(values['剧本'], '剧本').text : '',
     storyboard: values['分镜'] ? readTextFile(values['分镜'], '分镜').text : '',
   });
-  assertNoOutboundSecrets({ prompt: fullPrompt, filePaths });
+  assertNoOutboundSecrets({ prompt: fullPrompt, filePaths, inlineSourcePaths });
+
+  if (values['思考深度'] && String(values['思考深度']).trim().toLowerCase() === 'low') {
+    console.error('[红队网页桥提醒] 当前 --思考深度 low 仅适合链路冒烟测试，正式盲审建议保持默认 high。');
+  }
+  if (values['模型'] && /^(?:4\s*argon|argon|4\s*hydrogen|hydrogen|3\.8\s*flash|flash|3\.5\s*flash-?lite|flash-?lite)$/iu.test(String(values['模型']).trim())) {
+    console.error(`[红队网页桥提醒] 当前选用轻量模型「${values['模型']}」，正式深度盲审建议使用主力强推理模型。`);
+  }
 
   const cooldownMs = parseNumericFlag(values['冷却'], '冷却', DEFAULT_COOLDOWN_MS, { min: 0 });
   const timeoutSec = parseNumericFlag(values['超时'], '超时', 300, { min: 20 });
@@ -1207,7 +1246,10 @@ async function review(values) {
       lastReply: data.reply,
     }, null, 2);
     if (values['输出']) {
-      const outAbs = path.isAbsolute(values['输出']) ? values['输出'] : path.resolve(studioRoot, values['输出']);
+      const cleanedOut = String(values['输出']).trim();
+      if (!cleanedOut) throw new Error('输出路径不能为空白字符。');
+      const targetAbs = path.isAbsolute(cleanedOut) ? cleanedOut : path.resolve(studioRoot, cleanedOut);
+      const outAbs = 安全输出路径(null, targetAbs, { studioRoot });
       fs.mkdirSync(path.dirname(outAbs), { recursive: true });
       fs.writeFileSync(
         outAbs,
@@ -1220,7 +1262,10 @@ async function review(values) {
   }
 
   if (values['输出']) {
-    const outAbs = path.isAbsolute(values['输出']) ? values['输出'] : path.resolve(studioRoot, values['输出']);
+    const cleanedOut = String(values['输出']).trim();
+    if (!cleanedOut) throw new Error('输出路径不能为空白字符。');
+    const targetAbs = path.isAbsolute(cleanedOut) ? cleanedOut : path.resolve(studioRoot, cleanedOut);
+    const outAbs = 安全输出路径(null, targetAbs, { studioRoot });
     fs.mkdirSync(path.dirname(outAbs), { recursive: true });
     const headerBlock =
       `# 红队网页盲审回执\n\n` +

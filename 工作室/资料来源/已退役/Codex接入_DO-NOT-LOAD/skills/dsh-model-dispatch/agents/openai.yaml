@@ -1,6 +1,0 @@
-interface:
-  display_name: "DSH 模型委派"
-  short_description: "仅委派 grok1 的 DeepSeek、Gemini、Claude；Claude 优先 Opus 5.5"
-  default_prompt: "使用 $dsh-model-dispatch，仅从 grok1 的 DeepSeek、Gemini、Claude 中选模型，Claude 优先 Opus 5.5；先核实际标签和可用性，按任务、风险和预算选 effort，不统一 max，按已有授权执行，DSH 不调用 GPT。"
-policy:
-  allow_implicit_invocation: false

@@ -1,8 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { isDeepStrictEqual } from 'node:util';
 import { 文件摘要, 读JSON, SHA } from '../存储.mjs';
 import {
+  OPENFILM_BOLD_FONT_REL,
+  escapeFfmpegFilterPath,
   getDefaultGpuLockPath,
   measureLoudnessAsync,
   probeMedia,
@@ -12,13 +15,24 @@ import {
   withGpuSerialLock,
 } from './环境与锁.mjs';
 import { 标准化媒体 } from './标准化.mjs';
-import { computeTimelineMediaDigest, escapeFfmpegFilterPath, 编译时间线 } from './编译与分流.mjs';
+import { computeTimelineMediaDigest, 编译时间线 } from './编译与分流.mjs';
 import { auditOpenFilmProjectDir } from '../OpenFilm体检.mjs';
 import { HUD_OPTICAL_TUNING } from './HUD模板.mjs';
+import { applyOpenFilmRuntimeEdits, withOpenFilmWriteLock } from './原生工程.mjs';
+import { auditOpenFilmHandoff, auditOpenFilmReleaseEvidence } from './剪辑交接.mjs';
+import { auditUsableBands } from './可用带.mjs';
+import { checkMasterLoudness, collectOpenFilmQualityWindows, runOpenFilmLookGate } from './Look质检.mjs';
+import { runOpenfilmFilmCli } from './原生CLI.mjs';
+import { findPreviousManagedRenderFiles, fingerprintRenderOutputs, publishRenderBatch, recoverRenderBatch } from './发布批次.mjs';
+export { runOpenfilmFilmCli } from './原生CLI.mjs';
 import {
   buildMasterAudioFilterGraph,
   buildShotSegmentFilterPlan,
+  buildSmoothNotchFilter,
   buildXfadeRunFilterGraph,
+  isDuckTriggerEvent,
+  resolveLutFilePath,
+  snapshotRenderEffects,
 } from './剪辑精修.mjs';
 
 const HUD_DUAL_PASS_MARKER = '<!-- HUD_DUAL_PASS_V2 -->';
@@ -313,6 +327,7 @@ async function renderOverlayAlphaWindows({ projDir, plan, bins, gpuLockPath }) {
   }
 
   const pageFlags = (plan.overlayPages || []).map(p => {
+    if (p.clipTag === 'img') return { ...p, dualPass: false };
     const abs = path.join(projDir, p.src);
     const html = fs.existsSync(abs) ? fs.readFileSync(abs, 'utf8') : '';
     return { ...p, dualPass: html.includes(HUD_DUAL_PASS_MARKER) };
@@ -327,8 +342,14 @@ async function renderOverlayAlphaWindows({ projDir, plan, bins, gpuLockPath }) {
   const stageRootDir = path.join(projDir, '.pipeline-cache', 'ui-stage');
   fs.mkdirSync(cacheAlphaDir, { recursive: true });
 
-  const fontAbs = path.join(projDir, 'fonts', 'NotoSansSC-Bold.ttf');
+  const fontAbs = path.join(projDir, OPENFILM_BOLD_FONT_REL);
   const fontSha = fs.existsSync(fontAbs) ? 文件摘要(fontAbs).sha256 : 'no-font';
+  const headHtml = plan.nativeState?.headHtml || '';
+  const headDependencies = plan.nativeState?.headDependencies || [];
+  const headDependencyKey = headDependencies.map(rel => {
+    const src = path.resolve(projDir, rel);
+    return fs.existsSync(src) && fs.statSync(src).isFile() ? 文件摘要(src).sha256 : null;
+  });
   const renderedMovs = [];
   let cacheHits = 0;
   let renderedCount = 0;
@@ -348,7 +369,7 @@ async function renderOverlayAlphaWindows({ projDir, plan, bins, gpuLockPath }) {
       const effHash = Array.isArray(perWinHashes) && perWinHashes.length > 0
         ? SHA(perWinHashes.join('+'))
         : p.pageHash;
-      return `${p.id}:${effHash}:${p.dualPass ? 'dp' : 'sp'}`;
+      return `${p.id}:${effHash}:${p.dualPass ? 'dp' : 'sp'}:${p.stageHtml || ''}`;
     }).join('|');
 
     const winKey = SHA(JSON.stringify({
@@ -361,6 +382,8 @@ async function renderOverlayAlphaWindows({ projDir, plan, bins, gpuLockPath }) {
       width: plan.width,
       height: plan.height,
       dualPass: winDualPass,
+      headHtml,
+      headDependencyKey,
     })).slice(0, 20);
     const outMov = path.join(cacheAlphaDir, `hud_${winKey}.mov`);
     const glowMov = winDualPass ? path.join(cacheAlphaDir, `hud_${winKey}_glow.mp4`) : null;
@@ -401,7 +424,7 @@ async function renderOverlayAlphaWindows({ projDir, plan, bins, gpuLockPath }) {
         fs.mkdirSync(path.join(targetDir, 'pages'), { recursive: true });
         fs.mkdirSync(path.join(targetDir, 'fonts'), { recursive: true });
         if (fs.existsSync(fontAbs)) {
-          fs.copyFileSync(fontAbs, path.join(targetDir, 'fonts', 'NotoSansSC-Bold.ttf'));
+          fs.copyFileSync(fontAbs, path.join(targetDir, OPENFILM_BOLD_FONT_REL));
         }
         const vendorSrcDir = path.join(projDir, 'pages', 'vendor');
         if (fs.existsSync(vendorSrcDir)) {
@@ -416,6 +439,7 @@ async function renderOverlayAlphaWindows({ projDir, plan, bins, gpuLockPath }) {
         for (const p of winPages) {
           const srcAbs = path.join(projDir, p.src);
           const dstAbs = path.join(targetDir, p.src);
+          fs.mkdirSync(path.dirname(dstAbs), { recursive: true });
           if (p.dualPass && passMode) {
             const rawHtml = fs.readFileSync(srcAbs, 'utf8');
             const stamped = rawHtml.replace(/<html\b([^>]*)>/iu, `<html$1 data-pass="${passMode}">`);
@@ -423,6 +447,17 @@ async function renderOverlayAlphaWindows({ projDir, plan, bins, gpuLockPath }) {
           } else {
             fs.copyFileSync(srcAbs, dstAbs);
           }
+        }
+        const dependencies = new Set([...headDependencies, ...winPages.flatMap(page => page.dependencies || [])]);
+        for (const dependency of dependencies) {
+          if (typeof dependency !== 'string') continue;
+          const rel = path.relative(projDir, path.resolve(projDir, dependency));
+          if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) continue;
+          const src = path.join(projDir, rel);
+          const dest = path.join(targetDir, rel);
+          if (!fs.existsSync(src) || fs.existsSync(dest) || !fs.statSync(src).isFile()) continue;
+          fs.mkdirSync(path.dirname(dest), { recursive: true });
+          fs.copyFileSync(src, dest);
         }
         const assetsSrc = path.join(projDir, 'assets');
         if (fs.existsSync(assetsSrc)) {
@@ -445,28 +480,29 @@ async function renderOverlayAlphaWindows({ projDir, plan, bins, gpuLockPath }) {
       const stageGlowDir = path.join(stageRootDir, `${winKey}_${runTag}_glow`);
       const tmpOutMov = path.join(cacheAlphaDir, `hud_${winKey}.tmp.${process.pid}.mov`);
       const tmpGlowMov = glowMov ? path.join(cacheAlphaDir, `hud_${winKey}_glow.tmp.${process.pid}.mp4`) : null;
+      const stageTracks = pages => pages.map((p, index) => {
+        const clip = p.stageHtml || `<iframe id="${p.id}" src="${p.src}" at="0.000"></iframe>`;
+        return `<section id="layer_stage_${index + 1}">\n${clip}\n</section>`;
+      }).join('\n');
 
       try {
         // Pass 1: Alpha glass plate & crisp typography (dual-pass pages stamped with data-pass="base")
         prepareStageDir(stageBaseDir, 'base');
         const baseStageHtml = `<!doctype html>
-<html><head><meta charset="utf-8"><meta name="viewport" content="width=${plan.width}, height=${plan.height}"></head>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=${plan.width}, height=${plan.height}">${headHtml}</head>
 <body>
-<section id="layer_overlays">
-${winPages.map(p => `  <iframe id="${p.id}" src="${p.src}" at="0.000"></iframe>`).join('\n')}
-</section>
+${stageTracks(winPages)}
 </body></html>
 `;
         fs.writeFileSync(path.join(stageBaseDir, 'film.html'), baseStageHtml, 'utf8');
-        await runExec(
-          bins.openfilmCmd,
+        await runOpenfilmFilmCli(
+          bins,
           [
-            ...bins.openfilmArgsPrefix,
             'render', rangeArg,
             '--alpha', '--fps', String(plan.fps), '--workers', '1',
             '--out', tmpOutMov,
           ],
-          { cwd: stageBaseDir, env: bins.env },
+          { cwd: stageBaseDir, markDirs: [projDir] },
         );
 
         // Pass 2: Pure #000000 black-bg additive double-layer optical bloom + deterministic particles
@@ -474,23 +510,20 @@ ${winPages.map(p => `  <iframe id="${p.id}" src="${p.src}" at="0.000"></iframe>`
           prepareStageDir(stageGlowDir, 'glow');
           const glowPages = winPages.filter(p => p.dualPass);
           const glowStageHtml = `<!doctype html>
-<html><head><meta charset="utf-8"><meta name="viewport" content="width=${plan.width}, height=${plan.height}"><style>html,body{margin:0;padding:0;background:#000000;overflow:hidden;}iframe{mix-blend-mode:screen;}</style></head>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=${plan.width}, height=${plan.height}">${headHtml}<style>html,body{margin:0;padding:0;background:#000000;overflow:hidden;}iframe{mix-blend-mode:screen;}</style></head>
 <body>
-<section id="layer_overlays">
-${glowPages.map(p => `  <iframe id="${p.id}_glow" src="${p.src}" at="0.000"></iframe>`).join('\n')}
-</section>
+${stageTracks(glowPages)}
 </body></html>
 `;
           fs.writeFileSync(path.join(stageGlowDir, 'film.html'), glowStageHtml, 'utf8');
-          await runExec(
-            bins.openfilmCmd,
+          await runOpenfilmFilmCli(
+            bins,
             [
-              ...bins.openfilmArgsPrefix,
               'render', rangeArg,
               '--fps', String(plan.fps), '--workers', '1',
               '--out', tmpGlowMov,
             ],
-            { cwd: stageGlowDir, env: bins.env },
+            { cwd: stageGlowDir, markDirs: [projDir] },
           );
           fs.renameSync(tmpGlowMov, glowMov);
         }
@@ -526,13 +559,14 @@ async function buildConcatVideoBase({ projDir, plan, bins }) {
 
   for (let i = 0; i < plan.solvedShots.length; i++) {
     const s = plan.solvedShots[i];
+    const videoDisabled = Boolean(s.nativeHidden || s.videoDisabled);
     const durationFrames = Number.isInteger(s.durationFrames) && s.durationFrames > 0
       ? s.durationFrames
       : Math.max(1, Math.round(s.duration * plan.fps));
     let lutSha = null;
     if (s.grade?.lut && typeof s.grade.lut === 'string') {
-      const lutAbs = path.resolve(projDir, s.grade.lut);
-      if (fs.existsSync(lutAbs)) lutSha = 文件摘要(lutAbs).sha256;
+      const lutAbs = resolveLutFilePath(s.grade.lut, projDir);
+      if (lutAbs && fs.existsSync(lutAbs)) lutSha = 文件摘要(lutAbs).sha256;
     }
     const segKey = SHA(JSON.stringify({
       sha: 文件摘要(s.absVideoPath).sha256,
@@ -544,13 +578,20 @@ async function buildConcatVideoBase({ projDir, plan, bins }) {
       fps: plan.fps,
       width: plan.width,
       height: plan.height,
+      fitMode: s.fitMode || null,
+      reframe: s.reframe || null,
       grade: s.grade || null,
       lutSha,
       transform: s.transform || null,
       impact: s.impact || null,
+      impactFramePlan: s.impactFramePlan || null,
+      impactFlash: s.impactFramePlan?.flashAssetRel ? 文件摘要(path.join(projDir, s.impactFramePlan.flashAssetRel)).sha256 : null,
+      nativeFade: s.nativeFade ?? null,
+      nativeReverse: s.nativeReverse ? 'trimmed' : false,
+      videoDisabled,
       fadeIn: s.fadeIn ?? null,
       fadeOut: s.fadeOut ?? null,
-      colorNorm: 'bt709_tv_v3_pro_edit',
+      colorNorm: 'bt709_tv_v4_pro_edit',
     })).slice(0, 16);
     const stampedName = `seg_${segKey}.mp4`;
     const stampedPath = path.join(segDir, stampedName);
@@ -558,7 +599,7 @@ async function buildConcatVideoBase({ projDir, plan, bins }) {
 
     if (!fs.existsSync(stampedPath) || fs.statSync(stampedPath).size === 0) {
       const tmpStampedPath = path.join(segDir, `seg_${segKey}.tmp.${process.pid}.mp4`);
-      const filterPlan = buildShotSegmentFilterPlan({
+      const filterPlan = videoDisabled ? { vf: 'setsar=1,format=yuv420p' } : buildShotSegmentFilterPlan({
         shot: s,
         fps: plan.fps,
         width: plan.width,
@@ -567,12 +608,15 @@ async function buildConcatVideoBase({ projDir, plan, bins }) {
         projDir,
       });
       const safeTo = Number((s.clipOut + (Math.max(1, Number(s.speed || 1)) / plan.fps)).toFixed(6));
-      const ffArgs = [
+      const ffArgs = videoDisabled
+        ? ['-y', '-hide_banner', '-f', 'lavfi', '-i', `color=c=black:s=${plan.width}x${plan.height}:r=${plan.fps}`]
+        : [
         '-y', '-hide_banner',
         '-ss', Number(s.clipIn || 0).toFixed(6),
         '-to', safeTo.toFixed(6),
         '-i', s.absVideoPath,
       ];
+      if (!videoDisabled && s.impactFramePlan?.flashAssetRel) ffArgs.push('-i', path.join(projDir, s.impactFramePlan.flashAssetRel));
       if (filterPlan.useFilterComplex) {
         ffArgs.push('-filter_complex', filterPlan.filterComplex, '-map', filterPlan.outLabel);
       } else {
@@ -695,17 +739,131 @@ async function buildConcatVideoBase({ projDir, plan, bins }) {
     '-c', 'copy',
     baseMp4,
   ], { env: bins.env });
+
+  // V2 Cutaway B-Roll / 反应镜覆叠（覆盖 V1 画面，保留 V1 主轨音频与对话完全不断）
+  const cutaways = Array.isArray(plan.solvedCutaways) ? plan.solvedCutaways : [];
+  if (cutaways.length > 0) {
+    const renderedCuts = [];
+    for (const cw of cutaways) {
+      if (!cw.absVideoPath || !fs.existsSync(cw.absVideoPath)) continue;
+      let cwLutSha = null;
+      if (cw.grade?.lut) {
+        const lutAbs = resolveLutFilePath(cw.grade.lut, projDir);
+        if (lutAbs && fs.existsSync(lutAbs)) cwLutSha = 文件摘要(lutAbs).sha256;
+      }
+      const cwKey = SHA(JSON.stringify({
+        sha: 文件摘要(cw.absVideoPath).sha256,
+        clipIn: cw.clipIn,
+        clipOut: cw.clipOut,
+        durationFrames: cw.durationFrames,
+        speed: cw.speed,
+        fps: plan.fps,
+        width: plan.width,
+        height: plan.height,
+        fitMode: cw.fitMode || null,
+        reframe: cw.reframe || null,
+        grade: cw.grade || null,
+        cwLutSha,
+        transform: cw.transform || null,
+        nativeFade: cw.nativeFade ?? null,
+        nativeReverse: cw.nativeReverse ? 'trimmed' : false,
+        fadeIn: cw.fadeIn ?? null,
+        fadeOut: cw.fadeOut ?? null,
+      })).slice(0, 16);
+      const cwName = `cut_${cwKey}.mp4`;
+      const cwSegPath = path.join(segDir, cwName);
+      usedSegNames.add(cwName);
+      if (!fs.existsSync(cwSegPath) || fs.statSync(cwSegPath).size === 0) {
+        const tmpCw = path.join(segDir, `cut_${cwKey}.tmp.${process.pid}.mp4`);
+        const cwPlan = buildShotSegmentFilterPlan({
+          shot: cw,
+          fps: plan.fps,
+          width: plan.width,
+          height: plan.height,
+          durationFrames: cw.durationFrames,
+          projDir,
+        });
+        const safeTo = Number((cw.clipOut + (Math.max(1, Number(cw.speed || 1)) / plan.fps)).toFixed(6));
+        const cwArgs = [
+          '-y', '-hide_banner',
+          '-ss', Number(cw.clipIn || 0).toFixed(6),
+          '-to', safeTo.toFixed(6),
+          '-i', cw.absVideoPath,
+          ...(cwPlan.useFilterComplex ? ['-filter_complex', cwPlan.filterComplex, '-map', cwPlan.outLabel] : ['-vf', cwPlan.vf]),
+          '-frames:v', String(cw.durationFrames),
+          '-c:v', 'libx264', '-profile:v', 'high', '-crf', '13', '-preset', 'fast',
+          '-g', String(plan.fps), '-pix_fmt', 'yuv420p',
+          '-color_range', 'tv', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709',
+          '-an',
+          tmpCw,
+        ];
+        try {
+          await runExec(bins.ffmpeg, cwArgs, { env: bins.env });
+          fs.renameSync(tmpCw, cwSegPath);
+        } finally {
+          if (fs.existsSync(tmpCw)) fs.rmSync(tmpCw, { force: true });
+        }
+      }
+      renderedCuts.push({ cw, segPath: cwSegPath });
+    }
+    for (const f of fs.readdirSync(segDir)) {
+      if (f.startsWith('cut_') && f.endsWith('.mp4') && !usedSegNames.has(f)) {
+        fs.rmSync(path.join(segDir, f), { force: true });
+      }
+    }
+    if (renderedCuts.length > 0) {
+      const baseWithCuts = path.join(projDir, '.pipeline-cache', 'base_video_v2cuts.mp4');
+      const tmpCutsOut = path.join(projDir, '.pipeline-cache', `base_video_v2cuts.tmp.${process.pid}.mp4`);
+      const v2Args = ['-y', '-hide_banner', '-i', baseMp4];
+      const fg = [];
+      let prevLbl = '0:v';
+      renderedCuts.forEach(({ cw, segPath }, idx) => {
+        const inpIdx = idx + 1;
+        v2Args.push('-i', segPath);
+        const startSec = Number(cw.at || 0).toFixed(6);
+        const endSec = Number(cw.endAt || (cw.at + cw.duration)).toFixed(6);
+        const prepLbl = `cutp${idx}`;
+        const outLbl = idx === renderedCuts.length - 1 ? 'v2out' : `v2m${idx}`;
+        fg.push(`[${inpIdx}:v]setpts=PTS-STARTPTS+${startSec}/TB[${prepLbl}]`);
+        fg.push(`[${prevLbl}][${prepLbl}]overlay=0:0:eof_action=pass:enable='between(t,${startSec},${endSec})'[${outLbl}]`);
+        prevLbl = outLbl;
+      });
+      v2Args.push(
+        '-filter_complex', fg.join(';'),
+        '-map', '[v2out]',
+        '-c:v', 'libx264', '-profile:v', 'high', '-crf', '13', '-preset', 'fast',
+        '-g', String(plan.fps), '-pix_fmt', 'yuv420p',
+        '-color_range', 'tv', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709',
+        '-an',
+        tmpCutsOut,
+      );
+      try {
+        await runExec(bins.ffmpeg, v2Args, { env: bins.env });
+        fs.renameSync(tmpCutsOut, baseWithCuts);
+      } finally {
+        if (fs.existsSync(tmpCutsOut)) fs.rmSync(tmpCutsOut, { force: true });
+      }
+      return baseWithCuts;
+    }
+  } else {
+    for (const f of fs.readdirSync(segDir)) {
+      if (f.startsWith('cut_') && f.endsWith('.mp4')) {
+        fs.rmSync(path.join(segDir, f), { force: true });
+      }
+    }
+  }
   return baseMp4;
 }
 
-async function buildMixedAudioMaster({ projDir, plan, bins }) {
-  const outAudioWav = path.join(projDir, '.pipeline-cache', 'mixed_master.wav');
+function collectActiveAudioEvents(plan, bins) {
   const events = [...(plan.audioEvents || [])];
+  const projectedIds = new Set(events.map(event => event.id));
+  events.push(...(plan.nativeAudioEvents || []).filter(event => !projectedIds.has(event.id)));
 
   // Include non-muted shot embedded audio (with optional J/L-Cut audioLeadSec / audioTailSec and dissolve audio crossfade)
   for (let si = 0; si < plan.solvedShots.length; si++) {
     const s = plan.solvedShots[si];
-    if (!s.muted && s.absVideoPath) {
+    if (!s.muted && !s.nativeHidden && !s.videoDisabled && !s.nativeAudioManaged && s.absVideoPath) {
       const p = probeMedia(bins.ffprobe, s.absVideoPath, bins.env);
       if (p.hasAudio) {
         const prevShot = si > 0 ? plan.solvedShots[si - 1] : null;
@@ -723,7 +881,11 @@ async function buildMixedAudioMaster({ projDir, plan, bins }) {
         const evAt = Math.max(0, Number((s.at - actualLead).toFixed(6)));
         const evIn = Math.max(0, Number((s.clipIn - actualLead * spd).toFixed(6)));
         const evOut = Number((s.clipOut + actualTail * spd).toFixed(6));
-        const evDur = Number((s.duration + actualLead + actualTail).toFixed(6));
+        const impactHoldExtraSec = (s.impact && Number(s.impact.holdTotal) > 1)
+          ? Number(((Number(s.impact.holdTotal) - 1) / plan.fps).toFixed(6))
+          : 0;
+        const decodedAudioDur = Math.max(0.05, ((Math.min(Number(p.duration || evOut), evOut) - evIn) / spd) + impactHoldExtraSec);
+        const evDur = Number(Math.min(s.duration + actualLead + actualTail, decodedAudioDur).toFixed(6));
         const defFadeIn = actualLead > 0
           ? Math.min(0.06, actualLead * 0.5)
           : (inDissolveOverlap > 0 ? inDissolveOverlap : undefined);
@@ -735,12 +897,26 @@ async function buildMixedAudioMaster({ projDir, plan, bins }) {
           for (const rw of s.replaceWindows) {
             const ws = Math.max(0, Number(rw.start || 0) + actualLead);
             const we = Math.max(ws, Number(rw.end || 0) + actualLead);
-            if (we > ws + 1e-4) {
-              replaceNotchFilters.push(`volume=enable='between(t,${ws.toFixed(4)},${we.toFixed(4)})':volume=0`);
-            }
+            const notch = buildSmoothNotchFilter({
+              start: ws,
+              end: we,
+              fadeOutMs: s.replaceFadeMs ?? 40,
+              fadeInMs: s.replaceFadeMs ?? 40,
+              floorVolume: s.replaceFloorVolume ?? 0,
+            });
+            if (notch) replaceNotchFilters.push(notch);
           }
         }
-        const combinedVideoAf = [s.audioAf, ...replaceNotchFilters].filter(Boolean).join(',');
+        // 若该未静音镜头启用了 impact 顿帧定格 (holdTotal > 1)，同步在打击时刻插入等长微环境延展推迟后半段同期声，消除后半镜 150-250ms 音画错位
+        let impactSyncAf = '';
+        if (impactHoldExtraSec > 0.005) {
+          const impSplitSec = Math.max(0.02, Number(((Number(s.impact.atFrame || 0) / plan.fps) + actualLead).toFixed(6)));
+          const holdMs = Math.max(1, Math.round(impactHoldExtraSec * 1000));
+          if (impSplitSec < evDur - impactHoldExtraSec - 0.02) {
+            impactSyncAf = `asplit=2[imp_pre_${si}][imp_post_${si}];[imp_pre_${si}]atrim=0:${impSplitSec.toFixed(6)},asetpts=PTS-STARTPTS,apad=pad_dur=${impactHoldExtraSec.toFixed(6)}[imp_a_${si}];[imp_post_${si}]atrim=start=${impSplitSec.toFixed(6)},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.015,adelay=${holdMs}|${holdMs}[imp_b_${si}];[imp_a_${si}][imp_b_${si}]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0,atrim=0:${evDur.toFixed(6)},asetpts=PTS-STARTPTS`;
+          }
+        }
+        const combinedVideoAf = [impactSyncAf, s.audioAf, ...replaceNotchFilters].filter(Boolean).join(',');
         events.push({
           id: `vid_${s.id}`,
           section: 'video_embedded',
@@ -752,9 +928,13 @@ async function buildMixedAudioMaster({ projDir, plan, bins }) {
           duration: evDur,
           speed: spd,
           volume: s.volume,
+          ...(s.nativeFade ? { nativeFade: s.nativeFade } : {}),
+          ...(s.nativeVolume ? { nativeVolume: s.nativeVolume } : {}),
+          ...(s.nativeReverse ? { nativeReverse: true } : {}),
           ...(s.audioFadeIn !== undefined ? { fadeIn: s.audioFadeIn } : (defFadeIn !== undefined ? { fadeIn: defFadeIn } : {})),
           ...(s.audioFadeOut !== undefined ? { fadeOut: s.audioFadeOut } : (defFadeOut !== undefined ? { fadeOut: defFadeOut } : {})),
           ...(s.audioPreset ? { preset: s.audioPreset } : {}),
+          ...(s.audioReverb ? { reverb: s.audioReverb } : {}),
           ...(s.audioPan !== undefined ? { pan: s.audioPan } : {}),
           ...(combinedVideoAf ? { af: combinedVideoAf } : {}),
           ...(s.duckTrigger !== undefined ? { duckTrigger: s.duckTrigger } : {}),
@@ -765,11 +945,14 @@ async function buildMixedAudioMaster({ projDir, plan, bins }) {
     }
   }
 
-  const activeEvents = events.filter(ev => {
+  return events.filter(ev => {
     const dur = ev.duration !== undefined ? Number(ev.duration) : (Number(ev.out ?? 0) - Number(ev.in ?? 0));
     return Number.isFinite(dur) && dur > 1e-6;
   });
+}
 
+async function buildMixedAudioMaster({ projDir, plan, bins, activeEvents }) {
+  const outAudioWav = path.join(projDir, '.pipeline-cache', 'mixed_master.wav');
   if (!activeEvents.length) {
     await runExec(bins.ffmpeg, [
       '-y', '-hide_banner',
@@ -794,6 +977,7 @@ async function buildMixedAudioMaster({ projDir, plan, bins }) {
   const masterGraph = buildMasterAudioFilterGraph(activeEvents, {
     totalDuration: plan.totalDuration,
     audioMix: plan.audioMix || null,
+    projDir,
   });
   const tmpAudioWav = `${outAudioWav}.tmp.${process.pid}.wav`;
   const leveledWav = `${outAudioWav}.lufs.${process.pid}.wav`;
@@ -803,6 +987,7 @@ async function buildMixedAudioMaster({ projDir, plan, bins }) {
   const fcFlag = resolveFilterComplexFileFlag(bins.ffmpeg, bins.env);
   args.push(fcFlag, toProjRelSlash(projDir, audioGraphScript), '-map', '[aout]', '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s24le', toProjRelSlash(projDir, tmpAudioWav));
   let loudness = null;
+  let appliedMasterGainDb = 0;
   try {
     await runExec(bins.ffmpeg, args, { cwd: projDir, env: bins.env });
     loudness = await measureLoudnessAsync(bins.ffmpeg, tmpAudioWav, bins.env);
@@ -819,10 +1004,11 @@ async function buildMixedAudioMaster({ projDir, plan, bins }) {
       const delta = targetLufs - loudness.integratedLufs;
       if (Math.abs(delta) > 0.3) {
         const clampedGain = Math.max(-18, Math.min(18, delta));
+        appliedMasterGainDb = Number(clampedGain.toFixed(2));
         await runExec(bins.ffmpeg, [
           '-y', '-hide_banner',
           '-i', tmpAudioWav,
-          '-af', `volume=${clampedGain.toFixed(2)}dB,aresample=192000,alimiter=limit=0.841:attack=3:release=40:level=disabled,aresample=48000`,
+          '-af', `volume=${clampedGain.toFixed(2)}dB,aresample=192000,alimiter=limit=0.794:attack=3:release=40:level=disabled,aresample=48000`,
           '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s24le',
           leveledWav,
         ], { env: bins.env });
@@ -837,19 +1023,227 @@ async function buildMixedAudioMaster({ projDir, plan, bins }) {
     rmSafe(leveledWav);
   }
 
-  return { outAudioWav, loudness };
+  return { outAudioWav, loudness, appliedMasterGainDb };
+}
+
+function probeBinaryVersionLine(bin, args = ['-version'], env = process.env) {
+  if (!bin) return null;
+  try {
+    const out = execFileSync(bin, args, { encoding: 'utf8', env, timeout: 4000, windowsHide: true });
+    return (String(out || '').split(/\r?\n/u)[0] || '').trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+const AUDIO_STEM_SECTIONS = {
+  dialogue: ['track_vo_main', 'track_vo_system', 'track_vo_cosmic', 'track_vo_danmaku', 'video_embedded'],
+  sfx_amb: ['track_sfx', 'track_sfx_ui', 'track_ambience'],
+  bgm: ['track_bgm'],
+};
+
+function audioStemPath(candidateDir, episodeId, role) {
+  return path.join(candidateDir, 'stems', `${episodeId}_stem_${role}.wav`);
+}
+
+function collectAudioStemEvents(activeEvents) {
+  return Object.fromEntries(Object.entries(AUDIO_STEM_SECTIONS)
+    .map(([role, sections]) => [role, activeEvents.filter(ev => sections.includes(ev.section))]));
+}
+
+async function exportDeliverableAudioStems({ projDir, candidateDir, plan, activeEvents, stemEvents, outAudioWav, appliedMasterGainDb = 0, bins }) {
+  const stemsDir = path.join(candidateDir, 'stems');
+  fs.mkdirSync(stemsDir, { recursive: true });
+  const exported = {};
+  const fullMixStem = audioStemPath(candidateDir, plan.episodeId, 'full_mix');
+  if (fs.existsSync(outAudioWav)) {
+    fs.copyFileSync(outAudioWav, fullMixStem);
+    exported.full_mix = toProjRelSlash(projDir, fullMixStem);
+  }
+  const fcFlag = resolveFilterComplexFileFlag(bins.ffmpeg, bins.env);
+  for (const [stemName, subset] of Object.entries(stemEvents)) {
+    const stemWav = audioStemPath(candidateDir, plan.episodeId, stemName);
+    if (!subset.length) {
+      rmSafe(stemWav);
+      continue;
+    }
+    const useDuckedBgmGraph = stemName === 'bgm'
+      && Boolean(plan.audioMix?.duckBgm)
+      && (activeEvents || []).length > subset.length
+      && (activeEvents || []).some(isDuckTriggerEvent);
+    const feedEvents = useDuckedBgmGraph ? (activeEvents || []) : subset;
+    const stemScript = path.join(projDir, '.pipeline-cache', `stem_${stemName}.${process.pid}.ffscript`);
+    const stemArgs = [
+      '-y', '-hide_banner',
+      '-f', 'lavfi', '-t', plan.totalDuration.toFixed(6), '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000',
+    ];
+    for (const ev of feedEvents) {
+      stemArgs.push('-ss', Number(ev.in || 0).toFixed(6));
+      if (ev.out > ev.in) stemArgs.push('-to', Number(ev.out).toFixed(6));
+      stemArgs.push('-i', toProjRelSlash(projDir, ev.absPath));
+    }
+    const graph = buildMasterAudioFilterGraph(feedEvents, {
+      totalDuration: plan.totalDuration,
+      audioMix: plan.audioMix || null,
+      projDir,
+      outputTarget: useDuckedBgmGraph ? 'bgm_only' : 'master',
+      postGainDb: appliedMasterGainDb,
+    });
+    fs.writeFileSync(stemScript, graph + '\n', 'utf8');
+    stemArgs.push(fcFlag, toProjRelSlash(projDir, stemScript), '-map', '[aout]', '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s24le', toProjRelSlash(projDir, stemWav));
+    try {
+      await runExec(bins.ffmpeg, stemArgs, { cwd: projDir, env: bins.env });
+      exported[stemName] = toProjRelSlash(projDir, stemWav);
+    } finally {
+      rmSafe(stemScript);
+    }
+  }
+  return exported;
+}
+
+function fingerprintArtifact(projDir, rel) {
+  return { file: rel, sha256: 文件摘要(path.join(projDir, rel)).sha256 };
+}
+
+function artifactsMatch(projDir, artifacts) {
+  return artifacts.every(({ file, sha256 }) => {
+    try { return fingerprintArtifact(projDir, file).sha256 === sha256; }
+    catch { return false; }
+  });
+}
+
+function readReusableCandidate({ projDir, candidateDir, episodeId, stemEvents, receiptPath, batchKey, filmSha256, outputs, subtitles }) {
+  let receipt;
+  try { receipt = 读JSON(receiptPath); }
+  catch { return null; }
+  if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)) return null;
+  const look = receipt.qualityGates?.openfilmLook;
+  if (receipt.batchKey !== batchKey || receipt.filmSha256 !== filmSha256 || receipt.status !== 'passed'
+      || look?.status !== 'passed' || !receipt.stems?.full_mix) return null;
+  for (const [role, file] of Object.entries(outputs)) {
+    const artifact = receipt.outputs?.[role];
+    if (artifact?.file !== toProjRelSlash(projDir, file) || look.outputs?.[role]?.status !== 'passed'
+        || look.outputs[role].sha256 !== artifact.sha256) return null;
+  }
+  if (!isDeepStrictEqual(receipt.subtitles, subtitles)) return null;
+  const expectedRoles = ['full_mix', ...Object.keys(stemEvents).filter(role => stemEvents[role].length)];
+  if (Object.keys(receipt.stems).length !== expectedRoles.length || expectedRoles.some(role =>
+    receipt.stems[role]?.file !== toProjRelSlash(projDir, audioStemPath(candidateDir, episodeId, role))
+  )) return null;
+  if (!artifactsMatch(projDir, [
+    ...Object.keys(outputs).map(role => receipt.outputs[role]), ...Object.values(subtitles), ...Object.values(receipt.stems),
+  ])) return null;
+  return receipt;
+}
+
+function writeRenderProvenanceManifest({
+  projDir,
+  batchKey,
+  tier,
+  plan,
+  curTimelineSha,
+  curMediaDigest,
+  bins,
+  loudness,
+  cleanMasterPath,
+  subReleasePath,
+  outputs,
+  stemFiles,
+  attachments,
+  renderEffects,
+  provenanceDir,
+  qualityGates,
+  editorialHandoff,
+  finalReview,
+}) {
+  const sourceShots = (plan?.solvedShots || plan?.shots || []).map(s => {
+    const absV = s.absVideoPath && fs.existsSync(s.absVideoPath) ? s.absVideoPath : null;
+    const rawV = s.rawVideoAbs && fs.existsSync(s.rawVideoAbs) ? s.rawVideoAbs : null;
+    return {
+      id: s.id,
+      assetRel: s.assetRel || null,
+      inSec: s.clipIn ?? s.in ?? 0,
+      outSec: s.clipOut ?? s.out ?? null,
+      sha256: absV ? 文件摘要(absV).sha256 : null,
+      ...(rawV ? { rawSha256: 文件摘要(rawV).sha256 } : {}),
+    };
+  });
+
+  const provenance = {
+    schemaVersion: 2,
+    batchKey,
+    renderedAt: new Date().toISOString(),
+    episodeId: plan.episodeId,
+    tier,
+    ...(qualityGates ? { qualityGates } : {}),
+    ...(editorialHandoff ? { editorialHandoff } : {}),
+    ...(finalReview ? { finalReview } : {}),
+    tools: {
+      openfilmPkgSpec: bins.openfilmPkgSpec || 'openfilm@latest',
+      ffmpegPath: bins.ffmpeg,
+      ffmpegVersion: probeBinaryVersionLine(bins.ffmpeg, ['-version'], bins.env),
+      ffprobePath: bins.ffprobe,
+      topazConfigured: Boolean(bins.topazFfmpeg),
+      topazVersion: bins.topazFfmpeg ? probeBinaryVersionLine(bins.topazFfmpeg, ['-version'], bins.env) : null,
+    },
+    timeline: {
+      timelineSha256: curTimelineSha,
+      mediaDigest: curMediaDigest,
+      filmSha256: plan.nativeState?.filmSha256 ?? null,
+      dependencyHash: plan.nativeState?.dependencySha256 ?? null,
+      width: plan.width,
+      height: plan.height,
+      fps: plan.fps,
+      totalFrames: plan.totalFrames,
+      totalDurationSec: Number(Number(plan.totalDuration || 0).toFixed(3)),
+      colorSpace: 'bt709',
+    },
+    fingerprints: {
+      ...renderEffects,
+      sourceShots,
+    },
+    outputs: {
+      cleanMaster: outputs?.cleanMaster ?? {
+        file: toProjRelSlash(projDir, cleanMasterPath),
+        sha256: fs.existsSync(cleanMasterPath) ? 文件摘要(cleanMasterPath).sha256 : null,
+      },
+      subMaster: outputs?.subMaster ?? {
+        file: toProjRelSlash(projDir, subReleasePath),
+        sha256: fs.existsSync(subReleasePath) ? 文件摘要(subReleasePath).sha256 : null,
+      },
+      stems: stemFiles || {},
+      ...attachments,
+      loudness,
+    },
+  };
+  const provPath = path.join(provenanceDir, 'render_provenance.json');
+  fs.writeFileSync(provPath, JSON.stringify(provenance, null, 2) + '\n', 'utf8');
+  return provPath;
 }
 
 /**
  * Render final 1080p clean master & mobile hard-subbed release from compiled `timeline.json`.
  */
 export async function 渲染时间线(ctx, req = {}) {
+  const projDir = resolveTargetDir(ctx, req.工程, path.join('交付', 'OpenFilm工程', '新建后期工程'), { writable: true });
+  return withOpenFilmWriteLock(projDir, 'render', async () => {
+    recoverProjectBatches(projDir);
+    return renderUnderLock(ctx, projDir, req);
+  });
+}
+
+function recoverProjectBatches(projDir) {
+  recoverRenderBatch(path.join(projDir, 'exports'));
+  recoverRenderBatch(path.join(projDir, 'exports', 'preview'));
+}
+
+async function renderUnderLock(ctx, projDir, req) {
   const bins = resolveMediaBinaries(req._bins);
-  const projDir = resolveTargetDir(ctx, req.工程, path.join('交付', 'OpenFilm工程', '新建后期工程'));
   const timelinePath = path.join(projDir, 'timeline.json');
   if (!fs.existsSync(timelinePath)) throw new Error(`找不到 timeline.json: ${timelinePath}`);
 
-  const tier = req.档位 === 'master' ? 'master' : 'preview';
+  const tier = req.档位 === 'master' && !req.跳过验收 && !req.跳过体检 ? 'master' : 'preview';
+  const mediaTier = req.档位 === 'master' ? 'master' : 'preview';
   const compiledPlanPath = path.join(projDir, '.pipeline-cache', 'compiled_plan.json');
   const manifestPath = path.join(projDir, '.pipeline-cache', 'manifest.json');
   const curTimelineSha = 文件摘要(timelinePath).sha256;
@@ -864,134 +1258,155 @@ export async function 渲染时间线(ctx, req = {}) {
   const needStandardize = !existingManifest
     || existingManifest.lastTimelineSha256 !== curTimelineSha
     || mediaChanged
-    || (tier === 'master' && existingManifest.lastTier !== 'master')
+    || (Object.hasOwn(existingManifest, 'lastMediaDigest') && existingManifest.lastMediaDigest !== curMediaDigest)
+    || (mediaTier === 'master' && existingManifest.lastTier !== 'master')
     || Boolean(req.强制超分 || req.强制超分镜头);
   if (needStandardize) {
-    await 标准化媒体(ctx, { ...req, 工程: projDir, 档位: tier });
+    await 标准化媒体(ctx, { ...req, 工程: projDir, 档位: mediaTier });
   }
-  if (needStandardize || !existingPlan || existingPlan.timelineSha256 !== curTimelineSha || mediaChanged) {
+  if (needStandardize || !existingPlan?.nativeClipBaseline || existingPlan.timelineSha256 !== curTimelineSha || mediaChanged
+    || (tier === 'master' && (existingPlan.schemaVersion === '1.0' || existingPlan.compileTier !== 'master'))) {
     await 编译时间线(ctx, { ...req, 工程: projDir, 档位: tier });
-  } else if (tier === 'master' && !req.跳过体检) {
-    const masterQc = auditOpenFilmProjectDir(projDir, { tier: 'master' });
+  }
+  const cachedPlan = 读JSON(compiledPlanPath);
+  const plan = applyOpenFilmRuntimeEdits({ projDir, plan: cachedPlan, bins, tier });
+  const gpuLockPath = getDefaultGpuLockPath();
+  const formal = tier === 'master';
+  const windows = collectOpenFilmQualityWindows(plan, curTimelineObj, projDir);
+  const renderEffects = snapshotRenderEffects(projDir, plan);
+  const exportsDir = path.join(projDir, 'exports');
+  const outputDir = formal ? exportsDir : path.join(exportsDir, 'preview');
+  const sourceSubtitles = Object.fromEntries(Object.entries({ ass: plan.assRel, vtt: plan.vttRel })
+    .filter(([key, rel]) => formal || key === 'ass' || (rel && fs.existsSync(path.join(projDir, rel))))
+    .map(([key, rel]) => [key, fingerprintArtifact(projDir, rel)]));
+  const batchKey = SHA(JSON.stringify({
+    rev: 4, tier, timeline: curTimelineSha, source: curMediaDigest, native: plan.nativeState.hash,
+    subtitles: Object.values(sourceSubtitles).map(subtitle => subtitle.sha256), windows, renderEffects,
+  })).slice(0, 24);
+  const reviewDir = path.join(projDir, 'render_reviews', batchKey);
+  const candidateDir = path.join(reviewDir, 'candidate');
+  const qualityGates = formal ? { openfilmLook: { windows, outputs: {} } } : null;
+  let editorialHandoff;
+  let finalReview;
+  let technicalReceipt;
+  if (formal) {
+    const masterQc = auditOpenFilmProjectDir(projDir, { tier, ctx, bins, effectivePlan: plan });
     if (masterQc.状态 !== 'passed') {
-      throw new Error(`母版交付合规体检未通过: ${masterQc.错误.join('; ')}`);
+      throw new Error('母版交付合规体检未通过：' + masterQc.错误.join('；'));
+    }
+    editorialHandoff = masterQc.剪辑交接;
+    const preflight = await runOpenFilmLookGate({
+      projDir, bins, fps: plan.fps, windows, evidenceDir: path.join(reviewDir, 'preflight'), gpuLockPath,
+      nativeStateSha256: plan.nativeState.hash,
+    });
+    qualityGates.openfilmLook.preflight = preflight;
+    if (preflight.status !== 'passed') {
+      return { 状态: 'blocked', 项目编号: ctx.id, 档位: tier, 证据目录: reviewDir, 错误: preflight.errors };
     }
   }
 
-  const plan = 读JSON(compiledPlanPath);
-  const gpuLockPath = getDefaultGpuLockPath();
-
-  // 1. OpenFilm alpha overlay windows (serialized under GPU lock, cached by content hash)
-  const overlayRes = await renderOverlayAlphaWindows({ projDir, plan, bins, gpuLockPath });
-
-  // 2. FFmpeg concat base video + mixed master audio
-  const baseVideoMp4 = await buildConcatVideoBase({ projDir, plan, bins });
-  const { outAudioWav, loudness } = await buildMixedAudioMaster({ projDir, plan, bins });
-
-  const exportsDir = path.join(projDir, 'exports');
-  fs.mkdirSync(exportsDir, { recursive: true });
+  fs.mkdirSync(candidateDir, { recursive: true });
   const isVerticalOut = Number(plan.height) > Number(plan.width);
   const aspectTag = isVerticalOut ? '9x16竖屏_1080p' : '1080p';
-  const cleanMasterPath = path.join(exportsDir, `${plan.episodeId}_${aspectTag}_纯净母版.mp4`);
-  const subReleasePath = path.join(exportsDir, `${plan.episodeId}_${aspectTag}_手机大字字幕版.mp4`);
-  const tmpCleanMasterPath = path.join(exportsDir, `${plan.episodeId}_${aspectTag}_纯净母版.tmp.${process.pid}.mp4`);
-  const tmpSubReleasePath = path.join(exportsDir, `${plan.episodeId}_${aspectTag}_手机大字字幕版.tmp.${process.pid}.mp4`);
-  const overlayGraphScript = path.join(projDir, '.pipeline-cache', `overlay_comp.${process.pid}.ffscript`);
+  const cleanMasterPath = path.join(candidateDir, `${plan.episodeId}_${aspectTag}_纯净母版.mp4`);
+  const subReleasePath = path.join(candidateDir, `${plan.episodeId}_${aspectTag}_手机大字字幕版.mp4`);
+  const receiptPath = path.join(reviewDir, 'technical.json');
+  const candidateSubtitles = Object.fromEntries(Object.entries(sourceSubtitles).map(([key, subtitle]) => {
+    const staged = path.join(candidateDir, path.basename(subtitle.file));
+    return [key, { ...subtitle, file: toProjRelSlash(projDir, staged) }];
+  }));
+  const activeEvents = collectActiveAudioEvents(plan, bins);
+  const exportStems = formal || curTimelineObj?.exportStems === true;
+  const stemEvents = exportStems ? collectAudioStemEvents(activeEvents) : null;
+  const reusable = formal ? readReusableCandidate({
+    projDir, candidateDir, episodeId: plan.episodeId, stemEvents, receiptPath, batchKey, filmSha256: plan.nativeState.filmSha256,
+    outputs: { cleanMaster: cleanMasterPath, subMaster: subReleasePath }, subtitles: candidateSubtitles,
+  }) : null;
+  const overlayStats = { 窗口数: 0, 命中缓存: 0, 本次渲染: 0 };
+  let loudness = reusable?.qualityGates.openfilmLook.outputs.cleanMaster.measured;
+  let candidateStems = reusable?.stems;
+  if (!reusable) {
+    const overlayRes = await renderOverlayAlphaWindows({ projDir, plan, bins, gpuLockPath });
+    overlayStats.窗口数 = overlayRes.renderedMovs.length;
+    overlayStats.命中缓存 = overlayRes.cacheHits;
+    overlayStats.本次渲染 = overlayRes.renderedCount;
+    const baseVideoMp4 = await buildConcatVideoBase({ projDir, plan, bins });
+    const audio = await buildMixedAudioMaster({ projDir, plan, bins, activeEvents });
+    const { outAudioWav, appliedMasterGainDb } = audio;
+    loudness = audio.loudness;
+    const tmpCleanMasterPath = cleanMasterPath + '.' + process.pid + '.tmp.mp4';
+    const tmpSubReleasePath = subReleasePath + '.' + process.pid + '.tmp.mp4';
+    const overlayGraphScript = path.join(projDir, '.pipeline-cache', `overlay_comp.${process.pid}.ffscript`);
 
-  // 3. Composite overlays (real frosted-glass blur + alpha plate + RGB screen glow) + audio into CRF 15 clean master
-  const compArgs = ['-y', '-hide_banner', '-i', toProjRelSlash(projDir, baseVideoMp4)];
-  const ovInputMap = [];
-  let nextInputIdx = 1;
-  for (const ov of overlayRes.renderedMovs) {
-    const baseIdx = nextInputIdx++;
-    compArgs.push('-i', toProjRelSlash(projDir, ov.movPath));
-    let glowIdx = null;
-    if (ov.glowMovPath && fs.existsSync(ov.glowMovPath)) {
-      glowIdx = nextInputIdx++;
-      compArgs.push('-i', toProjRelSlash(projDir, ov.glowMovPath));
+    // 3. Composite overlays (real frosted-glass blur + alpha plate + RGB screen glow) + audio into CRF 15 clean master
+    const compArgs = ['-y', '-hide_banner', '-i', toProjRelSlash(projDir, baseVideoMp4)];
+    const ovInputMap = [];
+    let nextInputIdx = 1;
+    for (const ov of overlayRes.renderedMovs) {
+      const baseIdx = nextInputIdx++;
+      compArgs.push('-i', toProjRelSlash(projDir, ov.movPath));
+      let glowIdx = null;
+      if (ov.glowMovPath && fs.existsSync(ov.glowMovPath)) {
+        glowIdx = nextInputIdx++;
+        compArgs.push('-i', toProjRelSlash(projDir, ov.glowMovPath));
+      }
+      ovInputMap.push({ ov, baseIdx, glowIdx });
     }
-    ovInputMap.push({ ov, baseIdx, glowIdx });
-  }
-  compArgs.push('-i', toProjRelSlash(projDir, outAudioWav));
+    compArgs.push('-i', toProjRelSlash(projDir, outAudioWav));
 
-  const hasFontForCompliance = fs.existsSync(path.join(projDir, 'fonts', 'NotoSansSC-Bold.ttf'));
-  const complianceAssExists = Boolean(plan.complianceAssRel && fs.existsSync(path.join(projDir, plan.complianceAssRel)));
-  const complianceAssFilter = complianceAssExists
-    ? (hasFontForCompliance
-        ? `ass=${escapeFfmpegFilterPath(plan.complianceAssRel)}:fontsdir=fonts`
-        : `ass=${escapeFfmpegFilterPath(plan.complianceAssRel)}`)
-    : '';
+    // 3. Single-pass dual-output composite: simultaneously encode CRF 15 clean master & hard-subbed mobile release
+    // from uncompressed frames (eliminates 2nd-generation H.264 re-encoding loss & speeds up export).
+    const audioInputIdx = nextInputIdx;
+    const hasFont = fs.existsSync(path.join(projDir, OPENFILM_BOLD_FONT_REL));
+    const escapedAssRel = escapeFfmpegFilterPath(plan.assRel);
+    const subAssFilter = hasFont ? `ass=filename=${escapedAssRel}:fontsdir=fonts` : `ass=filename=${escapedAssRel}`;
+    let dualFilters;
+    if (ovInputMap.length === 0) {
+      dualFilters = [
+        '[0:v]format=yuv420p,split=2[vclean][vsub_in]',
+        `[vsub_in]${subAssFilter},format=yuv420p[vsub]`,
+      ];
+    } else {
+      const filters = buildOverlayCompositeFilterGraph({ ovInputMap, fps: plan.fps, totalFrames: plan.totalFrames });
+      filters.push('[vfinal]split=2[vclean][vsub_in]');
+      filters.push(`[vsub_in]${subAssFilter},format=yuv420p[vsub]`);
+      dualFilters = filters;
+    }
 
-  const audioInputIdx = nextInputIdx;
-  if (ovInputMap.length === 0) {
-    compArgs.push(
-      '-map', '0:v:0', '-map', `${audioInputIdx}:a:0`,
-      ...(complianceAssFilter ? ['-vf', complianceAssFilter] : []),
+    fs.writeFileSync(overlayGraphScript, dualFilters.join(';\n') + '\n', 'utf8');
+    const fcFlag = resolveFilterComplexFileFlag(bins.ffmpeg, bins.env);
+    const commonOutEncode = [
       '-c:v', 'libx264', '-profile:v', 'high', '-crf', '15', '-preset', 'medium',
       '-pix_fmt', 'yuv420p', '-color_range', 'tv', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709',
       '-movflags', '+faststart',
       '-c:a', 'aac', '-b:a', '192k',
-      toProjRelSlash(projDir, tmpCleanMasterPath),
-    );
-  } else {
-    const filters = buildOverlayCompositeFilterGraph({ ovInputMap, fps: plan.fps, totalFrames: plan.totalFrames });
-    if (complianceAssFilter && filters.length > 0) {
-      const lastIdx = filters.length - 1;
-      filters[lastIdx] = filters[lastIdx].replace(/\[vfinal\]$/u, `,${complianceAssFilter}[vfinal]`);
-    }
-    fs.writeFileSync(overlayGraphScript, filters.join(';\n') + '\n', 'utf8');
-    const fcFlag = resolveFilterComplexFileFlag(bins.ffmpeg, bins.env);
+    ];
     compArgs.push(
       fcFlag, toProjRelSlash(projDir, overlayGraphScript),
-      '-map', '[vfinal]', '-map', `${audioInputIdx}:a:0`,
-      '-c:v', 'libx264', '-profile:v', 'high', '-crf', '15', '-preset', 'medium',
-      '-pix_fmt', 'yuv420p', '-color_range', 'tv', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709',
-      '-movflags', '+faststart',
-      '-c:a', 'aac', '-b:a', '192k',
+      '-map', '[vclean]', '-map', `${audioInputIdx}:a:0`,
+      ...commonOutEncode,
       toProjRelSlash(projDir, tmpCleanMasterPath),
+      '-map', '[vsub]', '-map', `${audioInputIdx}:a:0`,
+      ...commonOutEncode,
+      toProjRelSlash(projDir, tmpSubReleasePath),
     );
-  }
-  try {
-    await runExec(bins.ffmpeg, compArgs, { cwd: projDir, env: bins.env });
-    fs.renameSync(tmpCleanMasterPath, cleanMasterPath);
+    try {
+      await runExec(bins.ffmpeg, compArgs, { cwd: projDir, env: bins.env });
+      fs.renameSync(tmpCleanMasterPath, cleanMasterPath);
+      fs.renameSync(tmpSubReleasePath, subReleasePath);
+    } finally {
+      rmSafe(overlayGraphScript);
+      rmSafe(tmpCleanMasterPath);
+      rmSafe(tmpSubReleasePath);
+    }
 
-    // 4. Burn static NotoSansSC-Bold ASS subtitles into release version (cwd=projDir avoids Windows drive colon issues)
-    const hasFont = fs.existsSync(path.join(projDir, 'fonts', 'NotoSansSC-Bold.ttf'));
-    const escapedAssRel = escapeFfmpegFilterPath(plan.assRel);
-    const assFilter = hasFont ? `ass=${escapedAssRel}:fontsdir=fonts` : `ass=${escapedAssRel}`;
-    await runExec(bins.ffmpeg, [
-      '-y', '-hide_banner',
-      '-i', path.relative(projDir, cleanMasterPath).replace(/\\/g, '/'),
-      '-vf', assFilter,
-      '-c:v', 'libx264', '-profile:v', 'high', '-crf', '15', '-preset', 'medium',
-      '-pix_fmt', 'yuv420p', '-color_range', 'tv', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709',
-      '-movflags', '+faststart',
-      '-c:a', 'copy',
-      path.relative(projDir, tmpSubReleasePath).replace(/\\/g, '/'),
-    ], { cwd: projDir, env: bins.env });
-    fs.renameSync(tmpSubReleasePath, subReleasePath);
-  } finally {
-    rmSafe(overlayGraphScript);
-    rmSafe(tmpCleanMasterPath);
-    rmSafe(tmpSubReleasePath);
-  }
-
-  // 5. Optional OpenFilm full look check for master deliveries
-  let lookChecked = false;
-  if (tier === 'master' && !req.跳过验收) {
-    await withGpuSerialLock(gpuLockPath, 'openfilm_look_full', async () => {
-      await runExec(
-        bins.openfilmCmd,
-        [...bins.openfilmArgsPrefix, 'look', cleanMasterPath, '--full'],
-        { cwd: projDir, env: bins.env },
-      );
-      lookChecked = true;
-    });
-  }
-
-  // Clean .openfilm cache/logs/chat residue
-  for (const sub of ['cache', 'logs', 'chat']) {
-    fs.rmSync(path.join(projDir, '.openfilm', sub), { recursive: true, force: true });
+    for (const [key, subtitle] of Object.entries(sourceSubtitles)) {
+      fs.copyFileSync(path.join(projDir, subtitle.file), path.join(projDir, candidateSubtitles[key].file));
+    }
+    const stems = exportStems
+      ? await exportDeliverableAudioStems({ projDir, candidateDir, plan, activeEvents, stemEvents, outAudioWav, appliedMasterGainDb, bins })
+      : {};
+    candidateStems = Object.fromEntries(Object.entries(stems).map(([key, rel]) => [key, fingerprintArtifact(projDir, rel)]));
   }
 
   const masterProbe = probeMedia(bins.ffprobe, cleanMasterPath, bins.env);
@@ -1005,28 +1420,173 @@ export async function 渲染时间线(ctx, req = {}) {
       `纯净母版视频流时间轴异常（疑为中段色彩/参数跳变触发 FFmpeg 滤镜重配丢帧）：videoStartTime=${masterProbe.videoStartTime.toFixed(3)}s, videoDuration=${masterProbe.videoDuration.toFixed(3)}s, 预期总长=${plan.totalDuration.toFixed(3)}s`
     );
   }
+  if (
+    subProbe.videoStartTime > 0.5
+    || (plan.totalDuration > 2 && subProbe.videoDuration > 0 && subProbe.videoDuration < plan.totalDuration - 1.5)
+  ) {
+    throw new Error(
+      `手机大字字幕版视频流时间轴异常（疑为 ASS 字幕滤镜烧录断流）：videoStartTime=${subProbe.videoStartTime.toFixed(3)}s, videoDuration=${subProbe.videoDuration.toFixed(3)}s, 预期总长=${plan.totalDuration.toFixed(3)}s`
+    );
+  }
+
+  const candidateOutputs = fingerprintRenderOutputs(projDir, cleanMasterPath, subReleasePath);
+  const stagedStems = Object.fromEntries(Object.entries(candidateStems).map(([key, artifact]) => [key, artifact.file]));
+  if (reusable && !isDeepStrictEqual(candidateOutputs, reusable.outputs)) {
+    return { 状态: 'blocked', 项目编号: ctx.id, 档位: tier, 证据目录: reviewDir, 错误: ['复用期间候选母版发生变更，请重新验收。'] };
+  }
+  let mp4Loudness = loudness;
+  if (formal) {
+    const qualityErrors = [];
+    for (const [role, file, probe] of [
+      ['cleanMaster', cleanMasterPath, masterProbe],
+      ['subMaster', subReleasePath, subProbe],
+    ]) {
+      const look = await runOpenFilmLookGate({
+        projDir, bins, fps: plan.fps, windows, media: file, evidenceDir: path.join(reviewDir, role),
+        totalFrames: probe.videoFrames,
+        version: qualityGates.openfilmLook.preflight.version, gpuLockPath, nativeStateSha256: plan.nativeState.hash,
+      });
+      let measured;
+      let meterError;
+      try {
+        measured = await measureLoudnessAsync(bins.ffmpeg, file, bins.env);
+      } catch (error) {
+        meterError = error.message;
+      }
+      const errors = [...look.errors, meterError ?? checkMasterLoudness(measured)].filter(Boolean);
+      if (probe.videoFrames !== plan.totalFrames || probe.fps !== plan.fps
+          || probe.width !== plan.width || probe.height !== plan.height || !probe.hasAudio
+          || Math.abs(probe.videoStartTime) > 0.5 / plan.fps) {
+        errors.push('母版帧数、帧率、尺寸、音轨或画面起点与编译计划不符。');
+      }
+      const result = { ...look, status: errors.length ? 'blocked' : 'passed', errors, measured, sha256: candidateOutputs[role].sha256 };
+      if (role === 'cleanMaster') mp4Loudness = measured;
+      qualityGates.openfilmLook.outputs[role] = result;
+      qualityErrors.push(...errors.map(message => role + '：' + message));
+    }
+    qualityGates.openfilmLook.status = qualityErrors.length ? 'blocked' : 'passed';
+    technicalReceipt = {
+      batchKey, status: qualityGates.openfilmLook.status, outputs: candidateOutputs, qualityGates, editorialHandoff,
+      filmSha256: plan.nativeState.filmSha256, subtitles: candidateSubtitles, stems: candidateStems,
+    };
+    fs.writeFileSync(receiptPath, JSON.stringify(technicalReceipt, null, 2) + '\n', 'utf8');
+    if (qualityErrors.length) {
+      return { 状态: 'blocked', 项目编号: ctx.id, 工程目录: projDir, 档位: tier, 证据目录: reviewDir, 错误: qualityErrors, 待审母版: candidateOutputs };
+    }
+    const evidence = auditOpenFilmReleaseEvidence({ ctx, projDir, timeline: curTimelineObj, handoff: editorialHandoff, outputs: candidateOutputs });
+    if (evidence.errors.length) {
+      return {
+        状态: evidence.status === 'pending' ? 'pending_review' : 'blocked', 项目编号: ctx.id, 工程目录: projDir,
+        档位: tier, 证据目录: reviewDir, 待审母版: candidateOutputs, 待审分轨: stagedStems, 错误: evidence.errors,
+      };
+    }
+    finalReview = evidence.review;
+    const reviewBytes = fs.readFileSync(path.join(projDir, 'final_review.json'));
+    if (SHA(reviewBytes) !== finalReview.receiptSha256) throw new Error('签发期间终审回执有变动，请重新验收。');
+    fs.writeFileSync(path.join(candidateDir, 'final_review.json'), reviewBytes);
+  } else if (masterProbe.hasAudio) {
+    try {
+      const measuredMp4 = await measureLoudnessAsync(bins.ffmpeg, cleanMasterPath, bins.env);
+      if (measuredMp4?.integratedLufs !== null) mp4Loudness = measuredMp4;
+    } catch { /* fallback to wav loudness */ }
+  }
+
+  const stemRelPaths = Object.fromEntries(Object.entries(stagedStems).map(([id, rel]) => [
+    id, path.relative(candidateDir, path.join(projDir, rel)),
+  ]));
+  const stemFiles = Object.fromEntries(Object.entries(stemRelPaths).map(([id, rel]) => [id, toProjRelSlash(projDir, path.join(outputDir, rel))]));
+  const publishedClean = path.join(outputDir, path.basename(cleanMasterPath));
+  const publishedSub = path.join(outputDir, path.basename(subReleasePath));
+  const releasedArtifact = artifact => ({ ...artifact, file: toProjRelSlash(projDir,
+    path.join(outputDir, path.relative(candidateDir, path.join(projDir, artifact.file)))) });
+  const releasedArtifacts = artifacts => Object.fromEntries(Object.entries(artifacts)
+    .map(([key, artifact]) => [key, releasedArtifact(artifact)]));
+  const publishedOutputs = releasedArtifacts(candidateOutputs);
+  const attachments = {
+    subtitles: releasedArtifacts(candidateSubtitles), stemFingerprints: releasedArtifacts(candidateStems),
+  };
+  const technicalPath = path.join(candidateDir, 'technical.json');
+  let candidateTechnical;
+  if (formal) {
+    const publishedReceipt = { ...technicalReceipt, outputs: publishedOutputs, subtitles: attachments.subtitles, stems: attachments.stemFingerprints };
+    const technicalBytes = JSON.stringify(publishedReceipt, null, 2) + '\n';
+    fs.writeFileSync(technicalPath, technicalBytes, 'utf8');
+    candidateTechnical = { file: toProjRelSlash(projDir, technicalPath), sha256: SHA(technicalBytes) };
+    attachments.technicalReceipt = releasedArtifact(candidateTechnical);
+  }
+  const provenancePath = path.join(outputDir, 'render_provenance.json');
+  writeRenderProvenanceManifest({
+    projDir,
+    batchKey,
+    tier,
+    plan,
+    curTimelineSha,
+    curMediaDigest,
+    bins,
+    loudness: mp4Loudness,
+    cleanMasterPath,
+    subReleasePath,
+    outputs: publishedOutputs,
+    stemFiles,
+    attachments,
+    renderEffects,
+    provenanceDir: candidateDir,
+    qualityGates,
+    editorialHandoff,
+    finalReview,
+  });
+  if (formal && (文件摘要(timelinePath).sha256 !== curTimelineSha
+    || computeTimelineMediaDigest(projDir, curTimelineObj, ctx?.dir) !== curMediaDigest
+    || applyOpenFilmRuntimeEdits({ projDir, plan: cachedPlan, bins, tier }).nativeState.hash !== plan.nativeState.hash
+    || !isDeepStrictEqual(snapshotRenderEffects(projDir, plan), renderEffects)
+    || !isDeepStrictEqual(collectOpenFilmQualityWindows(plan, curTimelineObj, projDir), windows)
+    || !artifactsMatch(projDir, Object.values(sourceSubtitles)))) {
+    return { 状态: 'blocked', 项目编号: ctx.id, 档位: tier, 证据目录: reviewDir, 错误: ['验收中工程或源片发生变更，请复编后重新验收。'] };
+  }
+  if (formal) {
+    const bandAudit = auditUsableBands({ projDir, timeline: curTimelineObj, plan, formal: true });
+    const latestHandoff = auditOpenFilmHandoff({
+      ctx, projDir, timeline: curTimelineObj, plan, formal: true,
+      html: fs.readFileSync(path.join(projDir, 'film.html'), 'utf8'),
+    });
+    const errors = [...bandAudit.errors, ...latestHandoff.errors];
+    if (latestHandoff.digest !== editorialHandoff.digest) errors.push('验收中采用版或逐节拍兑现依据发生变更，请重新验收。');
+    if (errors.length) return { 状态: 'blocked', 项目编号: ctx.id, 档位: tier, 证据目录: reviewDir, 错误: errors };
+  }
+  if (formal && !artifactsMatch(projDir, [
+    ...Object.values(candidateOutputs), ...Object.values(candidateSubtitles), ...Object.values(candidateStems), candidateTechnical,
+    { file: toProjRelSlash(projDir, path.join(candidateDir, 'final_review.json')), sha256: finalReview.receiptSha256 },
+  ])) {
+    return { 状态: 'blocked', 项目编号: ctx.id, 档位: tier, 证据目录: reviewDir, 错误: ['验收中候选母版、字幕、声音分轨或回执发生变更，请重新验收。'] };
+  }
+  const files = [path.basename(cleanMasterPath), path.basename(subReleasePath), ...Object.values(candidateSubtitles).map(subtitle => path.basename(subtitle.file)),
+    ...Object.values(stemRelPaths), ...(formal ? ['technical.json', 'final_review.json'] : []), 'render_provenance.json'];
+  const previousOutputs = fs.existsSync(provenancePath) ? 读JSON(provenancePath).outputs : null;
+  const previousManaged = previousOutputs ? findPreviousManagedRenderFiles({ projDir, outputDir, outputs: previousOutputs, files }) : [];
+  publishRenderBatch({
+    outputDir, stagedDir: candidateDir, rollbackDir: path.join(reviewDir, 'rollback'), files, previousManaged,
+  });
 
   return {
     状态: 'passed',
     项目编号: ctx.id,
     工程目录: projDir,
     档位: tier,
-    OpenFilm透明叠层窗口: {
-      窗口数: overlayRes.renderedMovs.length,
-      命中缓存: overlayRes.cacheHits,
-      本次渲染: overlayRes.renderedCount,
-    },
+    复现凭证: provenancePath,
+    交付分轨: stemFiles,
+    OpenFilm透明叠层窗口: overlayStats,
+    ...(formal ? { 复用候选母版: Boolean(reusable) } : {}),
     响度验收: loudness,
-    LookFull验收: lookChecked,
+    LookFull验收: formal,
     纯净母版: {
-      路径: cleanMasterPath,
+      路径: publishedClean,
       分辨率: `${masterProbe.width}x${masterProbe.height}`,
       帧率: masterProbe.fps,
       时长秒: Number(masterProbe.duration.toFixed(3)),
       码率kbps: Math.round(masterProbe.bitRate / 1000),
     },
     手机大字字幕版: {
-      路径: subReleasePath,
+      路径: publishedSub,
       分辨率: `${subProbe.width}x${subProbe.height}`,
       帧率: subProbe.fps,
       时长秒: Number(subProbe.duration.toFixed(3)),
@@ -1039,19 +1599,14 @@ export async function 渲染时间线(ctx, req = {}) {
  * End-to-end single-command pipeline: standardize -> compile -> render.
  */
 export async function 一键出片(ctx, req = {}) {
-  const stdRes = await 标准化媒体(ctx, req);
-  const compRes = await 编译时间线(ctx, req);
-  const renderRes = await 渲染时间线(ctx, { ...req, 强制超分: false, 强制超分镜头: '' });
-  return {
-    状态: 'passed',
-    项目编号: ctx.id,
-    工程目录: renderRes.工程目录,
-    档位: renderRes.档位,
-    标准化: stdRes.统计,
-    分流统计: compRes.分流统计,
-    交接包目录: compRes.交接包目录,
-    纯净母版: renderRes.纯净母版,
-    手机大字字幕版: renderRes.手机大字字幕版,
-    响度验收: renderRes.响度验收,
-  };
+  const projDir = resolveTargetDir(ctx, req.工程, path.join('交付', 'OpenFilm工程', '新建后期工程'), { writable: true });
+  return withOpenFilmWriteLock(projDir, 'one-click', async () => {
+    recoverProjectBatches(projDir);
+    const tier = req.档位 === 'master' && !req.跳过验收 && !req.跳过体检 ? 'master' : 'preview';
+    const request = { ...req, 工程: projDir, 档位: tier };
+    const stdRes = await 标准化媒体(ctx, { ...request, 档位: req.档位 });
+    const compRes = await 编译时间线(ctx, request);
+    const renderRes = await renderUnderLock(ctx, projDir, { ...req, 工程: projDir, 强制超分: false, 强制超分镜头: '' });
+    return { ...renderRes, 标准化: stdRes.统计, 分流统计: compRes.分流统计, 交接包目录: compRes.交接包目录 };
+  });
 }

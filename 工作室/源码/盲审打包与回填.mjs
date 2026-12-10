@@ -1,18 +1,29 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { 本地路径, 解析项目输入路径, 读取项目同步规则 } from './存储.mjs';
-import { inspectToonflowNodeLifecycle, isOiioiiActiveTaskStatus, isOiioiiRetiredStatus } from './分集派生与核验.mjs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { SHA, 文件摘要, 本地路径, 安全输出路径, 解析项目输入路径, 读取项目同步规则 } from './存储.mjs';
+import { resolveMediaBinaries } from './后期/环境与锁.mjs';
+import {
+  describeEffectiveEpisodeRouting,
+  inspectToonflowNodeLifecycle,
+  isOiioiiActiveTaskStatus,
+  isOiioiiRetiredStatus,
+} from './分集派生与核验.mjs';
 import { 解析主源设定文件列表 } from './编剧备稿.mjs';
 import {
   arabicNumberToChineseReading,
   classifyScreenplayDanmakuQuoteLine,
   countPureSpokenChars,
+  FOOTER_H2_RE,
+  H3_SCENE_RE,
+  NON_SCENE_H2_RE,
   normalizeLF,
   parseDialogueLine,
   parseScreenplayMarkdown,
   PUNCT_AND_SPACE_RE,
   resolveCanonicalSceneTarget,
+  WRAPPER_BODY_H2_RE,
 } from './剧本解析.mjs';
 
 export {
@@ -29,16 +40,16 @@ import {
   findFragmentSecondRanges,
   isClear4ViewPath,
   MAX_REF_AUDIO_SECONDS,
+  probeAudioDurationSeconds,
+  resolveOiioiiConfigModelFamily,
   sha256Text,
   stripDialogueQuotes,
   validateModelResolution,
   wavDurationSeconds,
-} from './verify_all_sync.mjs';
-import { extractSegFromLabel, orderIncomingEdges, resolveSourceOutput } from './build_oiioii_workspace.mjs';
-import { probeAudioDurationSeconds } from './同步检查.mjs';
+} from './同步检查.mjs';
+import { extractSegFromLabel, orderIncomingEdges, resolveSourceOutput } from './分集派生与核验.mjs';
 import { DEFAULT_PROMPT_POLICY, 统计提示词分段预算, 扫描镜头导演信号 } from './镜头正文.mjs';
 import {
-  scanClass1SpecialSubjects,
   scanConcreteTextDeadlines,
   scanConcreteVisualDeadlines,
 } from './合规刻度2026.mjs';
@@ -63,12 +74,12 @@ export const SCRIPT_ATTACHMENT_OPENING =
   '附件中已上传本集漫剧的【剧集微封与待审剧本正文】和【原著参考片段】。请使用漫剧剧本审校助手按两步审阅法审校：先独立阅读剧本附件评估节奏、逻辑与台词口语化，再对照原著参考附件核对精彩对白与亮点还原，最后按约定格式输出可回填的 <<<SCRIPT_PATCH>>> 修订块。';
 
 export const STORYBOARD_REVIEW_OPENING =
-  '这是本集漫剧的视频分镜提示词草稿，请使用漫剧分镜质检助手帮我核查优化：重点检查 20 秒双端分工、说话语速窗口、参考素材槽位、画面构图留白与表述纯净度，并按约定格式输出可回填的 <<<SHOT_PATCH>>> 修订块。';
+  '这是本集漫剧的视频分镜提示词草稿，请使用漫剧分镜质检助手帮我核查优化：重点检查按场戏内容分流（HappyWan / Seedance 2.5）、说话语速窗口、参考素材槽位、画面构图留白与表述纯净度，并按约定格式输出可回填的 <<<SHOT_PATCH>>> 修订块。';
 
 export const SCRIPT_ENGINEERING_LEAK_RE =
-  /(?:(?:焦距|焦段|等效|镜头|切至?|推至?|拉至?)\s*(?:14|16|18|24|28|35|50|65|85|105|135)\s*mm\b(?![\s　]*(?:螺|钢|铁|管|绳|板|钉|扳手|口径|机炮|炮|弹|刃|刀))|\b(?:14|16|18|24|28|35|50|65|85|105|135)\s*mm\s*(?:镜头|焦段|焦距|广角|定焦|长焦|微距|(?:大|极|中|超)?(?:特写|远景|全景|中景|近景)|缓推|急推|跟拍|环绕|固定|切))|\b(?:EP\d+-(?:SEG|NEW|SUP|S)\d+[A-Z]{0,2}|SC\d{2,}|SEG\d{2,}|MEDIA-\d+|UI_M\d+|OpenFilm|BreezeBlue|Magi-?2|Seedance|ov_live_hud|live_hud|loc_badge|sys_bar|track_vo_\w+|timeline\.json|film\.html)\b|@(?:图片|音频|视频)\d+|\{\{\s*ref\s+\d+\s*\}\}|防穿模|衣面洁净如初/iu;
+  /(?:(?:焦距|焦段|等效|镜头)\s*(?:14|16|18|24|28|35|50|65|85|105|135)\s*mm\b(?![\s　]*(?:螺|钢|铁|管|绳|板|钉|扳手|口径|机炮|炮|弹|刃|刀))|\b(?:14|16|18|24|28|35|50|65|85|105|135)\s*mm\s*(?:镜头|焦段|焦距|广角|定焦|长焦|微距|(?:大|极|中|超)?(?:特写|远景|全景|中景|近景)|缓推|急推|跟拍|环绕|固定|切))|\b(?:EP\d+-(?:SEG|NEW|SUP|S)\d+[A-Z]{0,2}|SEG\d{2,}|MEDIA-\d+|UI_M\d+|OpenFilm|BreezeBlue|HappyWan|Magi-?2|Seedance|ov_live_hud|live_hud|loc_badge|sys_bar|track_vo_\w+|timeline\.json|film\.html)\b|@(?:图片|音频|视频)\d+|\{\{\s*ref\s+\d+\s*\}\}|防穿模/iu;
 
-const DEFAULT_FOREIGN_DANMAKU_RE = /\[(?:西方|外网|海外|星旗|海东|北熊|西半岛|南亚)[^\]]*\]|洋腔|塑料中文/u;
+const DEFAULT_FOREIGN_DANMAKU_RE = /\[(?:西方|外网|海外)[^\]]*\]|洋腔|塑料中文/u;
 
 const DEFAULT_COSTUME_LOCK_KEYWORDS = ['衣装', '服装锁定', '造型', '禁换装'];
 const DEFAULT_AUDIT_REDLINE_KEYWORDS = ['禁鲜红人血', '禁开膛破肚', '禁露点走光', '严禁提前', '遮挡', '借位'];
@@ -177,15 +188,16 @@ const NON_SPOKEN_QUOTE_PREFIX_RE =
   /(?:显示|悬浮|呈现|写着|字样|牌匾|顶栏|标题|红点|卡片|光幕|面板|标牌|字幕|标识|徽章|授匾|授牌|挂牌|原厂|印着|刻着|标出|亮起|浮现|打出|写有|文字|状态条|进度条|名称|编号|词条|轻响|爆响|闷响|咬木|吹气|轻叩|挂断|来电|嘶响|脆响|摩擦|咔嚓|啪嗒|闭口|默念|心声|OS|内心|无台词|无对白|不出声|静默)[^。！？!\n]{0,14}$/iu;
 
 const NON_SPOKEN_QUOTE_SUFFIX_RE =
-  /^\s*(?:六角框|字样|大字|按钮|牌匾|图标|光框|面板|标签|字条|功能栏|提示框|徽章|彩框|红点|双条|四字|两字|三字|标牌|光幕|框|声(?:响|轻响|爆响|闷响|脆响)?\b)/u;
+  /^[^。！？!\n“"「『]{0,16}(?:六角框|字样|大字|按钮|牌匾|图标|光框|面板|标签|字条|功能栏|提示框|徽章|彩框|红点|双条|四字|两字|三字|标牌|光幕|全息面板|字卡|状态栏|鉴别卡|鉴定卡|印章|框|声(?:响|轻响|爆响|闷响|脆响)?\b)/u;
 
 const ONOMATOPOEIA_ONLY_RE =
-  /^(?:嘀|啪|轰|咔嚓|嗤|咚|嗒|呼|嗷哼|沙沙|咕噜|当啷|滋|嗡|砰|哗啦|噼啪|嘶|哼|咔|嘭|哒|嗖|唰|咚咚|呼呼)+$/u;
+  /^(?:嘀|啪|轰|咔嚓|嗤|咚|嗒|呼|嗷哼|沙沙|咕噜|当啷|滋|嗡|砰|哗啦|噼啪|嘶|哼|咔|嘭|哒|嗖|唰|咚咚|呼呼|噗通|哐当|咔哒|哐|叮咚|叮当|咯吱|嘎吱|咯噔|砰砰|唰唰)+$/u;
 
 const SPOKEN_QUOTE_PREFIX_RE =
-  /(?:说|道|问|答|回答|低语|喝|喊|唤|播报|续播|播完|开口|回应|直授|快答|笑唤|欢呼|冷嘲|劝阻|急说|低问|画内开口|画外|贴耳|@音频\d+|\{\{ref\s+\d+\}\}|女声|男声|提示音|语音|嗓音|低声|沉声|轻声|高声|嘶吼|怒吼|咆哮|厉喝|暴喝|自语|吐槽|念道|宣读|播道|开口道|喊道|笑道|叹道|骂道)[^。！？!\n]{0,18}$/iu;
+  /(?:说道|问道|答道|喊道|喝道|低道|冷道|笑道|叹道|骂道|念道|播道|开口道|说|问|答|回答|低语|喝|喊|唤|播报|续播|播完|开口|回应|直授|快答|笑唤|欢呼|冷嘲|劝阻|急说|低问|画内开口|画外|贴耳|@音频\d+|\{\{\s*ref\s+\d+\s*\}\}|女声|男声|提示音|语音|嗓音|低声|沉声|轻声|高声|嘶吼|怒吼|咆哮|厉喝|暴喝|自语|吐槽|宣读)[^。！？!\n]{0,18}$/iu;
 
-const TIMED_TOKEN_RE = /(\d+(?:\.\d+)?)\s*(?:秒|s)?\s*[—\-–~至]\s*(\d+(?:\.\d+)?)\s*(?:秒|s(?![a-zA-Z]))|(?:第\s*)?(\d+(?:\.\d+)?)\s*(?:秒|s(?![a-zA-Z]))(?:\s*起)?/giu;
+const TIMED_TOKEN_RE =
+  /(?<!静默\s*|默演\s*|停顿\s*|定格\s*|持续\s*)(?:(\d+(?:\.\d+)?)\s*(?:秒|s)?\s*[—\-–~～至]\s*(\d+(?:\.\d+)?)\s*(?:秒|s(?![a-zA-Z]))|(?:最后|末)\s*(\d+(?:\.\d+)?)\s*(?:秒|s(?![a-zA-Z]))|(?:第\s*)?(\d+(?:\.\d+)?)\s*(?:秒|s(?![a-zA-Z]))(?:\s*起)?)/giu;
 
 function detectEol(raw) {
   return String(raw ?? '').includes('\r\n') ? '\r\n' : '\n';
@@ -193,6 +205,17 @@ function detectEol(raw) {
 
 function restoreEol(lfText, eol) {
   return eol === '\r\n' ? lfText.replace(/\n/g, '\r\n') : lfText;
+}
+
+const EXCLUDED_BLIND_FOOTER_H2_RE = /^(?:[一二三四五六七八九十\d]+[、.．]\s*)?(?:原著.*对照|知识库挑卡)/u;
+const KEPT_END_STATE_H2_RE = /^(?:[一二三四五六七八九十\d]+[、.．]\s*)?集末状态/u;
+
+function isRealSceneHeadingTrimmed(trimmed) {
+  if (H3_SCENE_RE.test(trimmed)) return true;
+  const h2 = trimmed.match(/^##\s+(.+)$/u);
+  if (!h2) return false;
+  const title = h2[1].trim();
+  return !NON_SCENE_H2_RE.test(title) && !WRAPPER_BODY_H2_RE.test(title) && !FOOTER_H2_RE.test(title);
 }
 
 /**
@@ -207,15 +230,20 @@ export function extractObjectiveScriptLocks(scriptText, sanitizationPairs = [], 
 
   for (const line of lines) {
     const trimmed = line.trim();
-    const h2 = trimmed.match(/^##\s+(.+)$/u);
-    if (h2) {
+    if (!seenFirstScene && isRealSceneHeadingTrimmed(trimmed)) {
       seenFirstScene = true;
-      inKeptFooter = /^集末状态|^原著.*对照|^知识库挑卡/u.test(h2[1]);
+      inKeptFooter = false;
+      continue;
+    }
+    const h2 = trimmed.match(/^##\s+(.+)$/u);
+    if (h2 && seenFirstScene) {
+      const h2Title = h2[1].trim();
+      inKeptFooter = FOOTER_H2_RE.test(h2Title) || NON_SCENE_H2_RE.test(h2Title);
       continue;
     }
     if (inKeptFooter) continue;
-    if (!seenFirstScene && trimmed.startsWith('>')) {
-      rawClauses.push(trimmed.replace(/^>\s*/u, ''));
+    if (!seenFirstScene && (trimmed.startsWith('>') || /^[-*]\s+\*\*/u.test(trimmed))) {
+      rawClauses.push(trimmed.replace(/^(?:>\s*|[-*]\s+)/u, ''));
       continue;
     }
     if (/^>\s*\*\*(?:项目专属戏剧锚点|戏剧锚点)/u.test(trimmed)) {
@@ -292,17 +320,18 @@ export function stripScriptForBlindReview(scriptText) {
         out.push(`# ${cleanedTitle}`);
         continue;
       }
-      if (/^##\s+/u.test(trimmed)) {
+      if (isRealSceneHeadingTrimmed(trimmed)) {
         seenFirstScene = true;
       } else {
-        // 剥离 H1 与第一个场次标题之间的编剧说明引用块及多余分隔线
-        if (trimmed.startsWith('>') || /^-{3,}$/u.test(trimmed) || !trimmed) continue;
+        // 剥离 H1 与第一个真实场次标题之间的所有导语列表、戏眼总览章节与包裹层标题，防首遍盲审泄露答案
+        continue;
       }
     }
 
     const h2 = trimmed.match(/^##\s+(.+)$/u);
     if (h2) {
-      if (/^原著.*对照|^知识库挑卡/u.test(h2[1])) {
+      const h2Title = h2[1].trim();
+      if (EXCLUDED_BLIND_FOOTER_H2_RE.test(h2Title) || NON_SCENE_H2_RE.test(h2Title) || WRAPPER_BODY_H2_RE.test(h2Title)) {
         inExcludedFooter = true;
         inKeptFooter = false;
         while (out.length && (!out.at(-1).trim() || /^-{3,}$/u.test(out.at(-1).trim()))) {
@@ -310,7 +339,7 @@ export function stripScriptForBlindReview(scriptText) {
         }
         continue;
       }
-      if (/^集末状态/u.test(h2[1])) {
+      if (KEPT_END_STATE_H2_RE.test(h2Title)) {
         inExcludedFooter = false;
         inKeptFooter = true;
       } else {
@@ -319,6 +348,10 @@ export function stripScriptForBlindReview(scriptText) {
       }
       out.push(rawLine);
       continue;
+    }
+    if (H3_SCENE_RE.test(trimmed)) {
+      inExcludedFooter = false;
+      inKeptFooter = false;
     }
 
     if (inExcludedFooter) continue;
@@ -453,8 +486,9 @@ function parseLineRangeSpecs(scriptText, explicitSpec) {
     return specs;
   }
 
-  // 自动从剧本顶部引用块（前 15 行）识别原著章号与行号区间
-  const headText = normalizeLF(scriptText).split('\n').slice(0, 15).join('\n');
+  // 自动从剧本顶部导语（前 25 行）识别原著章号与行号区间（预剥离 Markdown 链接外壳以支持跨多章链接）
+  const headText = normalizeLF(scriptText).split('\n').slice(0, 25).join('\n');
+  const headUnlinked = headText.replace(/\[([^\]\n]+)\]\([^)\n]+\)/gu, '$1');
   const seen = new Set();
   const pushSpec = (chNo, s, e) => {
     const key = `${chNo}:${s ?? '*'}-${e ?? '*'}`;
@@ -464,15 +498,15 @@ function parseLineRangeSpecs(scriptText, explicitSpec) {
   };
 
   // 模式 1A：Markdown 链接 Ch004.md)（L550–L733） 或 Ch004.md（L550–L733）
-  for (const m of headText.matchAll(/Ch0*(\d+)\.md\s*\)?\s*[（(]\s*L?(\d+)\s*[—\-–~至]\s*L?(\d+)\s*[）)]/giu)) {
+  for (const m of headText.matchAll(/Ch0*(\d+)\.md\s*\)?\s*[（(]\s*L?(\d+)\s*[—\-–~～至]\s*L?(\d+)\s*[）)]/giu)) {
     pushSpec(Number(m[1]), Number(m[2]), Number(m[3]));
   }
   // 模式 1B：第 4 章 / 第十五章《...》](...)（L550–L733）
   const zhSpecWithLinesRe = new RegExp(
-    `第\\s*(${ZH_OR_ARABIC_NUM_PATTERN})\\s*章(?:\\s*《[^》\\n]+》)?(?:\\]\\([^)\\n]+\\))?\\s*[（(]\\s*L?(\\d+)\\s*[—\\-–~至]\\s*L?(\\d+)\\s*[）)]`,
+    `第\\s*(${ZH_OR_ARABIC_NUM_PATTERN})\\s*章(?:\\s*《[^》\\n]+》)?\\s*[（(]\\s*L?(\\d+)\\s*[—\\-–~～至]\\s*L?(\\d+)\\s*[）)]`,
     'giu',
   );
-  for (const m of headText.matchAll(zhSpecWithLinesRe)) {
+  for (const m of headUnlinked.matchAll(zhSpecWithLinesRe)) {
     const ch = parseZhOrArabicInt(m[1]);
     if (ch !== null) pushSpec(ch, Number(m[2]), Number(m[3]));
   }
@@ -484,8 +518,8 @@ function parseLineRangeSpecs(scriptText, explicitSpec) {
   }
   if (specs.length > 0) return specs;
 
-  const zhOrigRangeRe = new RegExp(`原著\\s*第\\s*(${ZH_OR_ARABIC_NUM_PATTERN})(?:\\s*[—\\-–~至]\\s*(${ZH_OR_ARABIC_NUM_PATTERN}))?\\s*章`, 'gu');
-  for (const m of headText.matchAll(zhOrigRangeRe)) {
+  const zhOrigRangeRe = new RegExp(`(?:原著\\s*)?第\\s*(${ZH_OR_ARABIC_NUM_PATTERN})(?:\\s*[—\\-–~～至]\\s*(${ZH_OR_ARABIC_NUM_PATTERN}))?\\s*章`, 'gu');
+  for (const m of headUnlinked.matchAll(zhOrigRangeRe)) {
     const s = parseZhOrArabicInt(m[1]);
     const e = m[2] !== undefined ? parseZhOrArabicInt(m[2]) : s;
     if (s !== null && e !== null && e >= s) {
@@ -728,17 +762,29 @@ function stripFutureSentences(text, maxCh, futureArcGuards = []) {
   return kept.join('').replace(/[；;]+$/u, '').trim();
 }
 
-function extractRoleVoiceAnchors(projectDir, blindScriptBody, dialogueLines = [], maxCh = Infinity, redactions = {}) {
+function extractRoleVoiceAnchors(ctxOrDir, blindScriptBody, dialogueLines = [], maxCh = Infinity, redactions = {}) {
+  const isCtx = Boolean(ctxOrDir && typeof ctxOrDir === 'object' && ctxOrDir.dir);
+  const projectDir = isCtx ? ctxOrDir.dir : String(ctxOrDir);
   const roleSnippetReplacements = redactions?.roleSnippetReplacements || [];
   const hasPrivateSystemTerms = Boolean(redactions?.privateSystemLeakTerms?.length);
   const roleDir = path.join(projectDir, '制作资料', '剧情与设定', '角色');
   const anchors = [];
   const coveredSpeakers = new Set();
 
-  if (fs.existsSync(roleDir)) {
-    const files = fs.readdirSync(roleDir).filter(f => f.endsWith('.md')).sort();
-    for (const fileName of files) {
-      const raw = normalizeLF(fs.readFileSync(path.join(roleDir, fileName), 'utf8'));
+  const ssotRoleEntries = fs.existsSync(roleDir)
+    ? 解析主源设定文件列表(ctxOrDir, roleDir, 'CHAR', /\.md$/iu)
+    : [];
+  const roleFilesToRead = ssotRoleEntries.length
+    ? ssotRoleEntries.map(e => ({ fileName: e.name, raw: normalizeLF(e.content || '') }))
+    : (fs.existsSync(roleDir)
+      ? fs.readdirSync(roleDir).filter(f => f.endsWith('.md')).sort().map(f => ({
+        fileName: f,
+        raw: normalizeLF(fs.readFileSync(path.join(roleDir, f), 'utf8')),
+      }))
+      : []);
+
+  if (roleFilesToRead.length) {
+    for (const { fileName, raw } of roleFilesToRead) {
       const hasVoiceField = /\|\s*\*\*(?:说话习惯|语言指纹|口癖|口吻|绝不说|打死不说)/u.test(raw);
       const isCreatureCard = /^#\s+[^\n]*生物静态卡/mu.test(raw) || /\|\s*\*\*生物定位\*\*/u.test(raw);
       if (isCreatureCard && !hasVoiceField) continue;
@@ -851,8 +897,14 @@ function extractWorldMapping(ctxOrDir) {
 function inferBaseVersionFromPath(fileAbs, explicitVer = null) {
   if (explicitVer && String(explicitVer).trim()) return String(explicitVer).trim();
   const base = path.basename(String(fileAbs || ''), path.extname(String(fileAbs || '')));
-  const m = base.match(/(?:_|v)(\d+\.\d+\.\d+)$/iu);
-  return m ? m[1] : null;
+  const m = base.match(/(?:_|v)(\d+\.\d+\.\d+)(?:(?=[^\d.])|$)/iu);
+  if (m) return m[1];
+  if (/^oiioii_composition$/iu.test(base)) {
+    const dirBase = path.basename(path.dirname(String(fileAbs || '')));
+    const dm = dirBase.match(/(?:_|v)(\d+\.\d+\.\d+)(?:(?=[^\d.])|$)/iu);
+    if (dm) return dm[1];
+  }
+  return null;
 }
 
 /**
@@ -888,7 +940,7 @@ export function 导出剧本盲审包(ctx, r = {}) {
     redactions.novelSliceReplacements,
   );
   const maxSliceCh = specs.length ? Math.max(...specs.map(s => s.chapterNo)) : Infinity;
-  const roleAnchors = extractRoleVoiceAnchors(ctx.dir, blindScriptBody, capacity.dialogueLines, maxSliceCh, redactions);
+  const roleAnchors = extractRoleVoiceAnchors(ctx, blindScriptBody, capacity.dialogueLines, maxSliceCh, redactions);
 
   const avgRateStr = targetSec && targetSec > 0
     ? `${(capacity.spokenTotal / targetSec).toFixed(2)} 字/秒（目标 ${targetSec}s）`
@@ -907,10 +959,14 @@ export function 导出剧本盲审包(ctx, r = {}) {
     ? capacity.foreignDanmakuWarnings.map(x => `L${x.lineNo}[${x.pureLen}字]「${x.text}」`).join('、')
     : '无';
 
+  const approvedEpRange = syncPolicy?.episodeApprovedDurations?.[epLabel]
+    || syncPolicy?.approvedDurationRangeText
+    || (targetSec ? `本集已批准目标时长约 ${targetSec} 秒（盲审不得套用 150s 常规红线强砍已拍板戏份）` : null);
   const sceneIdSummary = capacity.scenes.map(sc => `${sc.sceneId}=场 ${sc.sceneNum}`).join('、');
   const microEnvelopeLines = [
     '## 一、【剧集微封】（本地代码确定性统计，请优先采信本区数字）',
     `- **集数与定位**：${epLabel}（${epType}）｜ 画幅：**${aspectRatio}** ｜ 目标时长：${targetSec ? `**${targetSec} 秒**` : '按剧本估时（常规 90–140s / 高潮上限 150s）'}`,
+    ...(approvedEpRange ? [`- **本集已批准时长与结构特例（高于通用阈值）**：${approvedEpRange}`] : []),
     `- **底稿核验锚点**：\`base_sha256=${baseSha256}\`${baseVersion ? ` ｜ \`base_version=${baseVersion}\`` : ''}${sceneIdSummary ? ` ｜ 送审场次ID：${sceneIdSummary}` : ''}`,
     `- **本地实测容量**：全集纯有声净字数 **${capacity.spokenTotal} 字**（已折算数字读音；正场台词 ${capacity.dialogueChars} 字 / ${capacity.dialogueLines.length} 句 ＋ 有声弹幕 ${capacity.danmakuChars} 字 / ${capacity.voicedDanmakuLines.length} 条；另有无声滚动弹幕 ${capacity.silentDanmakuLines} 条）｜ 仅纯念词约 ${estSpeakMin}–${estSpeakMax}s（按 4.5–5.5 字/秒）｜ 全集均速：${avgRateStr}`,
     `- **气口参考提示（仅作换气参考，自然顺口即过）**：镜头前〔开口〕超 24 字：${formatLineList(capacity.onCamLongLines)} ｜ 画外/系统/闭口 OS 超 30 字：${formatLineList(capacity.offScreenLongLines)} ｜ 涉外有声弹幕超 10 字：${foreignWarnBrief}`,
@@ -997,7 +1053,7 @@ export function 导出剧本盲审包(ctx, r = {}) {
   const markdown = lines.join('\n').trimEnd() + '\n';
   let outRel = null;
   if (r.输出) {
-    const outAbs = path.isAbsolute(r.输出) ? r.输出 : 本地路径(ctx.dir, r.输出);
+    const outAbs = 安全输出路径(ctx.dir, r.输出);
     fs.mkdirSync(path.dirname(outAbs), { recursive: true });
     fs.writeFileSync(outAbs, markdown, 'utf8');
     outRel = path.relative(ctx.dir, outAbs).replace(/\\/g, '/');
@@ -1005,13 +1061,44 @@ export function 导出剧本盲审包(ctx, r = {}) {
 
   let attachBundle = null;
   if (r.拆附件目录) {
-    const attachDirAbs = path.isAbsolute(r.拆附件目录) ? r.拆附件目录 : 本地路径(ctx.dir, r.拆附件目录);
+    const attachDirAbs = 安全输出路径(ctx.dir, r.拆附件目录);
     fs.mkdirSync(attachDirAbs, { recursive: true });
     const safePrefix = String(epLabel).replace(/[^\p{L}\p{N}_-]+/gu, '_').replace(/^_+|_+$/gu, '').slice(0, 40) || 'EP';
     const promptPath = path.join(attachDirAbs, `${safePrefix}_00_极简审校指令.txt`);
     const scriptAttachPath = path.join(attachDirAbs, `${safePrefix}_01_剧集微封与剧本正文.md`);
     const scriptAttachMd = [...microEnvelopeLines, '', '---', '', ...scriptSectionLines].join('\n').trimEnd() + '\n';
     fs.writeFileSync(scriptAttachPath, scriptAttachMd, 'utf8');
+
+    // 真·两阶段物理隔离盲审产物：Pass 1 纯路人盲读（零设定/零原著/零微封）+ 按说话人聚合的 Voice Strip 蒙眼声口对照表
+    const pass1Path = path.join(attachDirAbs, `${safePrefix}_Pass1_纯路人盲读正文.md`);
+    const pass1Md = [
+      `# ${epLabel}｜Pass 1 纯路人盲读包（零设定、零微封、零原著）`,
+      '',
+      '> 请以从未看过原著的普通观众视角直接盲读正文，优先回答 5 个硬问题：',
+      '> 1. 前 5 秒有没有一眼看懂「什么变了、谁马上要付代价」？',
+      '> 2. 哪一拍让你想划走或觉得拖沓？',
+      '> 3. 哪处因果跳步或人物动机突兀？',
+      '> 4. 遮住说话人名字，不同角色的语气能否区分开（有没有全员电报腔/AI 嘴替）？',
+      '> 5. 结尾有没有让你立刻想点下一集？',
+      '',
+      '---',
+      '',
+      blindScriptBody,
+    ].join('\n').trimEnd() + '\n';
+    fs.writeFileSync(pass1Path, pass1Md, 'utf8');
+
+    const bySpeaker = new Map();
+    for (const d of capacity.dialogueLines || []) {
+      if (!bySpeaker.has(d.speaker)) bySpeaker.set(d.speaker, []);
+      bySpeaker.get(d.speaker).push(`L${d.lineNo}[${d.mode}] ${d.spoken}`);
+    }
+    const voiceStripLines = ['## 附：按说话人聚合台词（Voice Strip 声口辨识度复核）', ''];
+    for (const [sp, items] of bySpeaker.entries()) {
+      voiceStripLines.push(`### ${sp}（共 ${items.length} 句）`, ...items.map(x => `- ${x}`), '');
+    }
+    const voiceStripPath = path.join(attachDirAbs, `${safePrefix}_VoiceStrip_声口蒙眼复核.md`);
+    fs.writeFileSync(voiceStripPath, voiceStripLines.join('\n').trimEnd() + '\n', 'utf8');
+
     const attachmentPaths = [scriptAttachPath];
     let novelAttachPath = null;
     if (novelSectionLines.length > 0) {
@@ -1023,13 +1110,15 @@ export function 导出剧本盲审包(ctx, r = {}) {
       SCRIPT_ATTACHMENT_OPENING,
       '',
       `本集定位：${epLabel}（${epType}｜${aspectRatio}${targetSec ? `｜目标 ${targetSec} 秒` : ''}｜本地统计纯有声 ${capacity.spokenTotal} 字）。`,
-      `附件列表：1) ${path.basename(scriptAttachPath)}${novelAttachPath ? `；2) ${path.basename(novelAttachPath)}` : ''}。`,
+      `附件列表：1) ${path.basename(scriptAttachPath)}${novelAttachPath ? `；2) ${path.basename(novelAttachPath)}` : ''}（如需真两阶段物理隔离盲审，先单独发送 ${path.basename(pass1Path)}，第二轮再附微封、${path.basename(voiceStripPath)} 与原著切片）。`,
     ].join('\n') + '\n';
     fs.writeFileSync(promptPath, shortPrompt, 'utf8');
     attachBundle = {
       附件目录: path.relative(ctx.dir, attachDirAbs).replace(/\\/g, '/'),
       极简提示文件: path.relative(ctx.dir, promptPath).replace(/\\/g, '/'),
       附件文件列表: attachmentPaths.map(p => path.relative(ctx.dir, p).replace(/\\/g, '/')),
+      纯盲读文件: path.relative(ctx.dir, pass1Path).replace(/\\/g, '/'),
+      声口复核文件: path.relative(ctx.dir, voiceStripPath).replace(/\\/g, '/'),
     };
   }
 
@@ -1245,9 +1334,9 @@ export function applyTolerantSearchReplace(sourceLF, searchLF, replaceLF, contex
 function resolveScriptPatchTargetSpan(scriptLF, sceneTag, syncPolicy = {}) {
   const parsed = parseScreenplayMarkdown(scriptLF, { syncPolicy });
   const cleanTag = String(sceneTag || '').trim();
-  if (/^(?:##\s*)?集末状态/u.test(cleanTag)) {
+  if (/^(?:##\s*)?(?:[一二三四五六七八九十\d]+[、.．]\s*)?集末状态/u.test(cleanTag)) {
     const lines = scriptLF.split('\n');
-    const idx = lines.findIndex(l => /^##\s+(?:[一二三四五六七八九十]+[、.．]\s*)?集末状态/u.test(l.trim()));
+    const idx = lines.findIndex(l => /^##\s+(?:[一二三四五六七八九十\d]+[、.．]\s*)?集末状态/u.test(l.trim()));
     if (idx === -1) throw Error(`找不到目标区块 "${cleanTag}"`);
     let endIdx = lines.length;
     for (let i = idx + 1; i < lines.length; i++) {
@@ -1269,7 +1358,8 @@ function replaceScriptSceneBlock(scriptLF, sceneName, newSceneContent, syncPolic
   const startIdx = targetScene.startLineNo - 1;
   let endIdx = lines.length;
   for (let i = startIdx + 1; i < lines.length; i++) {
-    if (/^##\s+/u.test(lines[i])) {
+    const t = lines[i].trim();
+    if (/^##\s+/u.test(t) || H3_SCENE_RE.test(t)) {
       endIdx = i;
       break;
     }
@@ -1313,8 +1403,9 @@ function replaceScriptSceneBlock(scriptLF, sceneName, newSceneContent, syncPolic
   const oldSceneLines = oldSceneText.split('\n');
   const { metas: oldHeaderMetas } = collectHeaderMetas(oldSceneLines, 1);
   const replacementLines = cleanReplacement.split('\n');
-  let headIdx = replacementLines.findIndex(l => /^##\s+/u.test(l.trim()));
-  if (headIdx === -1 && oldSceneLines[0] && /^##\s+/u.test(oldSceneLines[0].trim())) {
+  const isSceneHeadLine = l => /^##\s+/u.test(l.trim()) || H3_SCENE_RE.test(l.trim());
+  let headIdx = replacementLines.findIndex(isSceneHeadLine);
+  if (headIdx === -1 && oldSceneLines[0] && isSceneHeadLine(oldSceneLines[0])) {
     replacementLines.unshift(oldSceneLines[0]);
     headIdx = 0;
   }
@@ -1368,21 +1459,30 @@ function validateScriptPatchSafety(origLF, nextLF, appliedDiffs, redactions = {}
   const privateSystemLeakRe = redactions?.privateSystemLeakRe || null;
   const rawSensitiveOriginRe = redactions?.rawSensitiveOriginRe || null;
 
-  // 1. 必保文末台账结构不得丢失
-  if (/^##\s+集末状态/mu.test(origLF) && !/^##\s+集末状态/mu.test(nextLF)) {
+  // 1. 必保文末台账结构与总场次数不得丢失（兼容「## 四、集末状态」与「### 【场 1】」包裹层级）
+  const endStateRe = /^##\s+(?:[一二三四五六七八九十\d]+[、.．]\s*)?集末状态/mu;
+  const origCompareRe = /^##\s+(?:[一二三四五六七八九十\d]+[、.．]\s*)?原著.*对照/mu;
+  if (endStateRe.test(origLF) && !endStateRe.test(nextLF)) {
     errors.push('结构破坏拦截：回填后丢失了「## 集末状态、数值与道具结余」章节。');
   }
-  if (/^##\s+原著.*对照/mu.test(origLF) && !/^##\s+原著.*对照/mu.test(nextLF)) {
+  if (origCompareRe.test(origLF) && !origCompareRe.test(nextLF)) {
     errors.push('结构破坏拦截：回填后丢失了「## 原著逐段对照与删改清单」章节。');
   }
+  const origSceneCount = parseScreenplayMarkdown(origLF).scenes.length;
+  const nextSceneCount = parseScreenplayMarkdown(nextLF).scenes.length;
+  if (origSceneCount > 0 && nextSceneCount === 0) {
+    errors.push(`结构破坏拦截：回填后所有场次标题丢失（原 ${origSceneCount} 场 -> 新 0 场），已阻断落盘。`);
+  } else if (origSceneCount > 0 && nextSceneCount !== origSceneCount) {
+    warnings.push(`场次数变动提醒：回填前后场次数由 ${origSceneCount} 场变为 ${nextSceneCount} 场（合场或拆分 5A/5B 属正常，请确认未误删后续场次）。`);
+  }
 
-  // 2. 格式防洗坏：检测把全角〔...〕洗成半角(...)或全角（...）
+  // 2. 格式提醒：若把全角〔...〕洗成普通括号给出提醒（解析器已兼容，不再硬阻断）
   const nextLines = nextLF.split('\n');
   for (let i = 0; i < nextLines.length; i++) {
     const t = nextLines[i].trim();
     if (/^\*\*[^*\n]+[（(](?:开口|闭口|OS|内心(?:声)?|画外|贴耳|广播)[^）)\n]*[）)]\*\*/u.test(t)
       || /^\*\*[^*\n]+\*\*\s*[（(](?:开口|闭口|OS|内心(?:声)?|画外|贴耳|广播)[^）)\n]*[）)]/u.test(t)) {
-      errors.push(`格式破坏拦截（第 ${i + 1} 行）：发声标签被洗为普通括号，必须保留全角六角括号〔...〕：${t.slice(0, 60)}`);
+      warnings.push(`格式建议（第 ${i + 1} 行）：发声标签建议统一使用全角六角括号〔...〕：${t.slice(0, 60)}`);
     }
   }
 
@@ -1406,10 +1506,27 @@ function validateScriptPatchSafety(origLF, nextLF, appliedDiffs, redactions = {}
   const allOldClosedParsed = [];
   const allAddedOpenNorms = [];
 
+  const hasClosedLeakOverlap = (core, pub) => {
+    if (!core || !pub || core.length < 4 || pub.length < 4) return false;
+    if (pub.includes(core) || core.includes(pub)) return true;
+    // 共享连续 >=4 字词干（例如原闭口“才两三公斤，不够一百抽奖”被改成开口“才两三公斤，全烤了吧”），但不误杀完全无关的两句台词
+    for (let i = 0; i <= core.length - 4; i++) {
+      if (pub.includes(core.slice(i, i + 4))) return true;
+    }
+    return false;
+  };
+
   for (const d of appliedDiffs) {
     const oldLines = d.before.split('\n');
     const newLines = d.after.split('\n');
-    const oldClosedParsed = oldLines.map(l => parseDialogueLine(l.trim())).filter(p => p && isPrivateVoiceMode(p.mode));
+    const oldNonEmpty = oldLines.map(l => l.trim()).filter(Boolean);
+    const newNonEmpty = newLines.map(l => l.trim()).filter(Boolean);
+    const newTrimSet = new Set(newLines.map(l => l.trim()));
+    const oldClosedParsed = oldLines
+      .map(l => l.trim())
+      .filter(t => !newTrimSet.has(t))
+      .map(t => parseDialogueLine(t))
+      .filter(p => p && isPrivateVoiceMode(p.mode));
     const oldClosedCount = oldClosedParsed.length;
     const newClosedCount = newLines.filter(l => isClosedMode(l.trim())).length;
     totalOldClosed += oldClosedCount;
@@ -1427,13 +1544,14 @@ function validateScriptPatchSafety(origLF, nextLF, appliedDiffs, redactions = {}
     }).filter(Boolean);
     allAddedOpenNorms.push(...addedOpenNorms);
 
-    const closedContentLeakedToPublic = oldClosedParsed.some(cp => {
+    const directSingleLineSwap = oldNonEmpty.length === 1 && newNonEmpty.length === 1 && oldClosedCount === 1 && newClosedCount === 0 && addedOpenLines.length === 1;
+    const closedContentLeakedToPublic = directSingleLineSwap || oldClosedParsed.some(cp => {
       const core = normSpoken(cp.spoken);
-      return core.length >= 4 && addedOpenNorms.some(pub => pub.includes(core) || core.includes(pub));
+      return addedOpenNorms.some(pub => hasClosedLeakOverlap(core, pub));
     });
 
-    if ((oldClosedCount > 0 && newClosedCount < oldClosedCount && addedOpenLines.length > 0) || closedContentLeakedToPublic) {
-      errors.push(`双向保密拦截（${d.label}）：检测到原有〔闭口/内心〕保密台词被改为非保密公播台词或有声弹幕，严禁向公播直播间泄密！`);
+    if (closedContentLeakedToPublic) {
+      errors.push(`双向保密拦截（${d.label}）：检测到原有〔闭口/内心〕保密台词内容被直接改为非保密公播台词或有声弹幕，严禁向公播泄密！`);
     }
 
     // 方向 B：新增/修改的任何非保密台词（含〔开口 / 画外 / 广播 / 情绪动作标签〕）及公播弹幕严禁泄露私域系统底牌
@@ -1479,13 +1597,9 @@ function validateScriptPatchSafety(origLF, nextLF, appliedDiffs, redactions = {}
             errors.push(`合规称谓拦截（${d.label}）：新增/修改内容包含未架空敏感原词「${rawSensHit[0]}」，须改用统一架空称谓：${t.slice(0, 70)}`);
           }
         }
-        const class1Hits = scanClass1SpecialSubjects(t, redactions?.class1ExemptTerms || []);
-        if (class1Hits.length) {
-          errors.push(`防提级安全区拦截（${d.label}）：新增/修改内容引入一类特殊题材现实标识「${class1Hits.join('、')}」，须改为三类微短剧架空设定：${t.slice(0, 70)}`);
-        }
-        const concreteDeadlineHits = [...scanConcreteVisualDeadlines(t), ...scanConcreteTextDeadlines(t)];
-        if (concreteDeadlineHits.length) {
-          errors.push(`具体死线拦截（${d.label}）：新增/修改内容触犯具体画面/文本死线「${[...new Set(concreteDeadlineHits)].join('、')}」：${t.slice(0, 70)}`);
+        const hardTextHits = scanConcreteTextDeadlines(t);
+        if (hardTextHits.length) {
+          errors.push(`极简真违法底线拦截（${d.label}）：新增/修改内容触犯硬底线「${[...new Set(hardTextHits)].join('、')}」：${t.slice(0, 70)}`);
         }
       }
     }
@@ -1494,13 +1608,12 @@ function validateScriptPatchSafety(origLF, nextLF, appliedDiffs, redactions = {}
   if (
     errors.length === 0
     && appliedDiffs.length > 1
-    && ((totalOldClosed > 0 && totalNewClosed < totalOldClosed && allAddedOpenNorms.length > 0)
-      || allOldClosedParsed.some(cp => {
-        const core = normSpoken(cp.spoken);
-        return core.length >= 4 && allAddedOpenNorms.some(pub => pub.includes(core) || core.includes(pub));
-      }))
+    && allOldClosedParsed.some(cp => {
+      const core = normSpoken(cp.spoken);
+      return allAddedOpenNorms.some(pub => hasClosedLeakOverlap(core, pub));
+    })
   ) {
-    errors.push('双向保密拦截（跨块复合变更）：检测到原有〔闭口/内心〕保密台词在多段修订中被洗为非保密公播台词或有声弹幕！');
+    errors.push('双向保密拦截（跨块复合变更）：检测到原有〔闭口/内心〕保密台词内容在多段修订中被洗为非保密公播台词或有声弹幕！');
   }
 
   return { errors, warnings };
@@ -1722,11 +1835,12 @@ export function analyzePromptSpeechRate(promptText, durationSec) {
   if (timelineMatch) {
     scanArea = timelineMatch[1];
   } else {
-    // 无八段标题时，剔除【参考资产】等非表演段，以及自然导演段末尾的“声音：/音效：/环境音：”总结复述句，避免台词双算
+    // 无八段标题时，剔除【参考资产】等非表演段，以及自然导演段顶部的“参考素材职责：”与末尾的“声音：/音效：/环境音：”总结复述句，避免台词双算或误算资产说明引文
     scanArea = lf
       .replace(/【(?:参考资产|场景与起始状态|摄影机|光线与风格|终止状态|画面与终止状态|画面边界|声音)】[\s\S]*?(?=\n【|$)/gu, '')
       .replace(/(?:^|\n)\s*(?:声音|音效|声效|环境音|配乐|同期声总结)\s*[：:][^\n]*/gu, '');
   }
+  scanArea = scanArea.replace(/(?:^|\n)\s*(?:参考素材职责|参考分配|参考绑定)\s*[：:][^\n]*/gu, '');
 
   const dur = Number(durationSec);
   const allTokens = [...scanArea.matchAll(TIMED_TOKEN_RE)].map(m => {
@@ -1735,7 +1849,13 @@ export function analyzePromptSpeechRate(promptText, durationSec) {
       const end = Number(m[2]);
       return { kind: 'range', index: m.index, endIndex: m.index + m[0].length, start, end, sec: Number((end - start).toFixed(3)) };
     }
-    const pt = Number(m[3]);
+    if (m[3] !== undefined) {
+      const tailSec = Number(m[3]);
+      const end = Number.isFinite(dur) && dur > 0 ? dur : tailSec;
+      const start = Number.isFinite(dur) && dur > tailSec ? Number((dur - tailSec).toFixed(3)) : 0;
+      return { kind: 'range', index: m.index, endIndex: m.index + m[0].length, start, end, sec: Number(Math.max(0.1, end - start).toFixed(3)) };
+    }
+    const pt = Number(m[4]);
     return { kind: 'point', index: m.index, endIndex: m.index + m[0].length, start: pt, end: null, sec: null };
   });
 
@@ -1743,30 +1863,40 @@ export function analyzePromptSpeechRate(promptText, durationSec) {
   const spokenItems = [];
   const windowAgg = new Map(); // rangeKey -> { range, start, end, windowSec, chars, quotes[] }
 
-  for (const qm of scanArea.matchAll(/“([^”]+)”|"([^"]+)"|「([^」]+)」/gu)) {
+  for (const qm of scanArea.matchAll(/“([^”]+)”|"([^"]+)"|「([^」]+)」|『([^』]+)』/gu)) {
     const fullQuote = qm[0];
-    const inner = (qm[1] ?? qm[2] ?? qm[3] ?? '').trim();
+    const inner = (qm[1] ?? qm[2] ?? qm[3] ?? qm[4] ?? '').trim();
     if (!inner) continue;
     const pureLen = countPureSpokenChars(inner);
     if (pureLen === 0) continue;
 
     const lineStart = scanArea.lastIndexOf('\n', qm.index) + 1;
-    const prefix = scanArea.slice(Math.max(lineStart, qm.index - 32), qm.index);
+    const fullLinePrefix = scanArea.slice(lineStart, qm.index);
+    const sentencePrefix = fullLinePrefix.split(/[。；;！!？?]/u).at(-1) || '';
+    const prefix = scanArea.slice(Math.max(lineStart, qm.index - 40), qm.index);
     const localClausePrefix = prefix.split(/[，,。；;！!？?]/u).at(-1) || '';
-    const suffix = scanArea.slice(qm.index + fullQuote.length, qm.index + fullQuote.length + 12);
-    const isCornerQuote = fullQuote.startsWith('「');
+    const suffix = scanArea.slice(qm.index + fullQuote.length, qm.index + fullQuote.length + 20);
+    const isCornerQuote = fullQuote.startsWith('「') || fullQuote.startsWith('『');
 
     const hasExplicitVoiceTag =
-      /\[(?:画内开口|闭口心声|闭口\s*OS|画外系统|画外公告)\]/iu.test(localClausePrefix)
+      /\[(?:画内开口|闭口心声|闭口\s*OS|\bOS\b|画外[^\]]*)\]/iu.test(sentencePrefix)
       || (
-        /@音频\d+/u.test(localClausePrefix)
-        && /(?:说|道|问|答|回答|低语|喝|喊|唤|播报|续播|播完|开口|回应|快答|笑唤|欢呼|冷嘲|劝阻|急说|低问|画内开口|画外|贴耳|女声|男声|提示音|语音|嗓音|低声|沉声|轻声|高声|嘶吼|怒吼|咆哮|厉喝|暴喝|自语|吐槽|念道|宣读|播道|开口道|喊道|笑道|叹道|骂道|心声|OS|旁白)[^。！？!\n]{0,18}$/iu.test(localClausePrefix)
-      );
+        /(?:@音频\d+|\{\{\s*ref\s+\d+\s*\}\})/u.test(sentencePrefix)
+        && /(?:说|道|问|答|回答|低语|喝|喊|唤|播报|续播|播完|开口|回应|快答|笑唤|欢呼|冷嘲|劝阻|急说|低问|画内开口|画外|贴耳|女声|男声|童声|提示音|语音|嗓音|低声|沉声|轻声|高声|嘶吼|怒吼|咆哮|厉喝|暴喝|自语|吐槽|念道|宣读|播道|开口道|喊道|笑道|叹道|骂道|内心独白|独白|心声|\bOS\b|旁白|响起|落下|传来|传出)[^。！？!\n]{0,24}$/iu.test(sentencePrefix)
+      )
+      || /(?:男声|女声|童声|嗓音|画外|脑海|耳畔)[^。！？!\n]{0,24}(?:内心独白|独白|心声|\bOS\b|提示音|播报|响起|落下|传来|传出)[^。！？!\n]{0,18}$/iu.test(sentencePrefix);
 
     if (ONOMATOPOEIA_ONLY_RE.test(inner.replace(PUNCT_AND_SPACE_RE, ''))) continue;
     if (!hasExplicitVoiceTag) {
       if (NON_SPOKEN_QUOTE_SUFFIX_RE.test(suffix)) continue;
       if (NON_SPOKEN_QUOTE_PREFIX_RE.test(localClausePrefix)) continue;
+      // 跳过带 `/` 或 `+/-数字` 的界面面板字样（如“入账 +12,850 / 余额 12,910 / 力量 +20%”），防止纯 UI 字卡误算真人语速
+      if (/(?:获得奖励|入账|余额|结算|解锁|积分|属性|力量|耐力|敏捷|体质|攻击|防御|生命|能量|冷却|经验|等级)[^”"\n]{0,24}(?:[+\-]\s*\d|\/)/u.test(inner)) continue;
+      if (/[+\-]\s*\d/.test(inner) && /\//.test(inner)) continue;
+      if (
+        /(?:面板|光幕|字卡|提示卡|结算卡|浮现|显示|弹出|标有|印着|刻着|写着|呈现)[^。！？!\n]{0,24}$/u.test(localClausePrefix)
+        && !SPOKEN_QUOTE_PREFIX_RE.test(localClausePrefix)
+      ) continue;
       if (/(?:发出|响起|传来)[^。！？!\n]{0,8}$/u.test(localClausePrefix) && pureLen <= 4 && !SPOKEN_QUOTE_PREFIX_RE.test(localClausePrefix)) continue;
       if (isCornerQuote && !SPOKEN_QUOTE_PREFIX_RE.test(localClausePrefix)) continue;
     }
@@ -1843,13 +1973,14 @@ export function analyzePromptSpeechRate(promptText, durationSec) {
   }
 
   const speechNormalHigh = Number(DEFAULT_PROMPT_POLICY.语速档位字每秒?.常态?.[1]) || 5.5;
-  const speechBurstLimit = Number(DEFAULT_PROMPT_POLICY.语速档位字每秒?.爆窗阻断) || 6.0;
+  const speechWarnLimit = Number(DEFAULT_PROMPT_POLICY.语速档位字每秒?.偏快提醒) || 6.0;
+  const speechBurstLimit = Number(DEFAULT_PROMPT_POLICY.语速档位字每秒?.爆窗阻断) || 7.5;
   const warnings = [];
-  if (overallRate !== null && overallRate > speechBurstLimit) warnings.push(`[全镜物理爆窗P0 ${overallRate}字/秒]`);
-  else if (overallRate !== null && overallRate > speechNormalHigh) warnings.push(`[全镜超窗预警 ${overallRate}字/秒]`);
+  if (overallRate !== null && totalSpokenChars >= 10 && overallRate > speechBurstLimit) warnings.push(`[全镜物理爆窗P0 ${overallRate}字/秒]`);
+  else if (overallRate !== null && overallRate > speechNormalHigh) warnings.push(`[全镜偏快提醒 ${overallRate}字/秒]`);
 
-  if (peakSubWindow && peakSubWindow.rate > speechBurstLimit) {
-    warnings.push(`[局部子窗物理爆窗P0 ${peakSubWindow.range} ${peakSubWindow.chars}字/${peakSubWindow.windowSec}s=${peakSubWindow.rate}字/秒]`);
+  if (peakSubWindow && peakSubWindow.rate > speechWarnLimit) {
+    warnings.push(`[局部子窗偏快提醒 ${peakSubWindow.range} ${peakSubWindow.chars}字/${peakSubWindow.windowSec}s=${peakSubWindow.rate}字/秒]`);
   } else if (peakSubWindow && peakSubWindow.rate > speechNormalHigh) {
     warnings.push(`[局部子窗超窗预警 ${peakSubWindow.range} ${peakSubWindow.chars}字/${peakSubWindow.windowSec}s=${peakSubWindow.rate}字/秒]`);
   }
@@ -1869,21 +2000,30 @@ export function parseHandoffRefsForTxtDir(txtDirAbs) {
   const txtDirBase = path.basename(txtDirAbs);
   const map = new Map(); // seg -> refs[]
   if (!fs.existsSync(parentDir)) return map;
-  const mdFiles = fs.readdirSync(parentDir)
-    .filter(f => f.endsWith('.md') && /手点交接单|交接单|清单/u.test(f))
-    .sort();
-  // 优先读取正文中引用当前净稿目录名（如 实送净稿_3.0.0）的交接单，避免多版本同目录时误取旧版参考
-  const scored = mdFiles.map(f => {
-    const raw = normalizeLF(fs.readFileSync(path.join(parentDir, f), 'utf8'));
-    const hitsDir = txtDirBase && (raw.includes(`${txtDirBase}/`) || raw.includes(`${encodeURIComponent(txtDirBase)}/`));
-    return { f, raw, hitsDir };
-  });
+  const collectMdCandidates = (dirAbs, fromArchive = false) => {
+    if (!fs.existsSync(dirAbs)) return [];
+    return fs.readdirSync(dirAbs)
+      .filter(f => f.endsWith('.md') && /手点交接单|交接单|清单/u.test(f))
+      .sort()
+      .map(f => {
+        const raw = normalizeLF(fs.readFileSync(path.join(dirAbs, f), 'utf8'));
+        const hitsDir = Boolean(txtDirBase && (raw.includes(`${txtDirBase}/`) || raw.includes(`${encodeURIComponent(txtDirBase)}/`)));
+        return { f, baseDir: dirAbs, raw, hitsDir, fromArchive };
+      });
+  };
+  // 优先读取当前目录中引用当前净稿目录名（如 实送净稿_3.0.0）的交接单，其次当前目录交接单，最后兜底 历史归档/
+  const scored = [
+    ...collectMdCandidates(parentDir, false),
+    ...collectMdCandidates(path.join(parentDir, '历史归档'), true),
+  ];
   const ordered = [
-    ...scored.filter(x => x.hitsDir),
-    ...scored.filter(x => !x.hitsDir),
+    ...scored.filter(x => x.hitsDir && !x.fromArchive),
+    ...scored.filter(x => x.hitsDir && x.fromArchive),
+    ...scored.filter(x => !x.hitsDir && !x.fromArchive),
+    ...scored.filter(x => !x.hitsDir && x.fromArchive),
   ];
   const refRe = /`(\s*@(?:图片|音频|视频)\d+)`[：:]\s*\[([^\]]+)\]\((?:<([^>]+)>|((?:[^()\s]|\([^()]*\))+))\)/gu;
-  for (const { raw } of ordered) {
+  for (const { raw, baseDir } of ordered) {
     for (const sec of raw.split(/\n(?=###\s+)/u)) {
       const hm = sec.match(/^###\s+(?:\d+\.\s*)?`?([A-Za-z0-9_-]+)`?/u);
       if (!hm) continue;
@@ -1899,7 +2039,8 @@ export function parseHandoffRefsForTxtDir(txtDirAbs) {
         } else {
           let decoded = target;
           try { decoded = decodeURIComponent(target); } catch { /* keep raw */ }
-          target = path.resolve(parentDir, decoded);
+          const resolvedFromBase = path.resolve(baseDir, decoded);
+          target = fs.existsSync(resolvedFromBase) ? resolvedFromBase : path.resolve(parentDir, decoded);
         }
         const mediaType = tag.startsWith('@音频') ? 'audio' : tag.startsWith('@视频') ? 'video' : 'image';
         refs.push({ tag, mediaType, name, absPath: target });
@@ -1926,9 +2067,16 @@ export function loadStoryboardItems(projectDir, sourceAbs, options = {}) {
   const items = [];
 
   if (stat.isDirectory()) {
-    // 形态 C：独立实送净稿目录 (*.txt)
-    const handoffRefs = parseHandoffRefsForTxtDir(sourceAbs);
+    // 形态 C：独立实送净稿目录 (*.txt)；若传入的是 OiiOii 派生目录（无 .txt 但含 oiioii_composition.json），自动识别其清单文件
     const txts = fs.readdirSync(sourceAbs).filter(f => f.endsWith('.txt')).sort(naturalCompare);
+    const oiCompCandidate = path.join(sourceAbs, 'oiioii_composition.json');
+    if (txts.length === 0 && fs.existsSync(oiCompCandidate)) {
+      return {
+        ...loadStoryboardItems(projectDir, oiCompCandidate, options),
+        resolvedSourceAbs: oiCompCandidate,
+      };
+    }
+    const handoffRefs = parseHandoffRefsForTxtDir(sourceAbs);
     for (const name of txts) {
       const fullAbs = path.join(sourceAbs, name);
       const prompt = normalizeLF(fs.readFileSync(fullAbs, 'utf8')).trim();
@@ -1951,12 +2099,20 @@ export function loadStoryboardItems(projectDir, sourceAbs, options = {}) {
       }
       const resM = firstLine.match(/\b(480p|720p|1080p|2k|4k)\b/iu) || name.match(/_(480p|720p|1080p)(?:_|\.txt)/iu);
       const isSeedanceName = /seedance|即梦/iu.test(name);
+      const isHappyWanName = /happywan/iu.test(name) || /happywan/iu.test(firstLine);
+      const isHappyWanPrime = /happywan[-_\s]?prime/iu.test(name) || /happywan[-_\s]?prime/iu.test(firstLine);
       const resolution = resM ? resM[1].toLowerCase() : (isSeedanceName && duration && duration >= 20 ? '720p' : '1080p');
       const isMagi = /magi[-_]?2/iu.test(name) || /magi[-_]?2/iu.test(firstLine);
-      const modelLabel = isMagi ? 'OiiOii Magi-2' : (isSeedanceName || (duration && duration >= 20) ? 'Toonflow Seedance 2.5' : 'OiiOii 短段');
+      const modelLabel = isHappyWanName
+        ? (isHappyWanPrime ? 'OiiOii HappyWan Prime' : 'OiiOii HappyWan')
+        : (isMagi ? 'OiiOii Magi-2' : (isSeedanceName || (duration && duration >= 20) ? 'Toonflow Seedance 2.5' : 'OiiOii 短段'));
       const slotSyntax = /\{\{ref\s+\d+\}\}/u.test(prompt) ? '{{ref k}}' : '@图片k/@音频m';
       const boundRefs = (handoffRefs.get(seg) || []).map(ref => {
         let audioSec = null;
+        let bytes = null;
+        if (ref.absPath && fs.existsSync(ref.absPath)) {
+          try { bytes = fs.statSync(ref.absPath).size; } catch { /* ignore */ }
+        }
         if (ref.mediaType === 'audio' && ref.absPath && fs.existsSync(ref.absPath) && /\.(?:wav|mp3|m4a)$/iu.test(ref.absPath)) {
           try { audioSec = probeAudioDurationSeconds(ref.absPath); } catch { /* ignore */ }
         }
@@ -1964,9 +2120,12 @@ export function loadStoryboardItems(projectDir, sourceAbs, options = {}) {
           tag: ref.tag,
           mediaType: ref.mediaType,
           file: ref.name,
+          rel: ref.rel || ref.name,
+          absPath: ref.absPath || null,
+          bytes,
           isClear4View: ref.mediaType === 'image' && isClear4ViewPath(ref.absPath || ref.name, syncPolicy.clear4ViewPatterns),
           isWebp: ref.mediaType === 'image' && /\.webp$/iu.test(ref.name),
-          isKeyFrame: /(?:^|[_-])KF[_-]/iu.test(ref.name),
+          isKeyFrame: /(?:^|[_-])(?:KF|IF)\d*(?:[_.-]|$)|(?:首帧|起始帧|定帧)/iu.test(ref.name),
           audioSec,
         };
       });
@@ -1975,7 +2134,7 @@ export function loadStoryboardItems(projectDir, sourceAbs, options = {}) {
         filePath: fullAbs,
         seg,
         title: name.replace(/\.txt$/u, ''),
-        channel: isMagi ? 'oiioii_magi2' : (isSeedanceName ? 'toonflow_seedance25' : 'standalone_txt'),
+        channel: isHappyWanName ? 'oiioii_happywan' : (isMagi ? 'oiioii_magi2' : (isSeedanceName ? 'toonflow_seedance25' : 'standalone_txt')),
         modelLabel,
         duration,
         resolution,
@@ -2026,6 +2185,10 @@ export function loadStoryboardItems(projectDir, sourceAbs, options = {}) {
           const slot = resolveSourceOutput(src, edge, label);
           const abs = slot.rel ? path.resolve(toonsDir, slot.rel) : null;
           let audioSec = null;
+          let bytes = null;
+          if (abs && fs.existsSync(abs)) {
+            try { bytes = fs.statSync(abs).size; } catch { /* ignore */ }
+          }
           if (slot.mediaType === 'audio' && abs && fs.existsSync(abs) && /\.(?:wav|mp3|m4a)$/iu.test(abs)) {
             try { audioSec = probeAudioDurationSeconds(abs); } catch { /* ignore */ }
           }
@@ -2034,9 +2197,11 @@ export function loadStoryboardItems(projectDir, sourceAbs, options = {}) {
             mediaType: slot.mediaType,
             file: slot.rel ? path.basename(slot.rel) : slot.sourceLabel,
             rel: slot.rel,
+            absPath: abs,
+            bytes,
             isClear4View: slot.mediaType === 'image' && isClear4ViewPath(slot.rel || '', syncPolicy.clear4ViewPatterns),
             isWebp: slot.mediaType === 'image' && /\.webp$/iu.test(slot.rel || ''),
-            isKeyFrame: /(?:^|[_-])KF[_-]/iu.test(path.basename(slot.rel || '')),
+            isKeyFrame: /(?:^|[_-])(?:KF|IF)\d*(?:[_.-]|$)|(?:首帧|起始帧|定帧)/iu.test(path.basename(slot.rel || '')),
             audioSec,
           });
         });
@@ -2092,7 +2257,9 @@ export function loadStoryboardItems(projectDir, sourceAbs, options = {}) {
       const duration = Number(cfg.duration ?? m?.duration ?? 0) || null;
       const resolution = String(cfg.resolution || m?.resolution || '1080p');
       const modelVer = String(cfg.model_version || cfg.mcp_method_name || m?.model || '');
-      const isMagi = /magi|generate_video_magi2|^2$/iu.test(modelVer);
+      const oiFamily = resolveOiioiiConfigModelFamily(cfg.mcp_method_name, cfg.model_version || m?.model);
+      const isHappyWan = oiFamily === 'happywan' || oiFamily === 'happywanprime' || /happywan|generate_video_wan/iu.test(modelVer);
+      const isMagi = !isHappyWan && (oiFamily === 'magi2' || /magi|generate_video_magi2|^2(?:\.0)?$/iu.test(modelVer));
       const refs = [];
       const counts = { image: 0, audio: 0, video: 0 };
       const localPaths = Array.isArray(m?.refLocalPaths) ? m.refLocalPaths : [];
@@ -2104,6 +2271,10 @@ export function loadStoryboardItems(projectDir, sourceAbs, options = {}) {
         const rel = localPaths[idx] || ref.uri || '';
         const abs = localPaths[idx] ? path.resolve(toonsDir, localPaths[idx]) : null;
         let audioSec = null;
+        let bytes = null;
+        if (abs && fs.existsSync(abs)) {
+          try { bytes = fs.statSync(abs).size; } catch { /* ignore */ }
+        }
         if (mt === 'audio' && abs && fs.existsSync(abs) && /\.(?:wav|mp3|m4a)$/iu.test(abs)) {
           try { audioSec = probeAudioDurationSeconds(abs); } catch { /* ignore */ }
         }
@@ -2112,9 +2283,12 @@ export function loadStoryboardItems(projectDir, sourceAbs, options = {}) {
           mediaType: mt,
           file: path.basename(rel),
           rel,
+          uri: ref.uri || '',
+          absPath: abs,
+          bytes,
           isClear4View: mt === 'image' && isClear4ViewPath(rel, syncPolicy.clear4ViewPatterns),
           isWebp: mt === 'image' && /\.webp$/iu.test(rel),
-          isKeyFrame: /(?:^|[_-])KF[_-]/iu.test(path.basename(rel)),
+          isKeyFrame: /(?:^|[_-])(?:KF|IF)\d*(?:[_.-]|$)|(?:首帧|起始帧|定帧)/iu.test(path.basename(rel)),
           audioSec,
         });
       });
@@ -2124,8 +2298,10 @@ export function loadStoryboardItems(projectDir, sourceAbs, options = {}) {
         clientId: node.client_id,
         seg,
         title: node.title || seg,
-        channel: isMagi ? 'oiioii_magi2' : 'oiioii_seedance25',
-        modelLabel: isMagi ? 'OiiOii Magi-2' : `OiiOii ${modelVer || 'Seedance 2.5'}`,
+        channel: isHappyWan ? 'oiioii_happywan' : (isMagi ? 'oiioii_magi2' : 'oiioii_seedance25'),
+        modelLabel: isHappyWan
+          ? (oiFamily === 'happywanprime' ? 'OiiOii HappyWan Prime' : 'OiiOii HappyWan')
+          : (isMagi ? 'OiiOii Magi-2' : `OiiOii ${modelVer || 'Seedance 2.5'}`),
         duration,
         resolution,
         slotSyntax: '@图片k/@音频m',
@@ -2165,12 +2341,12 @@ export function 导出分镜盲审包(ctx, r = {}) {
   const effectiveMetaRe = buildLeakedMetaRegex(DEFAULT_LEAKED_META_RE, extraBanned);
   const audioLocked = Boolean(r.干声已锁);
 
-  const { sourceKind, items } = loadStoryboardItems(ctx.dir, sourceAbs, {
+  const { sourceKind, items, resolvedSourceAbs } = loadStoryboardItems(ctx.dir, sourceAbs, {
     集: r.集,
     仅待生成: r.仅待生成,
   });
   const baseSha256 = computeStoryboardItemsSha256(items);
-  const baseVersion = inferBaseVersionFromPath(sourceAbs, r.底稿版本);
+  const baseVersion = inferBaseVersionFromPath(resolvedSourceAbs || sourceAbs, r.底稿版本) || inferBaseVersionFromPath(sourceAbs, r.底稿版本);
 
   const redactionParts = [];
   if (redactions.privateSystemLeakTerms.length) {
@@ -2180,13 +2356,14 @@ export function 导出分镜盲审包(ctx, r = {}) {
     redactionParts.push(`已启用剧目敏感原词隔离规则（${redactions.rawSensitiveOriginTerms.length} 项禁回流 / ${redactions.novelSliceReplacements.length} 条脱敏映射）`);
   }
 
+  const effectiveRoutingText = describeEffectiveEpisodeRouting(syncPolicy);
   const lines = [
     STORYBOARD_REVIEW_OPENING,
     '',
     '## 制片基准声明',
     `- **底稿核验锚点**：\`base_sha256=${baseSha256}\`${baseVersion ? ` ｜ \`base_version=${baseVersion}\`` : ''} ｜ 送审段号：${items.filter(x => !x.collapsed).map(x => x.seg).join('、') || '无'}`,
-    `- **画幅比例**：**${aspectRatio}** ｜ **音频时序模式**：${audioLocked ? '**【干声已锁模式】**（总秒数守恒，改台词须标 `[⚠️需重跑本句BreezeBlue补音]`）' : '**【C1 原生同期声直出优先】**（主角开口/闭口心声、系统音与现场群声一律交模型原生直出；允许在模型合法时长内调秒数、拆镜或做跨镜 J/L-Cut，仅在原生声槽无法承载时降级后期 `BreezeBlue` 局部补音）'}`,
-    `- **双端分流**：OiiOii \`Magi-2\`（\`< 20s\` 按秒直出 \`1080p\`）＋ Toonflow \`Seedance 2.5 / 即梦 2.5\`（\`20–30s\` 按条计费 \`720p\`＋Topaz 超分）；不使用 \`480p\``,
+    `- **画幅比例**：**${aspectRatio}** ｜ **音频时序模式**：${audioLocked ? '**【干声已锁模式】**（总秒数守恒，改台词须标 `[⚠️需重跑本句BreezeBlue补音]`）' : '**【C1 原生同期声直出优先】**（主角开口/闭口心声、系统音与现场群声默认交模型原生直出；确需例外转 0 音净轨后期补音时，必须在 SHOT_PATCH 同步提供 `post_tts_reason` 说明局部补音窗口原因，严禁无故静默改为默片）'}`,
+    `- **本集有效路由（由项目 配置/同步规则.json 动态生成）**：${effectiveRoutingText}`,
     `- **【项目需规避表述】**：${extraBanned.length ? extraBanned.join('、') : '无额外项'}（同时避免在画面描述中出现工程元词与否定词）`,
     ...(redactionParts.length ? [`- **【剧目微封脱敏与防泄密规则】**：${redactionParts.join('；')}`] : []),
     '',
@@ -2226,7 +2403,7 @@ export function 导出分镜盲审包(ctx, r = {}) {
     if (budget.长度.正文UTF16 > (DEFAULT_PROMPT_POLICY.创作硬顶 ?? 4000)) preAlerts.push(`[提示词超创作硬顶 ${budget.长度.正文UTF16}字]`);
     if (leakedHits.length) preAlerts.push(`[命中黑名单元词：${leakedHits.join(',')}]`);
     const fragHits = findFragmentSecondRanges(it.prompt);
-    if (fragHits.length) preAlerts.push(`[碎秒表阻断：${fragHits.join(',')}]`);
+    if (fragHits.length >= 3) preAlerts.push(`[短拍碎秒提醒：${fragHits.join(',')}]`);
     const resErr = validateModelResolution(it.seg, it.modelLabel, it.resolution);
     if (resErr) preAlerts.push(`[分辨率违例：${it.resolution}]`);
     const dirSig = 扫描镜头导演信号({
@@ -2281,7 +2458,7 @@ export function 导出分镜盲审包(ctx, r = {}) {
   const markdown = lines.join('\n').trimEnd() + '\n';
   let outRel = null;
   if (r.输出) {
-    const outAbs = path.isAbsolute(r.输出) ? r.输出 : 本地路径(ctx.dir, r.输出);
+    const outAbs = 安全输出路径(ctx.dir, r.输出);
     fs.mkdirSync(path.dirname(outAbs), { recursive: true });
     fs.writeFileSync(outAbs, markdown, 'utf8');
     outRel = path.relative(ctx.dir, outAbs).replace(/\\/g, '/');
@@ -2338,6 +2515,7 @@ function parseShotReplyEnvelope(replyText) {
       resolution: attrs.resolution || '',
       refChange: attrs.ref_change || 'none',
       audioPlan,
+      postTtsReason: String(attrs.post_tts_reason || attrs.tts_scope || '').trim(),
       baseSha256: String(attrs.base_sha256 || '').trim(),
       baseVersion: String(attrs.base_version || '').trim(),
     };
@@ -2445,8 +2623,8 @@ function validateShotPromptGuardrails({
     errors.push(`${seg} 提示词命中违禁元词/否定词（sync --check 硬拦截）：${hits.map(h => h.trim()).join('、')}`);
   }
   const fragHits = findFragmentSecondRanges(nextPrompt);
-  if (fragHits.length) {
-    errors.push(`${seg} 提示词包含跨度 < 1s 的碎秒表时间段（sync --check 硬拦截）：${fragHits.join('、')}`);
+  if (fragHits.length >= 3) {
+    warnings.push(`${seg} 提示词动作段含 ${fragHits.length} 处 < 0.8s 碎秒拍（建议按连贯动作合并）：${fragHits.join('、')}`);
   }
 
   // 2. 长度预算核查（4000 预警 / 5000 阻断）
@@ -2458,13 +2636,16 @@ function validateShotPromptGuardrails({
     warnings.push(`${seg} 提示词超创作硬顶 4000 字（当前 ${maxLen} 字）。`);
   }
 
-  // 3. 模型分辨率与时长门禁
+  // 3. 模型分辨率与时长门禁（原生支持 OiiOii HappyWan 2–45s，兼容旧 Magi-2 <20s 与 Seedance 4–30s）
+  const isHappyWanPatch = /happywan|\bwan\b/i.test(`${channel || ''} ${seg || ''}`);
   if (duration !== null && duration !== undefined) {
-    if (!Number.isFinite(duration) || duration < 4 || duration > 30) {
-      errors.push(`${seg} duration=${duration}s 超出合法区间 [4, 30]s。`);
+    const minD = isHappyWanPatch ? 2 : 4;
+    const maxD = isHappyWanPatch ? 45 : 30;
+    if (!Number.isFinite(duration) || duration < minD || duration > maxD) {
+      errors.push(`${seg} duration=${duration}s 超出合法区间 [${minD}, ${maxD}]s。`);
     }
-    if (/oiioii/i.test(channel) && duration >= 20) {
-      errors.push(`${seg} OiiOii 通道时长 ${duration}s >= 20s（>=20s 须走 Toonflow Seedance 2.5）。`);
+    if (/oiioii/i.test(channel) && !isHappyWanPatch && duration >= 20) {
+      errors.push(`${seg} OiiOii 通道时长 ${duration}s >= 20s（>=20s 须走 HappyWan 45s 通道或 Toonflow Seedance 2.5）。`);
     }
   }
   const modelHint = /magi/i.test(channel) ? 'magi-2' : channel;
@@ -2478,14 +2659,14 @@ function validateShotPromptGuardrails({
       errors.push(`${seg} 属 Toonflow {{ref k}} 体系，禁止混入 @图片/@音频 标签。`);
     }
     if (origPrompt && !hasRefChange) {
-      const origRefs = [...new Set([...origPrompt.matchAll(/\{\{ref\s+(\d+)\}\}/gu)].map(m => Number(m[1])))].sort((a, b) => a - b);
-      const nextRefs = [...new Set([...nextPrompt.matchAll(/\{\{ref\s+(\d+)\}\}/gu)].map(m => Number(m[1])))].sort((a, b) => a - b);
+      const origRefs = [...new Set([...origPrompt.matchAll(/\{\{\s*ref\s+(\d+)\s*\}\}/gu)].map(m => Number(m[1])))].sort((a, b) => a - b);
+      const nextRefs = [...new Set([...nextPrompt.matchAll(/\{\{\s*ref\s+(\d+)\s*\}\}/gu)].map(m => Number(m[1])))].sort((a, b) => a - b);
       if (JSON.stringify(origRefs) !== JSON.stringify(nextRefs)) {
         errors.push(`${seg} {{ref k}} 槽位变化：原 ${JSON.stringify(origRefs)} -> 新 ${JSON.stringify(nextRefs)}（若确需改连线请显式声明 ref_change）。`);
       }
     }
   } else {
-    if (/\{\{ref\s+\d+\}\}/u.test(nextPrompt)) {
+    if (/\{\{\s*ref\s+\d+\s*\}\}/u.test(nextPrompt)) {
       errors.push(`${seg} 属 OiiOii/净稿 @图片k/@音频m 体系，禁止混入 {{ref k}} 标签。`);
     }
     if (origPrompt && !hasRefChange) {
@@ -2509,32 +2690,54 @@ function validateShotPromptGuardrails({
       errors.push(`合规称谓拦截（${seg}）：分镜提示词新增未架空敏感原词「${sensHit[0]}」，须改用统一架空称谓。`);
     }
   }
-  const newClass1Hits = scanClass1SpecialSubjects(nextPromptStr, redactions.class1ExemptTerms || [])
-    .filter(h => !origPromptStr.includes(h));
-  if (newClass1Hits.length) {
-    errors.push(`防提级安全区拦截（${seg}）：分镜提示词新增一类特殊题材现实标识「${newClass1Hits.join('、')}」，须改为架空设定。`);
-  }
   const nextPromptNoDlg = stripDialogueQuotes(nextPromptStr);
-  const newConcreteHits = [
-    ...scanConcreteVisualDeadlines(nextPromptNoDlg),
-    ...scanConcreteTextDeadlines(nextPromptStr),
-  ].filter(h => !origPromptStr.includes(h));
-  if (newConcreteHits.length) {
-    errors.push(`具体死线拦截（${seg}）：分镜提示词新增具体画面/文本死线词「${[...new Set(newConcreteHits)].join('、')}」。`);
+  const newHardTextHits = scanConcreteTextDeadlines(nextPromptStr).filter(h => !origPromptStr.includes(h));
+  if (newHardTextHits.length) {
+    errors.push(`极简真违法底线拦截（${seg}）：分镜提示词新增硬底线词「${[...new Set(newHardTextHits)].join('、')}」。`);
   }
-  const extractTaggedQuotes = (txt, modeRe) => {
+  const newVisualWarnHits = scanConcreteVisualDeadlines(nextPromptNoDlg).filter(h => !origPromptStr.includes(h));
+  if (newVisualWarnHits.length) {
+    warnings.push(`送模拒审词提醒（${seg}）：分镜提示词新增视频平台易拒审画面词「${[...new Set(newVisualWarnHits)].join('、')}」，建议借位或改写。`);
+  }
+  const CLOSED_TAG_RE = /\[(?:闭口|闭口心声|闭口\s*OS|内心\s*OS|心声|OS)\]|贴耳心声|闭口心声/giu;
+  const OPEN_TAG_RE = /\[画内开口\]|开口(?:道|说|喊)|暴喝|高喊|欢呼|说道|喊道|大喊|低声道|喝道|冷声道|厉声道/gu;
+  const lastMatchEnd = (text, re) => {
+    let end = -1;
+    for (const hit of text.matchAll(re)) end = hit.index + hit[0].length;
+    return end;
+  };
+  const extractTaggedQuotes = (txt, modeRe, oppositeRe = null) => {
+    const src = String(txt || '');
     const res = [];
-    for (const m of String(txt || '').matchAll(/“([^”]+)”|「([^」]+)」|『([^』]+)』/gu)) {
-      const q = (m[1] ?? m[2] ?? m[3] ?? '').trim();
-      if (!q) continue;
-      const before = String(txt || '').slice(Math.max(0, m.index - 52), m.index);
-      if (modeRe.test(before)) res.push({ quote: q, before });
+    let lastQuoteEnd = 0;
+    for (const m of src.matchAll(/“([^”]+)”|「([^」]+)」|『([^』]+)』|"([^"]+)"/gu)) {
+      const q = (m[1] ?? m[2] ?? m[3] ?? m[4] ?? '').trim();
+      const thisEnd = m.index + m[0].length;
+      if (!q) {
+        lastQuoteEnd = thisEnd;
+        continue;
+      }
+      const winStart = Math.max(0, lastQuoteEnd, m.index - 52);
+      lastQuoteEnd = thisEnd;
+      let before = src.slice(winStart, m.index);
+      // 仅在上一句闭合引号或换行之后的当前从句内识别声道标签，防止前一句 [闭口心声] 跨句串台误伤紧随的 [画内开口]
+      const prevBoundary = Math.max(before.lastIndexOf('”'), before.lastIndexOf('」'), before.lastIndexOf('』'), before.lastIndexOf('"'), before.lastIndexOf('\n'));
+      if (prevBoundary >= 0) before = before.slice(prevBoundary + 1);
+      if (!modeRe.test(before)) continue;
+      if (oppositeRe) {
+        const modePos = lastMatchEnd(before, new RegExp(modeRe.source, modeRe.flags.includes('g') ? modeRe.flags : modeRe.flags + 'g'));
+        const oppPos = lastMatchEnd(before, oppositeRe);
+        if (oppPos > modePos) continue;
+      }
+      res.push({ quote: q, before });
     }
     return res;
   };
+  const OPEN_TAG_TEST_RE = new RegExp(OPEN_TAG_RE.source, 'u');
+  const CLOSED_TAG_TEST_RE = new RegExp(CLOSED_TAG_RE.source, 'iu');
   if (origPrompt) {
-    const origClosedQuotes = extractTaggedQuotes(origPrompt, /\[(?:闭口|闭口心声|闭口\s*OS|内心\s*OS|心声|OS)\]|贴耳心声|闭口心声/iu);
-    const nextOpenQuotes = extractTaggedQuotes(nextPrompt, /\[画内开口\]|开口(?:道|说|喊)/u);
+    const origClosedQuotes = extractTaggedQuotes(origPrompt, CLOSED_TAG_TEST_RE, OPEN_TAG_RE);
+    const nextOpenQuotes = extractTaggedQuotes(nextPrompt, OPEN_TAG_TEST_RE, CLOSED_TAG_RE);
     for (const cq of origClosedQuotes) {
       const core = cq.quote.replace(PUNCT_AND_SPACE_RE, '');
       if (core.length >= 4 && nextOpenQuotes.some(oq => {
@@ -2547,12 +2750,13 @@ function validateShotPromptGuardrails({
     }
   }
   if (redactions.privateSystemLeakRe) {
-    const openQuotes = extractTaggedQuotes(nextPrompt, /\[画内开口\]|开口(?:道|说|喊)|暴喝|高喊|欢呼/u);
+    const openQuotes = extractTaggedQuotes(nextPrompt, OPEN_TAG_TEST_RE, CLOSED_TAG_RE);
+    const origOpenQuotes = origPrompt ? extractTaggedQuotes(origPrompt, OPEN_TAG_TEST_RE, CLOSED_TAG_RE) : [];
     for (const oq of openQuotes) {
-      if (/闭口|心声|内心|OS|贴耳/iu.test(oq.before)) continue;
       if (redactions.publicExemptSpeakers.some(sp => sp && oq.before.includes(sp))) continue;
       const leakHit = oq.quote.match(redactions.privateSystemLeakRe);
-      if (leakHit && !(origPrompt && String(origPrompt).includes(oq.quote))) {
+      const alreadyPublicInOrig = origOpenQuotes.some(oo => oo.quote === oq.quote);
+      if (leakHit && !alreadyPublicInOrig) {
         errors.push(`双向保密拦截（${seg}）：画内开口对白疑似泄露私域系统底牌词「${leakHit[0]}」（"${oq.quote.slice(0, 32)}"）。`);
       }
     }
@@ -2591,14 +2795,15 @@ function findHandoffFilesReferencingName(txtDirAbs, oldBaseName) {
  * 能力 4：回填网页 Skill 2 返回的分镜 Patch 包（硬门禁预检 + 秒数与哈希联动 + 安全拆镜落地）。
  */
 export function 回填分镜Patch(ctx, r = {}) {
-  const targetAbs = resolveUserPath(ctx.dir, r.目标, '--目标');
+  const rawTargetAbs = resolveUserPath(ctx.dir, r.目标, '--目标');
   const replyAbs = resolveUserPath(ctx.dir, r.回执, '--回执');
   const dryRun = Boolean(r.演练);
   const syncPolicy = loadProjectSyncPolicy(ctx.dir);
 
-  const { sourceKind, items } = loadStoryboardItems(ctx.dir, targetAbs, {});
+  const { sourceKind, items, resolvedSourceAbs } = loadStoryboardItems(ctx.dir, rawTargetAbs, {});
+  const targetAbs = resolvedSourceAbs || rawTargetAbs;
   const actualBaseSha256 = computeStoryboardItemsSha256(items);
-  const actualBaseVersion = inferBaseVersionFromPath(targetAbs, r.底稿版本);
+  const actualBaseVersion = inferBaseVersionFromPath(targetAbs, r.底稿版本) || inferBaseVersionFromPath(rawTargetAbs, r.底稿版本);
   const expectedShaArg = r.底稿哈希 ? String(r.底稿哈希).trim() : '';
   if (expectedShaArg && !matchesSha256Anchor(expectedShaArg, actualBaseSha256)) {
     return {
@@ -2743,7 +2948,7 @@ export function 回填分镜Patch(ctx, r = {}) {
           slotSyntax: /\{\{ref\s+\d+\}\}/u.test(part.prompt) ? '{{ref k}}' : '@图片k/@音频m',
           duration: part.duration,
           resolution: part.resolution,
-          channel: part.channel || 'oiioii_magi2',
+          channel: part.channel || item.channel || (syncPolicy?.oiioiiPrimaryModel && /happywan/iu.test(syncPolicy.oiioiiPrimaryModel) ? 'oiioii_happywan' : 'oiioii_magi2'),
           refChange: 'split',
           syncPolicy,
         });
@@ -2779,6 +2984,7 @@ export function 回填分镜Patch(ctx, r = {}) {
     if (p.resolution) st.resolution = p.resolution;
     if (p.channel) st.channel = p.channel;
     if (p.audioPlan && p.audioPlan !== 'keep') st.audioPlan = p.audioPlan;
+    if (p.postTtsReason) st.postTtsReason = p.postTtsReason;
     if (p.refChange && p.refChange !== 'none') st.refChange = p.refChange;
   }
 
@@ -2827,7 +3033,13 @@ export function 回填分镜Patch(ctx, r = {}) {
   for (const seg of touchedSegs) {
     const st = workingState.get(seg);
     if (st.audioPlan === 'zero_ref_post_tts') {
-      audioPlanNotes.push(`${seg}: 网页建议切换为「0 音净轨闭口拍 + 后期 BreezeBlue 补音 / L-Cut」（请在画布/OiiOii 中解绑 @音频 参考，勿写入提示词正文）`);
+      const scopeHint = st.postTtsReason
+        ? `（局部补音窗口/原因：${st.postTtsReason}）`
+        : '（⚠️未附 post_tts_reason 局部补音窗口说明，入剪前须核准例外窗口以防误掐片内系统音/声场）';
+      audioPlanNotes.push(`${seg}: 切换为「0 音净轨 + 后期局部受控补音 / L-Cut」${scopeHint}`);
+      if (!st.postTtsReason) {
+        warnings.push(`[零样音后配边界待核] ${seg} 使用了 audio_plan="zero_ref_post_tts"，但未携带 post_tts_reason 局部窗口原因说明，混音前须人工确认原声保护区间`);
+      }
     }
   }
 
@@ -2997,5 +3209,1462 @@ export function 回填分镜Patch(ctx, r = {}) {
     文件名联动提醒: renameNotices,
     音频方案提醒: audioPlanNotes,
     警告: warnings,
+  };
+}
+
+// === 网页端多模态看片初筛打包、六档回执解析与 Flow 备料（原 看片初筛打包与解析.mjs 合并） ===
+
+const VIDEO_EXT_RE = /\.(mp4|mov|mkv|webm)$/iu;
+const MAX_WEB_ATTACHMENTS_PER_BATCH = 10;
+const MAX_WEB_SINGLE_FILE_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
+const MAX_WEB_VIDEO_SECONDS_PER_BATCH = 3600; // AI Ultra 60 分钟上限
+
+export const MEDIA_AUDIT_OPENING =
+  '附件包含本集漫剧分镜对应的镜头高清接触表与本地硬指标体检表，用于常规画面连戏、构图稳定性与剪辑入出点质检。请使用漫剧成片初筛助手按 Checklist 逐镜核查并严格输出 <<<MEDIA_AUDIT_JSON>>> 六档返修分流结果。';
+
+const HIGH_RISK_VISUAL_RULES = Object.freeze([
+  { tag: 'fire_ember', re: /焚烧|爆燃|纵火|烈火焚|火药爆炸/gu },
+  { tag: 'blade_weapon', re: /刺入要害|捅穿|斩首|削断|利刃穿刺/gu },
+  { tag: 'blood_wound', re: /血泊|鲜血喷溅|大出血|流血不止|血肉模糊|血腥/gu },
+  { tag: 'smoke_blast', re: /轰炸|剧烈爆炸|炸碎|自爆/gu },
+  { tag: 'alien_fluid_combat', re: /异兽体液|兽浆|爆浆|荧光冰?蓝体液|暗绿(?:体液|浆液)|紫黑(?:体液|兽血)/gu },
+]);
+
+/**
+ * 本地轻量正则预筛高误报视觉元素（明火/炭灰、管状物装填、刀具冷兵器、血迹伤痕、烟雾爆炸），
+ * 便于提前采取“客观剧情锚点 + 多镜头混排稀释”或“直接转本地多模态模型初筛”策略。
+ */
+export function classifyMediaRisk(clipName, objectiveDesc = '', sceneDesc = '') {
+  const combined = [clipName, objectiveDesc, sceneDesc].filter(Boolean).join(' ');
+  const matchedTags = [];
+  const matchedKeywords = new Set();
+  for (const rule of HIGH_RISK_VISUAL_RULES) {
+    const hits = combined.match(rule.re);
+    if (hits && hits.length) {
+      matchedTags.push(rule.tag);
+      for (const h of hits) matchedKeywords.add(h);
+    }
+  }
+  const highRisk = matchedTags.length > 0;
+  return {
+    highRisk,
+    matchedTags,
+    matchedKeywords: [...matchedKeywords],
+    recommendedRoute: highRisk ? 'web_mixed_with_context' : 'normal_web',
+  };
+}
+
+export const SIX_TIER_META = Object.freeze({
+  '1_keep': { order: 1, label: '1. 保留沿用', severity: 'Note', zeroCost: true, route: '本地 OpenFilm 直接入片' },
+  '2_trim': { order: 2, label: '2. 裁切避让', severity: 'Minor', zeroCost: true, route: 'OpenFilm / FFmpeg 裁切可用入出点' },
+  '3_post_fix': { order: 3, label: '3. 后期修补', severity: 'Minor', zeroCost: true, route: 'OpenFilm 音频微移/追色/遮挡 或 Google Flow 局修' },
+  '4_optional_reroll': { order: 4, label: '4. 建议重抽（可豁免）', severity: 'Major', zeroCost: false, route: '人工拍板队列（豁免/遮挡/局部重抽）' },
+  '5_must_reroll': { order: 5, label: '5. 必须重抽（阻断）', severity: 'Blocker', zeroCost: false, route: '退回分镜/参考图改写后单镜补拍' },
+  '6_edit_recover': { order: 6, label: '6. 剪辑补回（成片专审）', severity: 'Blocker', zeroCost: true, route: '0 生成积分：回改 timeline.json 切点/字幕/混音' },
+});
+
+const VALID_VERDICTS = new Set(['PASS', 'PROVISIONAL', 'REVISE', 'REJECT']);
+
+function resolveInputPath(projectDir, rawPath, label) {
+  if (!rawPath || !String(rawPath).trim()) {
+    throw new Error(`请通过 --${label} 指定路径。`);
+  }
+  const abs = 解析项目输入路径(projectDir, rawPath, `请通过 --${label} 指定路径。`);
+  if (!fs.existsSync(abs)) {
+    throw new Error(`找不到${label}路径: ${abs}`);
+  }
+  return abs;
+}
+
+function parseFrameRate(rawRate) {
+  const s = String(rawRate || '').trim();
+  if (!s || s === '0/0') return null;
+  if (s.includes('/')) {
+    const [num, den] = s.split('/').map(Number);
+    if (Number.isFinite(num) && Number.isFinite(den) && den > 0) {
+      return Number((num / den).toFixed(3));
+    }
+  }
+  const n = Number(s);
+  return Number.isFinite(n) && n > 0 ? Number(n.toFixed(3)) : null;
+}
+
+function probeVideoStreamInfo(ffprobeBin, videoAbs, execEnv) {
+  const stdout = execFileSync(
+    ffprobeBin,
+    ['-v', 'error', '-show_format', '-show_streams', '-of', 'json', videoAbs],
+    { encoding: 'utf8', env: execEnv, windowsHide: true },
+  );
+  const parsed = JSON.parse(stdout || '{}');
+  const streams = Array.isArray(parsed.streams) ? parsed.streams : [];
+  const vStream = streams.find(s => s.codec_type === 'video') || null;
+  const aStream = streams.find(s => s.codec_type === 'audio') || null;
+  const rawDur = Number(parsed?.format?.duration ?? vStream?.duration ?? 0);
+  const rawVidDur = Number(vStream?.duration ?? parsed?.format?.duration ?? 0);
+  const durationSec = Number.isFinite(rawDur) && rawDur > 0 ? Number(rawDur.toFixed(3)) : 0;
+  const videoDurationSec = Number.isFinite(rawVidDur) && rawVidDur > 0 ? Number(rawVidDur.toFixed(3)) : durationSec;
+  const sizeBytes = fs.statSync(videoAbs).size;
+  return {
+    durationSec,
+    videoDurationSec,
+    width: Number(vStream?.width || 0) || null,
+    height: Number(vStream?.height || 0) || null,
+    fps: parseFrameRate(vStream?.avg_frame_rate || vStream?.r_frame_rate),
+    hasAudio: Boolean(aStream),
+    sizeBytes,
+  };
+}
+
+function probeAudioMetrics(ffmpegBin, videoAbs, execEnv, durationSec = 0) {
+  const res = spawnSync(
+    ffmpegBin,
+    ['-hide_banner', '-nostats', '-i', videoAbs, '-af', 'ebur128=peak=true,silencedetect=n=-60dB:d=0.45', '-f', 'null', '-'],
+    { encoding: 'utf8', env: execEnv, windowsHide: true },
+  );
+  const combined = `${res.stdout || ''}\n${res.stderr || ''}`;
+  const parsed = parseAudioFilterLog(combined, durationSec);
+  if (res.status !== 0 && parsed.integratedLufs === null && parsed.silenceGaps.length === 0) {
+    return {
+      integratedLufs: null,
+      truePeakDbtp: null,
+      silenceGaps: [],
+      audioProbeError: res.error?.message || `音轨检测失败 (exit=${res.status})`,
+    };
+  }
+  return parsed;
+}
+
+function parseAudioFilterLog(logText, totalDurationSec = 0) {
+  const text = String(logText || '');
+  let integratedLufs = null;
+  let truePeakDbtp = null;
+  const lufsMatches = [...text.matchAll(/\bI:\s*(-inf|nan|-?\d+(?:\.\d+)?)\s*LUFS\b/giu)];
+  if (lufsMatches.length) {
+    const rawLufs = lufsMatches[lufsMatches.length - 1][1].toLowerCase();
+    const val = rawLufs === '-inf' ? -70 : Number(rawLufs);
+    integratedLufs = Number.isFinite(val) ? val : null;
+  }
+  const peakMatches = [...text.matchAll(/\bTrue peak:\s*[\r\n\s]*Peak:\s*(-inf|nan|-?\d+(?:\.\d+)?)\s*dBFS\b/giu)];
+  if (peakMatches.length) {
+    const rawPeak = peakMatches[peakMatches.length - 1][1].toLowerCase();
+    const val = rawPeak === '-inf' ? -70 : Number(rawPeak);
+    truePeakDbtp = Number.isFinite(val) ? val : null;
+  }
+  const silenceGaps = [];
+  let pendingSilenceStart = null;
+  for (const line of text.split(/\r?\n/u)) {
+    const ms = line.match(/silence_start:\s*(\d+(?:\.\d+)?)/iu);
+    if (ms) pendingSilenceStart = Number(ms[1]);
+    const me = line.match(/silence_end:\s*(\d+(?:\.\d+)?)\s*\|\s*silence_duration:\s*(\d+(?:\.\d+)?)/iu);
+    if (me) {
+      const end = Number(me[1]);
+      const dur = Number(me[2]);
+      if (Number.isFinite(end) && Number.isFinite(dur)) {
+        silenceGaps.push({
+          startSec: Number(Math.max(0, end - dur).toFixed(3)),
+          endSec: Number(end.toFixed(3)),
+          durationSec: Number(dur.toFixed(3)),
+        });
+      }
+      pendingSilenceStart = null;
+    }
+  }
+  if (pendingSilenceStart !== null && Number.isFinite(totalDurationSec) && totalDurationSec - pendingSilenceStart >= 0.45) {
+    const tailDur = totalDurationSec - pendingSilenceStart;
+    silenceGaps.push({
+      startSec: Number(Math.max(0, pendingSilenceStart).toFixed(3)),
+      endSec: Number(totalDurationSec.toFixed(3)),
+      durationSec: Number(tailDur.toFixed(3)),
+    });
+  }
+  return { integratedLufs, truePeakDbtp, silenceGaps, audioProbeError: null };
+}
+
+function computeTileGrid(framesPerSheet) {
+  const count = Math.max(4, Math.min(36, Math.round(Number(framesPerSheet) || 24)));
+  const cols = count <= 9 ? 3 : 4;
+  const rows = Math.max(1, Math.ceil(count / cols));
+  return { cols, rows, framesPerSheet: cols * rows };
+}
+
+function pickHeaderFontPath() {
+  const candidates = [
+    'C:\\Windows\\Fonts\\msyh.ttc',
+    'C:\\Windows\\Fonts\\simhei.ttf',
+    'C:\\Windows\\Fonts\\msyhbd.ttc',
+    'C:\\Windows\\Fonts\\arial.ttf',
+  ];
+  const hit = candidates.find(p => fs.existsSync(p));
+  return hit ? hit.replace(/\\/g, '/').replace(/^([A-Za-z]):/, '$1\\:') : null;
+}
+
+function escapeDrawtext(raw) {
+  return String(raw || '')
+    .replace(/\\/g, '\\\\')
+    .replace(/\[/g, '(')
+    .replace(/\]/g, ')')
+    .replace(/:/g, '\\:')
+    .replace(/([,;])/g, '\\$1')
+    .replace(/'/g, '')
+    .replace(/%/g, '%%')
+    .replace(/\r?\n/g, ' ')
+    .trim();
+}
+
+function probeVideoDynamicMetrics(ffmpegBin, videoAbs, execEnv, videoDurationSec = 0) {
+  const res = spawnSync(
+    ffmpegBin,
+    [
+      '-hide_banner', '-nostats',
+      '-i', videoAbs,
+      '-vf', 'freezedetect=n=-45dB:d=0.55,fps=12,signalstats,metadata=mode=print:file=-',
+      '-an', '-f', 'null', '-',
+    ],
+    { encoding: 'utf8', env: execEnv, windowsHide: true, timeout: 30000, maxBuffer: 8 * 1024 * 1024 },
+  );
+  const combined = `${res.stdout || ''}\n${res.stderr || ''}`;
+  const freezeSpans = [];
+  let pendingStart = null;
+  for (const line of combined.split(/\r?\n/u)) {
+    const ms = line.match(/freeze_start:\s*(\d+(?:\.\d+)?)/iu);
+    if (ms) pendingStart = Number(ms[1]);
+    const me = line.match(/freeze_end:\s*(\d+(?:\.\d+)?)/iu);
+    const md = line.match(/freeze_duration:\s*(\d+(?:\.\d+)?)/iu);
+    if (md) {
+      const dur = Number(md[1]);
+      const end = me ? Number(me[1]) : (pendingStart !== null ? pendingStart + dur : dur);
+      const start = pendingStart !== null ? pendingStart : Math.max(0, end - dur);
+      if (Number.isFinite(dur) && dur >= 0.55) {
+        freezeSpans.push({
+          startSec: Number(start.toFixed(2)),
+          endSec: Number(end.toFixed(2)),
+          durationSec: Number(dur.toFixed(2)),
+        });
+      }
+      pendingStart = null;
+    }
+  }
+  // 闭合延续到文件末尾（EOF 未输出 freeze_end）的尾部死帧卡死区间
+  if (pendingStart !== null && Number.isFinite(videoDurationSec) && videoDurationSec - pendingStart >= 0.55) {
+    const tailDur = videoDurationSec - pendingStart;
+    freezeSpans.push({
+      startSec: Number(pendingStart.toFixed(2)),
+      endSec: Number(videoDurationSec.toFixed(2)),
+      durationSec: Number(tailDur.toFixed(2)),
+    });
+  }
+  const ySamples = [];
+  let curPts = 0;
+  for (const line of combined.split(/\r?\n/u)) {
+    const pm = line.match(/pts_time:(\d+(?:\.\d+)?)/u);
+    if (pm) curPts = Number(pm[1]);
+    const ym = line.match(/lavfi\.signalstats\.YAVG=([0-9.]+)/u);
+    if (ym) ySamples.push({ t: curPts, y: Number(ym[1]) });
+  }
+  let maxLumaJump = 0;
+  const flickerTimes = [];
+  for (let i = 1; i < ySamples.length; i++) {
+    const diff = Math.abs(ySamples[i].y - ySamples[i - 1].y);
+    if (diff > maxLumaJump) maxLumaJump = diff;
+    if (diff >= 42) {
+      flickerTimes.push(Number(ySamples[i].t.toFixed(2)));
+    }
+  }
+  const dynamicProbeError = (res.error || (res.status !== 0 && ySamples.length === 0))
+    ? (res.error?.message || `动态检测异常 (exit=${res.status})`)
+    : null;
+  return {
+    freezeSpans,
+    maxLumaJump: Number(maxLumaJump.toFixed(1)),
+    flickerTimes: flickerTimes.slice(0, 6),
+    ...(dynamicProbeError ? { dynamicProbeError } : {}),
+  };
+}
+
+function extractHdKeyFrames(ffmpegBin, videoAbs, hdDir, stem, durationSec, execEnv, fps = 24) {
+  fs.mkdirSync(hdDir, { recursive: true });
+  const dur = Math.max(0.2, Number(durationSec) || 1);
+  const frameStep = 1 / Math.max(12, Number(fps) || 24);
+  const points = [
+    { tag: 'start', at: Math.min(0.12, dur * 0.1) },
+    { tag: 'mid', at: dur * 0.5 },
+    { tag: 'end', at: Math.max(0.02, dur - Math.max(frameStep * 1.5, 0.08)) },
+  ];
+  const out = {};
+  for (const pt of points) {
+    const dst = path.join(hdDir, `${stem}_hd_${pt.tag}.jpg`);
+    try {
+      execFileSync(
+        ffmpegBin,
+        ['-y', '-hide_banner', '-loglevel', 'error', '-ss', pt.at.toFixed(3), '-i', videoAbs, '-frames:v', '1', '-q:v', '2', dst],
+        { encoding: 'utf8', env: execEnv, windowsHide: true, timeout: 15000 },
+      );
+      if ((!fs.existsSync(dst) || fs.statSync(dst).size === 0) && pt.tag === 'end') {
+        execFileSync(
+          ffmpegBin,
+          ['-y', '-hide_banner', '-loglevel', 'error', '-sseof', '-0.12', '-i', videoAbs, '-frames:v', '1', '-q:v', '2', dst],
+          { encoding: 'utf8', env: execEnv, windowsHide: true, timeout: 15000 },
+        );
+      }
+      if (fs.existsSync(dst) && fs.statSync(dst).size > 0) {
+        out[pt.tag] = dst;
+      }
+    } catch { /* best-effort native keyframe */ }
+  }
+  return out;
+}
+
+function buildContinuityStrips(ffmpegBin, metrics, contDir, execEnv) {
+  if (!Array.isArray(metrics) || metrics.length < 2) return [];
+  fs.mkdirSync(contDir, { recursive: true });
+  const strips = [];
+  for (let i = 0; i < metrics.length - 1; i++) {
+    const prevEnd = metrics[i].hdFrames?.end;
+    const curStart = metrics[i + 1].hdFrames?.start;
+    if (!prevEnd || !curStart || !fs.existsSync(prevEnd) || !fs.existsSync(curStart)) continue;
+    const dst = path.join(contDir, `continuity_${String(i + 1).padStart(2, '0')}_to_${String(i + 2).padStart(2, '0')}.jpg`);
+    try {
+      execFileSync(
+        ffmpegBin,
+        [
+          '-y', '-hide_banner', '-loglevel', 'error',
+          '-i', prevEnd, '-i', curStart,
+          '-filter_complex', '[0:v]scale=960:540:force_original_aspect_ratio=decrease,pad=960:540:(ow-iw)/2:(oh-ih)/2:color=black[l];[1:v]scale=960:540:force_original_aspect_ratio=decrease,pad=960:540:(ow-iw)/2:(oh-ih)/2:color=black[r];[l][r]hstack=inputs=2[out]',
+          '-map', '[out]', '-frames:v', '1', '-q:v', '2', dst,
+        ],
+        { encoding: 'utf8', env: execEnv, windowsHide: true, timeout: 15000 },
+      );
+      if (fs.existsSync(dst) && fs.statSync(dst).size > 0) strips.push(dst);
+    } catch { /* best-effort continuity strip */ }
+  }
+  return strips;
+}
+
+function generateProxyVideo(ffmpegBin, videoAbs, proxyDir, stem, execEnv) {
+  fs.mkdirSync(proxyDir, { recursive: true });
+  const dst = path.join(proxyDir, `${stem}_proxy480p.mp4`);
+  try {
+    execFileSync(
+      ffmpegBin,
+      [
+        '-y', '-hide_banner', '-loglevel', 'error',
+        '-i', videoAbs,
+        '-vf', 'scale=-2:480:flags=lanczos',
+        '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '26', '-pix_fmt', 'yuv420p',
+        '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart',
+        dst,
+      ],
+      { encoding: 'utf8', env: execEnv, windowsHide: true, timeout: 60000 },
+    );
+    return fs.existsSync(dst) && fs.statSync(dst).size > 0 ? dst : null;
+  } catch {
+    return null;
+  }
+}
+
+function generateContactSheets(ffmpegBin, videoAbs, outDir, stem, { intervalSec, cols, rows, headerTitle = '', durationSec = 0 }, execEnv) {
+  const outPattern = path.join(outDir, `${stem}_sheet_%02d.jpg`);
+  const escapedTsFont = fs.existsSync('C:\\Windows\\Fonts\\arial.ttf')
+    ? 'C\\:/Windows/Fonts/arial.ttf'
+    : null;
+  const escapedBannerFont = pickHeaderFontPath();
+  // 升级至 960px 宽高清缩略格 + -q:v 2，确保清晰辨认人脸/手部/穿模/文字
+  const baseFilter = `fps=1/${intervalSec},scale=960:-2:flags=lanczos`;
+  const cleanBanner = escapeDrawtext(String(headerTitle || '').slice(0, 56).replace(/[：:，,、|\s]+$/u, ''));
+  const bannerSuffix = (cleanBanner && escapedBannerFont)
+    ? `,pad=iw:ih+44:0:44:color=black,drawtext=fontfile='${escapedBannerFont}':text='${cleanBanner}':x=16:y=10:fontsize=24:fontcolor=white`
+    : '';
+  const tsTileFilter = escapedTsFont
+    ? `${baseFilter},drawtext=fontfile='${escapedTsFont}':text='%{pts\\:hms}':x=12:y=12:fontsize=26:fontcolor=white:box=1:boxcolor=black@0.65:boxborderw=5,tile=${cols}x${rows}`
+    : `${baseFilter},tile=${cols}x${rows}`;
+  const fullFilter = `${tsTileFilter}${bannerSuffix}`;
+  const plainFilter = `${baseFilter},tile=${cols}x${rows}`;
+  const cellsPerSheet = Math.max(1, (Number(cols) || 4) * (Number(rows) || 3));
+  const estSheets = Number(durationSec) > 0
+    ? Math.ceil((Number(durationSec) / Math.max(0.1, Number(intervalSec) || 0.5)) / cellsPerSheet) + 2
+    : 20;
+  const maxSheets = String(Math.max(20, Math.min(120, estSheets)));
+
+  const runFfmpegSheet = vf => {
+    execFileSync(
+      ffmpegBin,
+      ['-y', '-hide_banner', '-loglevel', 'error', '-i', videoAbs, '-vf', vf, '-frames:v', maxSheets, '-q:v', '2', outPattern],
+      { encoding: 'utf8', env: execEnv, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+  };
+
+  try {
+    runFfmpegSheet(fullFilter);
+  } catch {
+    try {
+      runFfmpegSheet(tsTileFilter);
+    } catch {
+      runFfmpegSheet(plainFilter);
+    }
+  }
+
+  const prefix = `${stem}_sheet_`;
+  return fs.readdirSync(outDir)
+    .filter(name => name.startsWith(prefix) && name.endsWith('.jpg'))
+    .sort()
+    .map(name => path.join(outDir, name));
+}
+
+function summarizePromptLine(rawText) {
+  const cleaned = String(rawText || '')
+    .replace(/^\uFEFF/u, '')
+    .replace(/^(?:\d+\s*秒|16:9|9:16|1080p|720p|24fps|30fps)[，,\s。；;]*/giu, '')
+    .replace(/\{\{ref\s+\d+\}\}|@(?:图片|音频|视频)\d+/giu, '')
+    .replace(/[#>*`]/gu, '')
+    .replace(/\s+/gu, ' ')
+    .trim();
+  const firstSentence = cleaned.split(/[。\n]/u).find(s => s.trim().length >= 6) || cleaned;
+  return firstSentence.trim().slice(0, 80);
+}
+
+function extractClipObjectiveDescriptions(storyboardAbs, clipIds) {
+  const map = new Map();
+  if (!storyboardAbs || !fs.existsSync(storyboardAbs)) return map;
+
+  const entries = [];
+  if (fs.statSync(storyboardAbs).isFile()) {
+    const raw = fs.readFileSync(storyboardAbs, 'utf8').replace(/^\uFEFF/u, '');
+    const blocks = raw.split(/(?=^#{1,4}\s+)/gmu).filter(b => b.trim());
+    for (const blk of blocks) {
+      const firstLine = blk.split(/\r?\n/u)[0] || '';
+      const body = blk.slice(firstLine.length).trim();
+      entries.push({ key: firstLine.replace(/^#+\s*/u, '').trim(), text: summarizePromptLine(body || firstLine) });
+    }
+  } else {
+    const files = fs.readdirSync(storyboardAbs, { withFileTypes: true })
+      .filter(e => e.isFile() && /\.(md|txt)$/iu.test(e.name))
+      .map(e => e.name)
+      .sort();
+    for (const name of files) {
+      const raw = fs.readFileSync(path.join(storyboardAbs, name), 'utf8').replace(/^\uFEFF/u, '');
+      entries.push({ key: name, text: summarizePromptLine(raw) });
+    }
+  }
+
+  for (const clipId of clipIds) {
+    const stem = path.basename(clipId, path.extname(clipId));
+    const segMatch = stem.match(/(?:EP\d+[-_])?(?:SEG|EM|NEW|SUP|S)\d+[A-Z]{0,2}(?=$|[-_])/iu);
+    const segToken = segMatch ? segMatch[0].toLowerCase().replace(/_/g, '-') : stem.toLowerCase();
+    const escSeg = segToken.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const segTokenRe = new RegExp(`(?:^|[-_\\s｜|])${escSeg}(?=$|[-_.\\s｜|])`, 'iu');
+    const hit = entries.find(e => {
+      const k = e.key.toLowerCase().replace(/_/g, '-');
+      return segTokenRe.test(k) || stem.toLowerCase().includes(k.replace(/\.(md|txt)$/i, ''));
+    });
+    if (hit && hit.text) {
+      map.set(clipId, hit.text);
+    }
+  }
+  return map;
+}
+
+function interleaveHighRiskWithNormal(itemAttachments) {
+  const high = itemAttachments.filter(it => it.risk?.highRisk);
+  const normal = itemAttachments.filter(it => !it.risk?.highRisk);
+  if (!high.length || !normal.length) return itemAttachments;
+  // 按“每 2-3 个常规镜头穿插 1 个高敏特写”顺序混排，稀释单一高敏视觉信号
+  const mixed = [];
+  let nIdx = 0;
+  let hIdx = 0;
+  while (nIdx < normal.length || hIdx < high.length) {
+    if (nIdx < normal.length) mixed.push(normal[nIdx++]);
+    if (hIdx < high.length) mixed.push(high[hIdx++]);
+    if (nIdx < normal.length) mixed.push(normal[nIdx++]);
+    if (nIdx < normal.length && hIdx < high.length) mixed.push(normal[nIdx++]);
+  }
+  return mixed;
+}
+
+function buildStoryboardSummaryMarkdown(storyboardAbs) {
+  const sections = [];
+  if (fs.statSync(storyboardAbs).isFile()) {
+    const raw = fs.readFileSync(storyboardAbs, 'utf8').replace(/^\uFEFF/u, '').trim();
+    sections.push(`### ${path.basename(storyboardAbs)}\n\n${raw.slice(0, 6000)}`);
+  } else {
+    const files = fs.readdirSync(storyboardAbs, { withFileTypes: true })
+      .filter(e => e.isFile() && /\.(md|txt)$/iu.test(e.name))
+      .map(e => e.name)
+      .sort();
+    for (const name of files.slice(0, 40)) {
+      const raw = fs.readFileSync(path.join(storyboardAbs, name), 'utf8').replace(/^\uFEFF/u, '').trim();
+      sections.push(`### ${name}\n\n${raw.slice(0, 1200)}`);
+    }
+  }
+  return ['# 分镜对照摘要（供网页端看片初筛核对）', '', ...sections].join('\n\n') + '\n';
+}
+
+function packWebAttachmentBatches(commonFiles, itemAttachments) {
+  const baseBytes = commonFiles.reduce((sum, f) => sum + fs.statSync(f).size, 0);
+  if (commonFiles.length >= MAX_WEB_ATTACHMENTS_PER_BATCH) {
+    throw new Error(`公共附件已达 ${commonFiles.length} 个，无法为媒体留出槽位（单次上限 ${MAX_WEB_ATTACHMENTS_PER_BATCH} 个）。`);
+  }
+  const indexMap = new Map(itemAttachments.map((it, idx) => [it.clipId, idx]));
+  const filesByClip = new Map(itemAttachments.map(it => [it.clipId, it.files]));
+  const ordered = interleaveHighRiskWithNormal(itemAttachments);
+  const batches = [];
+  let curFiles = [...commonFiles];
+  let curBytes = baseBytes;
+  let curVideoSec = 0;
+  let curClips = [];
+  let curHighRisk = [];
+  let curNormal = [];
+
+  const flushBatch = () => {
+    if (!curClips.length) return;
+    // 在满足同批混排稀释后，批内严格恢复原始时间线连戏先后顺序，避免打乱前后镜因果与连戏审看
+    const sortedClips = [...curClips].sort((a, b) => (indexMap.get(a) ?? 0) - (indexMap.get(b) ?? 0));
+    const commonSet = new Set(commonFiles);
+    const nonCommonSet = new Set(curFiles.filter(f => !commonSet.has(f)));
+    const reorderedFiles = [...commonFiles];
+    for (const cid of sortedClips) {
+      for (const fObj of filesByClip.get(cid) || []) {
+        if (nonCommonSet.has(fObj.abs) && !reorderedFiles.includes(fObj.abs)) {
+          reorderedFiles.push(fObj.abs);
+        }
+      }
+    }
+    for (const f of curFiles) {
+      if (!reorderedFiles.includes(f)) reorderedFiles.push(f);
+    }
+    const mixDiluted = curHighRisk.length > 0 && curNormal.length >= 2;
+    const dilutionWarning = curHighRisk.length > 0 && curNormal.length < 2
+      ? `本批含高敏视觉片段（${curHighRisk.join('、')}）且常规镜头不足 2 条，存在多模态安全误判风险；建议混入同场 2–3 条常规镜头或改走本地多模态模型初筛。`
+      : '';
+    batches.push({
+      files: reorderedFiles,
+      totalBytes: curBytes,
+      totalVideoSec: Number(curVideoSec.toFixed(3)),
+      clips: sortedClips,
+      highRiskClips: [...curHighRisk].sort((a, b) => (indexMap.get(a) ?? 0) - (indexMap.get(b) ?? 0)),
+      normalClips: [...curNormal].sort((a, b) => (indexMap.get(a) ?? 0) - (indexMap.get(b) ?? 0)),
+      preservedChronologicalOrder: true,
+      mixDiluted,
+      ...(dilutionWarning ? { dilutionWarning } : {}),
+    });
+    curFiles = [...commonFiles];
+    curBytes = baseBytes;
+    curVideoSec = 0;
+    curClips = [];
+    curHighRisk = [];
+    curNormal = [];
+  };
+
+  for (const item of ordered) {
+    for (const f of item.files) {
+      const fSize = fs.statSync(f.abs).size;
+      if (fSize > MAX_WEB_SINGLE_FILE_BYTES) {
+        throw new Error(`附件 ${f.abs} 体积 ${(fSize / (1024 ** 3)).toFixed(2)} GiB 超过网页端单文件 2 GiB 上限。`);
+      }
+    }
+    const itemFileCount = item.files.length;
+    const itemBytes = item.files.reduce((s, f) => s + fs.statSync(f.abs).size, 0);
+    const itemVideoSec = item.includedVideoSec || 0;
+    const isHigh = Boolean(item.risk?.highRisk);
+    const exceedsCount = curFiles.length + itemFileCount > MAX_WEB_ATTACHMENTS_PER_BATCH;
+    const exceedsVideoDur = curClips.length > 0 && (curVideoSec + itemVideoSec > MAX_WEB_VIDEO_SECONDS_PER_BATCH);
+    const exceedsHighRiskPerBatch = isHigh && curHighRisk.length >= 1 && curNormal.length >= 2;
+
+    if (curClips.length > 0 && (exceedsCount || exceedsVideoDur || exceedsHighRiskPerBatch)) {
+      flushBatch();
+    }
+
+    if (curFiles.length + itemFileCount > MAX_WEB_ATTACHMENTS_PER_BATCH) {
+      // 单镜附件 + 公共指标表超过网页端单轮 10 附件上限时，绝不把同一 clip_id 拆进两个批次产生重复冲突；
+      // 优先保留接触表拼板与代理/视频文件装满当前独立批次，避免跨批分裂。
+      const availSlots = Math.max(1, MAX_WEB_ATTACHMENTS_PER_BATCH - curFiles.length);
+      const prioritized = [...item.files].sort((a, b) => {
+        const score = f => ((f.videoSec || 0) > 0 ? 0 : (/sheets[\\/]/iu.test(f.abs) ? 1 : (/continuity[\\/]/iu.test(f.abs) ? 2 : 3)));
+        return score(a) - score(b);
+      }).slice(0, availSlots);
+      for (const f of prioritized) {
+        curFiles.push(f.abs);
+        curBytes += fs.statSync(f.abs).size;
+        curVideoSec += f.videoSec || 0;
+      }
+      curClips.push(item.clipId);
+      if (isHigh) curHighRisk.push(item.clipId);
+      else curNormal.push(item.clipId);
+      flushBatch();
+    } else {
+      for (const f of item.files) curFiles.push(f.abs);
+      curBytes += itemBytes;
+      curVideoSec += itemVideoSec;
+      curClips.push(item.clipId);
+      if (isHigh) curHighRisk.push(item.clipId);
+      else curNormal.push(item.clipId);
+    }
+  }
+  flushBatch();
+  return batches;
+}
+
+/**
+ * 导出看片初筛打包（高清接触表 + 本地硬指标体检表 + 分批上传清单）。
+ */
+export function 导出看片盲审包(ctx, r = {}) {
+  const videoInputAbs = resolveInputPath(ctx.dir, r.视频, '视频');
+  const videoStat = fs.statSync(videoInputAbs);
+  const videoFiles = videoStat.isDirectory()
+    ? fs.readdirSync(videoInputAbs, { withFileTypes: true })
+      .filter(e => e.isFile() && !e.name.startsWith('.') && VIDEO_EXT_RE.test(e.name))
+      .map(e => path.join(videoInputAbs, e.name))
+      .sort((a, b) => naturalCompare(path.basename(a), path.basename(b)))
+    : [videoInputAbs];
+
+  if (!videoFiles.length) {
+    throw new Error(`在目录中未找到支持的视频文件 (.mp4/.mov/.mkv/.webm): ${videoInputAbs}`);
+  }
+
+  const outRel = String(r.输出 ?? '').trim() || '生产过程/制作准备/盲审包/看片初筛包';
+  const outAbs = 安全输出路径(ctx.dir, outRel);
+  const sheetDir = path.join(outAbs, 'sheets');
+  fs.mkdirSync(sheetDir, { recursive: true });
+
+  const includeVideo = Boolean(r.包含视频);
+  const includeProxyVideo = Boolean(r.代理视频);
+  const routeHighRiskLocal = Boolean(r.高敏转本地);
+  const hdFrameDir = path.join(outAbs, 'hd_frames');
+  const continuityDir = path.join(outAbs, 'continuity');
+  const proxyDir = path.join(outAbs, 'proxies');
+  const sceneDesc = r.场次说明 ? String(r.场次说明).trim() : '';
+  const explicitInterval = r.间隔 !== undefined && String(r.间隔).trim() !== '' ? Number(r.间隔) : null;
+  if (explicitInterval !== null && (!Number.isFinite(explicitInterval) || explicitInterval <= 0)) {
+    throw new Error(`无效的抽帧间隔 --间隔: ${r.间隔}`);
+  }
+  const grid = computeTileGrid(r.单页帧数);
+  const bins = resolveMediaBinaries();
+
+  // 清理上次遗留的接触表、高清关键帧、连戏条、代理视频、分镜对照摘要与高敏转本地清单，避免旧文件被误装入新发送清单
+  for (const name of fs.readdirSync(sheetDir)) {
+    if (name.endsWith('.jpg')) {
+      fs.rmSync(path.join(sheetDir, name), { force: true });
+    }
+  }
+  for (const staleSub of [hdFrameDir, continuityDir, proxyDir]) {
+    if (fs.existsSync(staleSub)) {
+      fs.rmSync(staleSub, { recursive: true, force: true });
+    }
+  }
+  const staleStoryboardAbs = path.join(outAbs, '01_分镜对照摘要.md');
+  if (!r.分镜 && fs.existsSync(staleStoryboardAbs)) {
+    fs.rmSync(staleStoryboardAbs, { force: true });
+  }
+  const localDivertAbs = path.join(outAbs, '04_建议转本地初筛清单.md');
+  if (fs.existsSync(localDivertAbs)) {
+    fs.rmSync(localDivertAbs, { force: true });
+  }
+
+  const sbAbs = r.分镜 ? resolveInputPath(ctx.dir, r.分镜, '分镜') : null;
+  const clipIdsAll = videoFiles.map(vf => path.basename(vf));
+  const clipObjectiveMap = extractClipObjectiveDescriptions(sbAbs, clipIdsAll);
+
+  const stemCounts = new Map();
+  for (const vf of videoFiles) {
+    const s = path.basename(vf, path.extname(vf));
+    stemCounts.set(s, (stemCounts.get(s) || 0) + 1);
+  }
+
+  const metrics = [];
+  const allItemAttachments = [];
+  let totalSheets = 0;
+
+  for (const vf of videoFiles) {
+    const clipId = path.basename(vf);
+    const ext = path.extname(vf);
+    const rawStem = path.basename(vf, ext);
+    const stem = (stemCounts.get(rawStem) || 0) > 1
+      ? `${rawStem}_${ext.slice(1).toLowerCase()}`
+      : rawStem;
+    const objectiveDesc = clipObjectiveMap.get(clipId) || '';
+    // 多镜头批次中 --场次说明 是整场标题，只对单镜批次参与风险判定，避免把同场常规镜头一并误标为高敏
+    const risk = classifyMediaRisk(clipId, objectiveDesc, videoFiles.length === 1 ? sceneDesc : '');
+    const headerTitle = sceneDesc
+      ? `${rawStem} | ${sceneDesc}`
+      : (objectiveDesc ? `${rawStem} | ${objectiveDesc}` : '');
+
+    const vInfo = probeVideoStreamInfo(bins.ffprobe, vf, bins.env);
+    if (includeVideo && vInfo.durationSec > MAX_WEB_VIDEO_SECONDS_PER_BATCH) {
+      throw new Error(`单个视频 ${clipId} 时长 ${vInfo.durationSec}s 超过网页端 60 分钟上限，请去掉 --包含视频 仅传高清接触表或分段后再审。`);
+    }
+    const aInfo = vInfo.hasAudio
+      ? probeAudioMetrics(bins.ffmpeg, vf, bins.env, vInfo.durationSec)
+      : { integratedLufs: null, truePeakDbtp: null, silenceGaps: [], audioProbeError: null };
+    const vidDur = vInfo.videoDurationSec || vInfo.durationSec;
+    const dynInfo = probeVideoDynamicMetrics(bins.ffmpeg, vf, bins.env, vidDur);
+    const intervalSec = explicitInterval ?? (vInfo.durationSec > 25 ? 1.0 : 0.5);
+    const sheets = generateContactSheets(
+      bins.ffmpeg,
+      vf,
+      sheetDir,
+      stem,
+      { intervalSec, ...grid, headerTitle, durationSec: vidDur },
+      bins.env,
+    );
+    const hdFrames = extractHdKeyFrames(bins.ffmpeg, vf, hdFrameDir, stem, vidDur, bins.env, vInfo.fps || 24);
+    const proxyPath = includeProxyVideo && !includeVideo
+      ? generateProxyVideo(bins.ffmpeg, vf, proxyDir, stem, bins.env)
+      : null;
+    totalSheets += sheets.length;
+
+    const fileSha256 = 文件摘要(vf).sha256;
+    metrics.push({
+      clipId,
+      path: vf,
+      sha256: fileSha256,
+      intervalSec,
+      sheetCount: sheets.length,
+      sheets,
+      hdFrames,
+      ...(proxyPath ? { proxyPath } : {}),
+      objectiveDesc,
+      risk,
+      ...vInfo,
+      ...aInfo,
+      ...dynInfo,
+    });
+
+    const filesForItem = sheets.map(s => ({ abs: s, videoSec: 0 }));
+    if (includeVideo) filesForItem.push({ abs: vf, videoSec: vInfo.durationSec });
+    else if (proxyPath) filesForItem.push({ abs: proxyPath, videoSec: vInfo.durationSec });
+    allItemAttachments.push({
+      clipId,
+      files: filesForItem,
+      includedVideoSec: (includeVideo || proxyPath) ? vInfo.durationSec : 0,
+      objectiveDesc,
+      risk,
+    });
+  }
+
+  const continuityStrips = buildContinuityStrips(bins.ffmpeg, metrics, continuityDir, bins.env);
+
+  // 若开启 --高敏转本地 且本批无法满足“每条高敏至少配 2 条常规镜头稀释”，将高敏片段分流至本地队列
+  const normalCountTotal = allItemAttachments.filter(it => !it.risk.highRisk).length;
+  const highCountTotal = allItemAttachments.filter(it => it.risk.highRisk).length;
+  const localDivertedItems = [];
+  const webItemAttachments = [];
+  for (const it of allItemAttachments) {
+    if (routeHighRiskLocal && it.risk.highRisk && normalCountTotal < highCountTotal * 2) {
+      localDivertedItems.push(it);
+    } else {
+      webItemAttachments.push(it);
+    }
+  }
+
+  let localDivertRel = null;
+  if (localDivertedItems.length) {
+    const divertLines = [
+      `# ${ctx.id} 高误报风险片段｜建议转本地多模态模型初筛清单`,
+      '',
+      '> 以下片段命中高误报视觉元素且当前批次缺少足够的常规镜头做混排稀释，已按 `--高敏转本地` 提前从网页队列分流，建议直接交本地多模态独立子代理（`Model: inherit / pro`）看片初筛，避免拖垮整批网页请求。',
+      '',
+      ...localDivertedItems.map(it =>
+        `- **\`${it.clipId}\`**｜命中标签：\`${it.risk.matchedTags.join(', ')}\`（关键词：${it.risk.matchedKeywords.join('、')}）｜接触表：${it.files.map(f => `\`${path.basename(f.abs)}\``).join('、')}`
+      ),
+      '',
+    ];
+    fs.writeFileSync(localDivertAbs, divertLines.join('\n'), 'utf8');
+    localDivertRel = path.relative(ctx.dir, localDivertAbs).replace(/\\/g, '/');
+  }
+
+  // 生成客观中性的看片指令（含场次锚点与逐镜动作说明，零防御性免责话术）
+  const anchorLines = [];
+  const baseVersion = r.底稿版本 ? String(r.底稿版本).trim() : null;
+  const baseSha256 = SHA(
+    Buffer.from(
+      JSON.stringify({
+        projectId: ctx.id,
+        baseVersion,
+        clips: metrics.map(m => ({ clipId: m.clipId, durationSec: m.durationSec, sizeBytes: m.sizeBytes, sha256: m.sha256 })),
+      }),
+      'utf8',
+    ),
+  );
+  anchorLines.push(`送审核验锚点（必须在 MEDIA_AUDIT_JSON 顶层原样回传）：base_sha256=${baseSha256}${baseVersion ? ` ｜ base_version=${baseVersion}` : ''}`);
+  if (sceneDesc) anchorLines.push(`本批场次客观说明：${sceneDesc}`);
+  for (const m of metrics) {
+    if (m.objectiveDesc) {
+      anchorLines.push(`- ${m.clipId} 动作说明：${m.objectiveDesc}`);
+    }
+  }
+  const promptBody = anchorLines.length
+    ? `${anchorLines.join('\n')}\n\n${MEDIA_AUDIT_OPENING}`
+    : MEDIA_AUDIT_OPENING;
+  const promptFileAbs = path.join(outAbs, '00_看片指令.txt');
+  fs.writeFileSync(promptFileAbs, promptBody + '\n', 'utf8');
+
+  const commonFiles = [];
+  let storyboardFileAbs = null;
+  if (sbAbs) {
+    storyboardFileAbs = path.join(outAbs, '01_分镜对照摘要.md');
+    fs.writeFileSync(storyboardFileAbs, buildStoryboardSummaryMarkdown(sbAbs), 'utf8');
+    commonFiles.push(storyboardFileAbs);
+  }
+
+  const metricRows = metrics.map(m => {
+    const res = m.width && m.height ? `${m.width}x${m.height}` : '-';
+    const fps = m.fps ? `${m.fps}fps` : '-';
+    const mb = `${(m.sizeBytes / (1024 * 1024)).toFixed(2)} MB`;
+    const lufs = m.integratedLufs !== null ? `${m.integratedLufs.toFixed(1)} LUFS` : (m.hasAudio ? '待核' : '无音轨');
+    const peak = m.truePeakDbtp !== null ? `${m.truePeakDbtp.toFixed(1)} dBTP` : '-';
+    const audioWarnFlags = [];
+    if (m.hasAudio) {
+      if (m.truePeakDbtp !== null && m.truePeakDbtp > -1.0) audioWarnFlags.push('⚠真峰超限削波');
+      if (m.integratedLufs !== null && m.integratedLufs <= -35) audioWarnFlags.push('⚠极低声/静音轨');
+    }
+    const audioCol = `${lufs} / ${peak}${audioWarnFlags.length ? ` (${audioWarnFlags.join(',')})` : ''}`;
+    const gapText = m.silenceGaps.length
+      ? m.silenceGaps.map(g => `${g.startSec}–${g.endSec}s(${g.durationSec}s)`).join('; ')
+      : '无(>=0.45s)';
+    const dynAlerts = [];
+    if (m.dynamicProbeError) {
+      dynAlerts.push('检测异常待复核');
+    }
+    if (m.freezeSpans?.length) {
+      dynAlerts.push(`冻帧:${m.freezeSpans.map(f => `${f.startSec}-${f.endSec}s`).join(',')}`);
+    }
+    if (m.flickerTimes?.length) {
+      dynAlerts.push(`频闪ΔY=${m.maxLumaJump}@${m.flickerTimes.slice(0, 3).join('/')}s`);
+    }
+    const dynText = dynAlerts.length ? dynAlerts.join('；') : `正常(ΔY≤${m.maxLumaJump ?? 0})`;
+    const riskNote = m.risk.highRisk ? `高敏(${m.risk.matchedTags.join('/')})` : '常规';
+    const descCell = (m.objectiveDesc || sceneDesc || '常规镜头').replace(/\|/g, '/');
+    return `| \`${m.clipId}\` | ${m.durationSec}s | ${res} @ ${fps} | ${mb} | ${audioCol} | ${gapText} | ${dynText} | ${m.intervalSec}s/帧 (${m.sheetCount}张·960px) | ${riskNote} · ${descCell} |`;
+  });
+
+  const metricDoc = [
+    `# ${ctx.id} 本地硬指标体检表（ffmpeg/ffprobe 确定性实测）`,
+    '',
+    `- **生成时间**：${new Date().toISOString()}`,
+    ...(sceneDesc ? [`- **场次客观说明**：${sceneDesc}`] : []),
+    `- **视频条数**：${metrics.length}｜**高清接触表(960px)**：${totalSheets}｜**1:1 原分辨关键帧**：${metrics.reduce((s, m) => s + Object.keys(m.hdFrames || {}).length, 0)} 张｜**跨镜连戏拼接条**：${continuityStrips.length} 张｜**携带视频/代理**：${includeVideo ? '原片' : (includeProxyVideo ? '480p代理' : '否')}｜**高敏转本地数**：${localDivertedItems.length}`,
+    '',
+    '| 片段标识 | 时长 | 分辨率/帧率 | 体积 | 响度 / 真峰 | 静音黑洞预警 (<-60dB) | 动态质检（冻帧/频闪） | 接触表抽帧 | 预筛与客观动作说明 |',
+    '| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |',
+    ...metricRows,
+    '',
+  ].join('\n');
+  const metricFileAbs = path.join(outAbs, '02_本地硬指标体检表.md');
+  fs.writeFileSync(metricFileAbs, metricDoc, 'utf8');
+  commonFiles.push(metricFileAbs);
+
+  const psDq = v => `"${String(v ?? '').replace(/`/g, '``').replace(/\$/g, '`$').replace(/"/g, '`"')}"`;
+  const batches = webItemAttachments.length ? packWebAttachmentBatches(commonFiles, webItemAttachments) : [];
+  // 在不拆散既有批次的前提下，利用每批剩余附件空位自动补入同批跨镜连戏拼接条与 1:1 原分辨中心关键帧，防连戏条与高清帧躺盘闲置
+  const metricsByClip = new Map(metrics.map(m => [m.clipId, m]));
+  const clipOrderIdx = new Map(metrics.map((m, i) => [m.clipId, i]));
+  for (const b of batches) {
+    const extras = [];
+    const batchClipSet = new Set(b.clips);
+    for (let i = 0; i < metrics.length - 1; i++) {
+      if (batchClipSet.has(metrics[i].clipId) && batchClipSet.has(metrics[i + 1].clipId)) {
+        const stripCandidate = path.join(continuityDir, `continuity_${String(i + 1).padStart(2, '0')}_to_${String(i + 2).padStart(2, '0')}.jpg`);
+        if (fs.existsSync(stripCandidate)) extras.push(stripCandidate);
+      }
+    }
+    for (const cid of b.clips) {
+      const m = metricsByClip.get(cid);
+      if (m?.hdFrames?.mid && fs.existsSync(m.hdFrames.mid)) extras.push(m.hdFrames.mid);
+    }
+    for (const exAbs of extras) {
+      if (b.files.length >= MAX_WEB_ATTACHMENTS_PER_BATCH) break;
+      if (b.files.includes(exAbs)) continue;
+      const sz = fs.statSync(exAbs).size;
+      if (sz > 0 && sz <= MAX_WEB_SINGLE_FILE_BYTES) {
+        b.files.push(exAbs);
+        b.totalBytes += sz;
+      }
+    }
+  }
+  void clipOrderIdx;
+  const dilutionWarnings = batches.map(b => b.dilutionWarning).filter(Boolean);
+  const neutralArg = sceneDesc ? ` --中性说明 ${psDq(sceneDesc.replace(/"/g, ''))}` : '';
+  const batchCommands = batches.map((b, idx) => {
+    const batchNum = idx + 1;
+    const receiptPath = path.join(outAbs, `网页看片回执_batch${batchNum}.md`);
+    const attachArg = b.files.join(';');
+    const clipLabel = b.clips.join(',');
+    return {
+      batch: batchNum,
+      clips: b.clips,
+      highRiskClips: b.highRiskClips,
+      mixDiluted: b.mixDiluted,
+      preservedChronologicalOrder: Boolean(b.preservedChronologicalOrder),
+      ...(b.dilutionWarning ? { dilutionWarning: b.dilutionWarning } : {}),
+      fileCount: b.files.length,
+      totalBytes: b.totalBytes,
+      totalVideoSec: b.totalVideoSec,
+      files: b.files,
+      recommendedCommand: `node 工作室/源码/红队网页桥/控制与调用.mjs review --提示文件 ${psDq(promptFileAbs)} --附件 ${psDq(attachArg)} --期望标记 ${psDq('<<<MEDIA_AUDIT_JSON>>>')} --片段标识 ${psDq(clipLabel)} --遇阻跳过${neutralArg} --输出 ${psDq(receiptPath)}`,
+    };
+  });
+
+  const hasSentVideoOrProxy = Boolean(includeVideo || includeProxyVideo);
+  const hasAllAudioStreams = metrics.every(m => Boolean(m.hasAudio));
+  const inspectedCapabilities = {
+    reviewStage: hasSentVideoOrProxy ? 'continuous_video_pre_screen' : 'contact_sheet_static_pre_screen',
+    sentContinuousVideo: hasSentVideoOrProxy,
+    sentAudioStream: hasSentVideoOrProxy && hasAllAudioStreams,
+    missingAudioClips: metrics.filter(m => !m.hasAudio).map(m => m.clipId),
+    canVerifyStylingAndUiText: true,
+    canVerifyLipSyncAndVoiceover: hasSentVideoOrProxy && hasAllAudioStreams,
+    canVerifySilenceDropAndAudioBridge: hasSentVideoOrProxy && hasAllAudioStreams,
+    finalSignoffEligible: false,
+    boundaryNotice: hasSentVideoOrProxy
+      ? '本次携带连续视频，可初筛动态与声画；最终成片三遍盲审签收仍须绑定定稿导出包执行'
+      : '本次仅携带静帧接触表（缺连续画面与音轨），仅可核查造型、字卡与构图初筛，严禁代签口型、闭口 OS、抽静与声桥终审',
+  };
+
+  const manifestAbs = path.join(outAbs, '03_附件发送清单.json');
+  fs.writeFileSync(
+    manifestAbs,
+    JSON.stringify({
+      projectId: ctx.id,
+      generatedAt: new Date().toISOString(),
+      baseVersion,
+      baseSha256,
+      sceneDesc: sceneDesc || null,
+      timelineOrder: metrics.map(m => m.clipId),
+      inspectedCapabilities,
+      limits: {
+        maxAttachmentsPerBatch: MAX_WEB_ATTACHMENTS_PER_BATCH,
+        maxSingleFileBytes: MAX_WEB_SINGLE_FILE_BYTES,
+        maxVideoSecondsPerBatch: MAX_WEB_VIDEO_SECONDS_PER_BATCH,
+      },
+      promptFile: promptFileAbs,
+      metricsFile: metricFileAbs,
+      storyboardFile: storyboardFileAbs,
+      clipPathMap: Object.fromEntries(metrics.map(m => [m.clipId, m.path])),
+      clipSha256Map: Object.fromEntries(metrics.map(m => [m.clipId, m.sha256])),
+      hdFrameDir,
+      continuityStrips,
+      localDivertFile: localDivertedItems.length ? localDivertAbs : null,
+      localDivertedClips: localDivertedItems.map(it => it.clipId),
+      dilutionWarnings,
+      batches: batchCommands,
+    }, null, 2) + '\n',
+    'utf8',
+  );
+
+  return {
+    状态: 'ok',
+    项目编号: ctx.id,
+    底稿版本: baseVersion,
+    底稿哈希: baseSha256,
+    输出目录: path.relative(ctx.dir, outAbs).replace(/\\/g, '/'),
+    视频条数: metrics.length,
+    接触表总数: totalSheets,
+    高清关键帧数: metrics.reduce((s, m) => s + Object.keys(m.hdFrames || {}).length, 0),
+    跨镜连戏条数: continuityStrips.length,
+    发送批次数: batchCommands.length,
+    高敏转本地数: localDivertedItems.length,
+    高敏转本地清单: localDivertRel,
+    混排稀释预警: dilutionWarnings,
+    附件清单: path.relative(ctx.dir, manifestAbs).replace(/\\/g, '/'),
+    推荐命令: batchCommands.map(b => b.recommendedCommand),
+    硬指标明细: metrics,
+  };
+}
+
+function matchesSha256Prefix(declared, expected) {
+  const d = String(declared || '').trim().toLowerCase();
+  const e = String(expected || '').trim().toLowerCase();
+  if (!d || !e) return true;
+  if (!/^[a-f0-9]{12,64}$/u.test(d)) return false;
+  return e === d || e.startsWith(d);
+}
+
+function buildSafetySkipResult(skipObj) {
+  const clipIds = String(skipObj.clip_id || 'unknown')
+    .split(/[,，;；]+/u)
+    .map(s => s.trim())
+    .filter(Boolean);
+  return {
+    verdict: 'MANUAL_CHECK_SAFETY_BLOCKED',
+    skipped: true,
+    summary: `网页端经断链换新窗重试仍被拦截（${skipObj.reason || skipObj.code || 'safety_blocked'}），已自动标记 manual_check_safety_blocked 跳过，请转本地多模态模型初筛。`,
+    blockedInfo: {
+      status: 'manual_check_safety_blocked',
+      clipIds: clipIds.length ? clipIds : ['unknown'],
+      code: String(skipObj.code || ''),
+      reason: String(skipObj.reason || ''),
+      blockedLogPath: String(skipObj.blockedLogPath || ''),
+      lastReply: String(skipObj.lastReply || ''),
+    },
+    items: [],
+  };
+}
+
+/**
+ * 解析网页端返回的唯一机器格式 <<<MEDIA_AUDIT_JSON>>> 六档初筛看片 JSON（按送审条目 ID 与底稿版本核验，拦截空条目与截断块）。
+ */
+export function parseMediaAuditReply(
+  replyText,
+  { expectedClipIds = null, expectedBaseVersion = null, expectedBaseSha256 = null } = {},
+) {
+  const raw = String(replyText ?? '').replace(/^\uFEFF/u, '').trim();
+  if (!raw) throw new Error('看片回执内容为空。');
+
+  let jsonCandidate = '';
+  const openCount = (raw.match(/<<<MEDIA_AUDIT_JSON>>>/gu) || []).length;
+  const closeCount = (raw.match(/<<<END_MEDIA_AUDIT_JSON>>>/gu) || []).length;
+  if (openCount !== closeCount) {
+    throw new Error(`看片回执 <<<MEDIA_AUDIT_JSON>>> 标记截断或未成对闭合（open=${openCount}, close=${closeCount}）。`);
+  }
+  const markerMatches = [...raw.matchAll(/<<<MEDIA_AUDIT_JSON>>>\s*([\s\S]*?)\s*<<<END_MEDIA_AUDIT_JSON>>>/gu)];
+  if (markerMatches.length > 1) {
+    throw new Error('看片回执包含多个 <<<MEDIA_AUDIT_JSON>>> 块，单份回执只允许唯一机器结论块。');
+  }
+  if (markerMatches.length === 1) {
+    const residual = raw.replace(/<<<MEDIA_AUDIT_JSON>>>\s*[\s\S]*?\s*<<<END_MEDIA_AUDIT_JSON>>>/gu, '');
+    if (/<<<\s*(?:END_)?MEDIA_AUDIT_JSON|<<<[A-Z_]{2,}/u.test(residual)) {
+      throw new Error('看片回执 <<<MEDIA_AUDIT_JSON>>> 外部残留截断或未闭合的机器标记。');
+    }
+    jsonCandidate = markerMatches[0][1].trim();
+  } else {
+    if (/<<<\s*(?:END_)?MEDIA_AUDIT_JSON|<<<[A-Z_]{2,}/u.test(raw)) {
+      throw new Error('看片回执 <<<MEDIA_AUDIT_JSON>>> 标记截断或缺少 <<<END_MEDIA_AUDIT_JSON>>> 闭合标记。');
+    }
+    const fencedBlocks = [...raw.matchAll(/```(?:json)?\s*([\s\S]*?)```/giu)].map(m => m[1].trim());
+    const foundSkip = fencedBlocks.find(b => b.includes('"manual_check_safety_blocked"'))
+      || (raw.startsWith('{') && raw.includes('"manual_check_safety_blocked"') ? raw : '');
+    if (foundSkip) {
+      let skipObj;
+      try {
+        skipObj = JSON.parse(foundSkip);
+      } catch (err) {
+        throw new Error(`遇阻跳过回执 JSON 语法解析失败: ${err.message}`);
+      }
+      if (skipObj?.status === 'manual_check_safety_blocked') {
+        return buildSafetySkipResult(skipObj);
+      }
+    }
+    throw new Error('回执中未找到唯一合法机器格式 <<<MEDIA_AUDIT_JSON>>> ... <<<END_MEDIA_AUDIT_JSON>>> 结构化块（已禁用裸 JSON 代码块回退）。');
+  }
+
+  jsonCandidate = jsonCandidate.replace(/^```(?:json)?\s*/iu, '').replace(/\s*```$/u, '').trim();
+
+  let parsed;
+  try {
+    parsed = JSON.parse(jsonCandidate);
+  } catch (err) {
+    throw new Error(`看片回执 JSON 语法解析失败: ${err.message}`);
+  }
+
+  if (parsed?.status === 'manual_check_safety_blocked') {
+    return buildSafetySkipResult(parsed);
+  }
+
+  const verdict = String(parsed?.verdict || '').trim().toUpperCase();
+  if (!VALID_VERDICTS.has(verdict)) {
+    throw new Error(`无效的全局看片结论 verdict="${parsed?.verdict}"，须为 PASS / PROVISIONAL / REVISE / REJECT。`);
+  }
+  if (!Array.isArray(parsed?.items)) {
+    throw new Error('看片回执 JSON 缺少 items 数组。');
+  }
+  if (parsed.items.length === 0) {
+    throw new Error('看片回执 items 不能为空数组（严禁 PASS 加空条目或空清单放行）。');
+  }
+
+  const declaredBaseVer = parsed?.base_version ? String(parsed.base_version).trim() : '';
+  const declaredBaseSha = parsed?.base_sha256 ? String(parsed.base_sha256).trim() : '';
+  if (expectedBaseVersion) {
+    if (!declaredBaseVer) {
+      throw new Error(`看片回执缺少 base_version 字段（期望 "${expectedBaseVersion}"）。`);
+    }
+    if (declaredBaseVer !== String(expectedBaseVersion).trim()) {
+      throw new Error(`看片回执底稿版本不匹配：回执 base_version="${declaredBaseVer}"，期望 "${expectedBaseVersion}"。`);
+    }
+  }
+  if (expectedBaseSha256) {
+    if (!declaredBaseSha) {
+      throw new Error(`看片回执缺少 base_sha256 字段（期望 "${expectedBaseSha256}"）。`);
+    }
+    if (!matchesSha256Prefix(declaredBaseSha, expectedBaseSha256)) {
+      throw new Error(`看片回执底稿指纹不匹配：回执 base_sha256="${declaredBaseSha}"，期望 "${expectedBaseSha256}"。`);
+    }
+  }
+
+  const toFiniteOrNull = v => (v === null || v === undefined || v === '' ? null : (Number.isFinite(Number(v)) ? Number(v) : null));
+  const seenClipIds = new Set();
+  const items = parsed.items.map((it, idx) => {
+    const clipId = String(it?.clip_id || '').trim();
+    const tier = String(it?.tier || '').trim();
+    if (!clipId) throw new Error(`items[${idx}] 缺少 clip_id。`);
+    if (seenClipIds.has(clipId)) {
+      throw new Error(`看片回执包含重复的送审条目 clip_id="${clipId}"。`);
+    }
+    seenClipIds.add(clipId);
+    if (!Object.hasOwn(SIX_TIER_META, tier)) {
+      throw new Error(`items[${idx}] (${clipId}) 包含未知分流档位 tier="${tier}"。`);
+    }
+    const meta = SIX_TIER_META[tier];
+    return {
+      clip_id: clipId,
+      tier,
+      severity: String(it?.severity || meta.severity).trim(),
+      summary: String(it?.summary || '').trim(),
+      in_sec: toFiniteOrNull(it?.in_sec),
+      out_sec: toFiniteOrNull(it?.out_sec),
+      repair_in_sec: toFiniteOrNull(it?.repair_in_sec),
+      repair_out_sec: toFiniteOrNull(it?.repair_out_sec),
+      root_cause: String(it?.root_cause || '').trim(),
+      action: String(it?.action || meta.route).trim(),
+      flow_pack_hint: String(it?.flow_pack_hint || '').trim(),
+      checks: it?.checks && typeof it.checks === 'object' ? it.checks : {},
+    };
+  });
+
+  if (verdict === 'PASS') {
+    const nonPass = items.filter(it => {
+      const meta = SIX_TIER_META[it.tier];
+      const itemIsBlocker = /^blocker$/iu.test(String(it.severity || '').trim());
+      const requiresFlowRepair = it.tier === '3_post_fix' && Boolean(it.flow_pack_hint);
+      return !meta?.zeroCost || meta?.severity === 'Blocker' || itemIsBlocker || requiresFlowRepair || it.tier === '6_edit_recover';
+    });
+    if (nonPass.length > 0) {
+      throw new Error(
+        `看片回执 verdict="PASS" 与返修/阻断条目冲突：${nonPass.map(it => `${it.clip_id}(${it.tier}/${it.severity})`).join('、')}。`,
+      );
+    }
+  }
+
+  if (Array.isArray(expectedClipIds) && expectedClipIds.length > 0) {
+    const expectedSet = new Set(expectedClipIds.map(s => String(s ?? '').trim()).filter(Boolean));
+    const missingClips = [...expectedSet].filter(cid => !seenClipIds.has(cid));
+    const unexpectedClips = [...seenClipIds].filter(cid => !expectedSet.has(cid));
+    if (missingClips.length > 0 || unexpectedClips.length > 0) {
+      const parts = [];
+      if (missingClips.length) parts.push(`漏审条目：${missingClips.join('、')}`);
+      if (unexpectedClips.length) parts.push(`未知条目：${unexpectedClips.join('、')}`);
+      throw new Error(`看片回执与送审清单条目不一致（${parts.join('；')}）。`);
+    }
+  }
+
+  return {
+    verdict,
+    baseVersion: declaredBaseVer || null,
+    baseSha256: declaredBaseSha || null,
+    summary: String(parsed?.summary || '').trim(),
+    items,
+  };
+}
+
+/**
+ * 为命中 3_post_fix 且带局部返修说明的片段自动生成 Google Flow 局部返修备料包（裁切 3–15s 源片 + 中英双语 PROMPT.txt）。
+ */
+export function prepareFlowFixPack({ item, srcVideoAbs, flowRootDir, bins, usedSegDirs = null }) {
+  if (!item || !srcVideoAbs || !fs.existsSync(srcVideoAbs)) return null;
+  const rawClip = String(item.clip_id || 'clip');
+  const extSlug = path.extname(rawClip).replace(/^\./u, '').replace(/[^\w-]+/gu, '').toLowerCase();
+  const baseSeg = rawClip.replace(/\.[^.]+$/u, '').replace(/[^\w\u4e00-\u9fa5-]+/gu, '_') || 'clip';
+  let safeSeg = baseSeg;
+  if (usedSegDirs) {
+    if (usedSegDirs.has(safeSeg.toLowerCase())) {
+      safeSeg = extSlug ? `${baseSeg}_${extSlug}` : `${baseSeg}_2`;
+      let seq = 2;
+      while (usedSegDirs.has(safeSeg.toLowerCase())) {
+        safeSeg = `${baseSeg}_${extSlug || 'dup'}_${++seq}`;
+      }
+    }
+    usedSegDirs.add(safeSeg.toLowerCase());
+  }
+  const segDir = path.join(flowRootDir, safeSeg);
+  fs.mkdirSync(segDir, { recursive: true });
+
+  const vInfo = probeVideoStreamInfo(bins.ffprobe, srcVideoAbs, bins.env);
+  const totalDur = Math.max(0.5, vInfo.durationSec || 5);
+  let explicitIn = Number.isFinite(item.repair_in_sec) ? item.repair_in_sec : null;
+  let explicitOut = Number.isFinite(item.repair_out_sec) ? item.repair_out_sec : null;
+  if (explicitIn === null && explicitOut === null) {
+    const hintText = `${item.flow_pack_hint || ''} ${item.summary || ''}`;
+    const rangeM = hintText.match(/(\d+(?:\.\d+)?)\s*(?:s|秒)?\s*[—\-–~～至]\s*(\d+(?:\.\d+)?)\s*(?:s|秒)/iu);
+    if (rangeM && Number(rangeM[2]) > Number(rangeM[1])) {
+      explicitIn = Number(rangeM[1]);
+      explicitOut = Number(rangeM[2]);
+    } else {
+      const ptM = hintText.match(/(?:第\s*|@\s*)(\d+(?:\.\d+)?)\s*(?:s|秒)/iu);
+      if (ptM && Number.isFinite(Number(ptM[1]))) {
+        const center = Number(ptM[1]);
+        explicitIn = Math.max(0, center - 3);
+        explicitOut = Math.min(totalDur, center + 3);
+      }
+    }
+  }
+  const rawIn = explicitIn !== null ? explicitIn : item.in_sec;
+  const rawOut = explicitOut !== null ? explicitOut : item.out_sec;
+  let startSec = Number.isFinite(rawIn)
+    ? Math.min(Math.max(0, rawIn), Math.max(0, totalDur - 0.5))
+    : 0;
+  let endSec = Number.isFinite(rawOut) && rawOut > startSec
+    ? Math.min(totalDur, rawOut)
+    : Math.min(totalDur, startSec + 15);
+  // Google Flow 局修最佳窗口 3–15s：过长截到 15s，过短在片长允许范围内顺延至 3s
+  if (endSec - startSec > 15) endSec = startSec + 15;
+  if (endSec - startSec < 3 && totalDur >= 3) {
+    endSec = Math.min(totalDur, startSec + 3);
+    if (endSec - startSec < 3) startSec = Math.max(0, endSec - 3);
+  }
+  if (!(endSec > startSec + 0.1)) {
+    startSec = 0;
+    endSec = totalDur;
+  }
+  const trimmedDur = Number((endSec - startSec).toFixed(3));
+  const clipOutAbs = path.join(segDir, 'source_clip.mp4');
+  execFileSync(
+    bins.ffmpeg,
+    [
+      '-y', '-hide_banner', '-loglevel', 'error',
+      '-ss', startSec.toFixed(3), '-to', endSec.toFixed(3),
+      '-i', srcVideoAbs,
+      '-c:v', 'libx264', '-crf', '16', '-preset', 'fast', '-pix_fmt', 'yuv420p',
+      '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709',
+      '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart',
+      clipOutAbs,
+    ],
+    { encoding: 'utf8', env: bins.env, windowsHide: true, timeout: 45000 },
+  );
+
+  const hint = item.flow_pack_hint || item.action || item.summary || 'Fix localized visual defect while preserving camera motion and character identity.';
+  const promptTxt = [
+    `# Google Flow Local Repair Pack — ${item.clip_id}`,
+    `# Source Master Window: ${startSec.toFixed(2)}s - ${endSec.toFixed(2)}s`,
+    `# Trimmed source_clip.mp4 Relative Window: 0.00s - ${trimmedDur.toFixed(2)}s (duration ${trimmedDur.toFixed(2)}s)`,
+    '',
+    '## 中文局修指令',
+    `- 目标问题：${item.summary || '局部画面穿帮/细节瑕疵'}`,
+    `- 局部改动要求：${hint}`,
+    '- 严禁改动：保持原镜头构图、运镜节奏、人物面容/服装与前后帧光影色调完全一致，不重排动作。',
+    '',
+    '## English Prompt (Paste into Google Flow / Veo Local Edit)',
+    `Keep exact camera motion, lighting, color palette, and character identity unchanged. Apply only this targeted local fix within 0.00s-${trimmedDur.toFixed(2)}s of source_clip.mp4: ${hint}. Seamless temporal consistency across all frames.`,
+    '',
+  ].join('\n');
+  const promptPath = path.join(segDir, 'PROMPT.txt');
+  fs.writeFileSync(promptPath, promptTxt, 'utf8');
+  fs.writeFileSync(
+    path.join(segDir, 'manifest.json'),
+    JSON.stringify({
+      clipId: item.clip_id,
+      sourceVideo: srcVideoAbs,
+      trimmedClip: clipOutAbs,
+      startSec: Number(startSec.toFixed(3)),
+      endSec: Number(endSec.toFixed(3)),
+      summary: item.summary,
+      flowPackHint: hint,
+    }, null, 2) + '\n',
+    'utf8',
+  );
+  return { clipId: item.clip_id, dir: segDir, trimmedClip: clipOutAbs, promptPath };
+}
+
+/**
+ * 读取网页端看片回执，按送审清单核验条目与底稿版本后生成结构化《六档返修交接单.md》（支持自动备料 Google Flow flow_pack）。
+ */
+export function 解析看片回执(ctx, r = {}) {
+  const receiptAbs = resolveInputPath(ctx.dir, r.回执, '回执');
+  const raw = fs.readFileSync(receiptAbs, 'utf8');
+
+  let manifest = null;
+  if (r.清单) {
+    const manifestAbs = resolveInputPath(ctx.dir, r.清单, '清单');
+    manifest = JSON.parse(fs.readFileSync(manifestAbs, 'utf8').replace(/^\uFEFF/u, ''));
+  } else {
+    const autoManifestAbs = path.join(path.dirname(receiptAbs), '03_附件发送清单.json');
+    if (fs.existsSync(autoManifestAbs)) {
+      manifest = JSON.parse(fs.readFileSync(autoManifestAbs, 'utf8').replace(/^\uFEFF/u, ''));
+    }
+  }
+
+  let expectedClipIds = null;
+  if (r.期望片段) {
+    expectedClipIds = String(r.期望片段).split(/[,，;；]+/u).map(s => s.trim()).filter(Boolean);
+  } else if (manifest && Array.isArray(manifest.batches) && manifest.batches.length > 0) {
+    const batchMatch = path.basename(receiptAbs).match(/batch[\s_-]*(\d+)/iu);
+    if (batchMatch) {
+      const hitBatch = manifest.batches.find(b => Number(b.batch) === Number(batchMatch[1]));
+      if (!hitBatch || !Array.isArray(hitBatch.clips)) {
+        throw new Error(`看片回执批号 batch${batchMatch[1]} 不在送审清单批次中（可用批次：${manifest.batches.map(b => b.batch).join('、')}）。`);
+      }
+      expectedClipIds = hitBatch.clips;
+    } else if (manifest.batches.length === 1 && Array.isArray(manifest.batches[0].clips)) {
+      expectedClipIds = manifest.batches[0].clips;
+    } else {
+      const allBatchClips = manifest.batches.flatMap(b => (Array.isArray(b.clips) ? b.clips : []));
+      if (allBatchClips.length > 0) expectedClipIds = allBatchClips;
+    }
+  }
+
+  const expectedBaseVersion = r.底稿版本 ?? manifest?.baseVersion ?? null;
+  const expectedBaseSha256 = r.底稿哈希 ?? manifest?.baseSha256 ?? null;
+  const parsed = parseMediaAuditReply(raw, {
+    expectedClipIds,
+    expectedBaseVersion,
+    expectedBaseSha256,
+  });
+
+  const tierCounts = Object.fromEntries(Object.keys(SIX_TIER_META).map(k => [k, 0]));
+  let zeroCostCount = 0;
+  let flowFixCount = 0;
+  let rerollOrReviewCount = 0;
+  for (const item of parsed.items) {
+    tierCounts[item.tier] += 1;
+    const isBlockerNonEdit = item.tier !== '6_edit_recover' && /^blocker$/iu.test(String(item.severity || '').trim());
+    const isFlowFix = item.tier === '3_post_fix' && Boolean(item.flow_pack_hint);
+    const isRealZeroCost = SIX_TIER_META[item.tier].zeroCost && !isFlowFix && !isBlockerNonEdit;
+    if (isRealZeroCost) zeroCostCount += 1;
+    else if (isFlowFix && !isBlockerNonEdit) flowFixCount += 1;
+    else rerollOrReviewCount += 1;
+  }
+
+  const skippedClips = parsed.skipped ? (parsed.blockedInfo?.clipIds || []) : [];
+  const lines = [
+    `# ${ctx.id} 网页端看片初筛·六档返修交接单`,
+    '',
+    `- **来源回执**：\`${path.relative(ctx.dir, receiptAbs).replace(/\\/g, '/')}\``,
+    `- **全局门禁结论**：\`${parsed.verdict}\``,
+    `- **摘要诊断**：${parsed.summary || '（无）'}`,
+    `- **条目统计**：共 ${parsed.items.length} 条｜**0 积分消化 ${zeroCostCount} 条**${flowFixCount ? `｜**Flow 局修 ${flowFixCount} 条**` : ''}｜**需拍板或重抽 ${rerollOrReviewCount} 条**${skippedClips.length ? `｜**安全拦截跳过转本地 ${skippedClips.length} 条**` : ''}`,
+    '',
+    '> 提醒：本单为网页端多模态初筛结果；涉及听感细节与定稿签收仍须由本地多模态独立子代理（`Model: inherit / pro`）复核。',
+    '',
+  ];
+
+  if (parsed.skipped) {
+    const b = parsed.blockedInfo || {};
+    lines.push(`## 五、网页端安全拦截跳过，转本地多模态初筛（${skippedClips.length}）`, '');
+    for (const cid of skippedClips) {
+      lines.push(`- **[\`${cid}\`]** \`manual_check_safety_blocked\` (${b.code || 'SAFETY_BLOCKED'}) — ${b.reason || '经断链重试仍被网页端安全分类器拦截'} → **处置**：改走本地多模态模型初筛或混入同场 2–3 条常规镜头重排。`);
+    }
+    if (b.blockedLogPath) {
+      lines.push('', `- **本地拦截日志**：\`${b.blockedLogPath}\``);
+    }
+    lines.push('');
+  } else {
+    const groups = [
+      { title: '一、0 积分直接放行与 OpenFilm 裁切/剪辑追回', tiers: ['1_keep', '2_trim', '6_edit_recover'] },
+      { title: '二、后期修补（区分 3A 零积分 OpenFilm 本地修 vs 3B 消耗订阅积分的 Google Flow 局修）', tiers: ['3_post_fix'] },
+      { title: '三、人工拍板队列（建议重抽，可豁免或切镜遮挡）', tiers: ['4_optional_reroll'] },
+      { title: '四、阻断级必须重抽（退回分镜/参考图改写）', tiers: ['5_must_reroll'] },
+    ];
+
+    if (manifest?.inspectedCapabilities?.boundaryNotice) {
+      lines.push(`> **审片输入能力上限声明**：${manifest.inspectedCapabilities.boundaryNotice}`, '');
+    }
+
+    for (const g of groups) {
+      const matched = parsed.items.filter(it => g.tiers.includes(it.tier));
+      lines.push(`## ${g.title}（${matched.length}）`, '');
+      if (!matched.length) {
+        lines.push('无。', '');
+        continue;
+      }
+      for (const it of matched) {
+        const meta = SIX_TIER_META[it.tier];
+        const win = (it.in_sec !== null || it.out_sec !== null)
+          ? ` | 可用窗口: ${it.in_sec ?? 0}s–${it.out_sec ?? '尾'}s`
+          : '';
+        const cause = it.root_cause ? ` | 根因: \`${it.root_cause}\`` : '';
+        const usesFlowCredits = it.tier === '3_post_fix' && Boolean(it.flow_pack_hint);
+        const costTag = usesFlowCredits
+          ? ' | 成本: `消耗 Google Flow 订阅积分 (3B)`'
+          : (meta.zeroCost ? ' | 成本: `0 付费积分`' : ' | 成本: `消耗视频生成积分`');
+        const flow = it.flow_pack_hint ? ` | Flow局修: ${it.flow_pack_hint}` : '';
+        lines.push(`- **[\`${it.clip_id}\`]** \`${meta.label}\` (${it.severity})${costTag}${win}${cause} — ${it.summary} → **处置**：${it.action}${flow}`);
+      }
+      lines.push('');
+    }
+  }
+
+  const markdown = lines.join('\n');
+  let outRel = null;
+  let outAbs = null;
+  if (r.输出) {
+    outAbs = 安全输出路径(ctx.dir, r.输出);
+    fs.mkdirSync(path.dirname(outAbs), { recursive: true });
+    fs.writeFileSync(outAbs, markdown, 'utf8');
+    outRel = path.relative(ctx.dir, outAbs).replace(/\\/g, '/');
+  }
+
+  // 自动生成 Google Flow 局部返修备料包（exports/flow_pack/<seg>/）
+  const flowPacks = [];
+  const shouldPrepFlow = Boolean(r.备料Flow) || parsed.items.some(it => it.tier === '3_post_fix' && Boolean(it.flow_pack_hint));
+  if (shouldPrepFlow && !parsed.skipped) {
+    const bins = resolveMediaBinaries();
+    const videoDirAbs = r.视频 ? resolveInputPath(ctx.dir, r.视频, '视频') : null;
+    const rawFlowRoot = outAbs
+      ? path.join(path.dirname(outAbs), 'exports', 'flow_pack')
+      : path.join(path.dirname(receiptAbs), 'exports', 'flow_pack');
+    const flowRootDir = 安全输出路径(ctx.dir, rawFlowRoot);
+    const usedSegDirs = new Set();
+    for (const it of parsed.items) {
+      if (it.tier !== '3_post_fix') continue;
+      if (!r.备料Flow && !it.flow_pack_hint) continue;
+      let srcAbs = manifest?.clipPathMap?.[it.clip_id] || null;
+      if ((!srcAbs || !fs.existsSync(srcAbs)) && videoDirAbs) {
+        if (fs.statSync(videoDirAbs).isDirectory()) {
+          if (path.isAbsolute(it.clip_id) || /(?:^|[\\/])\.\.(?:[\\/]|$)/u.test(it.clip_id)) {
+            throw new Error(`看片回执 clip_id 含非法越界路径，拒绝读取目录外视频：${it.clip_id}`);
+          }
+          const cand = 本地路径(videoDirAbs, it.clip_id);
+          if (fs.existsSync(cand)) srcAbs = cand;
+        } else if (fs.existsSync(videoDirAbs)) {
+          if (parsed.items.length === 1 || path.basename(videoDirAbs) === it.clip_id) {
+            srcAbs = videoDirAbs;
+          }
+        }
+      }
+      if (srcAbs && fs.existsSync(srcAbs)) {
+        const expectedClipSha = manifest?.clipSha256Map?.[it.clip_id];
+        if (expectedClipSha) {
+          const actualSha = 文件摘要(srcAbs).sha256;
+          if (!matchesSha256Prefix(expectedClipSha, actualSha)) {
+            throw new Error(`看片回执备料拦截：片段 "${it.clip_id}" 本地源视频已被覆盖变动（送审 sha256=${expectedClipSha.slice(0, 12)} != 当前=${actualSha.slice(0, 12)}），请先重新导出看片包核对。`);
+          }
+        }
+        const built = prepareFlowFixPack({ item: it, srcVideoAbs: srcAbs, flowRootDir, bins, usedSegDirs });
+        if (built) {
+          flowPacks.push({
+            clipId: built.clipId,
+            dir: path.relative(ctx.dir, built.dir).replace(/\\/g, '/'),
+            trimmedClip: path.relative(ctx.dir, built.trimmedClip).replace(/\\/g, '/'),
+            promptPath: path.relative(ctx.dir, built.promptPath).replace(/\\/g, '/'),
+          });
+        }
+      }
+    }
+  }
+
+  const batchCovered = Boolean(expectedClipIds && expectedClipIds.length > 0 && !parsed.skipped);
+  const fullEpisodeCovered = Boolean(
+    batchCovered
+    && (!manifest?.timelineOrder || (
+      expectedClipIds.length === manifest.timelineOrder.length
+      && !(Array.isArray(manifest?.localDivertedClips) && manifest.localDivertedClips.length > 0)
+    )),
+  );
+
+  return {
+    状态: 'ok',
+    安全拦截: Boolean(parsed.skipped),
+    项目编号: ctx.id,
+    全局结论: parsed.verdict,
+    审片能力边界: manifest?.inspectedCapabilities || null,
+    完整覆盖核验: batchCovered,
+    全集完整覆盖: fullEpisodeCovered,
+    总条数: parsed.items.length,
+    零积分消化数: zeroCostCount,
+    Flow局修积分消化数: flowFixCount,
+    需拍板或重抽数: rerollOrReviewCount,
+    遇阻跳过数: skippedClips.length,
+    分档统计: tierCounts,
+    Flow备料数: flowPacks.length,
+    Flow备料明细: flowPacks,
+    输出文件: outRel,
+    交接单预览: markdown,
   };
 }

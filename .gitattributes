@@ -8,4 +8,21 @@
 *.yaml text eol=lf
 *.html text eol=lf
 *.css text eol=lf
+*.cube text eol=lf
 *.ps1 text eol=crlf
+*.wav binary
+*.mp3 binary
+*.m4a binary
+*.flac binary
+*.ogg binary
+*.mp4 binary
+*.mov binary
+*.mkv binary
+*.webm binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.ttf binary
+*.otf binary
+*.sqlite binary

@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import { execFile, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { 本地路径 } from '../存储.mjs';
+import { 安全输出路径, 本地路径 } from '../存储.mjs';
 
 const execFileAsync = promisify(execFile);
 const REPO_ROOT = fileURLToPath(new URL('../../../', import.meta.url));
@@ -12,16 +12,32 @@ const REPO_ROOT = fileURLToPath(new URL('../../../', import.meta.url));
 /**
  * Resolve a target directory from a project-relative path or an absolute path.
  */
-export function resolveTargetDir(ctx, rawPath, fallbackRel) {
-  if (!rawPath) return 本地路径(ctx.dir, fallbackRel);
-  return path.isAbsolute(rawPath) ? path.resolve(rawPath) : 本地路径(ctx.dir, rawPath);
+export function resolveTargetDir(ctx, rawPath, fallbackRel, { writable = false } = {}) {
+  const cleaned = String(rawPath ?? '').trim();
+  const target = !cleaned ? 本地路径(ctx.dir, fallbackRel)
+    : writable ? 安全输出路径(ctx?.dir, cleaned)
+    : path.isAbsolute(cleaned) ? path.resolve(cleaned) : 本地路径(ctx.dir, cleaned);
+  if (writable) assertOpenFilmWritable(target);
+  return target;
+}
+
+export function assertOpenFilmWritable(projDir) {
+  const target = path.resolve(projDir);
+  if (target.split(/[\\/]/u).some(part => /定稿|正式|冻结快照/u.test(part))) {
+    throw new Error(`OpenFilm 归档工程只读，请使用工作副本：${projDir}`);
+  }
+  for (let dir = target; ; dir = path.dirname(dir)) {
+    if (fs.lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error(`OpenFilm 工程路径经过链接：${dir}`);
+    if (dir === path.dirname(dir)) break;
+  }
+  return target;
 }
 
 /**
  * Return the canonical workspace-wide GPU serial lock file path.
  */
 export function getDefaultGpuLockPath() {
-  return path.join(REPO_ROOT, '工作室', '缓存', '.gpu-render.lock');
+  return path.join(REPO_ROOT, '工作室', '缓存', '临时文件', '.gpu-render.lock');
 }
 
 const DEFAULT_RUNTIME_FFMPEG_DIR = process.env.OPENFILM_FFMPEG_DIR || 'D:\\openfilm\\resources\\runtime\\ffmpeg';
@@ -45,14 +61,23 @@ export function resolveMediaBinaries(overrides = {}) {
     ? `${runtimeDir}${pathSep}${process.env.PATH || ''}`
     : (process.env.PATH || '');
 
+  const openfilmPkgSpec = overrides.openfilmPkgSpec || process.env.OPENFILM_PKG_SPEC || 'openfilm@0.5.5';
+  const nodeDir = path.dirname(process.execPath);
+  const npxCliJs = path.join(nodeDir, 'node_modules', 'npm', 'bin', 'npx-cli.js');
+  const hasDirectNpxCli = process.platform === 'win32' && fs.existsSync(npxCliJs);
   return {
     runtimeDir,
     ffmpeg,
     ffprobe,
     topazFfmpeg,
     topazModelsDir,
-    openfilmCmd: overrides.openfilmCmd ?? (process.platform === 'win32' ? 'cmd' : 'npx'),
-    openfilmArgsPrefix: overrides.openfilmArgsPrefix ?? (process.platform === 'win32' ? ['/c', 'npx', '-y', 'openfilm@latest'] : ['-y', 'openfilm@latest']),
+    openfilmPkgSpec,
+    openfilmCmd: overrides.openfilmCmd ?? (hasDirectNpxCli ? process.execPath : (process.platform === 'win32' ? 'cmd' : 'npx')),
+    openfilmArgsPrefix: overrides.openfilmArgsPrefix ?? (
+      hasDirectNpxCli
+        ? [npxCliJs, '-y', openfilmPkgSpec]
+        : (process.platform === 'win32' ? ['/d', '/s', '/c', 'npx', '-y', openfilmPkgSpec] : ['-y', openfilmPkgSpec])
+    ),
     env: {
       ...process.env,
       PATH: envPath,
@@ -115,6 +140,7 @@ export async function withGpuSerialLock(
       if (err?.code !== 'EEXIST') throw err;
       let stale = false;
       let observedText = null;
+      let activeDaemonHolder = null;
       try {
         observedText = fs.readFileSync(lockFilePath, 'utf8');
         const trimmed = observedText.trim();
@@ -125,7 +151,11 @@ export async function withGpuSerialLock(
           const ageMs = Number.isFinite(startedAtMs)
             ? (Date.now() - startedAtMs)
             : (Date.now() - fs.statSync(lockFilePath).mtimeMs);
-          if (!pidAlive || ageMs > staleMs) {
+          if (!pidAlive) {
+            stale = true;
+          } else if (raw?.daemon === true || raw?.holder === 'breeze-tts-2') {
+            activeDaemonHolder = raw;
+          } else if (ageMs > staleMs) {
             stale = true;
           }
         } else {
@@ -168,6 +198,11 @@ export async function withGpuSerialLock(
           }
         }
         continue;
+      }
+      if (activeDaemonHolder) {
+        throw new Error(
+          `GPU 串行锁正由常驻服务 ${activeDaemonHolder.taskName || activeDaemonHolder.holder || 'BreezeBlue'} (PID=${activeDaemonHolder.pid}) 持有，请先停服释放显存后再运行 ${taskName}`,
+        );
       }
       if (Date.now() >= deadline) {
         throw new Error(`等待 GPU 串行锁超时 (${timeoutMs}ms): ${lockFilePath}`);
@@ -227,6 +262,7 @@ export function probeMedia(ffprobeBin, filePath, env = process.env) {
   return {
     duration,
     bitRate: Number(info.format?.bit_rate) || 0,
+    videoBitRate: v ? Number(v.bit_rate) || 0 : 0,
     hasVideo: Boolean(v),
     width: v ? Number(v.width) || 0 : 0,
     height: v ? Number(v.height) || 0 : 0,
@@ -243,6 +279,8 @@ export function probeMedia(ffprobeBin, filePath, env = process.env) {
     videoDuration: v && Number.isFinite(Number(v.duration)) ? Number(v.duration) : 0,
     videoFrames: v && Number.isFinite(Number(v.nb_frames)) ? Number(v.nb_frames) : 0,
     hasAudio: Boolean(a),
+    audioStartTime: a && Number.isFinite(Number(a.start_time)) ? Number(a.start_time) : 0,
+    audioDuration: a && Number.isFinite(Number(a.duration)) ? Number(a.duration) : 0,
     audioCodec: a?.codec_name || '',
     sampleRate: a ? Number(a.sample_rate) || 0 : 0,
     channels: a ? Number(a.channels) || 0 : 0,
@@ -262,31 +300,45 @@ export async function measureLoudnessAsync(ffmpegBin, filePath, env = process.en
   return parseEbur128Output(`${stdout || ''}\n${stderr || ''}`);
 }
 
+function parseEbur128Token(raw) {
+  if (!raw) return null;
+  const s = String(raw).trim().toLowerCase();
+  if (s === '-inf') return -Infinity;
+  if (s === 'inf' || s === '+inf') return Infinity;
+  if (s === 'nan') return null;
+  const n = Number(s);
+  return Number.isFinite(n) ? n : null;
+}
+
 function parseEbur128Output(text) {
   const summaryIdx = text.lastIndexOf('Summary:');
   const target = summaryIdx >= 0 ? text.slice(summaryIdx) : text;
-  const iMatch = target.match(/I:\s+([-\d.]+)\s+LUFS/);
-  const tpMatch = target.match(/Peak:\s+([-\d.]+)\s+dBFS/);
+  const iMatch = target.match(/I:\s+(-?\d+(?:\.\d+)?|[+-]?inf|nan)\s+LUFS/i);
+  const tpMatch = target.match(/Peak:\s+(-?\d+(?:\.\d+)?|[+-]?inf|nan)\s+dBFS/i);
   return {
-    integratedLufs: iMatch ? Number(iMatch[1]) : null,
-    truePeakDb: tpMatch ? Number(tpMatch[1]) : null,
+    integratedLufs: iMatch ? parseEbur128Token(iMatch[1]) : null,
+    truePeakDb: tpMatch ? parseEbur128Token(tpMatch[1]) : null,
   };
 }
 
 /**
  * Run an external binary asynchronously with detailed error diagnostics.
  */
-export async function runExec(bin, args, { cwd, env } = {}) {
+export async function runExec(bin, args, { cwd, env, timeout } = {}) {
   try {
     return await execFileAsync(bin, args, {
       cwd,
       env,
+      timeout,
+      windowsHide: true,
       encoding: 'utf8',
       maxBuffer: 16 * 1024 * 1024,
     });
   } catch (err) {
     const detail = [err.message, err.stderr, err.stdout].filter(Boolean).join('\n');
-    throw new Error(`命令执行失败 (${path.basename(bin)}): ${detail.slice(0, 1200)}`);
+    const wrapped = new Error(`命令执行失败 (${path.basename(bin)}): ${detail.slice(0, 1200)}`, { cause: err });
+    for (const key of ['code', 'signal', 'killed', 'stdout', 'stderr']) wrapped[key] = err[key];
+    throw wrapped;
   }
 }
 
@@ -298,10 +350,20 @@ export function snapToFrame(sec, fps = 24) {
   return Number((frames / fps).toFixed(6));
 }
 
+export function escapeFfmpegFilterPath(p) {
+  return String(p ?? '')
+    .replace(/\\/g, '/')
+    .replace(/:/g, '\\\\:')
+    .replace(/'/g, "\\\\\\'")
+    .replace(/([,;\[\]=])/g, '\\$1');
+}
+
+export const OPENFILM_BOLD_FONT_REL = 'fonts/NotoSansSC-Bold.ttf';
+
 /**
- * Locate static `NotoSansSC-Bold.ttf` in workspace/project folders, with local static `.ttf` system fallbacks for clean git clones.
+ * Locate the current OpenFilm project's font, then a workspace or system fallback.
  */
-export function findStaticNotoBoldFont(studioRoot, projectDir) {
+export function findStaticNotoBoldFont(studioRoot, projectDir, openFilmDir) {
   const roots = [studioRoot, REPO_ROOT].filter(Boolean);
   const winFontsDir = path.join(process.env.WINDIR || 'C:\\Windows', 'Fonts');
   const projectOpenFilmFonts = [];
@@ -310,28 +372,58 @@ export function findStaticNotoBoldFont(studioRoot, projectDir) {
     if (fs.existsSync(ofBase)) {
       for (const ent of fs.readdirSync(ofBase, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
         if (ent.isDirectory()) {
-          projectOpenFilmFonts.push(path.join(ofBase, ent.name, 'fonts', 'NotoSansSC-Bold.ttf'));
+          projectOpenFilmFonts.push(path.join(ofBase, ent.name, OPENFILM_BOLD_FONT_REL));
         }
       }
     }
   }
   const candidates = [
+    openFilmDir && path.join(openFilmDir, OPENFILM_BOLD_FONT_REL),
     ...projectOpenFilmFonts,
     projectDir && path.join(projectDir, '素材', '字体', 'NotoSansSC-Bold.ttf'),
     ...roots.map(r => path.join(r, '素材库', '字体', 'NotoSansSC-Bold.ttf')),
-    // Clean-clone fallback: static .ttf fonts installed on host OS (avoid variable fonts & .ttc)
+    // Clean-clone fallback: static CJK .ttf fonts installed on host OS (never include Ext-B-only simsunb or Latin-only arialbd/DejaVu)
     path.join(winFontsDir, 'NotoSansSC-Bold.ttf'),
     path.join(winFontsDir, 'msyhbd.ttf'),
     path.join(winFontsDir, 'simhei.ttf'),
-    path.join(winFontsDir, 'simsunb.ttf'),
-    path.join(winFontsDir, 'arialbd.ttf'),
     '/usr/share/fonts/truetype/noto/NotoSansSC-Bold.ttf',
     '/usr/share/fonts/truetype/wqy/wqy-zenhei.ttf',
-    '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',
   ].filter(Boolean);
 
   for (const p of candidates) {
-    if (fs.existsSync(p) && fs.statSync(p).size > 0) return p;
+    const stat = fs.statSync(p, { throwIfNoEntry: false });
+    if (stat?.isFile() && stat.size > 0) return p;
   }
   return null;
+}
+
+export function readAssFontFamily(fontPath) {
+  // The synced filename is shared by Noto and OS fallbacks. Use the font's
+  // internal English family when available, even after the file is copied.
+  try {
+    const font = fs.readFileSync(fontPath);
+    const tableCount = Math.min(font.readUInt16BE(4), Math.floor((font.length - 12) / 16));
+    for (let i = 0; i < tableCount; i++) {
+      const record = 12 + i * 16;
+      if (font.toString('ascii', record, record + 4) !== 'name') continue;
+      const names = font.readUInt32BE(record + 8);
+      const count = font.readUInt16BE(names + 2);
+      const strings = names + font.readUInt16BE(names + 4);
+      let familyFallback;
+      for (let j = 0; j < count; j++) {
+        const name = names + 6 + j * 12;
+        const platform = font.readUInt16BE(name);
+        if ((platform !== 0 && platform !== 3) || font.readUInt16BE(name + 6) !== 1) continue;
+        const start = strings + font.readUInt16BE(name + 10);
+        const length = font.readUInt16BE(name + 8);
+        if (length % 2 || start + length > font.length) continue;
+        const family = Buffer.from(font.subarray(start, start + length)).swap16().toString('utf16le').trim();
+        if (!family || /[,\r\n\x00]/u.test(family)) continue;
+        if (platform === 3 && font.readUInt16BE(name + 4) === 0x0409) return family;
+        familyFallback ??= family;
+      }
+      if (familyFallback) return familyFallback;
+    }
+  } catch { /* Leave libass its default family when the font metadata cannot be read. */ }
+  return 'Noto Sans SC';
 }

@@ -34,10 +34,10 @@ function normalizeNode(node) {
       rawData.outputs = topOutputs;
     }
   }
+  // 业务语义哈希剥离纯 UI 拖拽坐标 position，避免桌面端随手挪动节点查看连线就锁死写入
   return sortDeep({
     id: rawNode.id ?? '',
     type: rawNode.type ?? null,
-    position: rawNode.position ? { x: rawNode.position.x, y: rawNode.position.y } : undefined,
     data: rawData,
   });
 }
@@ -357,7 +357,7 @@ async function hydrateTruncatedNodeFields({ node, mcpCall, target, maxPages = 20
         current = current + chunk;
       }
       const moreEntry = Array.isArray(hitNode.truncated)
-        ? hitNode.truncated.find(t => Array.isArray(t?.path) && t.path.join('\0') === segs.join('\0')) || hitNode.truncated[0]
+        ? (hitNode.truncated.find(t => Array.isArray(t?.path) && t.path.join('\0') === segs.join('\0')) || null)
         : null;
       if (moreEntry && Number.isFinite(Number(moreEntry.nextOffset))) {
         if (Number(moreEntry.nextOffset) <= nextOffset) {

@@ -1,5 +1,123 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { SHA, JSON字节, 本地路径, 文件摘要, 发布文件组, 文字, 读JSON } from './存储.mjs';
 import { compareAssetIds } from './连戏与批处理门禁.mjs';
+
+function 查找项目媒体工作区(projectDir) {
+  const prepDir = path.join(projectDir, '生产过程', '制作准备');
+  const roots = [];
+  if (fs.existsSync(prepDir)) {
+    const ARCHIVE_DIR_RE = /归档|历史|备份|淘汰|废弃|(?:^|[\s._-])(?:bak|backup|old|archive)(?:$|[\s._-])/iu;
+    const matched = fs.readdirSync(prepDir, { withFileTypes: true })
+      .filter(ent => ent.isDirectory() && /toonflow/iu.test(ent.name) && !ARCHIVE_DIR_RE.test(ent.name))
+      .sort((a, b) => (/^Toonflow工作区$/iu.test(b.name) ? 1 : 0) - (/^Toonflow工作区$/iu.test(a.name) ? 1 : 0));
+    for (const ent of matched) {
+      roots.push(path.join(prepDir, ent.name));
+    }
+  }
+  roots.push(projectDir);
+  return roots;
+}
+
+function 解析冻结媒体哈希(ctx, ref) {
+  if (!ref?.asset_id || !ref?.version) return null;
+  const snap = 精确版本(ctx, ref.asset_id, ref.version);
+  const fileEntries = Object.entries(snap.files || {}).filter(([k]) => k !== 'asset.json');
+  if (!fileEntries.length) {
+    const metaSha = String(snap.body?.data?.sha256 || '').trim().toLowerCase();
+    return /^[0-9a-f]{64}$/u.test(metaSha) ? metaSha : null;
+  }
+  const wantRaw = String(ref.file ?? ref.rel ?? ref.path ?? '').replace(/\\/g, '/').replace(/^(?:\.\/)+/u, '').trim();
+  if (!wantRaw) return fileEntries.length === 1 ? fileEntries[0][1]?.sha256 || null : null;
+  const wantBase = path.posix.basename(wantRaw);
+  const exact = fileEntries.find(([k]) => k.replace(/\\/g, '/') === wantRaw);
+  if (exact) return exact[1]?.sha256 || null;
+  const byBase = fileEntries.filter(([k]) => path.posix.basename(k.replace(/\\/g, '/')) === wantBase);
+  return byBase.length === 1 ? byBase[0][1]?.sha256 || null : null;
+}
+
+function 锁定镜头参考字节哈希(ctx, body) {
+  if (body.type !== 'EP' && body.type !== 'SHOT' && body.type !== 'MEDIA') return body;
+  const cloned = structuredClone(body);
+  const roots = 查找项目媒体工作区(ctx.dir);
+  const resolveDiskSha = (relRaw) => {
+    const normRel = String(relRaw || '').replace(/\\/g, '/').replace(/^(?:\.\/)+/u, '').trim();
+    if (!normRel) return null;
+    for (const baseRoot of roots) {
+      try {
+        const cand = 本地路径(baseRoot, normRel);
+        if (fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+          return 文件摘要(cand).sha256;
+        }
+      } catch { /* ignore invalid relative for this root */ }
+    }
+    return null;
+  };
+  if (cloned.type === 'MEDIA') {
+    const mediaRel = String(cloned.data?.rel ?? cloned.data?.file ?? cloned.data?.path ?? '').trim();
+    if (mediaRel && (path.isAbsolute(mediaRel) || /(?:^|[\\/])\.\.(?:[\\/]|$)/u.test(mediaRel))) {
+      throw Error(`${cloned.asset_id} 媒体路径禁止使用绝对路径或越界相对路径：${mediaRel}`);
+    }
+    if (mediaRel && !cloned.data?.sha256) {
+      const sha = resolveDiskSha(mediaRel);
+      if (sha) {
+        cloned.data = { ...(cloned.data || {}), sha256: sha };
+      }
+    }
+    return cloned;
+  }
+  const lockRefList = (refs, ownerLabel) => {
+    if (!Array.isArray(refs)) return;
+    for (const ref of refs) {
+      if (!ref || typeof ref !== 'object') continue;
+      const relRaw = String(ref.rel ?? ref.file ?? ref.path ?? '').trim();
+      if (relRaw && (path.isAbsolute(relRaw) || /(?:^|[\\/])\.\.(?:[\\/]|$)/u.test(relRaw))) {
+        throw Error(`${ownerLabel} 参考素材路径禁止使用绝对路径或越界相对路径：${relRaw}`);
+      }
+      let diskSha = resolveDiskSha(relRaw);
+      const frozenSha = 解析冻结媒体哈希(ctx, ref);
+      if (!diskSha && !relRaw && ref.asset_id && ref.version) {
+        try {
+          const mSnap = 精确版本(ctx, ref.asset_id, ref.version);
+          const mRel = String(mSnap.body?.data?.rel ?? mSnap.body?.data?.file ?? mSnap.body?.data?.path ?? '').trim();
+          if (mRel) diskSha = resolveDiskSha(mRel);
+        } catch { /* ignore */ }
+      }
+      if (ref.sha256) {
+        const normSha = String(ref.sha256).trim().toLowerCase();
+        if (!/^[0-9a-f]{64}$/u.test(normSha)) {
+          throw Error(`${ownerLabel} 参考素材 ${relRaw || ref.asset_id || ''} 的 sha256 格式无效（须为 64 位十六进制）`);
+        }
+        if (frozenSha && frozenSha !== normSha) {
+          throw Error(`${ownerLabel} 参考素材 ${relRaw || ref.asset_id} 的 sha256 与冻结版本 ${ref.asset_id}@${ref.version} 不一致`);
+        }
+        if (diskSha && diskSha !== normSha) {
+          throw Error(`${ownerLabel} 参考素材 ${relRaw} 磁盘当前字节 (${diskSha.slice(0, 12)}) 与声明 sha256 (${normSha.slice(0, 12)}) 不一致`);
+        }
+        ref.sha256 = normSha;
+      } else if (frozenSha) {
+        ref.sha256 = frozenSha;
+      } else if (diskSha) {
+        ref.sha256 = diskSha;
+      }
+    }
+  };
+  if (Array.isArray(cloned.data?.shots)) {
+    for (const sh of cloned.data.shots) {
+      lockRefList(sh?.refs, `${cloned.asset_id} :: ${sh?.seg || sh?.镜号 || '镜头'}`);
+    }
+  }
+  if (Array.isArray(cloned.data?.refs)) {
+    lockRefList(cloned.data.refs, cloned.asset_id);
+  }
+  if (cloned.type === 'SHOT' && Array.isArray(cloned.refs)) {
+    const mediaTopRefs = cloned.refs.filter(
+      r => r && typeof r === 'object' && (r.rel || r.file || r.path || r.输入标签 || r.mediaType || /-MEDIA-/iu.test(String(r.asset_id || ''))),
+    );
+    lockRefList(mediaTopRefs, cloned.asset_id);
+  }
+  return cloned;
+}
 
 const types = new Set(['CH','CHAR','EP','LOC','MEDIA','PLOT','PROMPT','PROP','REPORT','SC','SHOT','STATE','WORLD']);
 const semver = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u;
@@ -47,29 +165,33 @@ export function 保存(ctx, r, { 接入原文 = false } = {}) {
   }
   if ((r.资产正文对象 !== undefined) === (r.来源资产JSON路径 !== undefined))
     throw Error('请指定资产正文对象或项目内来源资产JSON路径。');
-  const body = r.资产正文对象 ?? 读JSON(本地路径(ctx.dir, r.来源资产JSON路径));
-  if (!body || typeof body !== 'object' || Array.isArray(body))
+  const rawBody = r.资产正文对象 ?? 读JSON(本地路径(ctx.dir, r.来源资产JSON路径));
+  if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody))
     throw Error('资产正文须为 JSON 对象。');
-  if (body.project_id !== ctx.id || body.asset_id !== id || body.version !== version || body.type !== asset.类型)
+  if (rawBody.project_id !== ctx.id || rawBody.asset_id !== id || rawBody.version !== version || rawBody.type !== asset.类型)
     throw Error('资产正文身份与目标项目、类型或版本不一致。');
-  if (!Array.isArray(body.refs) || !body.data || typeof body.data !== 'object' || Array.isArray(body.data))
+  if (!Array.isArray(rawBody.refs) || !rawBody.data || typeof rawBody.data !== 'object' || Array.isArray(rawBody.data))
     throw Error('正文需要 data 对象和 refs 数组。');
-  if (asset.类型 === 'CH' && !接入原文 && (body.source_kind === '原文事实' || body.data.source_mapping))
+  if (asset.类型 === 'CH' && !接入原文 && (rawBody.source_kind === '原文事实' || rawBody.data.source_mapping))
     throw Error('原文事实须通过建立章节从正式原稿取得。');
-  for (const ref of body.refs) {
+  for (const ref of rawBody.refs) {
     if (!ref || typeof ref !== 'object') throw Error('refs 项须为包含 asset_id 与 version 的对象。');
     if (ref.asset_id === id) throw Error('资产不可引用自身。');
     精确版本(ctx, ref.asset_id, ref.version);
   }
-  const declared = new Set(body.refs.map(ref => ref.asset_id + '@' + ref.version));
-  const nodes = [body.data];
+  const declared = new Set(rawBody.refs.map(ref => ref.asset_id + '@' + ref.version));
+  const nodes = [rawBody.data];
   while (nodes.length) {
     const node = nodes.pop();
     if (!node || typeof node !== 'object') continue;
-    if ('asset_id' in node && 'version' in node && !declared.has(node.asset_id + '@' + node.version))
-      throw Error('data 中的精确资产版本必须在 refs 中声明。');
+    if ('asset_id' in node && node.asset_id !== null && node.asset_id !== undefined) {
+      if (typeof node.asset_id !== 'string' || typeof node.version !== 'string' || !declared.has(node.asset_id + '@' + node.version)) {
+        throw Error('data 中的精确资产版本必须在 refs 中声明。');
+      }
+    }
     for (const value of Object.values(node)) if (value && typeof value === 'object') nodes.push(value);
   }
+  const body = 锁定镜头参考字节哈希(ctx, rawBody);
   const entries = [{ 名称: 'asset.json', 内容: JSON字节(body) }];
   for (const file of r.文件 ?? []) entries.push({ 名称: file.相对路径, 来源: 本地路径(ctx.dir, file.来源相对路径) });
   if (body.data.files !== undefined) {
@@ -129,6 +251,7 @@ export function 采用版本(ctx, r) {
       `采用版本并发/过期冲突（${r.资产编号}）：当前采用版本为 ${curVer ?? '未采用'}，请求所基于的旧版本为 ${expectedBase ?? '未采用'}。`,
     );
   }
+  let isRollback = false;
   if (curVer !== null && r.版本号 !== curVer && compareSemverStrict(r.版本号, curVer) < 0) {
     const explicitRollbackOk = r.允许回退 === true && hasExplicitBase && expectedBase === curVer;
     if (!explicitRollbackOk) {
@@ -136,13 +259,34 @@ export function 采用版本(ctx, r) {
         `禁止把当前采用版本拨回旧版（${r.资产编号}：当前采用 ${curVer}，拒绝回拨至 ${r.版本号}）。`,
       );
     }
+    isRollback = true;
   }
 
-  for (const ref of version.body.refs) 当前引用(ctx, ref.asset_id, ref.version);
+  for (const ref of version.body.refs) {
+    if (isRollback) {
+      const refAdopted = ctx.db.prepare('SELECT 版本号 FROM 采用 WHERE 资产编号=?').get(ref.asset_id);
+      if (!refAdopted || compareSemverStrict(ref.version, refAdopted.版本号) > 0) {
+        throw Error('所选回退版本的依赖资产尚未采用或高于当前采用基线：' + ref.asset_id + '@' + ref.version);
+      }
+      精确版本(ctx, ref.asset_id, ref.version);
+    } else {
+      当前引用(ctx, ref.asset_id, ref.version);
+    }
+  }
+  const storedReason = isRollback && !依据.includes('[应急回退:')
+    ? `[应急回退:${curVer}->${r.版本号}] ${依据}`
+    : 依据;
   ctx.db.prepare(`INSERT INTO 采用 VALUES(?,?,?,?) ON CONFLICT(资产编号) DO UPDATE SET
     版本号=excluded.版本号,依据=excluded.依据,时间UTC=excluded.时间UTC`)
-    .run(r.资产编号, r.版本号, 依据, new Date().toISOString());
-  return { 资产编号: r.资产编号, 版本号: r.版本号, 前一采用版本: curVer, 依据, 清单SHA256: version.清单SHA256 };
+    .run(r.资产编号, r.版本号, storedReason, new Date().toISOString());
+  return {
+    资产编号: r.资产编号,
+    版本号: r.版本号,
+    前一采用版本: curVer,
+    依据: storedReason,
+    ...(isRollback ? { 应急回退: true } : {}),
+    清单SHA256: version.清单SHA256,
+  };
 }
 export function 项目状态(ctx, asset) {
   if (asset && !ctx.db.prepare('SELECT 1 FROM 资产 WHERE 编号=?').get(asset)) throw Error('未找到所选资产。');

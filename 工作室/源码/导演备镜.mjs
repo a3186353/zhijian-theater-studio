@@ -2,10 +2,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { 安全输出路径, 解析项目输入路径 } from './存储.mjs';
 import { discoverToonflowWorkspace, probeAudioDurationSeconds } from './同步检查.mjs';
-import { isClear4ViewPath, MAX_REF_AUDIO_SECONDS } from './verify_all_sync.mjs';
+import { isClear4ViewPath, MAX_REF_AUDIO_SECONDS } from './同步检查.mjs';
 import { 提取按需知识卡 } from './编剧备稿.mjs';
 import { loadProjectSyncPolicy } from './盲审打包与回填.mjs';
 import { parseScreenplayMarkdown } from './剧本解析.mjs';
+import { describeEffectiveEpisodeRouting, isHappyWanOiioiiPolicy } from './分集派生与核验.mjs';
 import {
   filterStageValidImages,
   inferEpisodeAndChapterContext,
@@ -16,9 +17,10 @@ import {
 
 const UI_SIGNBOARD_RE = /光幕|全息|面板|鉴别(?:框|面板|字卡|光幕|结果|界面)|识别(?:框|面板|字卡|光幕|结果|界面)|牌匾|大匾|标牌|字样|大字|结算|抽奖|提示框|字幕卡/u;
 const FINE_HAND_PROP_RE = /执筷|夹起(?:菜|肉|鱼|饭|冷饭|饺|筷|丸|块|片|粒|豆|花生|果|炭|火炭|余烬)|夹菜|递上名片|递名片|签字|写字|藤扣|鞋带|解扣|(?:塞进|捏碎|按入|翻开|揭开|推过|推回|拨进|按住|压住)[^，。；\n]{0,8}(?:票|卡|纸|信|单|册|账|页|盒|瓶|盖|扣|栓|针|线|匙|钥匙|戒指|玉佩|徽章|芯片|引信|火折|竹签|药丸|果核)/u;
+const RIGID_WEAPON_IMPACT_RE = /(?:刺入|捅入|扎进|扎入|穿透|贯穿|劈断|撞断|崩断|折断|卡死在|卡滞在)[^。！？\n]{0,18}(?:咽喉|胸膛|肩胛|后臀|躯干|树干|岩壁|护盾|骨|甲|肉)|(?:硬木尖|枪尖|刀刃|剑刃)[^。！？\n]{0,12}(?:刺入|折断|崩断|贯穿)|拼刀|多回合搏杀/u;
 const VFX_CUE_RE = /扫光|光柱|双螺旋|声呐|涟漪|波纹|流光|金幕|星环|法阵|预警微光|微光掠过|能量|星尘|闪电|火光暴涨/u;
 const CROWD_CHEER_RE = /欢呼|呐喊|相拥|沸腾|齐声|人群|官兵.*喊|群众|鼓掌/u;
-const B_TRACK_CUE_RE = /搏杀|智杀|猎杀|绝杀|高潮|对决|生死|爆发|奇观|闪回|断章|决裂|牺牲|反杀|核弹|重击|催泪|泪点|摊牌|情感锚点|诀别|离别|认亲|重逢|团聚|守夜|忍泪|暗涌|试探|博弈|抉择|两难|撕心|哭喊|生离死别|剥离|崩溃|狂欢|破万|授匾|敬礼|功臣|泪崩|嘶吼/u;
+const B_TRACK_CUE_RE = /搏杀|智杀|猎杀|绝杀|高潮|对决|生死|爆发|奇观|闪回|断章|决裂|牺牲|反杀|核弹|重击|催泪|泪点|摊牌|情感锚点|诀别|离别|认亲|重逢|团聚|守夜|忍泪|暗涌|试探|博弈|抉择|两难|撕心|哭喊|生离死别|剥离|崩溃|狂欢|泪崩|嘶吼/u;
 
 const IGNORE_ASSET_DIRS = new Set(['02_回片', '已完结画布', '回收站', '.pipeline-cache', '废片', '备份', '淘汰', 'node_modules']);
 
@@ -44,19 +46,22 @@ export function parseScriptForDirector(scriptText, syncPolicy = {}) {
     if (onCamSpeakers.length >= 3 || onCamDialogues.length >= 4) {
       redlines.push(`红线④高频多角交替口型（${onCamSpeakers.length} 角 / ${onCamDialogues.length} 句画内开口，近景/特写吃重口型镜宜拆短保 ≤30°）`);
     }
+    if (RIGID_WEAPON_IMPACT_RE.test(bodyOnly)) {
+      redlines.push('红线⑤刚体接触（走位按场面分流，关键接触拆 3–5s 首尾帧双锁）');
+    }
 
     const directIo = [];
     if (UI_SIGNBOARD_RE.test(bodyOnly)) directIo.push('片内 UI/牌匾带字直出');
     if (VFX_CUE_RE.test(bodyOnly)) directIo.push('片内原生特效直出');
     if (sc.dialogues.some(d => d.category === '画外系统')) directIo.push('系统提示音直出');
     if (sc.dialogues.some(d => d.category === '闭口心声')) directIo.push('主角闭口 OS 直出');
-    if (sc.dialogues.some(d => d.category === '画外公告')) directIo.push('宇宙意志/宏大公告直出');
-    if (CROWD_CHEER_RE.test(bodyOnly)) directIo.push('群众中文欢呼（必写具体中文短句＋锁国人同性音色）');
+    if (sc.dialogues.some(d => d.category === '画外公告')) directIo.push('世界广播/宏大公告直出');
+    if (CROWD_CHEER_RE.test(bodyOnly)) directIo.push('群众中文欢呼/群戏现场人声直出（需中文台词时写明前景短句）');
 
     const suggestedTrack = B_TRACK_CUE_RE.test(fullText) ? 'B 轨（高光反差）' : 'A 轨（快爽稳态）';
     const recommendedCards = [];
     if (sc.index === 1) recommendedCards.push('卡51');
-    if (/巨兽|凶兽|怪兽|巨蟒|巨熊|妖兽|兽潮|庞然(?:大物|巨兽|黑牙)|(?:体长|身高)逾?[两三四五六七八九十\d]+\s*米|(?:千斤|百千克|七百千克)[^。！？\n]{0,12}(?:兽|猪|熊|蟒|鳄|鹰|狼|怪)/u.test(fullText)) {
+    if (/巨兽|凶兽|怪兽|巨蟒|巨熊|妖兽|兽潮|庞然(?:大物|巨兽)|(?:体长|身高)逾?[两三四五六七八九十\d]+\s*米|(?:千斤|百千克)[^。！？\n]{0,12}(?:兽|熊|蟒|鳄|鹰|狼|怪)/u.test(fullText)) {
       recommendedCards.push('卡41', '卡42');
     }
     if (/突刺|挥砍|搏杀|猎杀|反杀|撞断|对决|绝杀/u.test(fullText)) recommendedCards.push('卡40', '卡43');
@@ -265,11 +270,23 @@ export function scanProjectDirectorAssets(projectDir, speakers = [], explicitWor
     };
   });
 
+  const bgAssets = imageFiles.filter(f => /(?:空景|场景|BG|LOC)/iu.test(f.base) || /场景|空景/u.test(f.rel));
+  const propAssets = imageFiles.filter(f => /(?:道具|净底|单品|PROP|武器|怪物|巨兽)/iu.test(f.base) || /道具|怪物/u.test(f.rel));
+  const kfAssets = imageFiles.filter(f => /(?:^|[_-])(?:KF|IF)\d*[_-]/iu.test(f.base));
+  const reusableVideoDir = workspaceDir ? path.join(workspaceDir, '02_回片') : null;
+  const reusableVideos = reusableVideoDir && fs.existsSync(reusableVideoDir)
+    ? walkFilesFiltered(reusableVideoDir, 4).filter(f => /\.(?:mp4|mov|webm)$/iu.test(f))
+    : [];
+
   return {
     workspaceRel: workspaceDir ? path.relative(projectDir, workspaceDir).replace(/\\/g, '/') : null,
     totalImages: imageFiles.length,
     totalAudios: audioFiles.length,
     totalUiAssets: uiFiles.length,
+    bgAssetCount: bgAssets.length,
+    propAssetCount: propAssets.length,
+    kfAssetCount: kfAssets.length,
+    reusableVideoCount: reusableVideos.length,
     speakerReadiness,
   };
 }
@@ -301,13 +318,15 @@ export function 生成导演备镜包(ctx, r = {}) {
   const allRecommendedCards = [...new Set(parsed.scenes.flatMap(sc => sc.recommendedCards || []))];
 
   const spPol = parsed.speechPolicy;
+  const useContentRouting = syncPolicy.enableOiiOii !== false && isHappyWanOiioiiPolicy(syncPolicy);
   const lines = [
     `# ${ctx.id} 导演案头备镜包｜${parsed.title}`,
     '',
     `- **依据剧本**：\`${scriptRel}\``,
+    `- **选模** ${describeEffectiveEpisodeRouting(syncPolicy)}`,
     `- **场次与体量**：共 **${parsed.totals.sceneCount}** 场 ｜ 正场有声台词 **${parsed.totals.dialogueCount}** 句 / **${parsed.totals.spokenChars}** 纯汉字 ｜ 有声公播弹幕 **${parsed.totals.voicedDanmakuCount}** 句 / **${parsed.totals.voicedDanmakuChars}** 纯汉字 ｜ 默演标记累计 **${parsed.totals.silentActionSec}s**`,
     `- **硬时长容量预估**：说话最低净窗 **${parsed.totals.minSpeechSec}s**（按策略常态中值 ${spPol.normalCps} 字/秒）＋ 默演与呼吸余量 ➔ 建议总成片落位 **${parsed.totals.estEpisodeSecRange[0]}–${parsed.totals.estEpisodeSecRange[1]}s**`,
-    `- **本地资产扫描**：工作区 \`${assets.workspaceRel || '未发现 Toonflow 工作区'}\`（图 ${assets.totalImages} / 音 ${assets.totalAudios} / UI ${assets.totalUiAssets}）｜待补资产角色 **${assets.speakerReadiness.filter(s => !s.ready).length}** 位`,
+    `- **本地资产扫描**：工作区 \`${assets.workspaceRel || '未发现 Toonflow 工作区'}\`（图 ${assets.totalImages}［空景 ${assets.bgAssetCount} / 道具怪物 ${assets.propAssetCount} / 关键帧 ${assets.kfAssetCount}］ / 音 ${assets.totalAudios} / UI ${assets.totalUiAssets} / 既有回片 ${assets.reusableVideoCount}）｜待补资产角色 **${assets.speakerReadiness.filter(s => !s.ready).length}** 位`,
     ...(allRecommendedCards.length > 0 ? [`- **外置知识卡按需路由**：推荐 \`--挑卡 ${allRecommendedCards.map(c => c.replace(/^卡/u, '')).join(',')}\`（已调取：${pickedKb.picked.length ? pickedKb.picked.join('、') : '未显式传入'}）`] : []),
     ...(parsed.totals.breathExceededCount > 0 ? [`- **⚠️ 气口预警**：剧本含 **${parsed.totals.breathExceededCount}** 句超气口长句（画内 >${spPol.onCamMaxChars} 字或画外/OS >${spPol.offCamMaxChars} 字），拆镜时须留气口或拆子拍防爆窗`] : []),
     ...(parsed.danmakuIntrusionLines.length > 0 ? [`- **⚠️ 弹幕格式纠偏**：检测到 **${parsed.danmakuIntrusionLines.length}** 句公播弹幕角色误写进正场对白（已自动隔离至第四节弹幕清单，请挪回剧本 \`> **后期公播弹幕层**\` 块）`] : []),
@@ -317,13 +336,14 @@ export function 生成导演备镜包(ctx, r = {}) {
     '',
     '## 一、逐场导演拆解与双端分流预判',
     '',
-    '| 场次 | 建议轨别 | 台词（句/字/净窗） | 默演 | 建议时长 | 片内直出四要素 | 4 条拆短红线预判 |',
+    '| 场次 | 建议轨别 | 台词（句/字/净窗） | 默演 | 建议时长 | 片内直出四要素 | 5 条拆短红线预判 |',
     '| :-: | :---: | :---: | :-: | :---: | :--- | :--- |',
   ];
 
   for (const sc of parsed.scenes) {
+    const regularPlan = useContentRouting ? '按镜头戏眼和参考分流，可评估整场连拍' : '可评估打包 20–30s Seedance';
     lines.push(
-      `| 场 ${sc.index} | ${sc.suggestedTrack} | ${sc.dialogues.length}句 / ${sc.spokenChars}字 / ${sc.minSpeechSec}s | ${sc.silentActionSec}s | ${sc.estRangeSec[0]}–${sc.estRangeSec[1]}s | ${sc.directIo.length ? sc.directIo.join('；') : '常规同期声'} | ${sc.redlines.length ? sc.redlines.join('；') : '可评估打包 20–30s Seedance'} |`,
+      `| 场 ${sc.index} | ${sc.suggestedTrack} | ${sc.dialogues.length}句 / ${sc.spokenChars}字 / ${sc.minSpeechSec}s | ${sc.silentActionSec}s | ${sc.estRangeSec[0]}–${sc.estRangeSec[1]}s | ${sc.directIo.length ? sc.directIo.join('；') : '常规同期声'} | ${sc.redlines.length ? sc.redlines.join('；') : regularPlan} |`,
     );
   }
 
@@ -382,9 +402,11 @@ export function 生成导演备镜包(ctx, r = {}) {
     '| :-: | :--- | :--- | :--- | :---: | :--- |',
     ...parsed.scenes.map(sc => `| 场 ${sc.index} | | | | | |`),
     '',
-    '### 6.3 写完实送提示词后必跑自动化体检',
+    '### 6.3 镜间连戏与送前合检',
+    '- **连戏契约**：同场相邻镜严禁复用同一首帧 `KF`；强连续动作用 `CHAIN_TAIL_FRAME`（抽前镜实末帧），异角并行用 `ANGLE_CUT_REFRAME`（转角 `≥30°` 或跨 2 档景别）。',
+    '- **写完并采用后**：先跑双端分镜合检与 `studio sync --check`，再付费手点：',
     '```powershell',
-    `node 工作室/入口/工作室.mjs 质检 分镜工程 --项目 ${ctx.id} --来源 <实送净稿目录或画布> --剧本 "${scriptRel}"`,
+    `node 工作室/入口/工作室.mjs 质检 分镜工程 --项目 ${ctx.id} --资产 <已采用EP编号> --剧本 "${scriptRel}"`,
     '```',
   );
 

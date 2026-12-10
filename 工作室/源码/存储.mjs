@@ -22,7 +22,13 @@ export function 文字(value, name) {
 
 // 逐级检查，含 Windows 目录联接、设备名、NTFS 数据流和盘符相对路径。
 export function 本地路径(base, relative) {
-  const parts = 文字(relative, '相对路径').split(/[\\/]/u);
+  const rawRel = 文字(relative, '相对路径').trim();
+  if (/^[\\/]/u.test(rawRel) || /^[A-Za-z]:/u.test(rawRel)) {
+    throw Error('无效的项目内相对路径：' + relative);
+  }
+  const cleaned = rawRel.replace(/^(?:\.[\\/])+/u, '');
+  if (!cleaned) throw Error('无效的项目内相对路径：' + relative);
+  const parts = cleaned.split(/[\\/]/u);
   let current = base;
   for (const part of parts) {
     if (!part || part === '.' || part === '..' || /[<>:"|?*\u0000-\u001f]/u.test(part)
@@ -35,17 +41,91 @@ export function 本地路径(base, relative) {
   }
   return current;
 }
-export function 安全输出路径(projectDir, outSpec) {
-  const raw = String(outSpec ?? '').trim();
-  if (!raw) return null;
-  if (!path.isAbsolute(raw)) return 本地路径(projectDir, raw);
-  const abs = path.resolve(raw);
-  const relToRepo = path.relative(STORAGE_REPO_ROOT, abs).replace(/\\/g, '/');
-  if (!relToRepo.startsWith('..') && !path.isAbsolute(relToRepo)) {
-    const parts = relToRepo.split('/').filter(Boolean);
+function 校验绝对路径无链接(absTarget, stopAtDir = null) {
+  const resolved = path.resolve(absTarget);
+  const stopLower = stopAtDir ? path.resolve(stopAtDir).toLowerCase() : null;
+  const chain = [];
+  let cur = resolved;
+  while (true) {
+    chain.push(cur);
+    if (stopLower && cur.toLowerCase() === stopLower) break;
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  for (let i = chain.length - 1; i >= 0; i--) {
+    const st = fs.lstatSync(chain[i], { throwIfNoEntry: false });
+    if (st?.isSymbolicLink()) throw Error('路径经过链接：' + chain[i]);
+  }
+  return resolved;
+}
+
+export function 安全输出路径(projectDir, outSpec, { studioRoot = null } = {}) {
+  if (outSpec === null || outSpec === undefined || outSpec === '') return null;
+  const raw = String(outSpec).trim();
+  if (!raw) throw Error('输出路径不能为空白字符。');
+  if (/^\\(?!\\)/u.test(raw)) {
+    throw Error(`输出路径禁止使用无盘符根相对路径：${raw}`);
+  }
+  if (!path.isAbsolute(raw)) {
+    const relNorm = raw.replace(/\\/g, '/').replace(/^(?:\.\/)+/u, '').replace(/^\/+/u, '');
+    if (/^(?:冻结快照(?:\/|$)|项目数据库\.sqlite)/iu.test(relNorm)) {
+      throw Error(`输出路径禁止覆写项目主源或冻结快照：${raw}`);
+    }
+    return 本地路径(projectDir, relNorm);
+  }
+  const isOutsideRel = (rel) => rel === '..' || rel.startsWith('../') || path.isAbsolute(rel);
+  const abs = 校验绝对路径无链接(raw);
+  const normProj = projectDir ? path.resolve(projectDir) : null;
+  if (normProj) {
+    const relToProj = path.relative(normProj, abs).replace(/\\/g, '/');
+    if (!relToProj || relToProj === '.') {
+      throw Error(`输出路径禁止直接指向项目根目录：${abs}`);
+    }
+    if (!isOutsideRel(relToProj)) {
+      const firstSeg = (relToProj.split('/').filter(Boolean)[0] || '').toLowerCase();
+      if (firstSeg === '冻结快照' || firstSeg.startsWith('项目数据库.sqlite')) {
+        throw Error(`输出路径禁止覆写项目主源或冻结快照：${relToProj}`);
+      }
+      return abs;
+    }
+  }
+  const checkRootContainment = (rootBase, isRepoRoot) => {
+    const relToRoot = path.relative(rootBase, abs).replace(/\\/g, '/');
+    if (isOutsideRel(relToRoot)) return;
+    const parts = relToRoot.split('/').filter(Boolean);
     const topLower = (parts[0] || '').toLowerCase();
-    if (parts.length <= 1 || ['.git', '.agents', '工作室', '配置', 'docs'].includes(topLower)) {
-      throw Error(`输出路径禁止覆写仓库受控代码或规则目录：${relToRepo}`);
+    if (
+      isRepoRoot
+      && (parts.length <= 1 || ['.git', '.agents', '工作室', '配置', 'docs', 'studio-workbench'].includes(topLower))
+    ) {
+      throw Error(`输出路径禁止覆写仓库受控代码或规则目录：${relToRoot}`);
+    }
+    if (topLower === '项目') {
+      if (parts.length <= 1) {
+        throw Error(`输出路径禁止直接指向项目总目录：${relToRoot}`);
+      }
+      if ((parts[2] || '').toLowerCase() === '冻结快照' || (parts[2] || '').toLowerCase().startsWith('项目数据库.sqlite')) {
+        throw Error(`输出路径禁止覆写项目主源或冻结快照：${relToRoot}`);
+      }
+      // 走到此处时 abs 已确定位于当前项目目录 normProj 之外；凡落入任何 STUDIO_ROOT/项目/* 均属跨项目越界写入
+      if (normProj && parts[1]) {
+        throw Error(`输出路径禁止跨项目写入其他剧目目录：${relToRoot}`);
+      }
+    }
+  };
+  checkRootContainment(STORAGE_REPO_ROOT, true);
+  const extraRoots = new Set();
+  if (normProj && path.basename(path.dirname(normProj)) === '项目') {
+    extraRoots.add(path.resolve(path.dirname(path.dirname(normProj))));
+  }
+  if (studioRoot) {
+    extraRoots.add(path.resolve(studioRoot));
+  }
+  const repoLower = path.resolve(STORAGE_REPO_ROOT).toLowerCase();
+  for (const rBase of extraRoots) {
+    if (rBase.toLowerCase() !== repoLower) {
+      checkRootContainment(rBase, false);
     }
   }
   return abs;
@@ -61,7 +141,7 @@ export function 读JSON(file) {
 export function 解析项目输入路径(projectDir, inputPath, emptyMessage = '请指定有效的文件路径。') {
   if (!inputPath || !String(inputPath).trim()) throw Error(emptyMessage);
   const raw = String(inputPath).trim();
-  if (path.isAbsolute(raw)) return path.resolve(raw);
+  if (path.isAbsolute(raw)) return 校验绝对路径无链接(raw);
   const norm = raw.replace(/\\/g, '/').replace(/^\.\//u, '');
   const projPrefix = `项目/${path.basename(projectDir)}/`;
   if (norm.toLowerCase().startsWith(projPrefix.toLowerCase())) {
@@ -158,8 +238,19 @@ export function 发布文件组(base, relative, entries, { 按清单存放 = fal
         throw Error('交付附件与冻结版本不符：' + key);
     }
     if (按清单存放) {
-      const manifest = JSON.stringify(files);
-      if (已登记清单 !== undefined && manifest !== 已登记清单) throw Error('已登记的版本号对应不同内容。');
+      let manifest = JSON.stringify(files);
+      if (已登记清单 !== undefined && manifest !== 已登记清单) {
+        let sameEntries = false;
+        try {
+          const regObj = JSON.parse(已登记清单);
+          const regKeys = Object.keys(regObj || {});
+          const curKeys = Object.keys(files);
+          sameEntries = regKeys.length === curKeys.length
+            && curKeys.every(k => regObj[k]?.sha256 === files[k]?.sha256 && regObj[k]?.size === files[k]?.size);
+        } catch { sameEntries = false; }
+        if (!sameEntries) throw Error('已登记的版本号对应不同内容。');
+        manifest = 已登记清单;
+      }
       target = 本地路径(parent, SHA(manifest));
     }
     if (fs.existsSync(target)) {

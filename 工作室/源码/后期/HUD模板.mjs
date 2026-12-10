@@ -1,5 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { OPENFILM_BOLD_FONT_REL } from './环境与锁.mjs';
+
+function escapeHtml(s) {
+  return String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
 
 /**
  * 电影级战术全息 HUD v5（冰原深海高能全息 · 轻框通透悬浮字效）顶部可调常量
@@ -163,6 +172,57 @@ export const HUD_THEMES = Object.freeze({
     liveCoralRgb: '255, 102, 92',
     particleRgb: '255, 214, 164',
   }),
+  xianxia: Object.freeze({
+    plateTopRgb: '12, 28, 26',
+    plateMidRgb: '8, 19, 18',
+    plateDeepRgb: '5, 12, 12',
+    accentHex: '#72e6c8',
+    accentRgb: '114, 230, 200',
+    glowCoreRgb: '248, 238, 196',
+    glowOuterRgb: '78, 196, 162',
+    secondaryRgb: '188, 226, 212',
+    highlightHex: '#ffe9aa',
+    highlightRgb: '255, 233, 170',
+    chromaRedRgb: '245, 146, 86',
+    chromaBlueRgb: '96, 224, 198',
+    signalRgb: '122, 238, 204',
+    liveCoralRgb: '240, 186, 84',
+    particleRgb: '234, 246, 204',
+  }),
+  wasteland: Object.freeze({
+    plateTopRgb: '30, 18, 12',
+    plateMidRgb: '20, 12, 9',
+    plateDeepRgb: '12, 8, 6',
+    accentHex: '#f08b3c',
+    accentRgb: '240, 139, 60',
+    glowCoreRgb: '255, 212, 146',
+    glowOuterRgb: '216, 98, 32',
+    secondaryRgb: '216, 182, 152',
+    highlightHex: '#ffe2ad',
+    highlightRgb: '255, 226, 173',
+    chromaRedRgb: '255, 86, 56',
+    chromaBlueRgb: '120, 196, 188',
+    signalRgb: '240, 162, 68',
+    liveCoralRgb: '242, 74, 48',
+    particleRgb: '255, 188, 122',
+  }),
+  modern: Object.freeze({
+    plateTopRgb: '16, 20, 28',
+    plateMidRgb: '11, 14, 21',
+    plateDeepRgb: '7, 9, 14',
+    accentHex: '#9ad0ff',
+    accentRgb: '154, 208, 255',
+    glowCoreRgb: '226, 242, 255',
+    glowOuterRgb: '92, 158, 245',
+    secondaryRgb: '186, 202, 224',
+    highlightHex: '#e6f4ff',
+    highlightRgb: '230, 244, 255',
+    chromaRedRgb: '255, 82, 128',
+    chromaBlueRgb: '82, 192, 255',
+    signalRgb: '116, 234, 216',
+    liveCoralRgb: '255, 66, 102',
+    particleRgb: '184, 220, 255',
+  }),
 });
 
 export function resolveHudTuning(overrides) {
@@ -243,7 +303,7 @@ function buildSharedStyleHead(W = 1920, H = 1080) {
   return `
 @font-face {
   font-family: "VerifiedNotoSC";
-  src: url("../fonts/NotoSansSC-Bold.ttf") format("truetype");
+  src: url("../${OPENFILM_BOLD_FONT_REL}") format("truetype");
   font-weight: 100 900;
 }
 * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -441,9 +501,10 @@ const easeOutBack = x => {
 const easeOut = easeDamped;
 
 function winEnv(t, s, e, fi = 0.16, fo = 0.18) {
-  if (t <= s || t >= e) return 0;
+  if (t < s - 1e-5 || t >= e - 1e-5) return 0;
   let op = 1;
-  if (fi > 0 && t < s + fi) op = Math.min(op, easeDamped((t - s) / fi));
+  const relIn = Math.max(0, t - s);
+  if (fi > 0 && relIn < fi) op = Math.min(op, easeDamped(relIn / fi));
   if (fo > 0 && t > e - fo) op = Math.min(op, 1 - easeInCubic((t - (e - fo)) / fo));
   return clamp01(op);
 }
@@ -474,10 +535,10 @@ function computeLifecycle(t, start, end, opts) {
   const scanFrames = opts.scanFrames ?? 5;
   const glitchAmpPx = opts.glitchAmpPx ?? 3.6;
   const collapseDur = opts.skipCollapse ? 0 : Math.min(opts.collapseDur ?? 0.34, Math.max(0.16, (end - start) * 0.28));
-  const dtIn = t - start;
+  const rawDtIn = t - start;
   const dtOut = end - t;
 
-  if (dtIn <= 0 || dtOut <= 0) {
+  if (rawDtIn < -1e-5 || dtOut <= 1e-5) {
     return {
       active: false, plateOp: 0, contentOp: 0, indicatorOp: 0,
       clip: 'inset(0 100% 0 0)', glitchX: 0, scaleX: 0.05, scaleY: 0.85,
@@ -485,6 +546,7 @@ function computeLifecycle(t, start, end, opts) {
       collapseP: 0, collapseBurstAt: end - collapseDur * 0.72,
     };
   }
+  const dtIn = Math.max(0, rawDtIn);
 
   // Entry stages
   let clip = 'none';
@@ -1451,13 +1513,15 @@ export function renderLiveHudPage(cfg) {
   const tuning = resolveHudTuning({ ...liveBaseTuning, ...(cfg.tuning || {}) });
   const theme = resolveHudTheme(cfg.theme, 'glacial');
   const showLikes = cfg.showLikes !== undefined ? Boolean(cfg.showLikes) : tuning.showLikesDefault;
-  const player = cfg.player ?? '主角';
-  const defaultChannel = cfg.channel ?? `公播直播 · ${player}频道`;
+  const player = cfg.player ?? cfg.playerName ?? '主角';
+  const defaultChannel = cfg.channel ?? cfg.channelName ?? `公播直播 · ${player}频道`;
   const data = {
     duration: Number(cfg.duration || 10),
     fps: Number(cfg.fps || 24),
     channel: defaultChannel,
-    nation: cfg.nation ?? '本区',
+    nation: cfg.nation ?? '',
+    danmakuCaption: cfg.danmakuCaption ?? '实时弹幕',
+    nationStyles: Array.isArray(cfg.nationStyles) ? cfg.nationStyles : null,
     player,
     tempText: cfg.tempText ?? '',
     baseLikesWan: Number(cfg.baseLikesWan ?? 842.6),
@@ -1506,7 +1570,7 @@ html, body {
 }
 .live-dock { top: ${isVertical ? 156 : 32}px; left: ${isVertical ? 36 : 50}px; }
 .telemetry-dock { top: ${isVertical ? 236 : 32}px; right: ${isVertical ? 36 : 50}px; }
-.danmaku-dock { left: ${isVertical ? 36 : 50}px; bottom: ${isVertical ? 380 : 178}px; width: ${isVertical ? Math.max(520, W - 216) : 980}px; height: 296px; }
+.danmaku-dock { left: ${isVertical ? 36 : 50}px; bottom: ${isVertical ? 380 : 226}px; width: ${isVertical ? Math.max(520, W - 216) : 980}px; height: 296px; }
 .likes-dock {
   position: fixed;
   right: ${isVertical ? 148 : 50}px;
@@ -1922,7 +1986,7 @@ html, body {
   <div class="dock-stage danmaku-dock">
     <div id="danmakuStage" style="transform-origin:left bottom;">
       <div class="danmaku-caption base-box-hide">
-        <span class="dc-tick"></span><span>全球实时弹幕</span>
+        <span class="dc-tick"></span><span>${escapeHtml(data.danmakuCaption)}</span>
       </div>
       <div id="danmakuViewport" class="danmaku-viewport"></div>
     </div>
@@ -2034,6 +2098,14 @@ function getLevelClass(lvl) {
 function resolveNationClass(c) {
   if (c.cls || c.nationCls) return c.cls || c.nationCls;
   const n = String(c.nation || '');
+  if (Array.isArray(TIMELINE_CFG.nationStyles)) {
+    for (const rule of TIMELINE_CFG.nationStyles) {
+      if (!rule?.pattern || !rule?.cls) continue;
+      try {
+        if (new RegExp(rule.pattern).test(n)) return rule.cls;
+      } catch {}
+    }
+  }
   if (/北熊|熊国|俄/.test(n)) return 'nation-ru';
   if (/星旗|鹰国|美/.test(n)) return 'nation-us';
   if (/海东|樱国|日/.test(n)) return 'nation-jp';
@@ -2049,7 +2121,9 @@ const winEls = TIMELINE_CFG.windows.map(w => {
     const lvl = Number(c.lvl ?? 12);
     const subTxt = c.sub || c.translation || '';
     el.className = \`bubble \${cls}\${c.voiceVip ? ' voice-vip' : ''}\`;
-    el.innerHTML = \`<div class="bubble-bg base-only"></div><div class="b-border base-only"></div><div class="b-glow-rim glow-only"></div>\${c.voiceVip ? '<div class="b-sweep-clip glow-only"><div class="b-sweep"></div></div>' : ''}<span class="b-lvl \${getLevelClass(lvl)} num-tabular base-box-hide">LV.\${String(lvl).padStart(2,'0')}</span><span class="b-nation base-text-hide">[\${esc(c.nation || TIMELINE_CFG.nation || '本区')}]</span><span class="b-user base-text-hide">\${esc(c.user || '观众')}</span>\${c.voiceVip ? '<span class="post-speaker base-box-hide"><svg width="26" height="22" viewBox="0 0 22 18" fill="none"><path d="M2.5 6.5H6L10.5 2.5V15.5L6 11.5H2.5V6.5Z" fill="#ffe696" stroke="#fff9de" stroke-width="0.9" stroke-linejoin="round"/><path class="wave1" d="M13.5 5.6C14.8 6.8 14.8 11.2 13.5 12.4" stroke="#ffeba6" stroke-width="1.7" stroke-linecap="round"/><path class="wave2" d="M16.2 3.4C18.3 5.8 18.3 12.2 16.2 14.6" stroke="#ffd970" stroke-width="1.7" stroke-linecap="round"/></svg></span>' : ''}<span class="b-msg base-text-hide">\${esc(c.msg)}</span>\${subTxt ? \`<span class="b-sub base-text-hide">（译 \${esc(subTxt)}）</span>\` : ''}\`;
+    const nationLabel = c.nation || TIMELINE_CFG.nation || '';
+    const nationHtml = nationLabel ? \`<span class="b-nation base-text-hide">[\${esc(nationLabel)}]</span>\` : '';
+    el.innerHTML = \`<div class="bubble-bg base-only"></div><div class="b-border base-only"></div><div class="b-glow-rim glow-only"></div>\${c.voiceVip ? '<div class="b-sweep-clip glow-only"><div class="b-sweep"></div></div>' : ''}<span class="b-lvl \${getLevelClass(lvl)} num-tabular base-box-hide">LV.\${String(lvl).padStart(2,'0')}</span>\${nationHtml}<span class="b-user base-text-hide">\${esc(c.user || '观众')}</span>\${c.voiceVip ? '<span class="post-speaker base-box-hide"><svg width="26" height="22" viewBox="0 0 22 18" fill="none"><path d="M2.5 6.5H6L10.5 2.5V15.5L6 11.5H2.5V6.5Z" fill="#ffe696" stroke="#fff9de" stroke-width="0.9" stroke-linejoin="round"/><path class="wave1" d="M13.5 5.6C14.8 6.8 14.8 11.2 13.5 12.4" stroke="#ffeba6" stroke-width="1.7" stroke-linecap="round"/><path class="wave2" d="M16.2 3.4C18.3 5.8 18.3 12.2 16.2 14.6" stroke="#ffd970" stroke-width="1.7" stroke-linecap="round"/></svg></span>' : ''}<span class="b-msg base-text-hide">\${esc(c.msg)}</span>\${subTxt ? \`<span class="b-sub base-text-hide">（译 \${esc(subTxt)}）</span>\` : ''}\`;
     viewport.appendChild(el);
     return {
       el,
@@ -2356,7 +2430,7 @@ window.film = {
     ensureFrames();
     let activeGroup = null;
     for (const g of winEls) {
-      if (t > g.w.start && t < g.w.end) { activeGroup = g; break; }
+      if (t >= g.w.start - 1e-5 && t < g.w.end - 1e-5) { activeGroup = g; break; }
     }
 
     if (!activeGroup) {
@@ -2523,7 +2597,8 @@ window.film = {
       viewerVal.textContent = \`\${(baseYi + (t - g.w.start) * 0.004).toFixed(2)}亿\`;
       const act = g.list.map(item => {
         const dt = t - Number(item.c.at || 0);
-        return dt < 0 ? { item, vis: false, enter: 0, dt } : { item, vis: true, enter: easeDamped(dt / 0.16), dt };
+        const inWindow = dt >= 0 && t < Number(item.c.end ?? g.w.end);
+        return { item, vis: inWindow, enter: inWindow ? easeDamped(dt / 0.16) : 0, dt };
       });
       for (let i = 0; i < act.length; i++) {
         const cur = act[i];
@@ -3052,7 +3127,7 @@ window.film = {
   frame(t) {
     let active = null;
     for (const c of TIMELINE_CFG.cues) {
-      if (t > c.start && t < c.end) { active = c; break; }
+      if (t >= c.start - 1e-5 && t < c.end - 1e-5) { active = c; break; }
     }
     if (!active) {
       bar.style.opacity = '0';
@@ -3639,7 +3714,7 @@ window.film = {
   frame(t) {
     let active = null;
     for (const c of TIMELINE_CFG.cues) {
-      if (t > c.start && t < c.end) { active = c; break; }
+      if (t >= c.start - 1e-5 && t < c.end - 1e-5) { active = c; break; }
     }
     if (!active) {
       badge.style.opacity = '0';
@@ -4086,162 +4161,4 @@ function escapeHtmlText(str) {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
-}
-
-/**
- * 2026 成片合规硬锁 ①：每集明显位置自动挂载【AI生成制作提示标识】（自适应 16:9 / 9:16 公播安全区）。
- */
-export function renderAiNoticePage(cfg = {}) {
-  const { W, H, isVertical } = resolveHudViewport(cfg);
-  const tuning = resolveHudTuning(cfg.tuning);
-  const theme = resolveHudTheme(cfg.theme, 'glacial');
-  const text = String(cfg.text || 'AI生成｜本片画面与声音由人工智能辅助生成').trim();
-  const cues = Array.isArray(cfg.cues) && cfg.cues.length
-    ? cfg.cues
-    : [{ start: 0, end: Number(cfg.duration || 4) }];
-  const data = {
-    duration: Number(cfg.duration || 4),
-    fps: Number(cfg.fps || 24),
-    text,
-    cues,
-    tuning,
-    theme,
-  };
-  const posStyle = isVertical
-    ? 'top: 96px; left: 40px; max-width: calc(100% - 196px);'
-    : 'top: 28px; right: 44px; max-width: 620px;';
-
-  return `<!doctype html>
-<html lang="zh-CN" data-compliance-type="ai_notice">
-<head>
-<meta charset="utf-8">
-<style>${buildThemeCssVars(theme, tuning)}${buildSharedStyleHead(W, H)}
-#aiNoticeBadge {
-  position: fixed;
-  ${posStyle}
-  padding: ${isVertical ? '9px 16px' : '8px 16px'};
-  border-radius: 6px;
-  background: rgba(10, 18, 28, 0.72);
-  border: 1px solid rgba(170, 238, 255, 0.36);
-  color: rgba(242, 252, 255, 0.96);
-  font-size: ${isVertical ? '24px' : '22px'};
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  line-height: 1.3;
-  box-shadow: 0 4px 16px rgba(0, 8, 18, 0.42);
-  pointer-events: none;
-  opacity: 0;
-}
-</style>
-</head>
-<body>
-<div id="aiNoticeBadge">${escapeHtmlText(text)}</div>
-<script type="module">
-${SHARED_RUNTIME_JS}
-const TIMELINE_CFG = ${safeJson(data)};
-const T = TIMELINE_CFG.tuning;
-const badge = document.getElementById('aiNoticeBadge');
-const fontReady = document.fonts ? document.fonts.load('700 22px VerifiedNotoSC').catch(() => {}) : Promise.resolve();
-window.film = {
-  duration: TIMELINE_CFG.duration,
-  ready: Promise.resolve(fontReady),
-  frame(t) {
-    let active = null;
-    for (const c of TIMELINE_CFG.cues) {
-      if (t >= c.start && t <= c.end) { active = c; break; }
-    }
-    if (!active) {
-      badge.style.opacity = '0';
-      return;
-    }
-    if (active.text) badge.textContent = active.text;
-    const isIntro = (t - active.start) <= 4.0;
-    const env = winEnv(t, active.start, active.end, 0.16, 0.18);
-    badge.style.opacity = (env * (isIntro ? 0.96 : 0.76)).toFixed(3);
-  }
-};
-window.film.frame(0);
-</script>
-</body>
-</html>`;
-}
-
-/**
- * 2026 成片合规硬锁 ②：首集片头或末集片尾强制预留【编剧、导演等主创醒目署名槽位】。
- */
-export function renderCreditsSlotPage(cfg = {}) {
-  const { W, H, isVertical } = resolveHudViewport(cfg);
-  const tuning = resolveHudTuning(cfg.tuning);
-  const theme = resolveHudTheme(cfg.theme, 'glacial');
-  const items = Array.isArray(cfg.items) && cfg.items.length
-    ? cfg.items
-    : [{ role: '编剧', name: '待填' }, { role: '导演', name: '待填' }];
-  const labelText = items.map(it => `${it.role}：${it.name}`).join('　｜　');
-  const cues = Array.isArray(cfg.cues) && cfg.cues.length
-    ? cfg.cues
-    : [{ start: Number(cfg.start ?? 0.2), end: Number(cfg.end ?? 4.2), text: labelText }];
-  const data = {
-    duration: Number(cfg.duration || 4.5),
-    fps: Number(cfg.fps || 24),
-    slot: cfg.slot || 'intro',
-    items,
-    cues,
-    tuning,
-    theme,
-  };
-
-  return `<!doctype html>
-<html lang="zh-CN" data-compliance-type="credits_slot">
-<head>
-<meta charset="utf-8">
-<style>${buildThemeCssVars(theme, tuning)}${buildSharedStyleHead(W, H)}
-#creditsSlotCard {
-  position: fixed;
-  top: ${isVertical ? '168px' : '84px'};
-  left: 50%;
-  transform: translateX(-50%);
-  padding: ${isVertical ? '12px 26px' : '11px 28px'};
-  border-radius: 8px;
-  background: rgba(10, 18, 30, 0.78);
-  border: 1.5px solid rgba(180, 244, 255, 0.48);
-  color: #ffffff;
-  font-size: ${isVertical ? '32px' : '30px'};
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  white-space: nowrap;
-  box-shadow: 0 8px 26px rgba(0, 10, 24, 0.52);
-  pointer-events: none;
-  opacity: 0;
-}
-</style>
-</head>
-<body>
-<div id="creditsSlotCard">${escapeHtmlText(labelText)}</div>
-<script type="module">
-${SHARED_RUNTIME_JS}
-const TIMELINE_CFG = ${safeJson(data)};
-const T = TIMELINE_CFG.tuning;
-const card = document.getElementById('creditsSlotCard');
-const fontReady = document.fonts ? document.fonts.load('700 30px VerifiedNotoSC').catch(() => {}) : Promise.resolve();
-window.film = {
-  duration: TIMELINE_CFG.duration,
-  ready: Promise.resolve(fontReady),
-  frame(t) {
-    let active = null;
-    for (const c of TIMELINE_CFG.cues) {
-      if (t >= c.start && t <= c.end) { active = c; break; }
-    }
-    if (!active) {
-      card.style.opacity = '0';
-      return;
-    }
-    if (active.text) card.textContent = active.text;
-    const op = winEnv(t, active.start, active.end, 0.22, 0.24);
-    card.style.opacity = op.toFixed(3);
-  }
-};
-window.film.frame(0);
-</script>
-</body>
-</html>`;
 }

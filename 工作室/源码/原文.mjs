@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { 分章原文 } from './小说分章.mjs';
-import { 本地路径, SHA, JSON字节, 发布文件组 } from './存储.mjs';
+import { 本地路径, 安全输出路径, SHA, JSON字节, 发布文件组 } from './存储.mjs';
 import { 登记, 保存, 精确版本, 采用版本 } from './资产.mjs';
 import { naturalCompare, parseZhOrArabicInt, ZH_OR_ARABIC_NUM_PATTERN } from './连戏与批处理门禁.mjs';
 
@@ -151,10 +151,11 @@ export function 导出分章(ctx, r = {}) {
     importId = latest.导入编号;
   }
   const { index, bytes } = 核对(ctx, importId);
-  const outRel = String(r.输出目录 ?? '制作资料/原著分章').replaceAll('\\', '/').replace(/\/+$/u, '');
-  const outAbs = 本地路径(ctx.dir, outRel);
-  const bodyDirAbs = 本地路径(ctx.dir, outRel + '/正文');
-  const indexDirAbs = 本地路径(ctx.dir, outRel + '/索引卡');
+  const rawOutDir = String(r.输出目录 ?? '').trim();
+  const outRel = (rawOutDir || '制作资料/原著分章').replaceAll('\\', '/').replace(/\/+$/u, '');
+  const outAbs = 安全输出路径(ctx.dir, outRel);
+  const bodyDirAbs = path.join(outAbs, '正文');
+  const indexDirAbs = path.join(outAbs, '索引卡');
   fs.mkdirSync(outAbs, { recursive: true });
   fs.mkdirSync(bodyDirAbs, { recursive: true });
   fs.mkdirSync(indexDirAbs, { recursive: true });
@@ -237,8 +238,9 @@ export function 导出分章(ctx, r = {}) {
     ...rows,
     '',
   ].join('\n');
-  const catalogRel = `${outRel}/000_目录索引.md`;
-  fs.writeFileSync(本地路径(ctx.dir, catalogRel), catalog, 'utf8');
+  const catalogAbs = path.join(outAbs, '000_目录索引.md');
+  const catalogRel = path.relative(ctx.dir, catalogAbs).replaceAll('\\', '/');
+  fs.writeFileSync(catalogAbs, catalog, 'utf8');
 
   return {
     导入编号: index.导入编号,

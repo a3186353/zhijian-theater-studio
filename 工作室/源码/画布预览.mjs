@@ -1,7 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { 安全输出路径, 解析项目输入路径 } from './存储.mjs';
 import { discoverToonflowWorkspace } from './同步检查.mjs';
+import { extractCanonicalShotKey, naturalCompare, parseEpisodeNumber } from './连戏与批处理门禁.mjs';
+import { probeMedia, resolveMediaBinaries } from './后期/环境与锁.mjs';
+import { detectFake1080p } from './后期/标准化.mjs';
+
+const ARCHIVE_OR_BACKUP_DIR_RE = /归档|历史|备份|淘汰|废弃|(?:^|[\s._-])(?:bak|backup|old|archive)(?:$|[\s._-])/iu;
 
 const VIDEO_EXT_RE = /\.(mp4|mov|mkv|webm)$/iu;
 const AUDIO_EXT_RE = /\.(wav|mp3|m4a|flac|ogg)$/iu;
@@ -34,7 +40,7 @@ function walkDirs(dir) {
   if (!fs.existsSync(dir)) return [];
   const out = [dir];
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (entry.isDirectory()) out.push(...walkDirs(path.join(dir, entry.name)));
+    if (!entry.isSymbolicLink() && entry.isDirectory()) out.push(...walkDirs(path.join(dir, entry.name)));
   }
   return out;
 }
@@ -104,14 +110,15 @@ export function 刷新画布预览(ctx, req = {}) {
     const relDir = path.relative(tfDir, mediaDir).replace(/\\/g, '/');
     if (isIgnoredPreviewSubdir(relDir)) continue;
     const entries = fs.readdirSync(mediaDir, { withFileTypes: true });
+    const normMountKey = p => (process.platform === 'win32' ? String(p || '').toLowerCase() : String(p || ''));
     const mediaFiles = entries
-      .filter(e => e.isFile() && (VIDEO_EXT_RE.test(e.name) || AUDIO_EXT_RE.test(e.name)))
+      .filter(e => e.isFile() && !e.isSymbolicLink() && (VIDEO_EXT_RE.test(e.name) || AUDIO_EXT_RE.test(e.name)))
       .map(e => e.name)
       .sort();
     if (!mediaFiles.length) continue;
 
     const previewJsons = entries
-      .filter(e => e.isFile() && /^00.*\.json$/u.test(e.name))
+      .filter(e => e.isFile() && !e.isSymbolicLink() && /^00.*\.json$/u.test(e.name))
       .map(e => path.join(mediaDir, e.name))
       .sort();
 
@@ -128,14 +135,14 @@ export function 刷新画布预览(ctx, req = {}) {
           for (const v of vals) {
             const u = typeof v === 'string' ? v : v?.url;
             if (typeof u === 'string' && u) {
-              mounted.add(path.relative(tfDir, path.resolve(tfDir, u)).replace(/\\/g, '/'));
+              mounted.add(normMountKey(path.relative(tfDir, path.resolve(tfDir, u)).replace(/\\/g, '/')));
             }
           }
         }
       }
     }
 
-    const missing = mediaFiles.filter(name => !mounted.has(`${relDir}/${name}`));
+    const missing = mediaFiles.filter(name => !mounted.has(normMountKey(`${relDir}/${name}`)));
     if (!missing.length) {
       details.push({ 目录: relDir, 动作: 'skipped', 已有媒体数: mediaFiles.length, 新增挂载数: 0, 画布: path.relative(tfDir, primaryPath).replace(/\\/g, '/') });
       continue;
@@ -178,5 +185,116 @@ export function 刷新画布预览(ctx, req = {}) {
     更新画布数: updatedCount,
     新增挂载节点数: addedNodesCount,
     明细: details,
+  };
+}
+
+function walkFilesBounded(dir, maxDepth = 5, { skipArchiveDirs = false } = {}) {
+  if (maxDepth < 0 || !fs.existsSync(dir)) return [];
+  const out = [];
+  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (ent.name.startsWith('.')) continue;
+    const abs = path.join(dir, ent.name);
+    if (ent.isDirectory()) {
+      if (skipArchiveDirs && ARCHIVE_OR_BACKUP_DIR_RE.test(ent.name)) continue;
+      out.push(...walkFilesBounded(abs, maxDepth - 1, { skipArchiveDirs }));
+    } else if (ent.isFile()) {
+      out.push(abs);
+    }
+  }
+  return out;
+}
+
+/**
+ * `制片 原片索引`：
+ * 扫描 `02_回片/`（或 `--目录`），经 ffprobe 探针建档并识别多版本回片与假 1080p，
+ * 输出《可复用视频原片索引.md》与机器 JSON 索引（支持 `--演练` 零写盘）。
+ */
+export function 构建原片索引(ctx, r = {}) {
+  const bins = resolveMediaBinaries(r._bins);
+  const wsDir = discoverToonflowWorkspace(ctx.dir, r.工作区 || null);
+  const scanDir = r.目录
+    ? 解析项目输入路径(ctx.dir, r.目录, '请指定有效的原片扫描目录。')
+    : (wsDir ? path.join(wsDir, '02_回片') : path.join(ctx.dir, '生产过程', '制作准备'));
+  if (!fs.existsSync(scanDir)) {
+    throw new Error(`找不到原片扫描目录: ${scanDir}`);
+  }
+  const files = walkFilesBounded(scanDir, 5, { skipArchiveDirs: true })
+    .filter(f => VIDEO_EXT_RE.test(f))
+    .sort((a, b) => naturalCompare(path.basename(a), path.basename(b)));
+
+  const items = [];
+  const keyGroups = new Map();
+  for (const abs of files) {
+    const rel = path.relative(ctx.dir, abs).replace(/\\/g, '/');
+    const relFromScan = path.relative(scanDir, path.dirname(abs)).replace(/\\/g, '/');
+    const base = path.basename(abs);
+    let key = extractCanonicalShotKey(base) || path.basename(abs, path.extname(abs));
+    if (parseEpisodeNumber(base) === null && parseEpisodeNumber(key) === null) {
+      const dirEp = parseEpisodeNumber(relFromScan);
+      if (dirEp !== null) key = `EP${String(dirEp).padStart(2, '0')}-${key}`;
+      else if (/(?:^|\/)预告/u.test(relFromScan)) key = `TRAILER-${key}`;
+    }
+    let probe = null;
+    try { probe = probeMedia(bins.ffprobe, abs, bins.env); } catch { continue; }
+    if (!probe.hasVideo || probe.duration <= 0) continue;
+    const fakeInfo = detectFake1080p(probe, abs);
+    const rec = {
+      key,
+      file: base,
+      rel,
+      durationSec: Number(probe.duration.toFixed(2)),
+      resolution: `${probe.width}x${probe.height}`,
+      fps: Number((probe.fps || 0).toFixed(2)),
+      hasAudio: probe.hasAudio,
+      colorSpace: probe.colorSpace,
+      colorTransfer: probe.colorTransfer,
+      bitRateKbps: Math.round((probe.bitRate || 0) / 1000),
+      likelyFake1080p: fakeInfo.isLikelyFake1080p,
+    };
+    items.push(rec);
+    if (!keyGroups.has(key)) keyGroups.set(key, []);
+    keyGroups.get(key).push(rec);
+  }
+
+  const multiVersionKeys = [...keyGroups.entries()].filter(([, arr]) => arr.length > 1).map(([k, arr]) => ({ key: k, count: arr.length }));
+  const lines = [
+    `# ${ctx.id} 可复用视频原片索引（ffprobe 自动扫描）`,
+    '',
+    `- **扫描目录**：\`${path.relative(ctx.dir, scanDir).replace(/\\/g, '/')}\``,
+    `- **有效视频总数**：\`${items.length}\` 条｜**含多版本镜号**：\`${multiVersionKeys.length}\` 组｜**疑似低码假1080p**：\`${items.filter(x => x.likelyFake1080p).length}\` 条`,
+    '',
+    '| 规范镜号 | 文件名 | 时长 | 分辨率/帧率 | 音轨 | 色彩 | 码率 | 备注 |',
+    '| :--- | :--- | ---: | :--- | :--- | :--- | ---: | :--- |',
+    ...(items.length
+      ? items.map(it => `| \`${it.key}\` | \`${it.file}\` | ${it.durationSec}s | ${it.resolution}@${it.fps}fps | ${it.hasAudio ? '有声' : '无声'} | ${it.colorSpace}/${it.colorTransfer} | ${it.bitRateKbps}k | ${it.likelyFake1080p ? '⚠疑似假1080p' : '可用'} |`)
+      : ['| *(未扫描到视频文件)* | — | — | — | — | — | — | — |']),
+    '',
+  ];
+  const md = lines.join('\n');
+  let outRel = null;
+  let jsonRel = null;
+  if (!r.演练) {
+    const outAbs = r.输出
+      ? 安全输出路径(ctx.dir, r.输出)
+      : path.join(wsDir || path.join(ctx.dir, '生产过程', '制作准备'), '可复用视频原片索引.md');
+    fs.mkdirSync(path.dirname(outAbs), { recursive: true });
+    fs.writeFileSync(outAbs, md, 'utf8');
+    const jsonAbs = /\.md$/iu.test(outAbs) ? outAbs.replace(/\.md$/iu, '.json') : `${outAbs}.json`;
+    fs.writeFileSync(jsonAbs, JSON.stringify({ projectId: ctx.id, generatedAt: new Date().toISOString(), items }, null, 2) + '\n', 'utf8');
+    outRel = path.relative(ctx.dir, outAbs).replace(/\\/g, '/');
+    jsonRel = path.relative(ctx.dir, jsonAbs).replace(/\\/g, '/');
+  }
+
+  return {
+    状态: 'passed',
+    项目编号: ctx.id,
+    演练: Boolean(r.演练),
+    扫描目录: path.relative(ctx.dir, scanDir).replace(/\\/g, '/'),
+    原片总数: items.length,
+    多版本组数: multiVersionKeys.length,
+    疑似假1080p数: items.filter(x => x.likelyFake1080p).length,
+    输出文件: outRel,
+    索引JSON: jsonRel,
+    明细: items,
   };
 }

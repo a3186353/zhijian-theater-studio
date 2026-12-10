@@ -11,7 +11,7 @@
 - **已验证并淘汰路线**：OpenFilm 内置 `ffmpeg.exe` 的 AMD `sr_amf` 硬件超分滤镜在本机实测报错（`-22 Invalid argument` / 输出纯绿帧 / 挂起），正式淘汰。
 - **两段式无损中转链路**（因 Topaz 内置 `ffmpeg.exe` 未编译 GPL `libx264`）：
   1. **阶段 A（纯本体 AI 超分母带）**：使用 Topaz `ffmpeg.exe` 调用 `tvai_up=model=prob-4:scale=2` 后接 `scale=1920:1080:flags=lanczos` 超采样缩回精准 `1080p`，导出 `prores_ks`（`-profile:v 3 -pix_fmt yuv422p10le`）。
-  2. **阶段 B（1080p UI/字幕重建与终压）**：使用 OpenFilm `openfilm render --scale 1.5` 重建矢量 UI/HUD，再用 `D:\openfilm\resources\runtime\ffmpeg\ffmpeg.exe`（`9.0.2`）叠加并压制 `libx264 -crf 15`。
+  2. **阶段 B（1080p UI/字幕重建与终压）**：使用 OpenFilm `openfilm film render --scale 1.5` 重建矢量 UI/HUD，再用 `D:\openfilm\resources\runtime\ffmpeg\ffmpeg.exe`（`9.0.2`）叠加并压制 `libx264 -crf 15`。
 
 ---
 
@@ -79,20 +79,19 @@ $env:TVAI_MODEL_DATA_DIR = "C:\ProgramData\Topaz Labs LLC\Topaz Video AI BETA\mo
 - 将纯叠加网页轨（`ov_live_hud.html` 等，不含底片视频或单独导出纯 UI 工程）渲染为 `1080p` 透明 ProRes：
 
 ```powershell
-openfilm render <ui_only_film.html> <start-end> --alpha --scale 1.5 --fps <24|30> --out <ui_1080p_alpha.mov>
+openfilm film render <ui_only_film.html> <start-end> --alpha --scale 1.5 --fps <24|30> --out <ui_1080p_alpha.mov>
 ```
 
-### 3.3 步骤三：1080p 合成、手机大字字幕重压与成片编码
+### 3.3 步骤三：1080p 单通双出合成（纯净母版＋硬字幕发布版零二压）
 
-- **纯净 1080p 成品母版**（含后期矢量 UI + 已混音定版音频，**不带硬字幕**）：
+- **单通双出零二压管线（`后期/渲染.mjs` 现役默认工艺）**：在同一次 FFmpeg `filter_complex` 中完成底片叠层与调色后，用 `[vfinal]split=2[vclean][vsub_in]` 一路直出**纯净母版**、另一路经 `ass=<subs_1080p.ass>:fontsdir=fonts` 直出**硬字幕发布版**（避免二次有损重编码，同时写入 `H.264 High`、`bt709` 与 `+faststart`）：
 
 ```powershell
 & "D:\openfilm\resources\runtime\ffmpeg\ffmpeg.exe" -y -hide_banner `
   -i <upscaled_1080p_clean.mov> -i <ui_1080p_alpha.mov> -i <mixed_audio_source> `
-  -filter_complex "[0:v][1:v]overlay=0:0:shortest=1,format=yuv420p[v]" `
-  -map "[v]" -map "2:a" `
-  -c:v libx264 -crf 15 -preset medium -pix_fmt yuv420p `
-  -c:a copy <episode_1080p_clean_master.mp4>
+  -filter_complex "[0:v][1:v]overlay=0:0:shortest=1,format=yuv420p,split=2[vclean][vsub_in];[vsub_in]ass=<subs_1080p.ass>:fontsdir=fonts[vsub]" `
+  -map "[vclean]" -map "2:a" -c:v libx264 -profile:v high -crf 15 -preset medium -pix_fmt yuv420p -colorspace bt709 -color_primaries bt709 -color_trc bt709 -c:a copy -movflags +faststart <episode_1080p_clean_master.mp4> `
+  -map "[vsub]"   -map "2:a" -c:v libx264 -profile:v high -crf 15 -preset medium -pix_fmt yuv420p -colorspace bt709 -color_primaries bt709 -color_trc bt709 -c:a copy -movflags +faststart <episode_1080p_subtitled.mp4>
 ```
 
 - **1080p 手机大字硬字幕发布版**（基于 720p `48px` 按 `1.5×` 等比重算 `PlayRes 1920×1080` ASS 样式，与实测 `sub_1080p.ass` 一致）：
@@ -113,7 +112,7 @@ openfilm render <ui_only_film.html> <start-end> --alpha --scale 1.5 --fps <24|30
 
 ## 4. 1080p 成片硬性验收标准
 
-1. **封装与分辨率**：`1920×1080`，`yuv420p`，帧率与原集剪辑工程严格一致（正剧 `24 fps` / 预告 `30 fps`），视频编码 `H.264 High (CRF 15)`，常规画面码率 ≥ `5,000 kbps`（复杂雪景/人群允许 `8,000–14,500 kbps`）。**正片母版与发布版**严禁出现 OpenFilm 直出 `~2.6 Mbps` 低码涂抹（内部快速预演可用 B1 方案，须标明「预演、不交付」）。
+1. **封装与双画幅分辨率**：横屏 `1920×1080`（`16:9`）或竖屏 `1080×1920`（`9:16`），`yuv420p`，`bt709`，帧率与原集剪辑工程严格一致（正剧 `24 fps` / 预告 `30 fps`），视频编码 `H.264 High (CRF 15, +faststart)`，常规画面码率 ≥ `5,000 kbps`（复杂雪景/人群允许 `8,000–14,500 kbps`）。**正片母版与发布版**严禁出现 OpenFilm 直出 `~2.6 Mbps` 低码涂抹（内部快速预演可用 B1 方案，须标明「预演、不交付」）。
 2. **字幕与 UI 纯净度（零光晕/零锯齿）**：抽检公播顶栏、渐变弹幕、系统面板小字及手机大字字幕 `1:1` 截图，字体外沿与细框线必须锐利干净，无 AI 过冲黑/白边光晕，无 `720p` 放大台阶感。
 3. **人物与皮肤质感**：特写面部须保留自然眼睫、瞳孔高光与皮肤过渡，无 `ahq-12` 过锐噪纹、无 `zscale+cas` 块状颗粒感、无过度平滑蜡像感。
 4. **声画响度与母版分离**：必须同时交付「1080p 纯净母版（无硬字幕）」与「1080p 手机大字硬字幕版 + 配套 `.vtt`/`.ass`」；若经过 OpenFilm 重导音轨，成片响度对齐内部目标 `-14.0 LUFS`（常规容差 `±1.5 LU`、人耳实听不偏轻/无削波）、真峰值 `≤ -1.0 dBTP`；纯视频替换成片 `-c:a copy` 时需确认与定稿音频包 SHA/时长零偏移。

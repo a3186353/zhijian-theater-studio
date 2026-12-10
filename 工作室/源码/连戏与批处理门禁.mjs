@@ -76,7 +76,7 @@ export function parseZhOrArabicInt(raw) {
 }
 
 const NEGATED_NOT_REACHED_RE = new RegExp(
-  `(?:尚未|仍未|还未|未)(?:到|至|进入|达|解锁)\\s*(?:第\\s*${ZH_OR_ARABIC_NUM_PATTERN}\\s*章|Ch\\s*0*\\d+)`,
+  `(?:(?:尚未|仍未|还未|未)(?:到|至|进入|达|解锁)|(?:严禁|禁止|禁|切勿|不得)(?:提前)?(?:出现|透支|写出|引入|解锁|使用)[^。；;\\n]{0,18}?)\\s*(?:第\\s*${ZH_OR_ARABIC_NUM_PATTERN}\\s*章|Ch\\s*0*\\d+)|(?:第\\s*${ZH_OR_ARABIC_NUM_PATTERN}\\s*章|Ch\\s*0*\\d+)\\s*(?:的)?(?:规则|道具|服装|造型|能力|设定)?(?:尚未|仍未|还未|未)(?:生效|解锁|开启|登场|出现)`,
   'giu',
 );
 
@@ -186,7 +186,8 @@ export function isPrivateVoiceMode(modeStr) {
   return /闭口|贴耳|内心|心声|(?:^|[^A-Za-z])OS(?:$|[^A-Za-z])/iu.test(m);
 }
 
-const DEFAULT_DANMAKU_SPEAKER_RE = /(?:弹幕|直播间?(?:网友|观众|水友)|网友|水友|键盘侠|黑粉|路人弹幕|老铁|主播弹幕)/u;
+const EXPLICIT_DANMAKU_SPEAKER_RE = /(?:弹幕|直播间?(?:网友|观众|水友))/u;
+const LIVESTREAM_EXTRA_DANMAKU_SPEAKER_RE = /(?:网友|水友|键盘侠|黑粉|老铁)/u;
 
 /** 检测本应写入 `> **后期公播弹幕层**` 却误写进剧本正场对白的弹幕角色。 */
 export function isDanmakuSpeaker(speaker, mode, syncPolicy = {}) {
@@ -200,8 +201,11 @@ export function isDanmakuSpeaker(speaker, mode, syncPolicy = {}) {
       if (new RegExp(entry.pattern, entry.flags || 'u').test(sp)) return true;
     }
   }
-  if (/画外|弹幕/u.test(String(mode ?? '')) && DEFAULT_DANMAKU_SPEAKER_RE.test(sp)) {
-    return true;
+  if (/画外|弹幕/u.test(String(mode ?? ''))) {
+    if (EXPLICIT_DANMAKU_SPEAKER_RE.test(sp)) return true;
+    if (syncPolicy?.hasPublicLivestreamShell === true && LIVESTREAM_EXTRA_DANMAKU_SPEAKER_RE.test(sp)) {
+      return true;
+    }
   }
   return false;
 }
@@ -229,7 +233,7 @@ function hasIllegalNegativeBalance(rawBalanceText) {
   for (const clause of cleaned.split(/[；;\n]/u)) {
     const t = clause.trim();
     if (!t) continue;
-    if (/^-\s*\d+(?:,\d{3})*(?:\.\d+)?(?:\s*(?:\/\s*[\d,]+|分|积分|点|点数|元|%|min|分钟|国运值))?$/iu.test(t)) {
+    if (/^-\s*\d+(?:,\d{3})*(?:\.\d+)?(?:\s*(?:\/\s*[\d,]+|分|积分|点|点数|元|%|min|分钟))?$/iu.test(t)) {
       return true;
     }
   }
@@ -240,7 +244,7 @@ function hasIllegalNegativeBalance(rawBalanceText) {
   }
 
   // 3. 数值名后直接设为负数且非消耗流水（如 "系统积分 -9"、"供氧 -3min"，排除 "双抽 -200" / "约 -10~20"）
-  for (const m of cleaned.matchAll(/(?:系统积分|当前积分|积分|国运值|供氧|电量)\s*[：:=为]?\s*(-\s*\d+(?:,\d{3})*(?:\.\d+)?)/gu)) {
+  for (const m of cleaned.matchAll(/(?:系统积分|当前积分|积分|供氧|电量)\s*[：:=为]?\s*(-\s*\d+(?:,\d{3})*(?:\.\d+)?)/gu)) {
     const tail = cleaned.slice((m.index || 0) + m[0].length).trim();
     if (!/^[~～\-–—]\s*\d|^(?:[^；;\n]*?(?:→|->|=))/u.test(tail)) {
       return true;
@@ -407,12 +411,12 @@ export function parseStateLedger(
     if (balanceColIdx >= 0 && cells[balanceColIdx]) {
       const balText = cells[balanceColIdx];
       if (hasIllegalNegativeBalance(balText)) {
-        errors.push(`STATE 台账 Schema 违规（L${lineNo}）：积分/数值结余出现非法负数（${balText.replace(/\*\*/gu, '').slice(0, 40)}）`);
+        warnings.push(`STATE 台账负数结余提醒（L${lineNo}）：请确认属于剧情负债/惩罚欠分/零下低温，还是误算扣减（${balText.replace(/\*\*/gu, '').slice(0, 40)}）`);
       }
     } else {
       for (let cIdx = 1; cIdx < cells.length; cIdx++) {
         if (/(?:余额|精确余|结余|剩余)\s*[：:=为]?\s*-\s*\d+/u.test(cells[cIdx].replace(/\*\*/gu, ''))) {
-          errors.push(`STATE 台账 Schema 违规（L${lineNo}）：积分/数值结余出现非法负数（${cells[cIdx].replace(/\*\*/gu, '').slice(0, 40)}）`);
+          warnings.push(`STATE 台账负数结余提醒（L${lineNo}）：请确认属于剧情负债/欠分还是误算（${cells[cIdx].replace(/\*\*/gu, '').slice(0, 40)}）`);
           break;
         }
       }
@@ -426,7 +430,7 @@ export function parseStateLedger(
     if (rowChRanges.length > 0 && epNum !== null) {
       const rowMaxCh = Math.max(...rowChRanges.map(([, e]) => e));
       if (maxSeenMainCh > 0 && rowMaxCh < maxSeenMainCh) {
-        errors.push(`STATE 台账 Schema 违规（L${lineNo}）：第 ${epNum} 集主线章节（≤第 ${rowMaxCh} 章）较前集（第 ${maxSeenMainCh} 章）发生异常倒退`);
+        warnings.push(`STATE 台账跨章重排/倒叙提醒（L${lineNo}）：第 ${epNum} 集涉及章节（≤第 ${rowMaxCh} 章）早于前集（第 ${maxSeenMainCh} 章），若为倒叙冷开场或补支线可忽略`);
       } else {
         maxSeenMainCh = Math.max(maxSeenMainCh, rowMaxCh);
       }
@@ -740,13 +744,7 @@ export function analyzeLedgerRowLifecycle({
   let retiredAtCh = null;
   let retireReason = '';
 
-  // 1. 搬前/旧居专属在 Ch3+（已搬入新居后）退场
-  if (/搬前专属|吃完空盒留旧居|滑落留旧居/u.test(statusText) && minCh >= 3) {
-    retiredAtCh = 2;
-    retireReason = '搬前旧居专属';
-  }
-
-  // 2. 显式章号退场/损毁/迁离/弃离/耗尽/退居备用
+  // 1. 显式章号退场/损毁/迁离/弃离/耗尽/退居备用（不再硬编码特定单剧搬家章号）
   const retirePatterns = [
     new RegExp(`(?:已在\\s*)?(?:Ch\\s*0*(\\d+)|第\\s*(${ZH_OR_ARABIC_NUM_PATTERN})\\s*章)\\s*(?:末|后|起)?[^；。\\n]{0,18}?(?:清空|耗尽|用尽|击杀|折断|损毁|碎裂|报废|遗失|丢失|迁离|弃离|废弃|淘汰|退居备用)`, 'giu'),
     new RegExp(`(?:Ch\\s*0*(\\d+)\\s*[—\\-–~至]\\s*(?:Ch\\s*)?0*(\\d+)|第\\s*(${ZH_OR_ARABIC_NUM_PATTERN})\\s*[—\\-–~至]\\s*(${ZH_OR_ARABIC_NUM_PATTERN})\\s*章)\\s*(?:驻地|演进态|过渡态)`, 'giu'),
@@ -776,10 +774,10 @@ export function analyzeLedgerRowLifecycle({
     retireReason = '前期一次性消耗/过场';
   }
 
-  // 4. 同一营地多阶段演进覆盖（如 大湖营地·阶段①/②/③ 在阶段④已建成后自动退场，防止窝棚与完全体石墙同时常驻）
+  // 4. 同一据点/营地多阶段演进覆盖（阶段④已建成后旧阶段自动退场，不再硬编码特定地名修饰词）
   const stageMatch = String(fullNameCell || rawName || '').match(/^(.+?)[·・\s]*阶段\s*(?:([①②③④⑤⑥⑦⑧⑨])|(\d+))/u);
   if (stageMatch) {
-    const campBase = stageMatch[1].replace(/(?:山坳|万顷|不冻)/gu, '').trim();
+    const campBase = stageMatch[1].trim();
     const circledIdx = stageMatch[2] ? '①②③④⑤⑥⑦⑧⑨'.indexOf(stageMatch[2]) + 1 : Number(stageMatch[3]);
     const highestActiveStage = unlockedCampStages.get(campBase) || 0;
     if (circledIdx > 0 && highestActiveStage > circledIdx) {
@@ -812,7 +810,7 @@ export function collectUnlockedCampStages(lines, { chColIdx, nameColIdx, upToCh 
     const cleanName = cells[nameColIdx].replace(/\*\*/gu, '').trim();
     const sm = cleanName.match(/^(.+?)[·・\s]*阶段\s*(?:([①②③④⑤⑥⑦⑧⑨])|(\d+))/u);
     if (!sm) continue;
-    const campBase = sm[1].replace(/(?:山坳|万顷|不冻)/gu, '').trim();
+    const campBase = sm[1].trim();
     const stageNo = sm[2] ? '①②③④⑤⑥⑦⑧⑨'.indexOf(sm[2]) + 1 : Number(sm[3]);
     if (stageNo > (map.get(campBase) || 0)) map.set(campBase, stageNo);
   }
@@ -867,7 +865,7 @@ function matchStageRulePattern(refPathOrName, patterns = []) {
   });
 }
 
-const HEADLESS_MANNEQUIN_RE = /(?:空气人台|无头(?:无颈|无手|无掌|人台|服装|衣架|正背)?|ghost[_\-\s]?mannequin|服装人台|衣架(?:正背|服装)?图)/iu;
+const HEADLESS_MANNEQUIN_RE = /(?:空气人台|无头(?:无颈|无手|无掌|人台|模特|服装图|衣架|正背)|ghost[_\-\s]?mannequin|服装人台|衣架(?:正背|服装)?图)/iu;
 
 /** 检测仅供静态换装过渡的无头空气人台/衣架服装图（严禁直接作为视频生成参考图送模）。 */
 export function isHeadlessMannequinAsset(filePathOrLabel) {
@@ -1055,12 +1053,18 @@ function isContextWithinStageRule(rule, context = {}, { allRules = [], allowRang
   };
 }
 
-function matchesAdoptedVersionToken(refPathOrName, expectedToken) {
+export function matchesAdoptedVersionToken(refPathOrName, expectedToken) {
   const normRef = String(refPathOrName ?? '').replace(/\\/g, '/').toLowerCase();
   const token = String(expectedToken ?? '').trim().toLowerCase();
   if (!token) return true;
   const parts = token.split('@').map(s => s.trim()).filter(Boolean);
-  return parts.every(p => normRef.includes(p));
+  return parts.every(p => {
+    const esc = p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (/^\d+(?:\.\d+)*$/u.test(p)) {
+      return new RegExp(`(?<![0-9]|\\d\\.)${esc}(?![0-9]|\\.\\d)`, 'iu').test(normRef);
+    }
+    return new RegExp(`(?<![a-z0-9-])${esc}(?![a-z0-9-])`, 'iu').test(normRef);
+  });
 }
 
 /**
@@ -1197,18 +1201,30 @@ function normalizeEpisodeAndSepInShotToken(rawToken) {
   return token;
 }
 
+const NON_SEMANTIC_SHOT_SUFFIX_RE =
+  /^(?:v\d+|redo\d*|fix\d*|reroll[a-z0-9]*|patch\d*|take[a-z0-9]*|cand[a-z0-9]*|try\d*|alt[a-z0-9]*|bak|old|draft|test|prob\d*|topaz|upscale\d*|trim\d*|crop\d*|clean|sub|master|proxy|raw|magi\d*|seedance\d*|vidu\d*|veo\d*|flow\d*|oiioii|toonflow|1080p|720p|480p|4k|2k|\d+fps|\d+(?:\.\d+)?s|\d+x\d+)$/iu;
+
 export function extractCanonicalShotKey(filename) {
   const base = path.basename(String(filename ?? ''), path.extname(String(filename ?? '')));
   if (!base) return '';
 
-  // 1) 优先匹配带标准段号前缀（支持多级拆镜如 S04B1、S15BA、SEG03A2 及语义动作段如 EP5-FIGHT-24S）
+  // 1) 优先匹配带标准段号前缀（支持多级拆镜如 S04B1、S15BA、SEG03A2、语义动作段 EP5-FIGHT-24S 及业务子槽位如 _LAB / _DIPLO / _GD04PRE）
   const mRich = base.match(
     /(?:^|[_\-])((?:ep\d+[_\-])?(?:(?:seg|sc|shot|s|pr|ht|gd|new|sup|ext)\d+[a-z0-9]*|fight(?:[_\-]\d+s)?))(?=$|[_\-])/iu,
   );
   if (mRich) {
-    let token = mRich[1].toUpperCase();
-    // 剥离末尾纯版本标记如 -V2，但保留 -24S 等语义段号
-    token = token.replace(/[_\-]V\d+$/iu, '');
+    let token = mRich[1].toUpperCase().replace(/[_\-]V\d+$/iu, '');
+    const matchEnd = (mRich.index ?? 0) + mRich[0].length;
+    const tail = base.slice(matchEnd).replace(/^[_\-]+/u, '');
+    if (tail) {
+      const nextSeg = tail.split(/[_\-]/u)[0] || '';
+      if (
+        /^[A-Za-z][A-Za-z0-9]{1,11}$/u.test(nextSeg)
+        && !NON_SEMANTIC_SHOT_SUFFIX_RE.test(nextSeg)
+      ) {
+        token = `${token}-${nextSeg.toUpperCase()}`;
+      }
+    }
     return normalizeEpisodeAndSepInShotToken(token);
   }
 

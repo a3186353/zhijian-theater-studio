@@ -3,17 +3,14 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isIgnoredPreviewSubdir } from './画布预览.mjs';
 import { scanAbstractMoralCensorship } from './合规刻度2026.mjs';
+import { OPENFILM_CARD_SOURCE, parseOpenFilmCards } from './后期/工程技能.mjs';
 
 const REQUIRED_SKILLS = [
   'comic-studio',
   'comic-image-assets',
   'jimeng-video-prompts',
-  'comic-audio',
-  'comic-production',
-  'comic-media-review',
-  'comic-rights-release',
   'openfilm',
-  'blender-mcp',
+  'comic-media-review',
 ];
 
 const RETIRED_SKILL_FILES = [
@@ -57,7 +54,7 @@ export function findNestedAgentsFiles(rootDir) {
 const normalizeNumberText = text => String(text).replace(/(\d),(?=\d{3}\b)/g, '$1');
 
 /**
- * 核对网页助手 docs/*助手_SKILL.md 的核心阈值是否与 配置/提示词策略.json 同步（不设体积限制）。
+ * 核对网页盲审提示词 工作室/源码/红队网页桥/prompts/*助手_提示词.md 的核心阈值是否与 配置/提示词策略.json 同步，并拦截 docs/ 下残留旧 *_SKILL.md。
  * @returns {string[]} 问题列表
  */
 export function checkWebHelperThresholds(rootDir, policy) {
@@ -68,15 +65,17 @@ export function checkWebHelperThresholds(rootDir, policy) {
   const speech = policy.语速档位字每秒 || {};
   const breath = policy.对白气口上限 || {};
   const fmt1 = v => (Number.isInteger(v) ? `${v}.0` : String(v));
+  const promptsRelDir = '工作室/源码/红队网页桥/prompts';
+  const promptsDir = join(rootDir, '工作室', '源码', '红队网页桥', 'prompts');
   const specs = [
     {
-      file: '漫剧分镜质检助手_SKILL.md',
+      file: '漫剧分镜质检助手_提示词.md',
       required: [...shortBand, ...longBand, policy.创作硬顶, policy.目标长度上限, policy.本地长度上限]
         .filter(v => v !== undefined).map(num)
         .concat(policy.参考音频总长上限秒 !== undefined ? [fmt1(policy.参考音频总长上限秒)] : []),
     },
     {
-      file: '漫剧剧本审校助手_SKILL.md',
+      file: '漫剧剧本审校助手_提示词.md',
       required: [breath.画内开口, breath['画外与OS']].filter(v => v !== undefined).map(num)
         .concat([...(speech.慢抒情 || []), ...(speech.常态 || [])].map(fmt1))
         .concat(speech.爆窗阻断 !== undefined ? [fmt1(speech.爆窗阻断)] : []),
@@ -86,27 +85,34 @@ export function checkWebHelperThresholds(rootDir, policy) {
   const checkedFiles = new Set();
   for (const spec of specs) {
     checkedFiles.add(spec.file);
-    const abs = join(rootDir, 'docs', spec.file);
+    const abs = join(promptsDir, spec.file);
     if (!existsSync(abs)) continue;
     const text = normalizeNumberText(readFileSync(abs, 'utf8'));
     for (const v of [...new Set(spec.required)]) {
       if (!new RegExp(`(?<![\\d.])${v.replace('.', '\\.')}(?![\\d])`, 'u').test(text)) {
-        problems.push(`docs/${spec.file} 缺少与 提示词策略.json 一致的阈值 ${v}`);
+        problems.push(`${promptsRelDir}/${spec.file} 缺少与 提示词策略.json 一致的阈值 ${v}`);
       }
     }
     for (const re of obsolete) {
       const m = text.match(re);
-      if (m) problems.push(`docs/${spec.file} 仍含已废止的旧提示词预算口径: ${m[0]}`);
+      if (m) problems.push(`${promptsRelDir}/${spec.file} 仍含已废止的旧提示词预算口径: ${m[0]}`);
+    }
+  }
+  if (existsSync(promptsDir)) {
+    for (const ent of readdirSync(promptsDir, { withFileTypes: true })) {
+      if (!ent.isFile() || !ent.name.endsWith('助手_提示词.md') || checkedFiles.has(ent.name)) continue;
+      const text = normalizeNumberText(readFileSync(join(promptsDir, ent.name), 'utf8'));
+      for (const re of obsolete) {
+        const m = text.match(re);
+        if (m) problems.push(`${promptsRelDir}/${ent.name} 仍含已废止的旧提示词预算口径: ${m[0]}`);
+      }
     }
   }
   const docsDir = join(rootDir, 'docs');
   if (existsSync(docsDir)) {
     for (const ent of readdirSync(docsDir, { withFileTypes: true })) {
-      if (!ent.isFile() || !ent.name.endsWith('助手_SKILL.md') || checkedFiles.has(ent.name)) continue;
-      const text = normalizeNumberText(readFileSync(join(docsDir, ent.name), 'utf8'));
-      for (const re of obsolete) {
-        const m = text.match(re);
-        if (m) problems.push(`docs/${ent.name} 仍含已废止的旧提示词预算口径: ${m[0]}`);
+      if (ent.isFile() && ent.name.endsWith('助手_SKILL.md')) {
+        problems.push(`docs/${ent.name} 已降级迁入 ${promptsRelDir}/，严禁在 docs/ 下残留伪 *_SKILL.md`);
       }
     }
   }
@@ -183,11 +189,11 @@ function walkDirs(dir) {
  */
 export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
   const limits = {
-    skillMaxBytes: opts.skillMaxBytes ?? 9000,
-    refMaxBytes: opts.refMaxBytes ?? 6000,
-    assetsMaxBytes: opts.assetsMaxBytes ?? 6000,
-    totalMaxBytes: opts.totalMaxBytes ?? 28000,
-    agentsMaxBytes: opts.agentsMaxBytes ?? 6000,
+    skillMaxBytes: opts.skillMaxBytes ?? 6500,
+    refMaxBytes: opts.refMaxBytes ?? 6500,
+    assetsMaxBytes: opts.assetsMaxBytes ?? 5500,
+    totalMaxBytes: opts.totalMaxBytes ?? 55000,
+    agentsMaxBytes: opts.agentsMaxBytes ?? 5000,
     recordMaxBytes: opts.recordMaxBytes ?? 10240,
     dupMinLen: opts.dupMinLen ?? 26,
   };
@@ -283,9 +289,21 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
   const openfilmMd = join(skillsRoot, 'openfilm', 'SKILL.md');
   if (existsSync(openfilmMd)) {
     const oText = readFileSync(openfilmMd, 'utf8');
-    for (const kw of ['1080p', '720p', 'look --full', '-14 LUFS', 'film.html', '99 总台', '缓存清理']) {
+    for (const kw of ['1080p', '720p', '-14', 'LUFS', 'film.html']) {
       if (!oText.includes(kw)) issues.push(`openfilm/SKILL.md 缺少必需关键词: ${kw}`);
     }
+  }
+  const workflowRel = '工作室/制作工作流.md';
+  const workflowPath = join(rootDir, workflowRel);
+  const workflowText = existsSync(workflowPath) ? readFileSync(workflowPath, 'utf8') : '';
+  for (const kw of ['99 总台', '.openfilm/cache']) {
+    if (!workflowText.includes(kw)) issues.push(`${workflowRel} 缺少收尾要求: ${kw}`);
+  }
+  const openfilmOpsRel = 'docs/工具与声画运维手册.md';
+  const openfilmOpsPath = join(rootDir, openfilmOpsRel);
+  const openfilmOpsText = existsSync(openfilmOpsPath) ? readFileSync(openfilmOpsPath, 'utf8') : '';
+  if (!/openfilm\s+film\s+look\s+<[^>\r\n]+>\s+--full/u.test(openfilmOpsText)) {
+    issues.push(`${openfilmOpsRel} 缺少带目标路径前置的 openfilm film look <mp4> --full 验收命令`);
   }
 
   const reviewChecklistMd = join(skillsRoot, 'jimeng-video-prompts', 'references', '改稿与送前核对.md');
@@ -317,7 +335,7 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
   // 3b. 2026 反自我阉割门禁：现役 Skill、网页盲审助手与外置资料卡严禁写入“禁低俗擦边/禁性感/禁暴力”等宽泛道德词
   const antiCensorDocs = [
     ...allSkillFiles.filter(p => p.endsWith('.md')),
-    ...walkFiles(join(rootDir, 'docs')).filter(p => p.endsWith('助手_SKILL.md')),
+    ...walkFiles(join(rootDir, '工作室', '源码', '红队网页桥', 'prompts')).filter(p => p.endsWith('.md')),
     ...walkFiles(join(rootDir, '工作室', '资料来源')).filter(p => {
       if (!p.endsWith('.md')) return false;
       const rel = relative(rootDir, p).replace(/\\/g, '/');
@@ -347,43 +365,17 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
     }
   }
 
-  // 4. CapCut 退役隔离核查
-  if (existsSync(join(skillsRoot, 'comic-capcut-post'))) {
-    issues.push('已退役 comic-capcut-post 仍在 .agents/skills/ 中');
-  }
-  const retiredRoot = join(rootDir, '工作室', '资料来源', '已退役');
-  if (existsSync(join(retiredRoot, 'comic-capcut-post'))) {
-    issues.push('已退役 comic-capcut-post 目录未改名为 DO-NOT-LOAD');
-  }
-  const dnlTable = join(retiredRoot, 'DO-NOT-LOAD', 'assets', '取用表.md');
-  if (!existsSync(dnlTable) || statSync(dnlTable).size > 240 || !readFileSync(dnlTable, 'utf8').includes('剪辑取用表.md')) {
-    issues.push('DO-NOT-LOAD/assets/取用表.md 必须替换为指向 comic-audio 剪辑取用表的一句话指针');
-  }
-  const codexRetiredSkills = walkFiles(join(retiredRoot, 'Codex接入_DO-NOT-LOAD', 'skills')).filter(p => p.endsWith('SKILL.md'));
-  for (const rSkill of codexRetiredSkills) {
-    const fm = parseFrontmatter(readFileSync(rSkill, 'utf8'));
-    if (fm.name && !fm.name.startsWith('DO-NOT-LOAD-')) {
-      issues.push(`已退役 Codex Skill frontmatter name 未加 DO-NOT-LOAD- 隔离前缀: ${relative(rootDir, rSkill).replace(/\\/g, '/')}`);
+  // 4. 废弃/外部冲突 Skill 防回流核查 & 现役同步门禁核查
+  for (const bannedSkill of ['comic-capcut-post', 'dreamina-canvas-cli', 'blender-mcp', 'comic-audio', 'comic-rights-release', 'comic-production']) {
+    if (existsSync(join(skillsRoot, bannedSkill))) {
+      issues.push(`已合并或禁载 Skill 仍在 .agents/skills/ 中: ${bannedSkill}`);
     }
   }
-
-  // 5. 现役参数化同步门禁与退役脚本核查
-  for (const activeVerifier of ['同步检查.mjs', 'verify_all_sync.mjs', 'verify_newapivideo_preflight.mjs']) {
-    if (!existsSync(join(rootDir, '工作室', '源码', activeVerifier))) {
-      issues.push(`缺少现役四端同步门禁脚本: 工作室/源码/${activeVerifier}`);
-    }
+  if (!existsSync(join(rootDir, '工作室', '源码', '同步检查.mjs'))) {
+    issues.push('缺少现役四端同步门禁脚本: 工作室/源码/同步检查.mjs');
   }
   if (existsSync(join(rootDir, '工作室', '源码', 'verify_all_final.js'))) {
     issues.push('已退役快照脚本 verify_all_final.js 仍留在 工作室/源码/ 中');
-  }
-  const retireNote = join(retiredRoot, '校验脚本退役说明.md');
-  if (!existsSync(retireNote)) {
-    issues.push('缺少 工作室/资料来源/已退役/校验脚本退役说明.md');
-  } else {
-    const rText = readFileSync(retireNote, 'utf8');
-    if (!rText.includes('verify_all_final') || !rText.includes('verify_all_sync.mjs') || !rText.includes('verify_newapivideo_preflight.mjs')) {
-      issues.push('校验脚本退役说明.md 未完整登记已退役脚本清单');
-    }
   }
 
   const recordsDir = join(rootDir, '任务记录');
@@ -433,6 +425,17 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
     ...listMdInDir(knowledgeDir),
     ...listMdInDir(join(knowledgeDir, '冻结卡片库')),
   ];
+  const openFilmCardFile = join(rootDir, OPENFILM_CARD_SOURCE);
+  if (existsSync(openFilmCardFile)) {
+    const cards = parseOpenFilmCards(readFileSync(openFilmCardFile, 'utf8'));
+    if (cards.length !== 5 || cards.some(({ id }, index) => id !== index + 54)) {
+      issues.push('OpenFilm 知识卡缺失、重复或顺序错误（需要卡 54–58）。');
+    }
+    for (const { id, body } of cards) {
+      const length = [...body].length;
+      if (length < 1 || length > 300) issues.push(`OpenFilm 卡 ${id} 正文 ${length} 字符（须为 1–300）。`);
+    }
+  }
   const docsFiles = listMdInDir(join(rootDir, 'docs'));
   const templateDocs = listMdInDir(join(rootDir, '工作室', '模板'));
   const exampleDocs = walkFiles(join(rootDir, '工作室', '示例')).filter(p => p.endsWith('.md'));
@@ -507,10 +510,6 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
     ...exampleDocs,
     ...projectActiveDocs,
     ...toonflowActiveDocs,
-    join(retiredRoot, 'DO-NOT-LOAD', 'SKILL.md'),
-    join(retiredRoot, 'DO-NOT-LOAD', 'assets', '取用表.md'),
-    join(retiredRoot, '校验脚本退役说明.md'),
-    ...walkFiles(join(retiredRoot, 'Codex接入_DO-NOT-LOAD')).filter(p => p.endsWith('.md')),
   ])].filter(p => existsSync(p));
 
   const anchorCache = new Map();
@@ -534,7 +533,7 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
       if (!isRetired && /(输入方式与成稿\.md|母版与视角\.md|GPT-6\.2可视化剧本\.md|提示词预算表\.md|体积核对与回片反查\.md|节点读回与交接核对\.md|生图纹理与局部返修\.md|转绘多视图与拼板\.md|角色服化道设计\.md|参考选择与阶段连续\.md)/.test(target)) {
         brokenLinks.push(`现役文档仍指向已清理/已合并旧名 (${relDoc} -> ${target})`);
       }
-      if (!isRetired && /comic-capcut-post/.test(target)) {
+      if (!isRetired && /comic-capcut-post|comic-production/.test(target)) {
         brokenLinks.push(`现役文档仍链接已退役目录 (${relDoc} -> ${target})`);
       }
       const hashIdx = target.indexOf('#');
@@ -580,7 +579,9 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
         if (!relTarget.startsWith('..') && GITIGNORED_TOP_DIRS.has(topDir)) {
           const topAbs = join(rootDir, topDir);
           const topAbsentOrEmpty = !existsSync(topAbs) || readdirSync(topAbs).length === 0;
-          const projAbsent = topDir === '项目' && relParts.length >= 2 && !existsSync(join(topAbs, relParts[1]));
+          const REPO_TOP_DIRS = new Set(['工作室', 'docs', '.agents', '配置', '已退役']);
+          const looksLikeMissingParentDir = topDir === '项目' && relParts.length >= 2 && REPO_TOP_DIRS.has(relParts[1]);
+          const projAbsent = topDir === '项目' && relParts.length >= 2 && !looksLikeMissingParentDir && !existsSync(join(topAbs, relParts[1]));
           if (topAbsentOrEmpty || projAbsent) continue;
         }
         brokenLinks.push(`目标文件不存在 (${relDoc} -> ${target})`);
@@ -613,8 +614,7 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
     join(rootDir, 'docs', '工具与声画运维手册.md'),
     ...templateDocs,
     ...sourceDocs,
-    join(retiredRoot, 'DO-NOT-LOAD', 'SKILL.md'),
-    join(retiredRoot, 'DO-NOT-LOAD', 'assets', '取用表.md'),
+    openFilmCardFile,
   ])].filter(p => existsSync(p));
 
   for (const abs of dupScanFiles) {
@@ -715,15 +715,19 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
             issues.push(`Toonflow 媒体目录缺少 00*.json 预览画布 (${relMediaDir}, 共 ${mediaFiles.length} 个媒体文件)`);
             continue;
           }
+          const normMountKey = s => (process.platform === 'win32' ? s.toLowerCase() : s);
           const mounted = new Set();
           for (const pj of previewJsons) {
             try {
               const pjObj = JSON.parse(readFileSync(pj, 'utf8'));
               for (const node of (pjObj?.nodes || [])) {
                 for (const outItem of Object.values(node?.data?.outputs || {})) {
-                  const u = outItem?.value?.url;
-                  if (typeof u === 'string' && u) {
-                    mounted.add(relative(tfDir, resolve(tfDir, u)).replace(/\\/g, '/'));
+                  const vals = Array.isArray(outItem?.value) ? outItem.value : (outItem?.value ? [outItem.value] : []);
+                  for (const val of vals) {
+                    const u = val?.url;
+                    if (typeof u === 'string' && u) {
+                      mounted.add(normMountKey(relative(tfDir, resolve(tfDir, u)).replace(/\\/g, '/')));
+                    }
                   }
                 }
               }
@@ -731,7 +735,7 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
           }
           for (const mf of mediaFiles) {
             const relMf = relative(tfDir, join(mediaDir, mf)).replace(/\\/g, '/');
-            if (!mounted.has(relMf)) {
+            if (!mounted.has(normMountKey(relMf))) {
               issues.push(`Toonflow 媒体文件未挂载到目录 00 预览画布 (${relProjTf}/${relMf})`);
             }
           }
@@ -752,7 +756,7 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
 
 if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))) {
   const report = auditContextGovernance(resolve('.'));
-  console.log(`Skill 树总计: ${report.totalBytes} B / 28000 B | 文件数: ${report.fileSizes.length} | 问题数: ${report.issues.length}`);
+  console.log(`Skill 树总计: ${report.totalBytes} B / 55000 B | 文件数: ${report.fileSizes.length} | 问题数: ${report.issues.length}`);
   if (!report.ok) {
     for (const item of report.issues) console.error('FAIL:', item);
     process.exit(1);

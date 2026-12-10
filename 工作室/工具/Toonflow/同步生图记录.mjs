@@ -9,7 +9,7 @@ const refreshInterval = 15_000;
 const staleRunningAfter = 300_000;
 const taskFilePattern = /^task[0-9a-f]{32}\.json$/i;
 const taskIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
-const states = new Set(['running', 'interrupted', 'succeeded', 'failed', 'cancelled']);
+const states = new Set(['queued', 'pending', 'processing', 'running', 'interrupted', 'succeeded', 'failed', 'cancelled']);
 const imageExtensions = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.avif', '.heic', '.bmp', '.tif', '.tiff']);
 const dateFormat = new Intl.DateTimeFormat('zh-CN', {
   dateStyle: 'short', timeStyle: 'medium', hourCycle: 'h23', timeZone: 'Asia/Shanghai',
@@ -65,7 +65,7 @@ function safeRelative(value) {
   if (parts.some(part => !part || /[\u0000-\u001f\u007f:<>"|?*]/.test(part)
     || /[. ]$/.test(part) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part))) return '';
   const relative = parts.join('/');
-  return /^[=+@-]/.test(relative) ? `./${relative}` : relative;
+  return relative;
 }
 
 async function verifyLocalImage(workspace, relative) {

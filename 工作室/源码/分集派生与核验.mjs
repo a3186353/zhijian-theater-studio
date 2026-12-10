@@ -1,11 +1,30 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import os from 'node:os';
+import { pathToFileURL } from 'node:url';
+import { parseArgs } from 'node:util';
 import { SHA, 安全输出路径, 本地路径, 文件摘要, 读取项目同步规则 } from './存储.mjs';
 import { 当前引用, 精确版本 } from './资产.mjs';
+import { readAdoptedEditorialHandoff } from './后期/采用版剪辑交接.mjs';
 import { checkToonflowWriteGuard } from './Toonflow写前校验.mjs';
 import { matchesEpisodeFilter, naturalCompare, parseEpisodeNumber, parseStateLedger } from './连戏与批处理门禁.mjs';
+import { selectHappyWanContentRoute } from './视频内容路由.mjs';
+import { collectDerivedOiioiiPlan } from './OiiOii派生计划.mjs';
 
 export const SHORT_SHOT_THRESHOLD_SEC = 20;
+export const MIN_SHOT_DURATION_SEC = 4;
+export const MAX_SHOT_DURATION_SEC = 30;
+export const HAPPYWAN_MIN_DURATION_SEC = 2;
+export const HAPPYWAN_MAX_DURATION_SEC = 45;
+
+export function isHappyWanOiioiiPolicy(syncPolicy = {}, modelOrChannel = '') {
+  const prim = String(syncPolicy?.oiioiiPrimaryModel || '').trim().toLowerCase();
+  const maxDur = Number(syncPolicy?.oiioiiMaxDurationSec || 0);
+  const mc = String(modelOrChannel || '').trim().toLowerCase();
+  return /^(happywan|wan)/.test(prim) || maxDur > SHORT_SHOT_THRESHOLD_SEC || /happywan|\bwan\b|model[_-]?9[01]/i.test(mc);
+}
 
 const ACTIVE_TASK_STATES = new Set(['running', 'queued', 'processing', 'pending', 'submitting', 'generating', 'submitted', 'in_progress']);
 const COMPLETED_TASK_STATES = new Set(['succeeded', 'completed', 'success']);
@@ -182,7 +201,7 @@ export function commitFileBatchAtomically(writes, { onBeforeCommitStep = null } 
 }
 
 /**
- * 唯一 `< 20s` 双端平台分流裁决函数（消除 `<= 19s` 与 `< 20s` 的多处阈值裂缝）。
+ * 唯一 `< 20s` 双端平台分流裁决函数（消除 `<= 19s` 与 `< 20s` 的多处阈值裂缝，并拦截 >30s 或 <4s 非法时长静默落入 Toonflow）。
  */
 export function routeVideoShotPlatform(arg = {}) {
   const opts = typeof arg === 'number' ? { duration: arg } : (arg || {});
@@ -191,15 +210,109 @@ export function routeVideoShotPlatform(arg = {}) {
     targetChannel = null,
     allowShortInToonflow = false,
     enableOiioii = true,
+    oiioiiPrimaryModel = '',
+    oiioiiMaxDurationSec = 0,
     shortThresholdSec = SHORT_SHOT_THRESHOLD_SEC,
+    minDurationSec = MIN_SHOT_DURATION_SEC,
+    maxDurationSec = MAX_SHOT_DURATION_SEC,
   } = opts;
   const dur = Number(duration);
   const cleanChannel = targetChannel ? String(targetChannel).trim().toLowerCase() : '';
+  const happyWan = isHappyWanOiioiiPolicy({ oiioiiPrimaryModel, oiioiiMaxDurationSec }, cleanChannel);
+  const effMin = happyWan ? Math.min(minDurationSec, HAPPYWAN_MIN_DURATION_SEC) : minDurationSec;
+  const effMax = happyWan ? Math.max(maxDurationSec, Number(oiioiiMaxDurationSec) || HAPPYWAN_MAX_DURATION_SEC) : maxDurationSec;
+  if (Number.isFinite(dur) && (dur < effMin || dur > effMax)) {
+    return 'invalid_duration';
+  }
   if (!enableOiioii) return 'toonflow';
+  if (happyWan && (!cleanChannel || cleanChannel === 'oiioii' || cleanChannel === 'oiioii_happywan' || cleanChannel === 'happywan')) {
+    return allowShortInToonflow ? 'toonflow' : 'oiioii';
+  }
   if (cleanChannel && cleanChannel !== 'oiioii' && cleanChannel !== 'oiioii_magi2') return cleanChannel === 'toonflow_seedance25' ? 'toonflow' : cleanChannel;
   if (allowShortInToonflow) return 'toonflow';
   if (Number.isFinite(dur) && dur > 0 && dur < shortThresholdSec) return 'oiioii';
   return 'toonflow';
+}
+
+export function resolveEpisodeShotVideoRoute(shot, syncPolicy = {}) {
+  const enableOiioii = syncPolicy.enableOiiOii !== false;
+  const modelExplicit = shot.model && String(shot.model).trim().toLowerCase() !== 'auto' ? shot.model : null;
+  const channel = String(shot.targetChannel || '').trim().toLowerCase();
+  const fixedChannel = channel && channel !== 'auto' ? channel : '';
+  const family = canonicalizeVideoModelFamily(modelExplicit);
+  const happyWanModel = family === 'happywan' || family === 'happywanprime';
+  const useHappyWan = isHappyWanOiioiiPolicy(syncPolicy, fixedChannel) || happyWanModel;
+  const duration = Number(shot.duration);
+  if (!useHappyWan) {
+    const platform = routeVideoShotPlatform({
+      duration, targetChannel: fixedChannel, allowShortInToonflow: shot.allowShortInToonflow, enableOiioii,
+    });
+    const resolution = shot.resolution || (duration >= SHORT_SHOT_THRESHOLD_SEC ? '720p' : '1080p');
+    const model = modelExplicit || (platform === 'oiioii' && resolution === '1080p' ? 'magi-2' : 'seedance2.5');
+    return { platform, model, resolution, reason: '沿用项目的原有分流规则' };
+  }
+
+  const minHappyWan = Math.max(HAPPYWAN_MIN_DURATION_SEC, Number(syncPolicy.oiioiiMinDurationSec) || HAPPYWAN_MIN_DURATION_SEC);
+  const maxHappyWan = Math.min(HAPPYWAN_MAX_DURATION_SEC, Number(syncPolicy.oiioiiMaxDurationSec) || HAPPYWAN_MAX_DURATION_SEC);
+  const happyWanFits = duration >= minHappyWan && duration <= maxHappyWan;
+  const seedanceFits = duration >= MIN_SHOT_DURATION_SEC && duration <= MAX_SHOT_DURATION_SEC;
+  const content = selectHappyWanContentRoute(shot);
+  const legacyOiioii = fixedChannel === 'oiioii_magi2';
+  let platform = content.platform;
+  let reason = content.reason;
+  if (!enableOiioii) {
+    platform = 'toonflow';
+    reason = '项目启用 Toonflow 单端模式';
+  } else if (fixedChannel || shot.allowShortInToonflow || modelExplicit) {
+    platform = fixedChannel
+      ? (fixedChannel === 'toonflow' || fixedChannel === 'toonflow_seedance25' ? 'toonflow' : 'oiioii')
+      : (shot.allowShortInToonflow || family === 'seedance25' ? 'toonflow' : 'oiioii');
+    reason = '采用清单已指定通道或模型';
+  } else if (platform === 'toonflow' && !seedanceFits && happyWanFits) {
+    platform = 'oiioii';
+    reason += '；该段时长超出 Seedance 2.5，转 HappyWan';
+  } else if (platform === 'oiioii' && !happyWanFits && seedanceFits) {
+    platform = 'toonflow';
+    reason += '；该段时长超出项目的 HappyWan 配置，转 Seedance 2.5';
+  }
+  const model = modelExplicit || (platform === 'toonflow' ? 'seedance2.5'
+    : (legacyOiioii ? 'magi-2' : (/prime/i.test(String(syncPolicy.oiioiiPrimaryModel || '')) ? 'happywan-prime' : 'happywan')));
+  const modelFamily = canonicalizeVideoModelFamily(model);
+  const modelId = platform === 'oiioii'
+    ? (modelFamily === 'happywanprime' ? 91 : (modelFamily === 'happywan' ? 90 : null))
+    : null;
+  const durationFits = platform === 'toonflow'
+    ? seedanceFits
+    : (modelId ? happyWanFits : duration >= MIN_SHOT_DURATION_SEC && duration < SHORT_SHOT_THRESHOLD_SEC);
+  const channelMatchesModel = (platform !== 'toonflow' || modelFamily === 'seedance25')
+    && (!['oiioii_happywan', 'happywan'].includes(fixedChannel) || Boolean(modelId))
+    && (!legacyOiioii || modelFamily === 'magi2')
+    && (!fixedChannel || /^(?:toonflow(?:_seedance25)?|oiioii(?:_happywan|_magi2)?|happywan)$/u.test(fixedChannel));
+  const resolution = shot.resolutionExplicit === false || !shot.resolution
+    ? (platform === 'toonflow' ? '720p' : '1080p')
+    : shot.resolution;
+  return {
+    platform: durationFits && channelMatchesModel ? platform : 'invalid_duration',
+    model, modelId, resolution, reason, needsSplit: content.needsSplit,
+  };
+}
+
+/**
+ * 从项目 `配置/同步规则.json` 生成本集实际生效的双端路由与画幅说明（供盲审微封动态注入，防止网页助手死套横屏或旧引擎硬口径）。
+ */
+export function describeEffectiveEpisodeRouting(syncPolicy = {}) {
+  const aspect = String(syncPolicy?.aspectRatio || '16:9').trim();
+  const enableOiioii = syncPolicy?.enableOiiOii !== false;
+  const shortThr = Number(syncPolicy?.shortShotThresholdSec) || SHORT_SHOT_THRESHOLD_SEC;
+  if (!enableOiioii) {
+    return `纯 Toonflow 单端模式（已显式配置 enableOiiOii=false）：全部 [${MIN_SHOT_DURATION_SEC}, ${MAX_SHOT_DURATION_SEC}]s 镜头统一走 Toonflow（画幅 ${aspect}，使用 {{ref k}} 槽位，勿改写为 OiiOii @图片/@音频）；禁用 480p 与 >${MAX_SHOT_DURATION_SEC}s 超长镜`;
+  }
+  if (isHappyWanOiioiiPolicy(syncPolicy)) {
+    const hwMin = Number(syncPolicy?.oiioiiMinDurationSec) || HAPPYWAN_MIN_DURATION_SEC;
+    const hwMax = Number(syncPolicy?.oiioiiMaxDurationSec) || HAPPYWAN_MAX_DURATION_SEC;
+    return `按内容分流（画幅 ${aspect}）：精确分镜、2D、特效、长段连戏和视频局改优先 OiiOii HappyWan（默认 1080p，${hwMin}–${hwMax}s）；以写实克制微表演或复杂站位为戏眼的适长段走 Toonflow Seedance 2.5（4–30s）。刚体接触保留 3–5s 首尾帧双锁；已指定通道或模型的镜头尊重采用清单；整场多镜勿加 no cuts.，禁用 480p。`;
+  }
+  return `双端分流（本集画幅 ${aspect}）：< ${shortThr}s 短镜默认走 OiiOii Magi-2（1080p，首行写「X 秒，${aspect}，1080p。」，禁写 24fps；显式 allowShortInToonflow 例外可留 Toonflow）＋ ${shortThr}–${MAX_SHOT_DURATION_SEC}s 连贯重头戏走 Toonflow Seedance 2.5（720p＋Topaz 超分）；合法时长 [${MIN_SHOT_DURATION_SEC}, ${MAX_SHOT_DURATION_SEC}]s（>${MAX_SHOT_DURATION_SEC}s 或 <${MIN_SHOT_DURATION_SEC}s 硬阻断），禁用 480p`;
 }
 
 /**
@@ -254,8 +367,10 @@ export function compileDualPlatformPrompts(rawPrompt, refs = []) {
     tagToSlot.set(tag, `{{ref ${slotNo}}}`);
   });
 
-  const toonflowPrompt = normPrompt.replace(/@(?:图片|音频|视频)\d+/gu, m => tagToSlot.get(m) ?? m);
-  const oiioiiPrompt = toonflowPrompt.replace(/\{\{ref\s+(\d+)\}\}/gu, (full, n) => slotToTag.get(Number(n)) ?? full);
+  const toonflowPrompt = normPrompt
+    .replace(/\{\{\s*ref\s+(\d+)\s*\}\}/gu, (_, n) => `{{ref ${Number(n)}}}`)
+    .replace(/@(?:图片|音频|视频)\d+/gu, m => tagToSlot.get(m) ?? m);
+  const oiioiiPrompt = toonflowPrompt.replace(/\{\{\s*ref\s+(\d+)\s*\}\}/gu, (full, n) => slotToTag.get(Number(n)) ?? full);
 
   return {
     toonflowPrompt,
@@ -265,7 +380,21 @@ export function compileDualPlatformPrompts(rawPrompt, refs = []) {
   };
 }
 
-function normalizeManifestShot(rawShot, fallbackEp = null, ownerTag = '') {
+export function prepareEpisodeShotVideoTarget(shot, syncPolicy = {}) {
+  const videoRoute = resolveEpisodeShotVideoRoute(shot, syncPolicy);
+  const targetPrompt = isHappyWanOiioiiPolicy(syncPolicy, shot.targetChannel) || videoRoute.modelId
+    ? shot.prompt.replace(/^(\s*\d+(?:\.\d+)?\s*(?:秒|s)\s*[,，]\s*(?:16:9|9:16)\s*[,，]\s*)(?:720p|1080p)(?=[\s。.,，]|$)/iu,
+      (_, header) => `${header}${videoRoute.resolution}`)
+    : shot.prompt;
+  return {
+    ...shot, ...compileDualPlatformPrompts(targetPrompt, shot.refs),
+    resolution: videoRoute.resolution, videoRoute,
+    allowShortInToonflow: shot.allowShortInToonflow
+      || (videoRoute.platform === 'toonflow' && isHappyWanOiioiiPolicy(syncPolicy) && shot.duration < SHORT_SHOT_THRESHOLD_SEC),
+  };
+}
+
+function normalizeManifestShot(rawShot, fallbackEp = null, ownerTag = '', defaultRatio = '16:9') {
   if (!rawShot || typeof rawShot !== 'object') {
     throw Error(`采用镜头清单项须为对象 (${ownerTag})`);
   }
@@ -280,7 +409,7 @@ function normalizeManifestShot(rawShot, fallbackEp = null, ownerTag = '') {
     throw Error(`采用镜头 ${seg} (${ownerTag}) 提示词正文不能为空`);
   }
   const refs = (Array.isArray(rawShot.refs) ? rawShot.refs : []).map((ref, idx) => {
-    const rel = normalizeSlash(ref.rel ?? ref.file ?? ref.path ?? '');
+    const rel = normalizeSlash(ref.rel ?? ref.file ?? ref.path ?? '').replace(/^(?:\.\/)+/u, '');
     const ext = path.posix.extname(rel).toLowerCase();
     const inferredType = /\.(?:wav|mp3|m4a|flac|ogg)$/iu.test(ext)
       ? 'audio'
@@ -296,16 +425,19 @@ function normalizeManifestShot(rawShot, fallbackEp = null, ownerTag = '') {
   });
   const epNum = parseEpisodeNumber(seg) ?? parseEpisodeNumber(rawShot.ep ?? fallbackEp ?? '');
   const dual = compileDualPlatformPrompts(prompt, refs);
+  const fallbackRatio = String(defaultRatio || '16:9').trim() || '16:9';
   return {
     seg,
     title: String(rawShot.title ?? rawShot.标题 ?? seg).trim(),
     ep: rawShot.ep || fallbackEp || (epNum !== null ? `EP${String(epNum).padStart(2, '0')}` : null),
     epNum,
     duration,
-    ratio: String(rawShot.ratio ?? '16:9'),
+    ratio: String(rawShot.ratio ?? rawShot.aspect_ratio ?? rawShot.aspectRatio ?? rawShot.画幅 ?? fallbackRatio).trim() || fallbackRatio,
     resolution: String(rawShot.resolution ?? (duration >= SHORT_SHOT_THRESHOLD_SEC ? '720p' : '1080p')),
+    resolutionExplicit: rawShot.resolution !== undefined && rawShot.resolution !== null,
     model: rawShot.model ?? null,
     targetChannel: rawShot.targetChannel ?? rawShot.channel ?? null,
+    contentProfile: rawShot.contentProfile ?? rawShot.拍摄重点 ?? null,
     allowShortInToonflow: Boolean(rawShot.allowShortInToonflow || rawShot.allowShortSeedance),
     prompt,
     promptSha256: rawShot.promptSha256 || sha256Str(prompt),
@@ -315,7 +447,29 @@ function normalizeManifestShot(rawShot, fallbackEp = null, ownerTag = '') {
     oiioiiSha256: dual.oiioiiSha256,
     refs,
     ownerTag,
+    ...(rawShot.track !== undefined ? { track: rawShot.track } : {}),
+    ...(rawShot.chapter !== undefined ? { chapter: rawShot.chapter } : {}),
+    ...(rawShot.chRange !== undefined ? { chRange: rawShot.chRange } : {}),
+    ...(rawShot.minCh !== undefined ? { minCh: rawShot.minCh } : {}),
+    ...(rawShot.maxCh !== undefined ? { maxCh: rawShot.maxCh } : {}),
+    ...(rawShot.flashback !== undefined ? { flashback: rawShot.flashback } : {}),
+    ...(rawShot.isFlashback !== undefined ? { isFlashback: rawShot.isFlashback } : {}),
+    ...(rawShot.adoptedVersion !== undefined ? { adoptedVersion: rawShot.adoptedVersion } : {}),
+    ...(rawShot.adoptedAssets !== undefined ? { adoptedAssets: rawShot.adoptedAssets } : {}),
+    ...(rawShot.audioPlan !== undefined ? { audioPlan: rawShot.audioPlan } : {}),
+    ...(rawShot.postTtsReason !== undefined ? { postTtsReason: rawShot.postTtsReason } : {}),
   };
+}
+
+function compareSemverTriple(a, b) {
+  const pa = String(a ?? '').split('.').map(Number);
+  const pb = String(b ?? '').split('.').map(Number);
+  for (let i = 0; i < 3; i++) {
+    const da = Number.isFinite(pa[i]) ? pa[i] : 0;
+    const db = Number.isFinite(pb[i]) ? pb[i] : 0;
+    if (da !== db) return da < db ? -1 : 1;
+  }
+  return 0;
 }
 
 function validatePrevEpisodeStateBinding({
@@ -329,8 +483,9 @@ function validatePrevEpisodeStateBinding({
   adoptedStates = [],
 }) {
   const errors = [];
+  const allowParallel = Boolean(data?.allow_parallel_episode || data?.allowParallelEpisode || 读取项目同步规则(ctx?.dir)?.allowParallelEpisodes);
   const stateRefs = (refs || []).filter(ref => /-STATE-\d+$/iu.test(String(ref?.asset_id || '')));
-  if (epNum !== null && epNum > 1 && stateRefs.length === 0) {
+  if (!allowParallel && epNum !== null && epNum > 1 && stateRefs.length === 0) {
     const curStateDesc = adoptedStates.map(s => `${s.资产编号}@${s.版本号}`).join(', ') || '项目尚未登记采用 STATE';
     errors.push(`已采用非首集${ownerKind} ${ownerTag}（${epLabel}）未在 refs 中绑定前集末态 STATE 状态台账（当前采用：${curStateDesc}）`);
   }
@@ -348,8 +503,8 @@ function validatePrevEpisodeStateBinding({
   let checkedValidStateRef = false;
   for (const sRef of stateRefs) {
     const curState = ctx.db.prepare('SELECT 版本号 FROM 采用 WHERE 资产编号=?').get(sRef.asset_id);
-    if (!curState || curState.版本号 !== sRef.version) {
-      errors.push(`已采用${ownerKind} ${ownerTag} 绑定的 STATE 版本 (${sRef.asset_id}@${sRef.version}) 与当前采用 (${curState?.版本号 ?? '未采用'}) 不一致`);
+    if (!curState || compareSemverTriple(sRef.version, curState.版本号) > 0) {
+      errors.push(`已采用${ownerKind} ${ownerTag} 绑定的 STATE 版本 (${sRef.asset_id}@${sRef.version}) 未采用或高于当前采用 (${curState?.版本号 ?? '未采用'})`);
       continue;
     }
     checkedValidStateRef = true;
@@ -359,13 +514,19 @@ function validatePrevEpisodeStateBinding({
         const stateSnap = 精确版本(ctx, sRef.asset_id, sRef.version);
         const sData = stateSnap.body?.data || {};
         let stateText = typeof sData.content === 'string' ? sData.content : '';
+        if (!stateText) {
+          const snapMdKey = Object.keys(stateSnap.files || {}).find(k => k !== 'asset.json' && /\.md$/iu.test(k));
+          if (snapMdKey) {
+            stateText = fs.readFileSync(本地路径(stateSnap.dir, snapMdKey), 'utf8');
+          }
+        }
         if (!stateText && sData.source_file) {
           const diskStateAbs = 本地路径(ctx.dir, sData.source_file);
           if (!fs.existsSync(diskStateAbs)) {
             errors.push(`已采用${ownerKind} ${ownerTag} 绑定的 STATE 磁盘文件缺失 (${sRef.asset_id}@${sRef.version}): ${sData.source_file}`);
             continue;
           }
-          if (sData.sha256 && 文件摘要(diskStateAbs).sha256 !== sData.sha256) {
+          if (curState.版本号 === sRef.version && sData.sha256 && 文件摘要(diskStateAbs).sha256 !== sData.sha256) {
             errors.push(`已采用${ownerKind} ${ownerTag} 绑定的 STATE 磁盘哈希与冻结快照漂移 (${sRef.asset_id}@${sRef.version}): ${sData.source_file}`);
             continue;
           }
@@ -390,7 +551,7 @@ function validatePrevEpisodeStateBinding({
       }
     }
   }
-  if (epNum !== null && epNum > 1 && checkedValidStateRef && !hasPrevEpisodeStateCoverage) {
+  if (!allowParallel && epNum !== null && epNum > 1 && checkedValidStateRef && !hasPrevEpisodeStateCoverage) {
     const prevLabel = `EP${String(epNum - 1).padStart(2, '0')}`;
     const boundDesc = stateRefs.map(r => `${r.asset_id}@${r.version}`).join(', ');
     errors.push(
@@ -400,10 +561,52 @@ function validatePrevEpisodeStateBinding({
   return errors;
 }
 
+function resolveShotAssetMediaRefs(ctx, sSnap, sData) {
+  if (Array.isArray(sData?.refs)) {
+    return sData.refs.filter(x => x && (x.file || x.rel || x.path));
+  }
+  const rawRefs = Array.isArray(sSnap?.body?.refs) ? sSnap.body.refs : [];
+  const out = [];
+  for (const x of rawRefs) {
+    if (!x || typeof x !== 'object') continue;
+    if (x.file || x.rel || x.path) {
+      out.push(x);
+      continue;
+    }
+    const isMediaRef = Boolean(x.输入标签 || x.mediaType || /-MEDIA-/iu.test(String(x.asset_id || '')));
+    if (isMediaRef && x.asset_id && x.version && ctx?.db) {
+      try {
+        const mSnap = 精确版本(ctx, x.asset_id, x.version);
+        const mData = mSnap.body?.data || {};
+        const files = Object.entries(mSnap.files || {}).filter(([k]) => k !== 'asset.json');
+        const dataRel = mData.rel || mData.file || mData.path || null;
+        if (files.length === 1) {
+          out.push({
+            ...x,
+            file: files[0][0],
+            mediaType: x.mediaType || mData.media_type || mData.mediaType || undefined,
+            sha256: x.sha256 || files[0][1]?.sha256 || mData.sha256 || null,
+          });
+        } else if (dataRel) {
+          out.push({
+            ...x,
+            rel: dataRel,
+            mediaType: x.mediaType || mData.media_type || mData.mediaType || undefined,
+            sha256: x.sha256 || mData.sha256 || null,
+          });
+        }
+      } catch { /* ignore unresolvable media ref here; validated downstream */ }
+    }
+  }
+  return out;
+}
+
 /**
  * 从 SQLite `采用` 表与 `冻结快照/` 读取当前已采用的分集（EP）与独立镜头（SHOT）清单。
  */
 export function loadAdoptedEpisodeManifests(ctx, { episodeFilter = null } = {}) {
+  const projectSyncPolicy = ctx?.dir ? 读取项目同步规则(ctx.dir) : {};
+  const defaultRatio = String(projectSyncPolicy?.aspectRatio || '16:9').trim() || '16:9';
   const adoptedRows = ctx.db.prepare(`
     SELECT c.资产编号, c.版本号, a.类型, a.标题
     FROM 采用 c
@@ -447,16 +650,21 @@ export function loadAdoptedEpisodeManifests(ctx, { episodeFilter = null } = {}) 
       continue;
     }
 
-    // 校验绑定的定稿剧本哈希（若声明了 data.script）
-    if (data.script?.path) {
-      const scriptRel = normalizeSlash(data.script.path);
+    // 校验绑定的定稿剧本哈希（支持 data.script.{path,sha256} 或扁平 data.script_file / script_sha256）
+    const scriptSpec = data.script?.path
+      ? { path: normalizeSlash(data.script.path), sha256: data.script.sha256 || null }
+      : (data.script_file
+        ? { path: normalizeSlash(data.script_file), sha256: data.script_sha256 || null }
+        : null);
+    if (scriptSpec?.path) {
+      const scriptRel = scriptSpec.path;
       const scriptAbs = 本地路径(ctx.dir, scriptRel);
       if (!fs.existsSync(scriptAbs)) {
         epBindingErrors.push(`已采用分集 ${ownerTag} 绑定的定稿剧本缺失: ${scriptRel}`);
-      } else if (data.script.sha256) {
+      } else if (scriptSpec.sha256) {
         const curSha = 文件摘要(scriptAbs).sha256;
-        if (curSha !== data.script.sha256) {
-          epBindingErrors.push(`已采用分集 ${ownerTag} 绑定的剧本与磁盘发生漂移: ${scriptRel} (${curSha.slice(0, 12)} != ${String(data.script.sha256).slice(0, 12)})`);
+        if (curSha !== scriptSpec.sha256) {
+          epBindingErrors.push(`已采用分集 ${ownerTag} 绑定的剧本与磁盘发生漂移: ${scriptRel} (${curSha.slice(0, 12)} != ${String(scriptSpec.sha256).slice(0, 12)})`);
         }
       }
     }
@@ -478,7 +686,7 @@ export function loadAdoptedEpisodeManifests(ctx, { episodeFilter = null } = {}) 
     const shots = [];
     if (Array.isArray(data.shots) && data.shots.length > 0) {
       for (const sh of data.shots) {
-        shots.push(normalizeManifestShot(sh, epLabel, ownerTag));
+        shots.push(normalizeManifestShot(sh, epLabel, ownerTag, defaultRatio));
       }
     }
     for (const ref of snap.body?.refs || []) {
@@ -493,15 +701,17 @@ export function loadAdoptedEpisodeManifests(ctx, { episodeFilter = null } = {}) 
       if (!shots.some(existing => existing.seg === (sData.seg || sr.标题))) {
         shots.push(normalizeManifestShot({
           seg: sData.seg || sr.标题,
+          title: sData.title ?? sr.标题,
           duration: sData.duration ?? sData.时长,
           resolution: sData.resolution,
-          ratio: sData.ratio,
+          ratio: sData.ratio ?? sData.aspect_ratio ?? sData.aspectRatio ?? sData.画幅,
           model: sData.model,
-          targetChannel: sData.targetChannel,
-          allowShortInToonflow: sData.allowShortInToonflow,
+          targetChannel: sData.targetChannel ?? sData.channel,
+          contentProfile: sData.contentProfile ?? sData.拍摄重点,
+          allowShortInToonflow: sData.allowShortInToonflow ?? sData.allowShortSeedance,
           prompt: sData.prompt ?? [sData.画面, sData.声音].filter(Boolean).join('\n'),
-          refs: (sData.refs || sSnap.body?.refs || []).filter(x => x.file || x.rel),
-        }, epLabel, `${sr.资产编号}@${sr.版本号}`));
+          refs: resolveShotAssetMediaRefs(ctx, sSnap, sData),
+        }, epLabel, `${sr.资产编号}@${sr.版本号}`, defaultRatio));
       }
     }
 
@@ -519,7 +729,7 @@ export function loadAdoptedEpisodeManifests(ctx, { episodeFilter = null } = {}) 
       canvasFile: data.canvas_file ? normalizeSlash(data.canvas_file) : null,
       oiioiiDir: data.oiioii_dir ? normalizeSlash(data.oiioii_dir) : null,
       prevState: data.prev_state || null,
-      script: data.script || null,
+      script: scriptSpec,
       shots,
       bindingErrors: epBindingErrors,
     });
@@ -535,15 +745,17 @@ export function loadAdoptedEpisodeManifests(ctx, { episodeFilter = null } = {}) 
     if (episodeFilter && !matchesEpisodeFilter(segCandidate, standaloneEpFallback || sr.标题, episodeFilter)) continue;
     const normalizedShot = normalizeManifestShot({
       seg: segCandidate,
+      title: sData.title ?? sr.标题,
       duration: sData.duration ?? sData.时长 ?? 6,
       resolution: sData.resolution,
-      ratio: sData.ratio,
+      ratio: sData.ratio ?? sData.aspect_ratio ?? sData.aspectRatio ?? sData.画幅,
       model: sData.model,
-      targetChannel: sData.targetChannel,
-      allowShortInToonflow: sData.allowShortInToonflow,
+      targetChannel: sData.targetChannel ?? sData.channel,
+      contentProfile: sData.contentProfile ?? sData.拍摄重点,
+      allowShortInToonflow: sData.allowShortInToonflow ?? sData.allowShortSeedance,
       prompt: sData.prompt ?? [sData.画面, sData.声音].filter(Boolean).join('\n'),
-      refs: (sData.refs || sSnap.body?.refs || []).filter(x => x.file || x.rel),
-    }, standaloneEpFallback, `${sr.资产编号}@${sr.版本号}`);
+      refs: resolveShotAssetMediaRefs(ctx, sSnap, sData),
+    }, standaloneEpFallback, `${sr.资产编号}@${sr.版本号}`, defaultRatio);
     const standaloneEpNum = parseExplicitEpNum(sData.epNum) ?? normalizedShot.epNum;
     bindingErrors.push(
       ...validatePrevEpisodeStateBinding({
@@ -625,11 +837,33 @@ function loadOiioiiPromptsBySeg(toonsDir, oiioiiDir) {
       const refLocalPaths = Array.isArray(m.refLocalPaths)
         ? m.refLocalPaths.map(normalizeSlash)
         : (Array.isArray(m.refUris) ? m.refUris.map(u => revCache.get(u) || '').filter(Boolean) : []);
+      const compRatio = String(cNode?.generation_config?.ratio ?? '').trim();
+      const entryRatio = String(m?.ratio ?? '').trim();
+      const compRes = String(cNode?.generation_config?.resolution ?? '').trim();
+      const entryRes = String(m?.resolution ?? '').trim();
+      const compModelFam = resolveOiioiiConfigModelFamily(
+        cNode?.generation_config?.mcp_method_name,
+        cNode?.generation_config?.model_version,
+      );
+      const compModelLabel = compModelFam.startsWith('conflict:')
+        ? compModelFam
+        : String(cNode?.generation_config?.model_version || cNode?.generation_config?.mcp_method_name || '').trim();
+      const entryModel = String(m?.model ?? '').trim();
       const rec = {
         _key: `${dirName}::${m.client_id || seg}`,
         seg,
         epNum,
         duration: Number(m.duration),
+        ratio: compRatio || entryRatio || null,
+        compRatio: compRatio || null,
+        entryRatio: entryRatio || null,
+        resolution: compRes || entryRes || null,
+        compResolution: compRes || null,
+        entryResolution: entryRes || null,
+        model: compModelFam || entryModel || null,
+        compModel: compModelLabel || null,
+        compModelFam: compModelFam || null,
+        entryModel: entryModel || null,
         prompt,
         promptSha256: sha256Str(prompt),
         refLocalPaths,
@@ -715,13 +949,13 @@ export function verifyAdoptedShotsAgainstTargets({
     return hits.length === 1 ? hits[0] : null;
   };
 
-  for (const shot of manifests.allShots) {
-    const expectedTarget = routeVideoShotPlatform({
-      duration: shot.duration,
-      targetChannel: shot.targetChannel,
-      allowShortInToonflow: shot.allowShortInToonflow,
-      enableOiioii,
-    });
+  for (const sourceShot of manifests.allShots) {
+    const shot = prepareEpisodeShotVideoTarget(sourceShot, { ...syncPolicy, enableOiiOii: enableOiioii });
+    const { platform: expectedTarget, model: expectedModel } = shot.videoRoute;
+    if (expectedTarget === 'invalid_duration') {
+      errors.push(`采用镜头 ${shot.seg} (${shot.ownerTag}) 的时长 ${shot.duration}s 或指定通道不适用模型 ${expectedModel}`);
+      continue;
+    }
     const tfHit = shot.epNum !== null
       ? (tfByScoped.get(`ep${shot.epNum}::${shot.seg}`) ?? tfUnscopedBySeg.get(shot.seg) ?? null)
       : (tfUnscopedBySeg.get(shot.seg) ?? findUniqueBySeg(allTfRecords, shot.seg));
@@ -745,7 +979,24 @@ export function verifyAdoptedShotsAgainstTargets({
         errors.push(`已采用镜头时长漂移 [${shot.ownerTag} :: ${shot.seg}]：采用清单=${shot.duration}s != Toonflow 画布 (${tfHit.canvas})=${tfHit.duration}s`);
         continue;
       }
-      if (tfHit.promptHash !== shot.toonflowSha256 && tfHit.promptHash !== shot.promptSha256) {
+      let tfDrifted = false;
+      const expectedTfRatio = String(shot.ratio || syncPolicy.aspectRatio || '16:9').trim();
+      if (!tfHit.ratio || tfHit.ratio !== expectedTfRatio) {
+        errors.push(`已采用镜头画幅漂移 [${shot.ownerTag} :: ${shot.seg}]：采用清单=${expectedTfRatio} != Toonflow 画布 (${tfHit.canvas})=${tfHit.ratio || '缺失'}`);
+        tfDrifted = true;
+      }
+      const expectedTfRes = String(shot.resolution || '720p').trim().toLowerCase();
+      if (!tfHit.resolution || String(tfHit.resolution).trim().toLowerCase() !== expectedTfRes) {
+        errors.push(`已采用镜头分辨率漂移 [${shot.ownerTag} :: ${shot.seg}]：采用清单=${shot.resolution || '720p'} != Toonflow 画布 (${tfHit.canvas})=${tfHit.resolution || '缺失'}`);
+        tfDrifted = true;
+      }
+      const expectedTfModel = canonicalizeVideoModelFamily(expectedModel);
+      if (!tfHit.modelId || canonicalizeVideoModelFamily(tfHit.modelId) !== expectedTfModel) {
+        errors.push(`已采用镜头模型漂移 [${shot.ownerTag} :: ${shot.seg}]：采用清单=${shot.model || 'seedance2.5'} != Toonflow 画布 (${tfHit.canvas})=${tfHit.modelId || '缺失'}`);
+        tfDrifted = true;
+      }
+      if (tfDrifted) continue;
+      if (tfHit.promptHash !== shot.toonflowSha256 && (isHappyWanOiioiiPolicy(syncPolicy) || tfHit.promptHash !== shot.promptSha256)) {
         errors.push(`已采用镜头提示词漂移 [${shot.ownerTag} :: ${shot.seg}]：Toonflow 画布 (${tfHit.canvas}) 提示词哈希与采用快照不一致`);
         continue;
       }
@@ -770,7 +1021,7 @@ export function verifyAdoptedShotsAgainstTargets({
     } else if (expectedTarget === 'oiioii') {
       if (!oiHit) {
         const wrongHint = tfHit ? `（实际却滞留在 Toonflow 画布 ${tfHit.canvas}）` : '（OiiOii 清单中未找到该分段）';
-        errors.push(`已采用镜头缺失去向阻断 [${shot.ownerTag} :: ${shot.seg}]：应路由至 OiiOii (${shot.duration}s < ${SHORT_SHOT_THRESHOLD_SEC}s)${wrongHint}`);
+        errors.push(`已采用镜头缺失去向阻断 [${shot.ownerTag} :: ${shot.seg}]：应路由至 OiiOii (${expectedModel} · ${shot.duration}s)${wrongHint}`);
         continue;
       }
       if (tfHit) {
@@ -781,7 +1032,31 @@ export function verifyAdoptedShotsAgainstTargets({
         errors.push(`已采用镜头时长漂移 [${shot.ownerTag} :: ${shot.seg}]：采用清单=${shot.duration}s != OiiOii 清单=${oiHit.duration}s`);
         continue;
       }
-      if (oiHit.promptSha256 !== shot.oiioiiSha256 && oiHit.promptSha256 !== shot.promptSha256) {
+      let oiDrifted = false;
+      const expectedOiRatio = String(shot.ratio || syncPolicy.aspectRatio || '16:9').trim();
+      if (!oiHit.compRatio || oiHit.compRatio !== expectedOiRatio || (oiHit.entryRatio && oiHit.entryRatio !== expectedOiRatio)) {
+        const actualRatio = (!oiHit.compRatio || oiHit.compRatio !== expectedOiRatio) ? (oiHit.compRatio || '缺失') : oiHit.entryRatio;
+        errors.push(`已采用镜头画幅漂移 [${shot.ownerTag} :: ${shot.seg}]：采用清单=${expectedOiRatio} != OiiOii 清单 (${oiHit.sourceDir})=${actualRatio}`);
+        oiDrifted = true;
+      }
+      const expectedOiRes = String(shot.resolution || '1080p').trim().toLowerCase();
+      const actualOiCompRes = oiHit.compResolution ? oiHit.compResolution.toLowerCase() : '';
+      const actualOiEntryRes = oiHit.entryResolution ? oiHit.entryResolution.toLowerCase() : '';
+      if (!actualOiCompRes || actualOiCompRes !== expectedOiRes || (actualOiEntryRes && actualOiEntryRes !== expectedOiRes)) {
+        const actualRes = (!actualOiCompRes || actualOiCompRes !== expectedOiRes) ? (oiHit.compResolution || '缺失') : oiHit.entryResolution;
+        errors.push(`已采用镜头分辨率漂移 [${shot.ownerTag} :: ${shot.seg}]：采用清单=${shot.resolution || '1080p'} != OiiOii 清单 (${oiHit.sourceDir})=${actualRes}`);
+        oiDrifted = true;
+      }
+      const expectedOiModel = canonicalizeVideoModelFamily(expectedModel);
+      const actualOiCompModel = oiHit.compModelFam || canonicalizeVideoModelFamily(oiHit.compModel);
+      const actualOiEntryModel = canonicalizeVideoModelFamily(oiHit.entryModel);
+      if (!actualOiCompModel || actualOiCompModel !== expectedOiModel || (actualOiEntryModel && actualOiEntryModel !== expectedOiModel)) {
+        const actualModel = (!actualOiCompModel || actualOiCompModel !== expectedOiModel) ? (oiHit.compModel || actualOiCompModel || '缺失') : oiHit.entryModel;
+        errors.push(`已采用镜头模型漂移 [${shot.ownerTag} :: ${shot.seg}]：采用清单=${shot.model || expectedOiModel} != OiiOii 清单 (${oiHit.sourceDir})=${actualModel}`);
+        oiDrifted = true;
+      }
+      if (oiDrifted) continue;
+      if (oiHit.promptSha256 !== shot.oiioiiSha256 && (isHappyWanOiioiiPolicy(syncPolicy) || oiHit.promptSha256 !== shot.promptSha256)) {
         errors.push(`已采用镜头提示词漂移 [${shot.ownerTag} :: ${shot.seg}]：OiiOii 清单 (${oiHit.sourceDir}) 提示词哈希与采用快照不一致`);
         continue;
       }
@@ -803,13 +1078,38 @@ export function verifyAdoptedShotsAgainstTargets({
       });
     }
 
-    // 校验本地参考素材磁盘字节完整性（若采用清单记录了素材 sha256）
+    // 校验本地参考素材磁盘字节完整性（强制要求路径位于工作区内，且绑定 sha256 或可验证的冻结素材版本）
     for (const ref of shot.refs) {
       if (!ref.rel || !toonsDir) continue;
-      const absRef = path.isAbsolute(ref.rel) ? ref.rel : path.resolve(toonsDir, ref.rel);
+      if (path.isAbsolute(ref.rel) || /(?:^|[\\/])\.\.(?:[\\/]|$)/u.test(ref.rel)) {
+        errors.push(`已采用镜头参考素材路径越界阻断 [${shot.ownerTag} :: ${shot.seg}]：${ref.rel} 不得使用绝对路径或越出工作区目录`);
+        continue;
+      }
+      let absRef;
+      try {
+        absRef = 本地路径(toonsDir, ref.rel);
+      } catch {
+        errors.push(`已采用镜头参考素材路径越界阻断 [${shot.ownerTag} :: ${shot.seg}]：${ref.rel} 非有效工作区内相对路径`);
+        continue;
+      }
+      let expectedSha = ref.sha256 ? String(ref.sha256).trim().toLowerCase() : null;
+      if (!expectedSha && ref.asset_id && ref.version && ctx?.db) {
+        try {
+          const snap = 精确版本(ctx, ref.asset_id, ref.version);
+          const entries = Object.entries(snap.files || {}).filter(([k]) => k !== 'asset.json');
+          const wantBase = path.posix.basename(ref.rel);
+          const byExact = entries.find(([k]) => normalizeSlash(k) === ref.rel);
+          const byBase = entries.filter(([k]) => path.posix.basename(normalizeSlash(k)) === wantBase);
+          expectedSha = byExact?.[1]?.sha256 || (byBase.length === 1 ? byBase[0][1]?.sha256 : (entries.length === 1 ? entries[0][1]?.sha256 : null)) || null;
+        } catch { /* reported below if still unresolved */ }
+      }
       if (!fs.existsSync(absRef)) {
         errors.push(`已采用镜头素材缺失 [${shot.ownerTag} :: ${shot.seg}]：找不到 ${ref.rel}`);
-      } else if (ref.sha256 && 文件摘要(absRef).sha256 !== ref.sha256) {
+      } else if (!expectedSha) {
+        errors.push(
+          `已采用镜头素材缺少内容哈希绑定 [${shot.ownerTag} :: ${shot.seg}]：${ref.rel} 未记录 sha256 且未绑定可验证冻结素材版本，请补录 sha256 或重新执行「接入 保存版本」+「质检 采用」锁定字节后再手点`,
+        );
+      } else if (文件摘要(absRef).sha256 !== expectedSha) {
         errors.push(`已采用镜头素材字节漂移 [${shot.ownerTag} :: ${shot.seg}]：${ref.rel} 磁盘哈希与采用快照不一致`);
       }
     }
@@ -855,11 +1155,21 @@ export function 派生采用分集产物(ctx, r = {}) {
   if (!assetId) throw Error('请通过 --资产 指定已采用的分集资产编号（如 PJ001-EP-001）。');
   const adoptedRow = ctx.db.prepare('SELECT 版本号 FROM 采用 WHERE 资产编号=?').get(assetId);
   if (!adoptedRow) throw Error(`所选分集资产尚未采用：${assetId}`);
-  const ver = r.版本 ? String(r.版本).trim() : adoptedRow.版本号;
+  const reqVer = r.版本 ?? r.版本号;
+  const ver = reqVer ? String(reqVer).trim() : adoptedRow.版本号;
   if (ver !== adoptedRow.版本号) {
     throw Error(`只能从当前采用版本派生（${assetId} 当前采用 ${adoptedRow.版本号}，请求版本 ${ver}）`);
   }
-  const snap = 当前引用(ctx, assetId, ver);
+  const snap = 精确版本(ctx, assetId, ver);
+  for (const ref of snap.body?.refs || []) {
+    const refCur = ctx.db.prepare('SELECT 版本号 FROM 采用 WHERE 资产编号=?').get(ref.asset_id);
+    const isSharedProgressiveDoc = /-(?:STATE|WORLD|PLOT|CHAR|LOC|PROP)-\d+$/iu.test(String(ref.asset_id || ''));
+    if (isSharedProgressiveDoc && refCur && compareSemverTriple(ref.version, refCur.版本号) <= 0) {
+      精确版本(ctx, ref.asset_id, ref.version);
+    } else {
+      当前引用(ctx, ref.asset_id, ref.version);
+    }
+  }
   if (snap.body?.type !== 'EP') throw Error(`派生源须为 EP 类型资产，实际为 ${snap.body?.type}`);
 
   const manifests = loadAdoptedEpisodeManifests(ctx);
@@ -871,7 +1181,7 @@ export function 派生采用分集产物(ctx, r = {}) {
 
   const syncPolicy = 读取项目同步规则(ctx.dir, { strict: true });
   const toonsDir = r.工作区
-    ? (path.isAbsolute(r.工作区) ? r.工作区 : 本地路径(ctx.dir, r.工作区))
+    ? 安全输出路径(ctx.dir, r.工作区)
     : path.join(ctx.dir, '生产过程', '制作准备', 'Toonflow工作区');
 
   const enableOiioii = r.纯Toonflow
@@ -879,12 +1189,7 @@ export function 派生采用分集产物(ctx, r = {}) {
     : (r.OiiOii目录 ? true : syncPolicy.enableOiiOii !== false);
   if (r.纯Toonflow && syncPolicy.enableOiiOii !== false) {
     const conflictSegs = epManifest.shots
-      .filter(sh => routeVideoShotPlatform({
-        duration: sh.duration,
-        targetChannel: sh.targetChannel,
-        allowShortInToonflow: sh.allowShortInToonflow,
-        enableOiioii: true,
-      }) === 'oiioii')
+      .filter(sh => resolveEpisodeShotVideoRoute(sh, syncPolicy).platform === 'oiioii')
       .map(sh => `${sh.seg}(${sh.duration}s)`);
     if (conflictSegs.length > 0) {
       throw Error(
@@ -894,13 +1199,13 @@ export function 派生采用分集产物(ctx, r = {}) {
   }
   const toonflowShots = [];
   const oiioiiShots = [];
-  for (const sh of epManifest.shots) {
-    const dest = routeVideoShotPlatform({
-      duration: sh.duration,
-      targetChannel: sh.targetChannel,
-      allowShortInToonflow: sh.allowShortInToonflow,
-      enableOiioii,
-    });
+  const routedShots = epManifest.shots.map(shot =>
+    prepareEpisodeShotVideoTarget(shot, { ...syncPolicy, enableOiiOii: enableOiioii }));
+  for (const sh of routedShots) {
+    const { platform: dest, model } = sh.videoRoute;
+    if (dest === 'invalid_duration') {
+      throw Error(`镜头 ${sh.seg} 的时长 ${sh.duration}s 或指定通道不适用模型 ${model}。请按入口规格调整时长或拍法。`);
+    }
     if (dest === 'oiioii') oiioiiShots.push(sh);
     else toonflowShots.push(sh);
   }
@@ -912,10 +1217,15 @@ export function 派生采用分集产物(ctx, r = {}) {
   const canvasRel = normalizeSlash(
     r.画布文件 || epManifest.canvasFile || `${String(10 + (epManifest.epNum || 1)).padStart(2, '0')} 制作｜正剧${epTag}.json`,
   );
-  const canvasAbs = 安全输出路径(toonsDir, canvasRel);
+  const canvasAbs = path.isAbsolute(canvasRel)
+    ? 安全输出路径(ctx.dir, canvasRel)
+    : 安全输出路径(ctx.dir, 本地路径(toonsDir, canvasRel));
+  const oiRel = epManifest.oiioiiDir || `OiiOii_${epManifest.episode}`;
   const oiDir = r.OiiOii目录
-    ? (path.isAbsolute(r.OiiOii目录) ? r.OiiOii目录 : 安全输出路径(ctx.dir, r.OiiOii目录))
-    : 安全输出路径(toonsDir, epManifest.oiioiiDir || `OiiOii_${epManifest.episode}`);
+    ? 安全输出路径(ctx.dir, r.OiiOii目录)
+    : (path.isAbsolute(oiRel)
+        ? 安全输出路径(ctx.dir, oiRel)
+        : 安全输出路径(ctx.dir, 本地路径(toonsDir, oiRel)));
   const handoffRel = r.输出交接单 || `生产过程/制作准备/${epManifest.episode}_派生手点交接单.md`;
   const handoffAbs = 安全输出路径(ctx.dir, handoffRel);
   const handoffDir = path.dirname(handoffAbs);
@@ -977,11 +1287,18 @@ export function 派生采用分集产物(ctx, r = {}) {
       const oldRefRels = extractExistingRefRels(n);
       const nextRefRels = nextShot ? nextShot.refs.map(x => x.rel).filter(Boolean) : [];
       const refsSame = oldRefRels.length === nextRefRels.length && oldRefRels.every((rel, i) => rel === nextRefRels[i]);
+      const tfRatioSame = !nextShot || !n.data?.ratio || String(n.data.ratio).trim() === String(nextShot.ratio || '16:9').trim();
+      const tfResSame = !nextShot || !n.data?.resolution || String(n.data.resolution).trim().toLowerCase() === String(nextShot.resolution || '720p').trim().toLowerCase();
+      const expectedNextTfFam = canonicalizeVideoModelFamily(nextShot?.videoRoute.model);
+      const tfModelSame = !nextShot || !n.data?.model || canonicalizeVideoModelFamily(n.data.model) === expectedNextTfFam;
       if (
         !nextShot
         || String(n.data?.prompt || '') !== nextShot.toonflowPrompt
         || Number(n.data?.duration) !== Number(nextShot.duration)
         || !refsSame
+        || !tfRatioSame
+        || !tfResSame
+        || !tfModelSame
       ) {
         if (!allowOverwriteGenerated) {
           throw Error(`目标画布 ${canvasRel} 中分段 ${seg} 已出片（含生成视频产物），拒绝静默抹除或覆写已出片节点 outputs！`);
@@ -1038,16 +1355,33 @@ export function 派生采用分集产物(ctx, r = {}) {
       const hasOldRefList = Array.isArray(m.refLocalPaths);
       const oldRefs = hasOldRefList ? m.refLocalPaths.map(normalizeSlash) : [];
       const nextRefs = nextSh ? nextSh.refs.map(x => x.rel).filter(Boolean) : [];
-      const refsMatch = hasOldRefList
+      const oldShas = Array.isArray(m.refSha256s) ? m.refSha256s : null;
+      const nextShas = nextSh ? nextSh.refs.map(x => x.sha256 || null) : [];
+      const refShasMatch = !oldShas
+        || (oldShas.length === nextShas.length && oldShas.every((shVal, i) => !shVal || !nextShas[i] || shVal === nextShas[i]));
+      const refsMatch = (hasOldRefList
         ? (oldRefs.length === nextRefs.length && oldRefs.every((rel, i) => rel === nextRefs[i]))
-        : (!isOiGenerated || nextRefs.length === 0);
+        : (!isOiGenerated || nextRefs.length === 0))
+        && refShasMatch;
       const promptMatch = oldCompNode
         ? (String(oldCompNode.prompt || '') === nextSh?.oiioiiPrompt)
         : !isOiGenerated;
+      const oldGenCfg = oldCompNode?.generation_config || {};
+      const oldOiRatio = String(oldGenCfg.ratio || m.ratio || '').trim();
+      const oiRatioMatch = !nextSh || !oldOiRatio || oldOiRatio === String(nextSh.ratio || '16:9').trim();
+      const oldOiRes = String(oldGenCfg.resolution || m.resolution || '').trim().toLowerCase();
+      const oiResMatch = !nextSh || !oldOiRes || oldOiRes === String(nextSh.resolution || '1080p').trim().toLowerCase();
+      const oldOiModelFam = resolveOiioiiConfigModelFamily(oldGenCfg.mcp_method_name, oldGenCfg.model_version)
+        || canonicalizeVideoModelFamily(m.model);
+      const nextOiModelFam = canonicalizeVideoModelFamily(nextSh?.videoRoute.model);
+      const oiModelMatch = !nextSh || !oldOiModelFam || oldOiModelFam === nextOiModelFam;
       const sameSpec = Boolean(nextSh)
         && Number(m.duration) === Number(nextSh.duration)
         && promptMatch
-        && refsMatch;
+        && refsMatch
+        && oiRatioMatch
+        && oiResMatch
+        && oiModelMatch;
       if (isOiGenerated && !sameSpec) {
         if (!allowOverwriteGenerated) {
           throw Error(`目标 OiiOii 清单 (${path.basename(oiDir)}) 中分段 ${seg} 已出片（status=${m.status || 'generated'}），拒绝静默抹除或覆写已出片台账！`);
@@ -1070,6 +1404,11 @@ export function 派生采用分集产物(ctx, r = {}) {
           oiioiiAssetId: m.oiioiiAssetId,
           oiioiiAssetUri: m.oiioiiAssetUri || null,
           status: m.status || 'empty',
+        });
+      } else if (!nextSh && m.oiioiiAssetId && !isOiGenerated) {
+        preservedHistoryEntries.push({
+          mapping: { ...m, status: 'superseded_empty', routingRetired: true },
+          compNode: oldCompNode ? structuredClone(oldCompNode) : null,
         });
       }
     }
@@ -1231,6 +1570,12 @@ export function 派生采用分集产物(ctx, r = {}) {
         && extractVgSegToken(oldVg.data.label) === sh.seg
         && (!sh.title || String(oldVg.data.label).includes(sh.title)),
       );
+      const customTfModels = 读取项目同步规则(ctx?.dir)?.defaultToonflowModels || {};
+      const defaultTfModel = String(sh.ratio || '16:9').trim() === '16:9'
+        ? (customTfModels.landscape || '["newApiVideo","seedance2.5-301010-face"]')
+        : (sh.refs.length > 0
+          ? (customTfModels.verticalWithRefs || '["newApiVideo","seedance2.5-301010-full"]')
+          : (customTfModels.verticalNoRefs || '["newApiVideo","seedance2.5-720p-deal"]'));
       nodes.push({
         ...(oldVg ? structuredClone(oldVg) : {}),
         id: vgId,
@@ -1243,11 +1588,18 @@ export function 派生采用分集产物(ctx, r = {}) {
           ratio: sh.ratio,
           resolution: sh.resolution,
           generateAudio: oldData.generateAudio ?? false,
-          model: sh.model || oldData.model || '["newApiVideo","seedance2.5-301010-face"]',
+          model: sh.model && sh.model !== 'auto'
+            ? sh.model
+            : (isHappyWanOiioiiPolicy(syncPolicy) && canonicalizeVideoModelFamily(oldData.model) !== 'seedance25'
+              ? defaultTfModel : oldData.model || defaultTfModel),
           prompt: sh.toonflowPrompt,
           referenceOrder: { in: refOrderIn },
           ...(sh.targetChannel ? { targetChannel: sh.targetChannel } : {}),
           ...(sh.allowShortInToonflow ? { allowShortSeedance: true } : {}),
+          ...(sh.chapter !== undefined ? { chapter: sh.chapter } : {}),
+          ...(sh.chRange !== undefined ? { chRange: sh.chRange } : {}),
+          ...(sh.flashback !== undefined ? { flashback: sh.flashback } : {}),
+          ...(sh.adoptedVersion !== undefined ? { adoptedVersion: sh.adoptedVersion } : {}),
           outputs: {},
         },
       });
@@ -1281,11 +1633,29 @@ export function 派生采用分集产物(ctx, r = {}) {
     }
   }
 
-  // 2b. 构建 OiiOii 本地双清单（< 20s 短镜；保留历史已出片/跨集记录与远端 workspace 元信息）
+  // 2b. 构建 OiiOii 本地双清单，保留历史已出片、跨集记录与远端工作区元信息
   let derivedOiioiiRel = null;
   if (oiioiiShots.length > 0 || oiDrExisted) {
     const cachePath = path.join(oiDir, 'oiioii_upload_cache.json');
+    const cacheShaPath = path.join(oiDir, '.oiioii_upload_sha256.json');
     const cache = fs.existsSync(cachePath) ? JSON.parse(fs.readFileSync(cachePath, 'utf8')) : {};
+    const cacheShaMap = fs.existsSync(cacheShaPath) ? JSON.parse(fs.readFileSync(cacheShaPath, 'utf8')) : {};
+    // 若本地参考素材原地覆盖换图（SHA-256 已变化），自动作废旧 URI 缓存强制重传，并禁止从历史台账复活旧 URI；
+    // 若该路径在上一轮已落盘为 pending 占位 URI 且已记录当前 SHA，同样禁止无 SHA 历史条目在二次派生时复活旧 URI。
+    const invalidatedRels = new Set();
+    for (const sh of oiioiiShots) {
+      for (const ref of sh.refs) {
+        if (!ref.rel || !ref.sha256) continue;
+        const prevRecordedSha = cacheShaMap[ref.rel];
+        if (prevRecordedSha && prevRecordedSha !== ref.sha256) {
+          delete cache[ref.rel];
+          invalidatedRels.add(ref.rel);
+        } else if (cache[ref.rel] && isPlaceholderUri(cache[ref.rel]) && prevRecordedSha === ref.sha256) {
+          invalidatedRels.add(ref.rel);
+        }
+        cacheShaMap[ref.rel] = ref.sha256;
+      }
+    }
     const uriMatchesMediaType = (uri, mediaType) => {
       const scheme = mediaType === 'audio' ? 'audio' : (mediaType === 'video' ? 'video' : 'image');
       return typeof uri === 'string' && uri.startsWith(`hogi://${scheme}/`) && !isPlaceholderUri(uri);
@@ -1299,15 +1669,19 @@ export function 派生采用分集产物(ctx, r = {}) {
     // 从既有台账全部条目（含改词未出片、跨集与退役条目）中回收路径与类型严格匹配的真实 URI
     for (const oldEntry of existingOiDr?.mapping || []) {
       if (!Array.isArray(oldEntry?.refLocalPaths) || !Array.isArray(oldEntry?.refUris)) continue;
-      oldEntry.refLocalPaths.forEach((rawRel, idx) => {
-        const rel = normalizeSlash(rawRel);
+      for (let idx = 0; idx < oldEntry.refLocalPaths.length; idx++) {
+        const rel = normalizeSlash(oldEntry.refLocalPaths[idx]);
         const uri = oldEntry.refUris[idx];
-        if (!rel || !uri) return;
+        if (!rel || !uri) continue;
+        const oldSha = Array.isArray(oldEntry.refSha256s) ? oldEntry.refSha256s[idx] : null;
+        if (invalidatedRels.has(rel) && (!oldSha || oldSha !== cacheShaMap[rel])) continue;
+        if (oldSha && cacheShaMap[rel] && oldSha !== cacheShaMap[rel]) continue;
         const expectedType = inferRelMediaType(rel);
         if (uriMatchesMediaType(uri, expectedType) && (!cache[rel] || isPlaceholderUri(cache[rel]))) {
           cache[rel] = uri;
+          if (oldSha && !cacheShaMap[rel]) cacheShaMap[rel] = oldSha;
         }
-      });
+      }
     }
     for (const sh of oiioiiShots) {
       for (const ref of sh.refs) {
@@ -1320,6 +1694,7 @@ export function 派生采用分集产物(ctx, r = {}) {
     const epKey = (epManifest.episode || 'ep1').toLowerCase().replace(/[^a-z0-9]/g, '');
     const usedCids = new Set([
       ...[...existingOiBySeg.values()].map(x => x?.client_id),
+      ...(existingOiDr?.mapping || []).map(x => x?.client_id),
       ...preservedHistoryEntries.map(x => x.mapping?.client_id),
       ...preservedHistoryEntries.map(x => x.compNode?.client_id),
     ].filter(Boolean));
@@ -1345,7 +1720,10 @@ export function 派生采用分集产物(ctx, r = {}) {
         const cached = cache[ref.rel];
         const prevRel = Array.isArray(preservedOi?.refLocalPaths) ? normalizeSlash(preservedOi.refLocalPaths[rIdx] || '') : '';
         const prevUri = Array.isArray(preservedOi?.refUris) ? preservedOi.refUris[rIdx] : null;
-        if (prevRel === ref.rel && uriMatchesMediaType(prevUri, ref.mediaType) && (!cached || isPlaceholderUri(cached))) {
+        const prevSha = Array.isArray(preservedOi?.refSha256s) ? preservedOi.refSha256s[rIdx] : null;
+        const shaInvalid = (invalidatedRels.has(ref.rel) && (!prevSha || prevSha !== ref.sha256))
+          || Boolean(prevSha && ref.sha256 && prevSha !== ref.sha256);
+        if (!shaInvalid && prevRel === ref.rel && uriMatchesMediaType(prevUri, ref.mediaType) && (!cached || isPlaceholderUri(cached))) {
           cache[ref.rel] = prevUri;
           return prevUri;
         }
@@ -1356,6 +1734,24 @@ export function 派生采用分集产物(ctx, r = {}) {
         media_type: ref.mediaType,
         uri: refUris[rIdx],
       }));
+      const { model, modelId, reason } = sh.videoRoute;
+      const resolvedOiFam = canonicalizeVideoModelFamily(model);
+      const oiModelSpec = (() => {
+        if (modelId) {
+          return { mcpMethod: 'generate_video_wan', modelVersion: modelId === 91 ? '4.0-prime' : '4.0', modelName: model };
+        }
+        if (resolvedOiFam === 'magi2') {
+          return { mcpMethod: 'generate_video_magi2', modelVersion: 'magi-2', modelName: sh.model || 'magi-2' };
+        }
+        if (resolvedOiFam === 'seedance25') {
+          return { mcpMethod: 'generate_video_seedance25', modelVersion: 'seedance2.5', modelName: sh.model || 'seedance2.5' };
+        }
+        if (resolvedOiFam === 'veo3') {
+          return { mcpMethod: 'generate_video_veo3', modelVersion: sh.model || 'veo-3', modelName: sh.model || 'veo-3' };
+        }
+        const safeSlug = String(resolvedOiFam || sh.model || 'seedance25').replace(/[^a-z0-9]+/giu, '_').replace(/^_+|_+$/gu, '').toLowerCase() || 'custom';
+        return { mcpMethod: `generate_video_${safeSlug}`, modelVersion: sh.model || resolvedOiFam, modelName: sh.model || resolvedOiFam };
+      })();
       newEpisodeCids.push(cid);
       compNodes.push({
         client_id: cid,
@@ -1363,8 +1759,8 @@ export function 派生采用分集产物(ctx, r = {}) {
         title: `${sh.seg}｜${sh.title}`,
         prompt: sh.oiioiiPrompt,
         generation_config: {
-          mcp_method_name: sh.resolution === '1080p' ? 'generate_video_magi2' : 'generate_video_seedance25',
-          model_version: sh.resolution === '1080p' ? 'magi-2' : 'seedance2.5',
+          mcp_method_name: oiModelSpec.mcpMethod,
+          model_version: oiModelSpec.modelVersion,
           ratio: sh.ratio,
           duration: sh.duration,
           resolution: sh.resolution,
@@ -1378,9 +1774,14 @@ export function 派生采用分集产物(ctx, r = {}) {
         ep: epManifest.episode,
         status: preservedOi?.status || 'empty',
         duration: sh.duration,
+        ratio: sh.ratio,
+        model: oiModelSpec.modelName,
+        ...(modelId ? { model_id: modelId } : {}),
+        routeReason: reason,
         resolution: sh.resolution,
         refUris,
         refLocalPaths: sh.refs.map(ref => ref.rel),
+        refSha256s: sh.refs.map(ref => ref.sha256 || null),
       });
     });
     const newEpisodeCidSet = new Set(newEpisodeCids);
@@ -1408,6 +1809,12 @@ export function 派生采用分集产物(ctx, r = {}) {
       targetPath: cachePath,
       content: JSON.stringify(cache, null, 2) + '\n',
     });
+    if (Object.keys(cacheShaMap).length > 0) {
+      stagedWrites.push({
+        targetPath: cacheShaPath,
+        content: JSON.stringify(cacheShaMap, null, 2) + '\n',
+      });
+    }
     stagedWrites.push({
       targetPath: oiCompPath,
       content: JSON.stringify({
@@ -1437,11 +1844,17 @@ export function 派生采用分集产物(ctx, r = {}) {
     ...(epManifest.script?.path ? [`- **绑定剧本**：\`${epManifest.script.path}\`（SHA256: \`${String(epManifest.script.sha256 || '').slice(0, 16)}\`）`] : []),
     '',
   ];
-  epManifest.shots.forEach((sh, idx) => {
-    const dest = oiioiiShots.includes(sh)
-      ? 'OiiOii (<20s)'
-      : (sh.duration >= SHORT_SHOT_THRESHOLD_SEC ? 'Toonflow (>=20s)' : 'Toonflow');
-    mdLines.push(`### ${idx + 1}. \`${sh.seg}\`（${sh.duration}s · ${sh.resolution} · ${dest}）`);
+  const retiredDrafts = preservedHistoryEntries.filter(({ mapping }) => mapping.routingRetired && mapping.oiioiiAssetId);
+  if (retiredDrafts.length > 0) {
+    mdLines.push('**手点前清空改派前的 OiiOii 空草稿**',
+      ...retiredDrafts.map(({ mapping }) => `- \`${mapping.seg}\` · \`${mapping.oiioiiAssetId}\``), '');
+  }
+  routedShots.forEach((sh, idx) => {
+    const { platform, model, modelId, reason, needsSplit } = sh.videoRoute;
+    const dest = platform === 'oiioii' ? 'OiiOii' : 'Toonflow';
+    mdLines.push(`### ${idx + 1}. \`${sh.seg}\`（${sh.duration}s · ${sh.resolution} · ${dest}）`,
+      `- **选模** \`${model}\`${modelId ? `（${modelId}）` : ''} · ${reason}`);
+    if (needsSplit) mdLines.push('- **送前复核** 确认关键接触已拆出 3–5s，并备好首尾帧。');
     sh.refs.forEach((ref, rIdx) => {
       const absMedia = path.resolve(toonsDir, ref.rel);
       const relLink = path.relative(handoffDir, absMedia).replace(/\\/g, '/');
@@ -1449,12 +1862,25 @@ export function 派生采用分集产物(ctx, r = {}) {
       const perTypeNo = sh.refs.slice(0, rIdx + 1).filter(x => x.mediaType === ref.mediaType).length;
       mdLines.push(`  ${rIdx + 1}. \`${labelPrefix}${perTypeNo}\`：[${path.posix.basename(ref.rel)}](<${relLink}>)`);
     });
-    mdLines.push('', '```text', oiioiiShots.includes(sh) ? sh.oiioiiPrompt : sh.toonflowPrompt, '```', '');
+    mdLines.push('', '```text', platform === 'oiioii' ? sh.oiioiiPrompt : sh.toonflowPrompt, '```', '');
   });
   stagedWrites.push({
     targetPath: handoffAbs,
     content: mdLines.join('\n'),
   });
+  const editorialDir = path.join(handoffDir, `${assetId}_剪辑交接.json`);
+  const editorialHandoff = snap.body?.data?.editorialHandoff
+    ? readAdoptedEditorialHandoff(ctx, assetId)
+    : null;
+  if (editorialHandoff) {
+    if (editorialHandoff.errors.length) {
+      throw Error(`采用版剪辑交接校验未通过：${editorialHandoff.errors.join('；')}`);
+    }
+    stagedWrites.push({
+      targetPath: editorialDir,
+      content: JSON.stringify({ editorialIdentity: editorialHandoff.adopted, requiredBeats: editorialHandoff.editorial.beats }, null, 2) + '\n',
+    });
+  }
 
   // 3. 统一原子落盘（任一写入/替换失败时自动恢复既有旧产物）
   commitFileBatchAtomically(stagedWrites, {
@@ -1467,8 +1893,1597 @@ export function 派生采用分集产物(ctx, r = {}) {
     总镜数: epManifest.shots.length,
     Toonflow镜数: toonflowShots.length,
     OiiOii镜数: oiioiiShots.length,
+    模型分流: routedShots.map(sh => ({ 镜号: sh.seg, ...sh.videoRoute })),
     画布文件: derivedCanvasRel,
     OiiOii清单目录: derivedOiioiiRel,
     交接单文件: path.relative(ctx.dir, handoffAbs).replace(/\\/g, '/'),
+    ...(editorialHandoff ? { 剪辑交接文件: path.relative(ctx.dir, editorialDir).replace(/\\/g, '/') } : {}),
   };
+}
+
+// === 模型家族归一化（统一真源） ===
+
+export function canonicalizeVideoModelFamily(rawModel) {
+  if (rawModel === null || rawModel === undefined) return '';
+  let s = String(rawModel).trim();
+  if (!s) return '';
+  if (s.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(s);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        s = String(parsed[parsed.length - 1] ?? '').trim();
+      }
+    } catch { /* keep raw string */ }
+  }
+  if (/magi[-_\s]?2(?:\.0)?(?:$|[^0-9.])/iu.test(s)) return 'magi2';
+  if (/seedance[-_\s]?2\.?5(?:$|[^0-9.])|^generate_video_seedance$|即梦\s*2\.?5(?:$|[^0-9.])/iu.test(s)) return 'seedance25';
+  if (/veo[-_\s]?3(?:\.1)?(?:$|[^0-9.])/iu.test(s)) return 'veo3';
+  if (/^(?:happy[\s_-]*wan|wan)[\s_-]*prime$|^91$/iu.test(s)) return 'happywanprime';
+  if (/^(?:happy[\s_-]*wan|wan|generate_video_(?:happywan|wan)|90)$/iu.test(s)) return 'happywan';
+  return s.replace(/^generate_video_/iu, '').replace(/[^a-z0-9]+/giu, '').toLowerCase() || s.toLowerCase();
+}
+
+export function resolveOiioiiConfigModelFamily(mcpMethodName, modelVersion) {
+  const mcpRaw = String(mcpMethodName ?? '').trim();
+  const verRaw = String(modelVersion ?? '').trim();
+  const mcpFam = canonicalizeVideoModelFamily(mcpRaw);
+  const verFam = canonicalizeVideoModelFamily(verRaw);
+  if (mcpFam === 'happywan') {
+    if (/^4(?:\.0)?-prime$/iu.test(verRaw) || verFam === 'happywanprime') return 'happywanprime';
+    if (/^4(?:\.0)?$/u.test(verRaw) || !verFam || verFam === 'happywan') return 'happywan';
+    return `conflict:happywan!=${verFam}`;
+  }
+  const verIsBareNum = /^\d+(?:\.\d+)?$/u.test(verRaw);
+  if (verIsBareNum) {
+    const normNum = verRaw.replace(/\.0+$/u, '');
+    if (/seedance/iu.test(mcpRaw)) {
+      const target = verRaw === '2.5' ? 'seedance25' : `seedance${verRaw.replace(/\./gu, '')}`;
+      if (/seedance[-_]?2\.?5|seedance25/iu.test(mcpRaw) && target !== 'seedance25') {
+        return `conflict:seedance25!=${target}`;
+      }
+      return target;
+    }
+    if (/magi/iu.test(mcpRaw)) {
+      const target = normNum === '2' ? 'magi2' : `magi${verRaw.replace(/\./gu, '')}`;
+      if (/magi[-_]?2/iu.test(mcpRaw) && target !== 'magi2') {
+        return `conflict:magi2!=${target}`;
+      }
+      return target;
+    }
+    if (/veo/iu.test(mcpRaw)) {
+      const target = /^3(?:\.1)?$/u.test(verRaw) ? 'veo3' : `veo${verRaw.replace(/\./gu, '')}`;
+      if (/veo[-_]?3/iu.test(mcpRaw) && target !== 'veo3') {
+        return `conflict:veo3!=${target}`;
+      }
+      return target;
+    }
+    return mcpFam || verFam;
+  }
+  // 通用无版本后缀的 generate_video_seedance 搭配明确 seedance 版本（如 seedance2.0）属合法同一家族
+  if (/^generate_video_seedance$/iu.test(mcpRaw) && /^seedance\d+/u.test(verFam)) {
+    return verFam;
+  }
+  if (mcpFam && verFam && mcpFam !== verFam) {
+    return `conflict:${mcpFam}!=${verFam}`;
+  }
+  if (verFam) return verFam;
+  return mcpFam;
+}
+
+// === OiiOii 工作区构建与槽位连线工具（原 build_oiioii_workspace.mjs 合并） ===
+
+const DEFAULT_CLI_JS = process.env.OIIOII_CLI_JS || String.raw`F:\oiioii-cli\npm\node_modules\@oiioii\cli\dist\cli.js`;
+const DEFAULT_TARGET_WS_NAME = process.env.OIIOII_WORKSPACE_NAME || '';
+const MAX_REFERENCES = 50;
+
+// 兼容旧引用保留导出；具体剧目分集清单须通过 --episode / files 参数或项目 配置/同步规则.json 的 oiioiiDefaults.episodeFiles 提供
+export const DEFAULT_EPISODE_FILES = Object.freeze([]);
+
+/** Walk up from `toonsDir` to load `配置/同步规则.json` -> `oiioiiDefaults` without hardcoding show metadata. */
+export function loadProjectOiioiiDefaults(toonsDir) {
+  if (!toonsDir) return {};
+  let cur = path.resolve(toonsDir);
+  for (let i = 0; i < 6; i++) {
+    const candidate = path.join(cur, '配置', '同步规则.json');
+    if (fs.existsSync(candidate)) {
+      let parsed;
+      try {
+        parsed = JSON.parse(fs.readFileSync(candidate, 'utf8').replace(/^\uFEFF/u, ''));
+      } catch (err) {
+        throw new Error(`项目同步规则 JSON 解析失败 (${candidate}): ${err.message}`);
+      }
+      const defaults = parsed?.oiioiiDefaults;
+      return defaults && typeof defaults === 'object' ? defaults : {};
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return {};
+}
+
+function deriveEpisodeTag(fileStr, idx) {
+  const base = path.basename(fileStr, path.extname(fileStr));
+  const mEp = base.match(/(?:^|[^A-Za-z0-9])(ep\d+)(?!\d)/iu);
+  if (mEp) return mEp[1].toLowerCase();
+  const mZh = base.match(/第\s*0*(\d+)\s*集/u);
+  if (mZh) return `ep${Number(mZh[1])}`;
+  const mNum = base.match(/^0*(\d{1,4})[\s_｜|-]/u);
+  if (mNum) return `ep${Number(mNum[1])}`;
+  return `ep${idx + 1}`;
+}
+
+export function resolveEpisodeFiles({ files, episode, defaults = {} } = {}) {
+  const configured = Array.isArray(defaults?.episodeFiles) ? defaults.episodeFiles : [];
+
+  const filterByToken = (pool, token) => {
+    const norm = /^\d+$/u.test(token) ? `ep${Number(token)}` : token.toLowerCase();
+    return pool.filter(item => {
+      const epVal = String(item?.ep || '').toLowerCase();
+      const fileVal = String(item?.file || '').toLowerCase();
+      return epVal === norm || fileVal === token.toLowerCase() || path.basename(fileVal) === token.toLowerCase();
+    });
+  };
+
+  if (files !== undefined && files !== null) {
+    if (!Array.isArray(files) || files.length === 0) {
+      throw new Error('缺少目标分集画布清单（files / --episode）：请至少提供 1 个分集画布，或在项目 配置/同步规则.json 的 oiioiiDefaults.episodeFiles 中配置。');
+    }
+    if (!episode || (Array.isArray(episode) && episode.length === 0)) return files;
+    const tokens = (Array.isArray(episode) ? episode : [episode])
+      .flatMap(v => String(v || '').split(/[,，]/u))
+      .map(s => s.trim())
+      .filter(Boolean);
+    const matched = tokens.flatMap(tk => filterByToken(files, tk));
+    if (!matched.length) {
+      throw new Error(`未在分集画布清单中匹配到 --episode "${tokens.join(',')}"。`);
+    }
+    return matched;
+  }
+
+  if (episode !== undefined && episode !== null && (!Array.isArray(episode) || episode.length > 0)) {
+    const rawEntries = Array.isArray(episode) ? episode : [episode];
+    const parsedList = [];
+    for (const rawEntry of rawEntries) {
+      const trimmed = String(rawEntry ?? '').trim();
+      if (!trimmed) continue;
+      if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+        let jsonVal;
+        try {
+          jsonVal = JSON.parse(trimmed);
+        } catch (err) {
+          throw new Error(`--episode JSON 解析失败: ${err.message}`);
+        }
+        const arr = Array.isArray(jsonVal) ? jsonVal : [jsonVal];
+        for (const item of arr) {
+          if (!item?.file) throw new Error('--episode JSON 项缺少 file 字段。');
+          parsedList.push({
+            ep: String(item.ep || deriveEpisodeTag(item.file, parsedList.length)),
+            title: String(item.title || item.ep || path.basename(item.file, '.json')),
+            file: String(item.file),
+          });
+        }
+        continue;
+      }
+      for (const token of trimmed.split(/[,，]/u).map(s => s.trim()).filter(Boolean)) {
+        const kv = token.match(/^([A-Za-z0-9_-]+)\s*[:=]\s*(.+)$/u);
+        if (kv && !(kv[1].length === 1 && /^[\\/]/.test(kv[2]))) {
+          const ep = kv[1].trim();
+          const file = kv[2].trim();
+          parsedList.push({ ep, title: ep.toUpperCase(), file });
+        } else if (/\.json$/iu.test(token)) {
+          const ep = deriveEpisodeTag(token, parsedList.length);
+          parsedList.push({ ep, title: path.basename(token, '.json'), file: token });
+        } else {
+          const hits = filterByToken(configured, token);
+          if (!hits.length) {
+            throw new Error(
+              `未找到分集 "${token}" 的画布配置：请按 "--episode ep1:画布文件.json" 显式指定画布路径，或在项目 配置/同步规则.json 的 oiioiiDefaults.episodeFiles 中配置。`,
+            );
+          }
+          parsedList.push(...hits);
+        }
+      }
+    }
+    if (parsedList.length > 0) return parsedList;
+  }
+
+  if (configured.length > 0) return configured;
+
+  throw new Error(
+    '缺少目标分集画布清单（--episode / files）：请显式传入 --episode <ep:画布.json>（或 files 参数），或在项目 配置/同步规则.json 的 oiioiiDefaults.episodeFiles 中配置。',
+  );
+}
+
+const MEDIA_PREFIX = {
+  image: 'hogi://image/',
+  audio: 'hogi://audio/',
+  video: 'hogi://video/',
+};
+
+const TAG_LABEL = {
+  image: '@图片',
+  audio: '@音频',
+  video: '@视频',
+};
+
+const EMPTY_STATUSES = new Set(['', 'empty', 'draft', 'idle', 'created', 'unsubmitted', 'blank']);
+const NON_EMPTY_STATUSES = new Set([
+  'queued', 'pending', 'running', 'processing', 'in_progress',
+  'submitted', 'generating', 'completed', 'succeeded', 'success', 'failed', 'error',
+  'generated_adopted', 'generated_pending_review',
+]);
+
+/**
+ * Extract canonical segment ID from multi-part labels (e.g. "② 再点出片｜EP5-FIGHT-24S｜..." -> "EP5-FIGHT-24S").
+ */
+export function extractSegFromLabel(label) {
+  const raw = String(label || '').trim();
+  if (!raw) return '';
+  const parts = raw.split(/[｜|]/u).map(s => s.trim()).filter(Boolean);
+  for (const part of parts) {
+    if (/^(?:EP\d+|SC\d+|SEG\d+|PJ\d+|S\d+)[A-Za-z0-9_-]*$/iu.test(part)) {
+      return part;
+    }
+  }
+  for (const part of parts) {
+    const m = part.match(/^((?:EP\d+|SC\d+|SEG\d+|PJ\d+|S\d+)[A-Za-z0-9_-]*)/iu);
+    if (m) return m[1];
+  }
+  return parts[0] || raw;
+}
+
+function sleepMs(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/** Execute @oiioii/cli with retry on transient network, timeout, or log-lock errors. */
+export function runOiioii(args, { cliJs = DEFAULT_CLI_JS, maxTries = 6, timeoutMs = 45000 } = {}) {
+  for (let attempt = 1; attempt <= maxTries; attempt++) {
+    try {
+      const stdout = execFileSync(process.execPath, [cliJs, ...args], {
+        encoding: 'utf8',
+        maxBuffer: 10 * 1024 * 1024,
+        timeout: timeoutMs,
+        windowsHide: true,
+      });
+      return JSON.parse(stdout);
+    } catch (e) {
+      const msg = [e?.stdout, e?.stderr, e?.message, e?.code].filter(Boolean).join('\n');
+      if (attempt < maxTries && (
+        /NETWORK_ERROR|fetch failed|ECONNRESET|ETIMEDOUT|EAI_AGAIN|UND_ERR|HttpRequestTimeoutError|AbortError|timed?\s*out/iu.test(msg)
+      )) {
+        sleepMs(2500 * attempt);
+        continue;
+      }
+      throw e;
+    }
+  }
+  throw new Error('OiiOii CLI retry exhausted');
+}
+
+/** Parse an entry from Toonflow `data.referenceOrder.in` into `{ source, sourceHandle }`. */
+export function parseReferenceOrderKey(entry) {
+  if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+    if (typeof entry.source === 'string' && entry.source) {
+      return { source: entry.source, sourceHandle: typeof entry.sourceHandle === 'string' ? entry.sourceHandle : null };
+    }
+    throw new Error(`Invalid referenceOrder entry object: ${JSON.stringify(entry)}`);
+  }
+  if (typeof entry !== 'string' || !entry.trim()) {
+    throw new Error(`Invalid referenceOrder entry: ${JSON.stringify(entry)}`);
+  }
+  let decoded = entry;
+  try {
+    decoded = decodeURIComponent(entry);
+  } catch {
+    decoded = entry;
+  }
+  if (decoded.startsWith('[')) {
+    const parsed = JSON.parse(decoded);
+    if (!Array.isArray(parsed) || typeof parsed[0] !== 'string' || !parsed[0]) {
+      throw new Error(`Invalid referenceOrder tuple: ${entry}`);
+    }
+    return { source: parsed[0], sourceHandle: typeof parsed[1] === 'string' ? parsed[1] : null };
+  }
+  return { source: decoded, sourceHandle: null };
+}
+
+function inferMediaTypeFromOutputsOrNode(sourceNode, edge) {
+  const outputs = sourceNode?.data?.outputs || {};
+  const handle = edge?.sourceHandle;
+  const direct = handle && outputs[handle] ? outputs[handle] : null;
+  const candidate = direct || outputs.audio || outputs.image || outputs.video || outputs.text || null;
+
+  const dataType = String(candidate?.dataType || '').toUpperCase();
+  if (dataType === 'IMAGE') return { mediaType: 'image', output: candidate };
+  if (dataType === 'AUDIO') return { mediaType: 'audio', output: candidate };
+  if (dataType === 'VIDEO') return { mediaType: 'video', output: candidate };
+  if (dataType === 'STRING') return { mediaType: 'text', output: candidate };
+
+  const mime = String(candidate?.value?.mimeType || '').toLowerCase();
+  if (mime.startsWith('image/')) return { mediaType: 'image', output: candidate };
+  if (mime.startsWith('audio/')) return { mediaType: 'audio', output: candidate };
+  if (mime.startsWith('video/')) return { mediaType: 'video', output: candidate };
+
+  if (handle === 'audio' || sourceNode?.type === 'remote-audioNode') return { mediaType: 'audio', output: candidate };
+  if (handle === 'video' || sourceNode?.type === 'remote-videoNode' || sourceNode?.type === 'remote-videoGenerationNode') {
+    return { mediaType: 'video', output: candidate };
+  }
+  if (handle === 'image' || sourceNode?.type === 'remote-imageNode' || sourceNode?.type === 'remote-imageGenerationNode') {
+    return { mediaType: 'image', output: candidate };
+  }
+  if (handle === 'text' || sourceNode?.type === 'remote-textNode') return { mediaType: 'text', output: candidate };
+
+  return { mediaType: null, output: candidate };
+}
+
+/** Resolve source media type and relative path/text for one edge targeting a video node. */
+export function resolveSourceOutput(sourceNode, edge, targetLabel = '') {
+  if (!sourceNode) {
+    throw new Error(`Missing source node ${edge?.source} for target ${targetLabel || edge?.target}`);
+  }
+  const { mediaType, output } = inferMediaTypeFromOutputsOrNode(sourceNode, edge);
+  if (!mediaType) {
+    throw new Error(
+      `Unsupported source node output type for ${sourceNode.id} (${sourceNode.type}) -> ${targetLabel || edge?.target}`,
+    );
+  }
+  if (mediaType === 'text') {
+    const text = typeof output?.value === 'string'
+      ? output.value
+      : String(sourceNode.data?.text ?? sourceNode.data?.content ?? '');
+    return {
+      mediaType: 'text',
+      rel: null,
+      text,
+      sourceId: sourceNode.id,
+      sourceHandle: edge?.sourceHandle ?? 'text',
+      sourceType: sourceNode.type,
+      sourceLabel: sourceNode.data?.label || sourceNode.id,
+    };
+  }
+  const rel = output?.value?.url;
+  if (typeof rel !== 'string' || !rel.trim()) {
+    throw new Error(
+      `Missing ${mediaType} output URL on source ${sourceNode.id} (${sourceNode.data?.label || sourceNode.type}) -> ${targetLabel || edge?.target}`,
+    );
+  }
+  return {
+    mediaType,
+    rel: rel.trim(),
+    text: null,
+    sourceId: sourceNode.id,
+    sourceHandle: edge?.sourceHandle ?? mediaType,
+    sourceType: sourceNode.type,
+    sourceLabel: sourceNode.data?.label || sourceNode.id,
+  };
+}
+
+/**
+ * Order incoming edges of a video generation node by `data.referenceOrder.in`,
+ * appending any connected edges not yet listed in `referenceOrder.in` in edge order.
+ */
+export function orderIncomingEdges(videoNode, allEdges) {
+  const incoming = (allEdges || []).filter(e => e.target === videoNode.id && (!e.targetHandle || e.targetHandle === 'in'));
+  const orderList = videoNode?.data?.referenceOrder?.in;
+  if (!Array.isArray(orderList) || orderList.length === 0) return incoming;
+
+  const remaining = incoming.map((edge, index) => ({ edge, index, used: false }));
+  const ordered = [];
+  for (const rawEntry of orderList) {
+    const { source, sourceHandle } = parseReferenceOrderKey(rawEntry);
+    const match = remaining.find(item => !item.used
+      && item.edge.source === source
+      && (sourceHandle === null || !item.edge.sourceHandle || item.edge.sourceHandle === sourceHandle));
+    if (!match) {
+      throw new Error(
+        `referenceOrder.in entry (${source}, ${sourceHandle ?? '*'}) has no matching incoming edge on node ${videoNode.id} (${videoNode.data?.label || ''})`,
+      );
+    }
+    match.used = true;
+    ordered.push(match.edge);
+  }
+  for (const item of remaining) {
+    if (!item.used) ordered.push(item.edge);
+  }
+  return ordered;
+}
+
+/** Assign independent 1-based `@图片i` / `@音频j` / `@视频k` tags per media type while keeping overall `{{ref k}}` slots. */
+export function buildSlotMappings(resolvedSlots) {
+  const counts = { image: 0, audio: 0, video: 0 };
+  return resolvedSlots.map((slot, index) => {
+    const slotNumber = index + 1;
+    if (slot.mediaType === 'text') {
+      return { ...slot, slotNumber, perTypeIndex: null, oiioiiTag: `参考 ${slotNumber}` };
+    }
+    const prefix = TAG_LABEL[slot.mediaType];
+    if (!prefix) throw new Error(`Unsupported mediaType: ${slot.mediaType}`);
+    counts[slot.mediaType] += 1;
+    const perTypeIndex = counts[slot.mediaType];
+    return {
+      ...slot,
+      slotNumber,
+      perTypeIndex,
+      oiioiiTag: `${prefix}${perTypeIndex}`,
+    };
+  });
+}
+
+/** Convert Toonflow `{{ref k}}` tags using per-media independent 1-based OiiOii tags. */
+export function convertPromptTags(rawPrompt, slotMappings, nodeLabel = '') {
+  return String(rawPrompt || '').replace(/\{\{\s*ref\s+(\d+)\s*\}\}/g, (_, numStr) => {
+    const idx = Number(numStr);
+    const slot = slotMappings[idx - 1];
+    if (!slot) {
+      throw new Error(
+        `Prompt on node ${nodeLabel || '(unknown)'} references {{ref ${numStr}}}, but only ${slotMappings.length} incoming reference(s) exist`,
+      );
+    }
+    return slot.oiioiiTag;
+  });
+}
+
+export function isPlaceholderOiioiiUri(uri) {
+  return typeof uri === 'string' && /^hogi:\/\/(?:image|audio|video)\/(?:pending_|dryrun_)/iu.test(uri.trim());
+}
+
+export function cacheHasValidUri(cache, rel, mediaType) {
+  const prefix = MEDIA_PREFIX[mediaType];
+  if (!prefix) return false;
+  const value = cache?.[rel];
+  return typeof value === 'string'
+    && value.startsWith(prefix)
+    && value.length > prefix.length
+    && !isPlaceholderOiioiiUri(value);
+}
+
+function dryRunPlaceholderUri(rel, mediaType) {
+  const slug = path.basename(rel).replace(/[^A-Za-z0-9._-]+/g, '_') || mediaType;
+  return `${MEDIA_PREFIX[mediaType]}dryrun_${slug}`;
+}
+
+function referenceKey(ref) {
+  if (ref?.kind === 'media') return `media:${ref.uri}`;
+  if (ref?.kind === 'workspace_asset') return `asset:${ref.asset_type}:${ref.asset_id}`;
+  return JSON.stringify(ref);
+}
+
+/** Detect whether a remote OiiOii canvas node has already been submitted or holds non-empty output. */
+export function isNodeNonEmptyOrSubmitted(remoteAsset) {
+  if (!remoteAsset || typeof remoteAsset !== 'object') {
+    return { nonEmpty: false, reason: 'no_remote_asset' };
+  }
+  const rawStatus = remoteAsset.status ?? remoteAsset.state ?? remoteAsset.generation_status ?? remoteAsset.task_status;
+  if (rawStatus !== undefined && rawStatus !== null) {
+    const normalized = String(rawStatus).trim().toLowerCase();
+    if (NON_EMPTY_STATUSES.has(normalized) || (normalized && !EMPTY_STATUSES.has(normalized))) {
+      return { nonEmpty: true, reason: `status=${rawStatus}` };
+    }
+  }
+  if (remoteAsset.is_empty === false) return { nonEmpty: true, reason: 'is_empty=false' };
+  if (remoteAsset.has_result === true || remoteAsset.submitted === true) {
+    return { nonEmpty: true, reason: 'submitted_or_has_result' };
+  }
+  for (const field of ['task_id', 'taskId', 'result_url', 'resultUrl', 'output_uri', 'outputUri']) {
+    if (typeof remoteAsset[field] === 'string' && remoteAsset[field].trim()) {
+      return { nonEmpty: true, reason: `${field}=${remoteAsset[field].trim()}` };
+    }
+  }
+  if (typeof remoteAsset.uri === 'string') {
+    const uri = remoteAsset.uri.trim();
+    if (uri && !uri.startsWith('hogi://asset/')) {
+      return { nonEmpty: true, reason: `uri=${uri}` };
+    }
+  }
+  return { nonEmpty: false, reason: 'empty' };
+}
+
+/** Merge references preserving existing order, or replacing in full when `replace=true`. */
+export function mergeNodeReferences(existingRefs = [], desiredRefs = [], { replace = false } = {}) {
+  const sourceList = replace ? (desiredRefs || []) : [...(existingRefs || []), ...(desiredRefs || [])];
+  const merged = [];
+  const seen = new Set();
+  for (const ref of sourceList) {
+    const key = referenceKey(ref);
+    if (!seen.has(key)) {
+      seen.add(key);
+      merged.push(ref);
+    }
+  }
+  if (merged.length > MAX_REFERENCES) {
+    throw new Error(`Merged references count (${merged.length}) exceeds limit (${MAX_REFERENCES})`);
+  }
+  return merged;
+}
+
+/** Merge generation_config preserving existing non-empty settings unless `replace=true`. */
+export function mergeGenerationConfig(existingConfig = {}, desiredConfig = {}, { replace = false } = {}) {
+  const merged = replace ? {} : { ...(existingConfig || {}) };
+  for (const [k, v] of Object.entries(desiredConfig || {})) {
+    if (v === undefined || v === null || v === '') continue;
+    if (replace || merged[k] === undefined || merged[k] === null || merged[k] === '') {
+      merged[k] = v;
+    }
+  }
+  if (merged.model_version && !merged.mcp_method_name && desiredConfig?.mcp_method_name) {
+    merged.mcp_method_name = desiredConfig.mcp_method_name;
+  }
+  return merged;
+}
+
+function resolvePromptAgainstMergedReferences(rawPrompt, slotMappings, mergedReferences, nodeLabel) {
+  const perTypePosition = new Map();
+  const counts = { image: 0, audio: 0, video: 0 };
+  for (const ref of mergedReferences) {
+    const type = ref.kind === 'workspace_asset' ? 'image' : ref.media_type;
+    if (!TAG_LABEL[type]) continue;
+    counts[type] += 1;
+    perTypePosition.set(referenceKey(ref), `${TAG_LABEL[type]}${counts[type]}`);
+  }
+  const adjustedSlots = slotMappings.map(slot => {
+    if (slot.mediaType === 'text' || !slot.uri) return slot;
+    const mappedTag = perTypePosition.get(`media:${slot.uri}`);
+    return mappedTag ? { ...slot, oiioiiTag: mappedTag } : slot;
+  });
+  return convertPromptTags(rawPrompt, adjustedSlots, nodeLabel);
+}
+
+function shallowEqualRefs(a = [], b = []) {
+  if (a.length !== b.length) return false;
+  return a.every((item, idx) => referenceKey(item) === referenceKey(b[idx]));
+}
+
+function shallowEqualConfig(a = {}, b = {}) {
+  const keys = new Set([...Object.keys(a || {}), ...Object.keys(b || {})]);
+  for (const k of keys) {
+    if ((a?.[k] ?? undefined) !== (b?.[k] ?? undefined)) return false;
+  }
+  return true;
+}
+
+function parseJsonArraySafe(raw) {
+  if (Array.isArray(raw)) return raw;
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function canonicalizePromptForCompare(prompt, refs = []) {
+  const imgs = [];
+  const auds = [];
+  const vids = [];
+  for (const r of refs) {
+    const uri = String(r?.uri || r || '');
+    if (uri.startsWith('hogi://image/')) imgs.push(`[Image:${uri.slice('hogi://'.length)}]`);
+    else if (uri.startsWith('hogi://audio/')) auds.push(`[Audio:${uri.slice('hogi://'.length)}]`);
+    else if (uri.startsWith('hogi://video/')) vids.push(`[Video:${uri.slice('hogi://'.length)}]`);
+  }
+  return String(prompt ?? '')
+    .replace(/@图片(\d+)/gu, (_, n) => imgs[Number(n) - 1] ?? `@图片${n}`)
+    .replace(/@音频(\d+)/gu, (_, n) => auds[Number(n) - 1] ?? `@音频${n}`)
+    .replace(/@视频(\d+)/gu, (_, n) => vids[Number(n) - 1] ?? `@视频${n}`);
+}
+
+function extractExistingNodeState(existingNode) {
+  const md = existingNode?.metadata && typeof existingNode.metadata === 'object' ? existingNode.metadata : null;
+  let existingRefs = Array.isArray(existingNode?.references) ? existingNode.references : null;
+  if (!existingRefs && md) {
+    const imgs = parseJsonArraySafe(md['agentGen.referenceImages']).map(uri => ({ kind: 'media', media_type: 'image', uri }));
+    const auds = parseJsonArraySafe(md['agentGen.referenceAudios']).map(uri => ({ kind: 'media', media_type: 'audio', uri }));
+    const vids = parseJsonArraySafe(md['agentGen.referenceVideos']).map(uri => ({ kind: 'media', media_type: 'video', uri }));
+    existingRefs = [...imgs, ...auds, ...vids];
+  }
+
+  let existingConfig = existingNode?.generation_config && typeof existingNode.generation_config === 'object'
+    ? existingNode.generation_config
+    : null;
+  if ((!existingConfig || Object.keys(existingConfig).length === 0) && md) {
+    const cfg = {};
+    if (md['agentGen.mcpMethodName']) cfg.mcp_method_name = String(md['agentGen.mcpMethodName']);
+    const modelVersion = md['agentGen.modelVersion'] ?? md['agentGen.model'];
+    const ratio = md['agentGen.aspectRatio'] ?? md['agentGen.ratio'];
+    if (modelVersion) cfg.model_version = String(modelVersion);
+    if (ratio) cfg.ratio = String(ratio);
+    if (md['agentGen.resolution']) cfg.resolution = String(md['agentGen.resolution']);
+    if (md['agentGen.duration'] !== undefined && md['agentGen.duration'] !== null && md['agentGen.duration'] !== '') {
+      const d = Number(md['agentGen.duration']);
+      cfg.duration = Number.isFinite(d) ? d : md['agentGen.duration'];
+    }
+    if (md['agentGen.quality']) cfg.quality = String(md['agentGen.quality']);
+    existingConfig = cfg;
+  }
+
+  const existingPrompt = typeof existingNode?.prompt === 'string'
+    ? existingNode.prompt
+    : (typeof md?.['agentGen.prompt'] === 'string' ? md['agentGen.prompt'] : '');
+
+  return {
+    existingRefs: existingRefs || [],
+    existingConfig: existingConfig || {},
+    existingPrompt,
+  };
+}
+
+/** Build a safe in-place node update payload that preserves existing media bindings, config, and prompt unless empty (or `replaceEmpty=true`). */
+export function buildSafeNodeUpdate(existingNode, plannedNode, { syncPrompt = false, replaceEmpty = false } = {}) {
+  const assetId = existingNode?.assetId || existingNode?.asset_id || existingNode?.id || plannedNode?.existingAssetId;
+  if (!assetId) {
+    return { action: 'skip_unmapped', reason: 'missing_existing_asset_id', client_id: plannedNode?.client_id };
+  }
+  const state = isNodeNonEmptyOrSubmitted(existingNode);
+  if (state.nonEmpty) {
+    return {
+      action: 'skip_non_empty',
+      assetId,
+      client_id: plannedNode?.client_id,
+      reason: state.reason,
+    };
+  }
+
+  const { existingRefs, existingConfig, existingPrompt } = extractExistingNodeState(existingNode);
+
+  const mergedReferences = mergeNodeReferences(existingRefs, plannedNode.references, { replace: replaceEmpty });
+  const mergedConfig = mergeGenerationConfig(existingConfig, plannedNode.generation_config, { replace: replaceEmpty });
+
+  const shouldSetPrompt = (!existingPrompt.trim() || syncPrompt || replaceEmpty) && typeof plannedNode.rawPrompt === 'string';
+  const nextPrompt = shouldSetPrompt
+    ? resolvePromptAgainstMergedReferences(plannedNode.rawPrompt, plannedNode.slotMappings, mergedReferences, plannedNode.title)
+    : existingPrompt;
+
+  const refsChanged = !shallowEqualRefs(existingRefs, mergedReferences);
+  const configChanged = !shallowEqualConfig(existingConfig, mergedConfig);
+  const promptChanged = shouldSetPrompt
+    && canonicalizePromptForCompare(nextPrompt, mergedReferences) !== canonicalizePromptForCompare(existingPrompt, existingRefs);
+
+  if (!refsChanged && !configChanged && !promptChanged) {
+    return { action: 'noop', assetId, client_id: plannedNode.client_id, reason: 'already_up_to_date' };
+  }
+
+  const payload = {};
+  if (promptChanged) payload.prompt = nextPrompt;
+  if (configChanged) payload.generation_config = mergedConfig;
+  if (refsChanged || promptChanged) payload.references = mergedReferences;
+
+  const cliArgs = ['workspace', 'canvas', 'node', 'update', assetId];
+  if (payload.prompt !== undefined) cliArgs.push('--prompt', payload.prompt);
+  if (configChanged) {
+    if ((replaceEmpty || !existingConfig.mcp_method_name) && mergedConfig.model_version) {
+      if (plannedNode.modelId) cliArgs.push('--model-id', String(plannedNode.modelId));
+      else cliArgs.push('--model', mergedConfig.model_version);
+    }
+    if ((replaceEmpty || !existingConfig.ratio) && mergedConfig.ratio) cliArgs.push('--ratio', String(mergedConfig.ratio));
+    if ((replaceEmpty || !existingConfig.resolution) && mergedConfig.resolution) cliArgs.push('--resolution', String(mergedConfig.resolution));
+    if ((replaceEmpty || existingConfig.duration === undefined || existingConfig.duration === null || existingConfig.duration === '')
+      && mergedConfig.duration !== undefined) {
+      cliArgs.push('--duration', String(mergedConfig.duration));
+    }
+    if ((replaceEmpty || !existingConfig.quality) && mergedConfig.quality) cliArgs.push('--quality', String(mergedConfig.quality));
+  }
+  if (payload.references) {
+    if (payload.references.length > 0) {
+      cliArgs.push('--reference', ...payload.references.map(r => (r.kind === 'media' ? r.uri : r.asset_id)));
+    } else if (existingRefs.length > 0) {
+      cliArgs.push('--clear-references');
+    }
+  }
+  cliArgs.push('--json');
+
+  return {
+    action: 'update',
+    assetId,
+    client_id: plannedNode.client_id,
+    payload,
+    cliArgs,
+    preservedExistingReferencesCount: existingRefs.length,
+    totalMergedReferencesCount: mergedReferences.length,
+  };
+}
+
+function loadCache(cachePath) {
+  if (cachePath && fs.existsSync(cachePath)) {
+    return JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+  }
+  return {};
+}
+
+function loadDraftsResult(resultPath) {
+  if (resultPath && fs.existsSync(resultPath)) {
+    return JSON.parse(fs.readFileSync(resultPath, 'utf8'));
+  }
+  return null;
+}
+
+function buildExistingAssetLookup(remoteAssets, existingResult) {
+  const byAssetId = new Map();
+  const byClientId = new Map();
+  const byToonflowNodeId = new Map();
+  const byTitle = new Map();
+
+  const assetsList = Array.isArray(remoteAssets)
+    ? remoteAssets
+    : Array.isArray(remoteAssets?.assets)
+      ? remoteAssets.assets
+      : Array.isArray(remoteAssets?.data?.assets)
+        ? remoteAssets.data.assets
+        : [];
+
+  for (const asset of assetsList) {
+    const id = asset.assetId || asset.asset_id || asset.id;
+    if (id) byAssetId.set(id, asset);
+    const cid = asset.client_id || asset.metadata?.['openApi.compositionClientId'];
+    if (cid) byClientId.set(cid, asset);
+    const ttl = asset.title || asset.metadata?.title;
+    if (ttl) byTitle.set(ttl, asset);
+  }
+
+  for (const entry of existingResult?.mapping || []) {
+    if (!entry.oiioiiAssetId) continue;
+    const matched = byAssetId.get(entry.oiioiiAssetId) || { assetId: entry.oiioiiAssetId, title: entry.title };
+    if (entry.toonflowNodeId) byToonflowNodeId.set(entry.toonflowNodeId, matched);
+    if (entry.client_id) byClientId.set(entry.client_id, matched);
+  }
+
+  return { byAssetId, byClientId, byToonflowNodeId, byTitle };
+}
+
+function matchExistingAsset(plannedNode, lookup) {
+  if (plannedNode.toonflowNodeId && lookup.byToonflowNodeId.has(plannedNode.toonflowNodeId)) {
+    return lookup.byToonflowNodeId.get(plannedNode.toonflowNodeId);
+  }
+  const byCid = lookup.byClientId.get(plannedNode.client_id);
+  if (byCid && (!byCid.toonflowNodeId || !plannedNode.toonflowNodeId || byCid.toonflowNodeId === plannedNode.toonflowNodeId)) {
+    return byCid;
+  }
+  const byTitle = lookup.byTitle.get(plannedNode.title);
+  if (byTitle) {
+    const titleCidPrefix = String(byTitle.client_id || byTitle.metadata?.['openApi.compositionClientId'] || '').split('_n')[0].toLowerCase();
+    const plannedEpLower = String(plannedNode.ep || '').toLowerCase();
+    const sameEpOrUnknown = !titleCidPrefix || !plannedEpLower || titleCidPrefix === plannedEpLower;
+    if (sameEpOrUnknown && (!byTitle.toonflowNodeId || !plannedNode.toonflowNodeId || byTitle.toonflowNodeId === plannedNode.toonflowNodeId)) {
+      return byTitle;
+    }
+  }
+  return null;
+}
+
+function matchDerivedDraft(node, entry, remoteAssets, retiredIds) {
+  const assetId = asset => asset.assetId || asset.asset_id || asset.id;
+  const clientId = asset => asset.client_id || asset.metadata?.['openApi.compositionClientId'];
+  const title = asset => asset.title || asset.metadata?.title;
+  const candidates = remoteAssets.filter(asset => !retiredIds.has(assetId(asset)) && (
+    entry.oiioiiAssetId ? assetId(asset) === entry.oiioiiAssetId
+      : clientId(asset) === node.client_id || title(asset) === node.title
+  ));
+  if (candidates.length > 1 || (entry.oiioiiAssetId && candidates.length !== 1)) {
+    throw Error(`${entry.seg} 的远端草稿与派生台账无法唯一匹配，请检查工作区和节点 ID。`);
+  }
+  const match = candidates[0] ?? null;
+  const matchedSeg = match && title(match) ? extractSegFromLabel(title(match)) : null;
+  if (matchedSeg && matchedSeg !== entry.seg) {
+    throw Error(`拒绝覆盖其他镜头的草稿：${entry.seg} 的客户端编号已被 ${matchedSeg} 使用。`);
+  }
+  return match;
+}
+
+function recoverDerivedDraft(node, entry, asset) {
+  const assetId = asset.assetId || asset.asset_id || asset.id;
+  const clientId = asset.client_id || asset.metadata?.['openApi.compositionClientId'];
+  const { existingRefs, existingConfig, existingPrompt } = extractExistingNodeState(asset);
+  const refsMatch = ['image', 'audio', 'video'].every(type => shallowEqualRefs(
+    existingRefs.filter(ref => ref.media_type === type),
+    node.references.filter(ref => ref.media_type === type),
+  ));
+  const configMatches = Object.entries(node.generation_config).every(([key, value]) =>
+    String(existingConfig[key]) === String(value));
+  if (!assetId || clientId !== node.client_id || isNodeNonEmptyOrSubmitted(asset).nonEmpty
+      || existingRefs.length !== node.references.length || !refsMatch || !configMatches
+      || canonicalizePromptForCompare(existingPrompt, existingRefs) !== canonicalizePromptForCompare(node.prompt, node.references)) {
+    throw Error(`${entry.seg} 找到未登记的 OiiOii 节点，但无法核实它与本次派生草稿一致，请核对远端节点后再同步。`);
+  }
+  return { ...entry, oiioiiAssetId: assetId, oiioiiAssetUri: `hogi://asset/${assetId}` };
+}
+
+/** Scan Toonflow canvases and collect ordered media slots, prompt mappings, and unique media files. */
+export function collectCompositionPlan({
+  toonsDir,
+  files = undefined,
+  episode = undefined,
+  cache = {},
+  dryRun = false,
+  maxDurationSeconds = null,
+  existingResult = null,
+} = {}) {
+  if (!toonsDir) throw new Error('collectCompositionPlan requires toonsDir');
+  const oiioiiDefaults = loadProjectOiioiiDefaults(toonsDir);
+  const resolvedFiles = resolveEpisodeFiles({ files, episode, defaults: oiioiiDefaults });
+  const uniqueMedia = new Map();
+  const episodes = [];
+
+  const existingCidByNodeId = new Map();
+  const existingCidByEpTitle = new Map();
+  const maxExistingIdxByEp = new Map();
+  for (const m of (existingResult?.mapping || [])) {
+    if (m?.toonflowNodeId && m?.client_id) existingCidByNodeId.set(m.toonflowNodeId, m.client_id);
+    const mEpKey = String(m?.ep || String(m?.client_id || '').split('_n')[0] || '').toLowerCase();
+    if (m?.title && m?.client_id && mEpKey) existingCidByEpTitle.set(`${mEpKey}::${m.title}`, m.client_id);
+    const cidMatch = String(m?.client_id || '').match(/^([a-z0-9]+)_n(\d+)$/iu);
+    if (cidMatch) {
+      const epKey = cidMatch[1].toLowerCase();
+      const nIdx = Number(cidMatch[2]);
+      if (nIdx > (maxExistingIdxByEp.get(epKey) || 0)) maxExistingIdxByEp.set(epKey, nIdx);
+    }
+  }
+
+  for (const epInfo of resolvedFiles) {
+    const canvasPath = path.join(toonsDir, epInfo.file);
+    if (!fs.existsSync(canvasPath)) continue;
+    const canvas = JSON.parse(fs.readFileSync(canvasPath, 'utf8'));
+    const nodeById = new Map((canvas.nodes || []).map(n => [n.id, n]));
+    const vgs = (canvas.nodes || []).filter(n => {
+      if (n.type !== 'remote-videoGenerationNode') return false;
+      const dur = Number(n.data?.duration);
+      const targetChannel = n.data?.targetChannel;
+      const allowShort = Boolean(n.data?.allowShortSeedance || n.data?.allowShortInToonflow);
+      const life = inspectToonflowNodeLifecycle(n);
+      if (life.inFlight || life.hasGenerated) return false;
+      if (maxDurationSeconds !== null && maxDurationSeconds !== undefined) {
+        if (targetChannel && targetChannel !== 'oiioii') return false;
+        if (allowShort) return false;
+        return dur > 0 && dur <= Number(maxDurationSeconds);
+      }
+      return routeVideoShotPlatform({
+        duration: dur,
+        targetChannel,
+        allowShortInToonflow: allowShort,
+        enableOiioii: true,
+        shortThresholdSec: SHORT_SHOT_THRESHOLD_SEC,
+      }) === 'oiioii';
+    });
+    const epNodes = [];
+    const epLower = String(epInfo.ep || '').toLowerCase();
+    let nextAllocIdx = (maxExistingIdxByEp.get(epLower) || 0);
+    const usedCids = new Set();
+    vgs.forEach((n, idx) => {
+      const rawTitle = String(n.data?.label || '').slice(0, 95);
+      let cid = existingCidByNodeId.get(n.id) || (rawTitle ? existingCidByEpTitle.get(`${epLower}::${rawTitle}`) : null) || null;
+      if (!cid || usedCids.has(cid)) {
+        if (maxExistingIdxByEp.has(epLower)) {
+          nextAllocIdx += 1;
+          cid = `${epInfo.ep}_n${nextAllocIdx}`;
+        } else {
+          cid = `${epInfo.ep}_n${idx + 1}`;
+        }
+      }
+      usedCids.add(cid);
+      const safeTitle = String(n.data?.label || cid).slice(0, 95);
+      const orderedEdges = orderIncomingEdges(n, canvas.edges || []);
+      const resolvedSlots = orderedEdges.map(edge => {
+        const src = nodeById.get(edge.source);
+        const slot = resolveSourceOutput(src, edge, safeTitle);
+        if (slot.mediaType !== 'text') {
+          const abs = path.resolve(toonsDir, slot.rel);
+          const stat = fs.statSync(abs);
+          if (!stat.isFile() || stat.size <= 0) {
+            throw new Error(`Referenced ${slot.mediaType} file is missing or empty: ${abs}`);
+          }
+          if (!uniqueMedia.has(slot.rel)) {
+            uniqueMedia.set(slot.rel, {
+              rel: slot.rel,
+              abs,
+              mediaType: slot.mediaType,
+              bytes: stat.size,
+              mb: (stat.size / (1024 * 1024)).toFixed(2),
+            });
+          } else if (uniqueMedia.get(slot.rel).mediaType !== slot.mediaType) {
+            throw new Error(`Conflicting mediaType for ${slot.rel}`);
+          }
+        }
+        return slot;
+      });
+      const slotMappings = buildSlotMappings(resolvedSlots);
+      const rawPrompt = String(n.data?.prompt || '');
+      const oiioiiPrompt = convertPromptTags(rawPrompt, slotMappings, safeTitle);
+      const rawResolution = String(n.data?.resolution || '1080p').trim();
+      if (/^480p$/i.test(rawResolution)) {
+        throw new Error(`Forbidden 480p resolution on ${epInfo.file} node ${n.id} (${safeTitle}): 480p draft previews are banned.`);
+      }
+      const defaultIsMagi2 = /^1080p$/iu.test(rawResolution);
+      epNodes.push({
+        client_id: cid,
+        ep: epInfo.ep.toUpperCase(),
+        toonflowCanvas: epInfo.file,
+        toonflowNodeId: n.id,
+        title: safeTitle,
+        duration: Number(n.data?.duration),
+        ratio: String(n.data?.ratio || '16:9'),
+        resolution: rawResolution,
+        mcpMethodName: String(n.data?.mcpMethodName || (defaultIsMagi2 ? 'generate_video_magi2' : 'generate_video_seedance25')),
+        modelVersion: String(n.data?.modelVersion || (defaultIsMagi2 ? 'magi-2' : 'seedance2.5')),
+        rawPrompt,
+        oiioiiPrompt,
+        slotMappings,
+      });
+    });
+    episodes.push({ ...epInfo, nodes: epNodes });
+  }
+
+  const mediaList = [...uniqueMedia.values()];
+  const pendingUploads = mediaList.filter(item => !cacheHasValidUri(cache, item.rel, item.mediaType));
+
+  const resolvedUris = new Map();
+  for (const item of mediaList) {
+    if (cacheHasValidUri(cache, item.rel, item.mediaType)) {
+      resolvedUris.set(item.rel, { uri: cache[item.rel], cached: true });
+    } else if (dryRun) {
+      resolvedUris.set(item.rel, { uri: dryRunPlaceholderUri(item.rel, item.mediaType), cached: false });
+    }
+  }
+
+  const nodes = [];
+  const groups = [];
+  const mapping = [];
+  for (const ep of episodes) {
+    const members = [];
+    for (const node of ep.nodes) {
+      const slotMappingsWithUri = node.slotMappings.map(slot => {
+        if (slot.mediaType === 'text') return slot;
+        const entry = resolvedUris.get(slot.rel);
+        return {
+          ...slot,
+          uri: entry?.uri ?? null,
+          cached: entry?.cached ?? false,
+        };
+      });
+      const references = slotMappingsWithUri
+        .filter(slot => slot.mediaType !== 'text')
+        .map(slot => {
+          if (!slot.uri) throw new Error(`Missing uploaded URI for ${slot.mediaType} ${slot.rel}`);
+          return { kind: 'media', media_type: slot.mediaType, uri: slot.uri };
+        });
+
+      nodes.push({
+        client_id: node.client_id,
+        type: 'video',
+        title: node.title,
+        prompt: node.oiioiiPrompt,
+        rawPrompt: node.rawPrompt,
+        slotMappings: slotMappingsWithUri,
+        toonflowNodeId: node.toonflowNodeId,
+        generation_config: {
+          mcp_method_name: node.mcpMethodName || 'generate_video_seedance25',
+          model_version: node.modelVersion || 'seedance2.5',
+          ratio: node.ratio,
+          duration: node.duration,
+          resolution: node.resolution,
+        },
+        references,
+      });
+      members.push({ client_node_id: node.client_id });
+      mapping.push({
+        seg: extractSegFromLabel(node.title) || node.client_id,
+        client_id: node.client_id,
+        ep: node.ep,
+        status: 'empty',
+        toonflowCanvas: node.toonflowCanvas,
+        toonflowNodeId: node.toonflowNodeId,
+        title: node.title,
+        duration: node.duration,
+        resolution: node.resolution,
+        model: node.modelVersion,
+        refCount: references.length,
+        imageRefCount: references.filter(r => r.media_type === 'image').length,
+        audioRefCount: references.filter(r => r.media_type === 'audio').length,
+        videoRefCount: references.filter(r => r.media_type === 'video').length,
+        refUris: references.map(r => r.uri),
+        refLocalPaths: slotMappingsWithUri.filter(s => s.mediaType !== 'text').map(s => s.rel),
+        slotTags: slotMappingsWithUri.map(s => ({
+          ref: `{{ref ${s.slotNumber}}}`,
+          tag: s.oiioiiTag,
+          mediaType: s.mediaType,
+          rel: s.rel,
+        })),
+      });
+    }
+    if (members.length > 0) {
+      groups.push({ client_id: `grp_${ep.ep}`, title: ep.title, members });
+    }
+  }
+
+  return { mediaList, pendingUploads, nodes, groups, mapping };
+}
+
+/**
+ * Remove OiiOii-routed `remote-videoGenerationNode` duplicates from Toonflow canvases ONLY when
+ * explicit MCP `memoryCanvases` write-guard passes AND never touching in-flight (`running`/`queued`/`processing`/`pending`)
+ * or already-generated nodes.
+ */
+export function stripMigratedVgNodes({ toonsDir, mapping = [], memoryCanvases = null, verifyOnly = false } = {}) {
+  const byCanvas = new Map();
+  for (const entry of mapping) {
+    if (!entry?.toonflowCanvas) continue;
+    if (!byCanvas.has(entry.toonflowCanvas)) byCanvas.set(entry.toonflowCanvas, []);
+    byCanvas.get(entry.toonflowCanvas).push(entry);
+  }
+  let strippedCount = 0;
+  let skippedInFlightCount = 0;
+  const canvasesTouched = [];
+  for (const [relCanvas, entries] of byCanvas) {
+    const absCanvas = path.join(toonsDir, relCanvas);
+    if (!fs.existsSync(absCanvas)) continue;
+    const cv = JSON.parse(fs.readFileSync(absCanvas, 'utf8'));
+    const targetIds = new Set(entries.map(e => e.toonflowNodeId).filter(Boolean));
+    const targetSegs = new Set(entries.map(e => extractSegFromLabel(e.seg || e.title || '')).filter(Boolean));
+    const removedIds = new Set();
+    const nextNodes = [];
+    const slotAdditions = [];
+    const existingLabels = new Set((cv.nodes || []).map(n => String(n.data?.label || '')));
+
+    for (const n of cv.nodes || []) {
+      const seg = extractSegFromLabel(n.data?.label || '');
+      const life = inspectToonflowNodeLifecycle(n);
+      if (n.type === 'remote-videoGenerationNode' && (targetIds.has(n.id) || targetSegs.has(seg))) {
+        if (life.inFlight) {
+          skippedInFlightCount++;
+          nextNodes.push(n);
+          continue;
+        }
+        if (!life.hasGenerated) {
+          removedIds.add(n.id);
+          strippedCount++;
+          const matched = entries.find(e => e.toonflowNodeId === n.id) || entries.find(e => extractSegFromLabel(e.seg || e.title || '') === seg);
+          const slotPrefix = `回片槽位｜${seg}`;
+          if (![...existingLabels].some(l => l.startsWith(slotPrefix))) {
+            const aidTag = matched?.oiioiiAssetId ? `（OiiOii ${matched.oiioiiAssetId.slice(0, 8)}）` : '';
+            const slotLabel = `${slotPrefix}${slotPrefix.includes(aidTag) ? '' : aidTag}`;
+            existingLabels.add(slotLabel);
+            slotAdditions.push({
+              id: `slot-${n.id.slice(0, 8)}`,
+              type: 'remote-textNode',
+              initialized: false,
+              position: n.position || { x: 1120, y: 0 },
+              data: {
+                label: slotLabel,
+                handles: [
+                  { id: 'in', type: 'target', dataType: ['VIDEO', 'IMAGE', 'STRING', 'FILE'], label: '视频、图片、文本、文件输入' },
+                  { id: 'text', type: 'source', dataType: 'STRING', label: '文本输出' },
+                ],
+                outputs: {},
+                model: '["Toonflow","deepseek-v4.1-flash"]',
+              },
+            });
+          }
+          continue;
+        }
+      }
+      nextNodes.push(n);
+    }
+
+    if (removedIds.size > 0) {
+      const memSnapshot = memoryCanvases && typeof memoryCanvases === 'object'
+        ? (memoryCanvases[relCanvas] ?? (Array.isArray(memoryCanvases.nodes) ? memoryCanvases : null))
+        : null;
+      if (!memSnapshot) {
+        throw new Error(
+          `Toonflow 写前校验阻断 (${relCanvas})：回写画布前必须提供 MCP 内存画布快照并通过 Toonflow写前校验！`,
+        );
+      }
+      const guard = checkToonflowWriteGuard({ diskPath: absCanvas, memoryCanvas: memSnapshot });
+      if (!guard.允许写入) {
+        throw new Error(`Toonflow 写前校验阻断 (${relCanvas})：${guard.结论}`);
+      }
+      if (!verifyOnly) {
+        cv.nodes = [...nextNodes, ...slotAdditions];
+        cv.edges = (cv.edges || []).filter(e => !removedIds.has(e.target) && !removedIds.has(e.source));
+        fs.writeFileSync(absCanvas, JSON.stringify(cv, null, 2) + '\n', 'utf8');
+      }
+      canvasesTouched.push(relCanvas);
+    }
+  }
+  return { strippedCount, skippedInFlightCount, canvasesTouched };
+}
+
+/** Run the full dry-run, guarded create, or safe in-place update pipeline. */
+export function runBuildPipeline({
+  toonsDir,
+  fromDerived = null,
+  files = undefined,
+  episode = undefined,
+  cachePath,
+  resultPath,
+  compositionPath,
+  existingAssetsFile = null,
+  workspaceId: explicitWorkspaceId = null,
+  targetWsName = undefined,
+  search = undefined,
+  idempotencyKey = undefined,
+  maxDurationSeconds = null,
+  stripToonflowVg = false,
+  memoryCanvases = null,
+  dryRun = false,
+  updateExisting = false,
+  syncPrompt = false,
+  replaceEmpty = false,
+  oiioii = runOiioii,
+} = {}) {
+  if (!toonsDir) throw new Error('runBuildPipeline requires toonsDir');
+  const oiioiiDefaults = fromDerived ? {} : loadProjectOiioiiDefaults(toonsDir);
+  const resolvedFiles = fromDerived ? [] : resolveEpisodeFiles({ files, episode, defaults: oiioiiDefaults });
+  const resolvedTargetWsName = String(targetWsName ?? (fromDerived ? '' : DEFAULT_TARGET_WS_NAME || oiioiiDefaults.targetWsName || '')).trim();
+  const resolvedSearch = String(search ?? (fromDerived ? '' : process.env.OIIOII_SEARCH || oiioiiDefaults.search || '')).trim();
+  const resolvedIdempotencyKey = String(idempotencyKey ?? (fromDerived ? '' : process.env.OIIOII_IDEMPOTENCY_KEY || oiioiiDefaults.idempotencyKey || '')).trim();
+
+  if (fromDerived && (stripToonflowVg || files || episode || maxDurationSeconds != null)) {
+    throw Error('--from-derived 使用已派生的分流，不能同时指定旧 Toonflow 抽取参数。');
+  }
+  const resolvedEntryDir = fromDerived ? path.resolve(fromDerived) : path.join(toonsDir, 'OiiOii短段手点入口');
+  const actualCachePath = cachePath || path.join(resolvedEntryDir, 'oiioii_upload_cache.json');
+  const actualResultPath = resultPath || path.join(resolvedEntryDir, 'oiioii_drafts_result.json');
+  const actualCompositionPath = compositionPath || path.join(resolvedEntryDir, 'oiioii_composition.json');
+
+  const cache = loadCache(actualCachePath);
+  const actualCacheShaPath = path.join(path.dirname(actualCachePath), '.oiioii_upload_sha256.json');
+  const cacheShaMap = fs.existsSync(actualCacheShaPath)
+    ? JSON.parse(fs.readFileSync(actualCacheShaPath, 'utf8'))
+    : {};
+  // 本地参考文件原地换图导致 SHA-256 变更时，自动淘汰旧缓存 URI，避免沿用旧图 URI 送模
+  for (const relKey of Object.keys(cache)) {
+    const prevSha = cacheShaMap[relKey];
+    if (!prevSha) continue;
+    const absCand = path.resolve(toonsDir, relKey);
+    if (fs.existsSync(absCand) && fs.statSync(absCand).isFile()) {
+      const curSha = createHash('sha256').update(fs.readFileSync(absCand)).digest('hex');
+      if (curSha !== prevSha) {
+        delete cache[relKey];
+      }
+    }
+  }
+  const existingResult = loadDraftsResult(actualResultPath);
+  const sourceComposition = fromDerived && fs.existsSync(actualCompositionPath)
+    ? JSON.parse(fs.readFileSync(actualCompositionPath, 'utf8')) : null;
+  const collectPlan = (preview) => fromDerived
+    ? collectDerivedOiioiiPlan({
+      toonsDir, composition: sourceComposition, result: existingResult, cache, dryRun: preview,
+      cacheHasValidUri, dryRunPlaceholderUri, buildSlotMappings, convertPromptTags, isOiioiiPendingEntry, isOiioiiGeneratedEntry,
+    })
+    : collectCompositionPlan({ toonsDir, files: resolvedFiles, cache, dryRun: preview, maxDurationSeconds, existingResult });
+  const preScan = fromDerived ? collectPlan(true) : null;
+  const retiredAssetIds = new Set((existingResult?.mapping || []).filter(entry => isOiioiiRetiredStatus(entry.status))
+    .map(entry => entry.oiioiiAssetId).filter(Boolean));
+  if (fromDerived && explicitWorkspaceId && existingResult?.workspaceId && explicitWorkspaceId !== existingResult.workspaceId) {
+    throw Error('该集派生台账已绑定另一 OiiOii 工作区，请用台账中的工作区 ID。');
+  }
+
+  if (dryRun) {
+    const plan = preScan || collectPlan(true);
+    const existingAssets = existingAssetsFile
+      ? JSON.parse(fs.readFileSync(existingAssetsFile, 'utf8'))
+      : null;
+    const assetLookup = buildExistingAssetLookup(existingAssets, existingResult);
+    const previewAssets = existingAssets?.data?.assets || existingAssets?.assets || existingAssets;
+    const updatePreview = updateExisting
+      ? plan.nodes.map((node, index) => {
+        const existing = fromDerived
+          ? (Array.isArray(previewAssets) ? matchDerivedDraft(node, plan.mapping[index], previewAssets, retiredAssetIds) : null)
+          : matchExistingAsset(node, assetLookup);
+        return buildSafeNodeUpdate(existing, node, { syncPrompt, replaceEmpty });
+      })
+      : null;
+
+    return {
+      dryRun: true,
+      mode: updateExisting ? 'update-existing' : 'create-check',
+      pointsSpent: 0,
+      existingWorkspaceId: explicitWorkspaceId || existingResult?.workspaceId || null,
+      existingNodesRecorded: existingResult?.mapping?.length || 0,
+      mediaSummary: {
+        totalUnique: plan.mediaList.length,
+        imagesTotal: plan.mediaList.filter(m => m.mediaType === 'image').length,
+        imagesCached: plan.mediaList.filter(m => m.mediaType === 'image' && cacheHasValidUri(cache, m.rel, 'image')).length,
+        audiosTotal: plan.mediaList.filter(m => m.mediaType === 'audio').length,
+        audiosCached: plan.mediaList.filter(m => m.mediaType === 'audio' && cacheHasValidUri(cache, m.rel, 'audio')).length,
+        videosTotal: plan.mediaList.filter(m => m.mediaType === 'video').length,
+        pendingZeroCostUploads: plan.pendingUploads.map(m => ({ mediaType: m.mediaType, rel: m.rel, mb: m.mb })),
+      },
+      nodesCount: plan.nodes.length,
+      groupsCount: plan.groups.length,
+      mapping: plan.mapping,
+      ...(updatePreview ? { updatePreview } : {}),
+    };
+  }
+
+  if (fromDerived && preScan.nodes.length === 0) {
+    return { dryRun: false, mode: 'no_drafts', workspaceId: existingResult?.workspaceId ?? null, pointsSpent: 0, nodesCreatedCount: 0 };
+  }
+  let workspaceId = explicitWorkspaceId || existingResult?.workspaceId || null;
+  const shouldStripToonflowVg = Boolean(stripToonflowVg);
+  if (shouldStripToonflowVg) {
+    // 前置写前哈希校验：若缺少内存画布或哈希不一致，在任何远端调用之前立即阻断，防止远端已建而本地未落账
+    const earlyPlan = collectPlan(true);
+    stripMigratedVgNodes({ toonsDir, mapping: earlyPlan.mapping, memoryCanvases, verifyOnly: true });
+  }
+
+  if (!workspaceId) {
+    if (!resolvedSearch) {
+      throw new Error(
+        '缺少 OiiOii 工作区搜索关键词（--search）：请显式传入 --search <关键词>（或提供 --workspace-id），或在项目 配置/同步规则.json 的 oiioiiDefaults.search 中配置。',
+      );
+    }
+    if (!resolvedTargetWsName) {
+      throw new Error(
+        '缺少目标 OiiOii 工作区名称（--target-ws-name）：请显式传入 --target-ws-name <名称>（或提供 --workspace-id），或在项目 配置/同步规则.json 的 oiioiiDefaults.targetWsName 中配置。',
+      );
+    }
+  }
+  if (!updateExisting && !resolvedIdempotencyKey) {
+    throw new Error(
+      '缺少幂等键（--idempotency-key）：创建 OiiOii 画布须显式传入 --idempotency-key <key>，或在项目 配置/同步规则.json 的 oiioiiDefaults.idempotencyKey 中配置。',
+    );
+  }
+
+  const ptsBefore = oiioii(['points', 'balance', '--json']);
+
+  if (!workspaceId) {
+    const wsList = oiioii(['workspaces', 'list', '--limit', '20', '--search', resolvedSearch, '--json']);
+    const ws = (wsList.data?.workspaces || []).find(w => w.name === resolvedTargetWsName);
+    if (ws) workspaceId = ws.workspace_id;
+  }
+
+  let remoteAssets = [];
+  if (workspaceId) {
+    const assetsRes = oiioii(['workspace', 'assets', 'list', workspaceId, '--json']);
+    if (fromDerived && (!assetsRes.ok || !Array.isArray(assetsRes.data?.assets))) {
+      throw Error('读取目标 OiiOii 工作区草稿失败，无法确认已有节点。');
+    }
+    remoteAssets = assetsRes.data?.assets || [];
+  }
+
+  const hasExistingWorkspace = Boolean(workspaceId) && (remoteAssets.length > 0 || (existingResult?.nodesCreatedCount || 0) > 0);
+  if (!updateExisting && hasExistingWorkspace && (!fromDerived || existingResult.workspaceId !== workspaceId)) {
+    throw new Error(
+      `Overwrite guard: workspace ${workspaceId} already exists (${remoteAssets.length || existingResult?.nodesCreatedCount} asset(s)). `
+      + 'Refusing to recreate or overwrite existing workspace. Use --dry-run to inspect or --update-existing to safely update empty nodes in place.',
+    );
+  }
+  if (updateExisting && !workspaceId) {
+    throw new Error('Cannot run --update-existing: no existing workspace ID found via --workspace-id, drafts result, or remote search.');
+  }
+
+  const pendingPlan = preScan || collectPlan(true);
+  if (pendingPlan.nodes.length === 0 && hasExistingWorkspace) {
+    const durDesc = maxDurationSeconds !== null && maxDurationSeconds !== undefined ? `<=${maxDurationSeconds}s` : `<${SHORT_SHOT_THRESHOLD_SEC}s`;
+    throw new Error(
+      `Deduplication lock: 0 local ${durDesc} VG nodes found while OiiOii workspace ${workspaceId} already exists. `
+      + 'Refusing to rebuild or overwrite OiiOii drafts from empty Toonflow scan.',
+    );
+  }
+  const writeDerivedResult = (plan, updates, meta = {}) => {
+    const byClient = new Map(updates.map(entry => [entry.client_id, entry]));
+    const nodeByClient = new Map(plan.nodes.filter(node => byClient.has(node.client_id)).map(node => [node.client_id, node]));
+    commitFileBatchAtomically([
+      {
+        targetPath: actualCompositionPath,
+        content: JSON.stringify({
+          ...sourceComposition,
+          nodes: sourceComposition.nodes.map(node => nodeByClient.has(node.client_id)
+            ? { ...node, references: nodeByClient.get(node.client_id).references } : node),
+        }, null, 2) + '\n',
+      },
+      {
+        targetPath: actualResultPath,
+        content: JSON.stringify({
+          ...existingResult, ...meta,
+          mapping: existingResult.mapping.map(entry => byClient.get(entry.client_id) || entry),
+        }, null, 2) + '\n',
+      },
+    ]);
+  };
+  const derivedMatches = fromDerived
+    ? new Map(pendingPlan.nodes.map((node, index) =>
+      [node.client_id, matchDerivedDraft(node, pendingPlan.mapping[index], remoteAssets, retiredAssetIds)]))
+    : null;
+  const toCreate = fromDerived && !updateExisting
+    ? new Set(pendingPlan.nodes.filter(node => !derivedMatches.get(node.client_id)).map(node => node.client_id))
+    : null;
+  const recoveredMapping = [];
+  if (toCreate) {
+    for (const [index, entry] of pendingPlan.mapping.entries()) {
+      const asset = derivedMatches.get(entry.client_id);
+      if (asset && !entry.oiioiiAssetId) {
+        recoveredMapping.push(recoverDerivedDraft(pendingPlan.nodes[index], entry, asset));
+      }
+    }
+  }
+  if (toCreate?.size === 0) {
+    if (recoveredMapping.length > 0) writeDerivedResult(pendingPlan, recoveredMapping, { workspaceId });
+    return {
+      dryRun: false, mode: 'no_new_drafts', workspaceId, pointsSpent: 0, nodesCreatedCount: 0,
+      nodesRecoveredCount: recoveredMapping.length,
+    };
+  }
+
+  for (const item of pendingPlan.pendingUploads) {
+    const expectedPrefix = MEDIA_PREFIX[item.mediaType];
+    const res = oiioii(['upload', 'resource', item.abs, '--json']);
+    if (!res.ok || !res.data?.file_uri || !String(res.data.file_uri).startsWith(expectedPrefix)) {
+      throw new Error(`Upload failed or unexpected URI scheme for ${item.mediaType} ${item.rel}: ${JSON.stringify(res)}`);
+    }
+    cache[item.rel] = res.data.file_uri;
+    if (fs.existsSync(item.abs) && fs.statSync(item.abs).isFile()) {
+      cacheShaMap[item.rel] = createHash('sha256').update(fs.readFileSync(item.abs)).digest('hex');
+      fs.mkdirSync(path.dirname(actualCacheShaPath), { recursive: true });
+      fs.writeFileSync(actualCacheShaPath, JSON.stringify(cacheShaMap, null, 2) + '\n', 'utf8');
+    }
+    fs.mkdirSync(path.dirname(actualCachePath), { recursive: true });
+    fs.writeFileSync(actualCachePath, JSON.stringify(cache, null, 2) + '\n', 'utf8');
+    sleepMs(350);
+  }
+
+  const plan = collectPlan(false);
+
+  if (updateExisting) {
+    const assetLookup = buildExistingAssetLookup(remoteAssets, existingResult);
+    const updateResults = [];
+    const safeStripMapping = [];
+    for (let i = 0; i < plan.nodes.length; i++) {
+      const node = plan.nodes[i];
+      const existing = fromDerived ? derivedMatches.get(node.client_id) : matchExistingAsset(node, assetLookup);
+      const decision = buildSafeNodeUpdate(existing, node, { syncPrompt, replaceEmpty });
+      if (decision.action === 'update') {
+        const res = oiioii([...decision.cliArgs, '--workspace-id', workspaceId]);
+        if (!res.ok) {
+          throw new Error(`Node update failed for ${decision.assetId} (${node.client_id}): ${JSON.stringify(res)}`);
+        }
+      }
+      if (plan.mapping[i]) {
+        plan.mapping[i].oiioiiAssetId = existing?.assetId || existing?.asset_id || existing?.id || decision.assetId || null;
+        if (fromDerived && plan.mapping[i].oiioiiAssetId) {
+          plan.mapping[i].oiioiiAssetUri = `hogi://asset/${plan.mapping[i].oiioiiAssetId}`;
+        }
+        if (decision.action !== 'skip_unmapped' && plan.mapping[i].oiioiiAssetId) {
+          safeStripMapping.push(plan.mapping[i]);
+        }
+      }
+      updateResults.push(decision);
+    }
+    const stripReport = shouldStripToonflowVg
+      ? stripMigratedVgNodes({ toonsDir, mapping: safeStripMapping, memoryCanvases })
+      : { strippedCount: 0, skippedInFlightCount: 0, canvasesTouched: [] };
+    const ptsAfter = oiioii(['points', 'balance', '--json']);
+
+    if (fromDerived) {
+      const verified = new Set(updateResults.filter(decision => ['update', 'noop'].includes(decision.action))
+        .map(decision => decision.client_id));
+      writeDerivedResult(plan, plan.mapping.filter(entry => verified.has(entry.client_id)), {
+        workspaceId, pointsAfter: ptsAfter.data.points,
+      });
+      return { dryRun: false, mode: 'update-existing', workspaceId, pointsSpent: ptsBefore.data.points - ptsAfter.data.points, updateResults };
+    }
+
+    // Persist updated local composition & drafts_result manifests when nodes were updated in place
+    const appliedDecisions = updateResults.filter(d => d.action === 'update');
+    if (appliedDecisions.length > 0) {
+      const decisionByClient = new Map(appliedDecisions.map(d => [d.client_id, d]));
+      if (fs.existsSync(actualCompositionPath)) {
+        const curComp = JSON.parse(fs.readFileSync(actualCompositionPath, 'utf8'));
+        const compNodeByClient = new Map((curComp.nodes || []).map(n => [n.client_id, n]));
+        for (const pNode of plan.nodes) {
+          const dec = decisionByClient.get(pNode.client_id);
+          if (!dec) continue;
+          const existingCompNode = compNodeByClient.get(pNode.client_id);
+          if (existingCompNode) {
+            if (dec.payload?.prompt !== undefined) existingCompNode.prompt = dec.payload.prompt;
+            if (dec.payload?.generation_config) existingCompNode.generation_config = dec.payload.generation_config;
+            if (dec.payload?.references) existingCompNode.references = dec.payload.references;
+          }
+        }
+        fs.writeFileSync(actualCompositionPath, JSON.stringify(curComp, null, 2) + '\n', 'utf8');
+      }
+      if (existingResult && fs.existsSync(actualResultPath)) {
+        const uriToRel = new Map();
+        for (const [relKey, uriVal] of Object.entries(cache || {})) {
+          if (typeof uriVal === 'string' && uriVal) uriToRel.set(uriVal, relKey);
+        }
+        const draftByClient = new Map((existingResult.mapping || []).map(m => [m.client_id, m]));
+        for (let i = 0; i < plan.nodes.length; i++) {
+          const pNode = plan.nodes[i];
+          const pMapping = plan.mapping[i];
+          for (const sm of pNode.slotMappings || []) {
+            if (sm?.uri && sm?.rel) uriToRel.set(sm.uri, sm.rel);
+          }
+          const dec = decisionByClient.get(pNode.client_id);
+          const dEntry = draftByClient.get(pNode.client_id);
+          if (!dec || !dEntry) continue;
+          if (dec.payload?.generation_config?.duration !== undefined) {
+            dEntry.duration = dec.payload.generation_config.duration;
+          }
+          if (dec.payload?.generation_config?.resolution !== undefined) {
+            dEntry.resolution = dec.payload.generation_config.resolution;
+          }
+          if (dec.payload?.generation_config?.ratio !== undefined) {
+            dEntry.ratio = dec.payload.generation_config.ratio;
+          }
+          if (dec.payload?.generation_config?.model_version || dec.payload?.generation_config?.mcp_method_name) {
+            dEntry.model = dec.payload.generation_config.model_version || dec.payload.generation_config.mcp_method_name;
+          }
+          if (pMapping?.seg) dEntry.seg = pMapping.seg;
+          if (pNode?.title) dEntry.title = pNode.title;
+          if (dec.payload?.references) {
+            const refs = dec.payload.references;
+            dEntry.refUris = refs.map(r => r.uri);
+            dEntry.refCount = dEntry.refUris.length;
+            dEntry.imageRefCount = refs.filter(r => r.media_type === 'image' || String(r.uri || '').startsWith('hogi://image/')).length;
+            dEntry.audioRefCount = refs.filter(r => r.media_type === 'audio' || String(r.uri || '').startsWith('hogi://audio/')).length;
+            dEntry.videoRefCount = refs.filter(r => r.media_type === 'video' || String(r.uri || '').startsWith('hogi://video/')).length;
+            if (Array.isArray(dEntry.refLocalPaths)) {
+              const mappedRels = dEntry.refUris.map(u => uriToRel.get(u) || '').filter(Boolean);
+              if (mappedRels.length === dEntry.refUris.length) dEntry.refLocalPaths = mappedRels;
+            }
+            if (pMapping?.slotTags) dEntry.slotTags = pMapping.slotTags;
+          }
+        }
+        existingResult.pointsBefore = ptsBefore.data.points;
+        existingResult.pointsAfter = ptsAfter.data.points;
+        fs.writeFileSync(actualResultPath, JSON.stringify(existingResult, null, 2) + '\n', 'utf8');
+      }
+    }
+
+    return {
+      dryRun: false,
+      mode: 'update-existing',
+      workspaceId,
+      pointsBefore: ptsBefore.data.points,
+      pointsAfter: ptsAfter.data.points,
+      pointsSpent: ptsBefore.data.points - ptsAfter.data.points,
+      strippedFromToonflow: stripReport,
+      updateResults,
+    };
+  }
+
+  if (!workspaceId) {
+    const created = oiioii(['workspace', 'create', '--name', resolvedTargetWsName, '--language', 'zh', '--json']);
+    if (!created.ok) throw new Error(`Workspace create failed: ${JSON.stringify(created)}`);
+    workspaceId = created.data.workspace_id;
+  }
+  if (fromDerived && existingResult.workspaceId !== workspaceId) {
+    writeDerivedResult(plan, [], { workspaceId, workspaceName: resolvedTargetWsName });
+  }
+
+  const compositionNodes = plan.nodes.filter(node => !toCreate || toCreate.has(node.client_id))
+    .map(({ rawPrompt, slotMappings, toonflowNodeId, modelId, ...rest }) => rest);
+  const compositionPayload = JSON.stringify({
+    nodes: compositionNodes,
+    groups: fromDerived && hasExistingWorkspace ? [] : plan.groups,
+  }, null, 2) + '\n';
+  const tempDir = fromDerived ? fs.mkdtempSync(path.join(os.tmpdir(), 'oiioii-draft-')) : null;
+  const pushPath = tempDir ? path.join(tempDir, 'composition.json') : actualCompositionPath;
+  let compRes;
+  try {
+    fs.mkdirSync(path.dirname(pushPath), { recursive: true });
+    fs.writeFileSync(pushPath, compositionPayload, 'utf8');
+    compRes = oiioii([
+      'workspace', 'canvas', 'create', workspaceId,
+      '--input', pushPath,
+      '--idempotency-key', resolvedIdempotencyKey,
+      '--json',
+    ]);
+  } finally {
+    if (tempDir && fs.existsSync(pushPath)) fs.unlinkSync(pushPath);
+    if (tempDir) fs.rmdirSync(tempDir);
+  }
+  if (!compRes.ok) throw new Error(`Canvas create failed: ${JSON.stringify(compRes)}`);
+
+  const openRes = oiioii(['workspace', 'open', workspaceId, '--no-browser', '--json']);
+  const assetsRes = oiioii(['workspace', 'assets', 'list', workspaceId, '--json']);
+  const ptsAfter = oiioii(['points', 'balance', '--json']);
+
+  const assetByClient = new Map();
+  for (const n of (compRes.data?.nodes || [])) {
+    assetByClient.set(n.client_id, n.asset_id);
+  }
+  const createdMapping = plan.mapping.filter(entry => !toCreate || toCreate.has(entry.client_id));
+  if (fromDerived && createdMapping.some(entry => !assetByClient.get(entry.client_id))) {
+    throw Error('OiiOii 未返回所有新草稿的资产编号，请用同一幂等键核对后重试。');
+  }
+  for (const m of createdMapping) {
+    m.oiioiiAssetId = assetByClient.get(m.client_id) || null;
+    m.oiioiiAssetUri = m.oiioiiAssetId ? `hogi://asset/${m.oiioiiAssetId}` : null;
+  }
+
+  const stripReport = shouldStripToonflowVg
+    ? stripMigratedVgNodes({ toonsDir, mapping: plan.mapping, memoryCanvases })
+    : { strippedCount: 0, skippedInFlightCount: 0, canvasesTouched: [] };
+
+  const finalResult = {
+    workspaceId,
+    workspaceName: resolvedTargetWsName || existingResult?.workspaceName || '',
+    workspaceUrl: openRes.data?.url || `https://oiioii.ai/space/${workspaceId}`,
+    pointsBefore: ptsBefore.data.points,
+    pointsAfter: ptsAfter.data.points,
+    pointsSpent: ptsBefore.data.points - ptsAfter.data.points,
+    groupsCreated: compRes.data?.groups || [],
+    nodesCreatedCount: compRes.data?.nodes?.length || 0,
+    workspaceAssetsCount: assetsRes.data?.count || 0,
+    strippedFromToonflow: stripReport,
+    mapping: createdMapping,
+  };
+  if (fromDerived) {
+    const { mapping, ...meta } = finalResult;
+    writeDerivedResult(plan, [...recoveredMapping, ...mapping], meta);
+    return { ...finalResult, nodesRecoveredCount: recoveredMapping.length };
+  }
+  fs.mkdirSync(path.dirname(actualResultPath), { recursive: true });
+  fs.writeFileSync(actualResultPath, JSON.stringify(finalResult, null, 2) + '\n', 'utf8');
+  return finalResult;
+}
+
+const isMain = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+if (isMain) {
+  const { values } = parseArgs({
+    args: process.argv.slice(2),
+    options: {
+      'dry-run': { type: 'boolean', default: false },
+      'update-existing': { type: 'boolean', default: false },
+      'sync-prompt': { type: 'boolean', default: false },
+      'replace-empty': { type: 'boolean', default: false },
+      'workspace-id': { type: 'string' },
+      'target-ws-name': { type: 'string' },
+      search: { type: 'string' },
+      episode: { type: 'string', multiple: true },
+      'idempotency-key': { type: 'string' },
+      'max-duration': { type: 'string' },
+      'strip-toonflow-vg': { type: 'boolean', default: false },
+      'keep-toonflow-vg': { type: 'boolean', default: false },
+      'memory-canvases': { type: 'string' },
+      'toons-dir': { type: 'string' },
+      'from-derived': { type: 'string' },
+      cache: { type: 'string' },
+      result: { type: 'string' },
+      composition: { type: 'string' },
+      'existing-assets-file': { type: 'string' },
+      help: { type: 'boolean', short: 'h', default: false },
+    },
+  });
+  if (values.help || !values['toons-dir']) {
+    if (!values.help && !values['toons-dir']) {
+      console.error('缺少必需参数 --toons-dir <工作区目录>。');
+    }
+    console.log(
+      'Usage: node 工作室/源码/分集派生与核验.mjs --toons-dir <dir> [--from-derived <OiiOii清单目录> | --episode <ep:file>] [--dry-run] [--workspace-id <id>] [--idempotency-key <key>] [--update-existing --sync-prompt --replace-empty]',
+    );
+    process.exit(values.help ? 0 : 1);
+  }
+  try {
+    const out = runBuildPipeline({
+      dryRun: values['dry-run'],
+      updateExisting: values['update-existing'],
+      syncPrompt: values['sync-prompt'],
+      replaceEmpty: values['replace-empty'],
+      stripToonflowVg: Boolean(values['strip-toonflow-vg']) && !values['keep-toonflow-vg'],
+      memoryCanvases: values['memory-canvases']
+        ? JSON.parse(fs.readFileSync(path.resolve(values['memory-canvases']), 'utf8'))
+        : null,
+      maxDurationSeconds: values['max-duration'] ? Number(values['max-duration']) : null,
+      workspaceId: values['workspace-id'] || null,
+      targetWsName: values['target-ws-name'],
+      search: values.search,
+      episode: values.episode,
+      idempotencyKey: values['idempotency-key'],
+      toonsDir: path.resolve(values['toons-dir']),
+      fromDerived: values['from-derived'],
+      cachePath: values.cache,
+      resultPath: values.result,
+      compositionPath: values.composition,
+      existingAssetsFile: values['existing-assets-file'] || null,
+    });
+    console.log(JSON.stringify(out, null, 2));
+  } catch (err) {
+    console.error(err?.message || String(err));
+    process.exit(1);
+  }
 }

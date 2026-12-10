@@ -68,6 +68,7 @@ async function readBody(stream, limit) {
 
 async function writeRecord(destination, record, createOnly = false) {
   const temp = `${destination}.${randomUUID()}.tmp`;
+  let keepRecoveredTemp = false;
   const handle = await open(temp, 'wx', 0o600);
   try {
     try {
@@ -85,11 +86,31 @@ async function writeRecord(destination, record, createOnly = false) {
         throw error;
       }
     } else {
-      await rename(temp, destination);
+      let lastErr = null;
+      for (let attempt = 0; attempt < 6; attempt++) {
+        try {
+          await rename(temp, destination);
+          lastErr = null;
+          break;
+        } catch (error) {
+          lastErr = error;
+          if (!['EPERM', 'EACCES', 'EBUSY'].includes(error?.code) || attempt === 5) break;
+          await new Promise(resolve => setTimeout(resolve, 40 * (attempt + 1)));
+        }
+      }
+      if (lastErr) {
+        if (record?.state === 'succeeded') {
+          const recovered = `${destination}.recovered.json`;
+          await rename(temp, recovered).catch(() => { keepRecoveredTemp = true; });
+        }
+        throw lastErr;
+      }
     }
     return true;
   } finally {
-    await unlink(temp).catch(() => {});
+    if (!keepRecoveredTemp) {
+      await unlink(temp).catch(() => {});
+    }
   }
 }
 
@@ -152,6 +173,7 @@ async function main() {
   await mkdir(options.directory, { recursive: true });
   const accepting = new Map();
   const active = new Set();
+  const runningRecords = new Map();
   const jobFile = taskId => path.join(options.directory, `${taskId}.json`);
 
   function view(record) {
@@ -189,6 +211,7 @@ async function main() {
     } catch {
       console.error(`任务 ${record.taskId} 未能保存终态。${unknownResult}`);
     } finally {
+      runningRecords.delete(record.taskId);
       active.delete(record.taskId);
     }
   }
@@ -199,6 +222,7 @@ async function main() {
     const record = { taskId, state: 'running', requestHash, createdAt: Date.now() };
     if (await writeRecord(file, record, true)) {
       active.add(taskId);
+      runningRecords.set(taskId, record);
       void dispatch(file, record, operation, body);
       return view(record);
     }
@@ -218,8 +242,21 @@ async function main() {
       const taskId = match[1].toLowerCase();
       if (request.method === 'GET') {
         await accepting.get(taskId)?.catch(() => {});
+        // 在途任务直接从内存读取，避免高频轮询在 Windows 下占用目标文件句柄阻塞终态 rename
+        const memRunning = runningRecords.get(taskId);
+        if (memRunning && active.has(taskId)) {
+          send(response, 200, view(memRunning));
+          return;
+        }
         const record = await readRecord(jobFile(taskId));
-        if (!record) throw new HttpError(404, '未找到该任务号。');
+        if (!record || record.state !== 'succeeded') {
+          const recovered = await readRecord(`${jobFile(taskId)}.recovered.json`);
+          if (recovered && (recovered.state === 'succeeded' || !record)) {
+            send(response, 200, view(recovered));
+            return;
+          }
+          if (!record) throw new HttpError(404, '未找到该任务号。');
+        }
         send(response, 200, view(record));
         return;
       }

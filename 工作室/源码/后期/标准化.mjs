@@ -10,8 +10,10 @@ import {
   runExec,
   withGpuSerialLock,
 } from './环境与锁.mjs';
-import { buildAtempoChain } from './剪辑精修.mjs';
+import { buildAtempoChain, iterTimelineAudioTracks } from './剪辑精修.mjs';
 import { computeTimelineMediaDigest } from './编译与分流.mjs';
+import { audioExtensionSeconds } from './剪辑帧计划.mjs';
+import { withOpenFilmWriteLock } from './原生工程.mjs';
 
 function loadManifest(manifestPath) {
   if (!fs.existsSync(manifestPath)) return { schemaVersion: '1.0', entries: {} };
@@ -34,7 +36,84 @@ function hasUsableCache(projDir, entry) {
   return 文件摘要(abs).sha256 === entry.outputSha256;
 }
 
-function buildVideoScaleFilter({ width, height, targetFps, srcFps, muted, retime, preTrim = null, srcTailPadSec = 0 }) {
+const ZSCALE_MATRIX_MAP = Object.freeze({
+  bt709: '709',
+  smpte170m: '170m',
+  bt470bg: '470bg',
+  fcc: 'fcc',
+  smpte240m: '240m',
+});
+const ZSCALE_TRC_MAP = Object.freeze({
+  bt709: '709',
+  'iec61966-2-1': 'iec61966-2-1',
+  smpte170m: '601',
+  bt470m: '470m',
+  bt470bg: '470bg',
+});
+const ZSCALE_PRIM_MAP = Object.freeze({
+  bt709: '709',
+  smpte170m: '170m',
+  bt470bg: '470bg',
+  bt470m: '470m',
+});
+
+/**
+ * 若底片显式携带非 BT.709 / Full-Range（如 Flow 常见 smpte170m + iec61966-2-1 + pc），
+ * 使用 zscale 做真实数学色域/伽马/范围转换，杜绝仅靠 setparams 贴假标签引发肤色偏青发灰。
+ */
+export function buildColorConversionFilter(probe) {
+  if (!probe) return null;
+  const cs = String(probe.colorSpace || '').toLowerCase();
+  const trc = String(probe.colorTransfer || '').toLowerCase();
+  const prim = String(probe.colorPrimaries || '').toLowerCase();
+  const range = String(probe.colorRange || '').toLowerCase();
+  const needsConvert = (
+    (cs && cs !== 'unknown' && cs !== 'bt709' && Boolean(ZSCALE_MATRIX_MAP[cs]))
+    || (trc && trc !== 'unknown' && trc !== 'bt709' && Boolean(ZSCALE_TRC_MAP[trc]))
+    || (prim && prim !== 'unknown' && prim !== 'bt709' && Boolean(ZSCALE_PRIM_MAP[prim]))
+    || range === 'pc'
+  );
+  if (!needsConvert) return null;
+  const min = ZSCALE_MATRIX_MAP[cs] || '709';
+  const tin = ZSCALE_TRC_MAP[trc] || '709';
+  const pin = ZSCALE_PRIM_MAP[prim] || '709';
+  const rin = range === 'pc' ? 'full' : 'limited';
+  return `zscale=min=${min}:tin=${tin}:pin=${pin}:rin=${rin}:m=709:t=709:p=709:r=limited`;
+}
+
+/**
+ * 统一判定是否为原生真 1080p 或软假 1080p（须同时满足 1080p 分辨率门限 + 非原生高画质引擎 + 低码率启发式，杜绝误标 720p 原片）。
+ */
+export function detectFake1080p(probe, srcPath = '') {
+  const isNativeTrue1080p = /(?:^|[\\/._-])(?:magi[-_]?2?|veo[-_]?3?)(?:[\\/._-]|$)|magi(?![cgn])|veo/iu.test(String(srcPath || ''));
+  const maxDim = Math.max(Number(probe?.width || 0), Number(probe?.height || 0));
+  const minDim = Math.min(Number(probe?.width || 0), Number(probe?.height || 0));
+  const is1080pDim = maxDim >= 1900 && minDim >= 1060;
+  const vBitRate = Number(probe?.videoBitRate || 0);
+  const effBitRate = vBitRate > 0 ? vBitRate : Number(probe?.bitRate || 0);
+  const lowBitRate = effBitRate > 0 && effBitRate < 4_500_000;
+  const severelyLowBitRate = effBitRate > 0 && effBitRate < 2_000_000;
+  return {
+    isNativeTrue1080p,
+    isLikelyFake1080p: is1080pDim && (severelyLowBitRate || (!isNativeTrue1080p && lowBitRate)),
+  };
+}
+
+export function buildVideoScaleFilter({
+  width,
+  height,
+  targetFps,
+  srcFps,
+  muted,
+  retime,
+  fitMode = 'contain',
+  hasReframe = false,
+  bitDepth = 8,
+  probe = null,
+  preTrim = null,
+  srcTailPadSec = 0,
+  skipOpticalFlowInFfmpeg = false,
+}) {
   const filters = [];
   if (preTrim) {
     filters.push(`trim=start=${preTrim.start}:end=${preTrim.end}`, 'setpts=PTS-STARTPTS');
@@ -42,15 +121,33 @@ function buildVideoScaleFilter({ width, height, targetFps, srcFps, muted, retime
   if (srcTailPadSec > 0) {
     filters.push(`tpad=stop_mode=clone:stop_duration=${srcTailPadSec.toFixed(6)}`);
   }
-  if (muted && retime === 'smooth' && srcFps > 0 && Math.abs(srcFps - targetFps) > 0.05) {
-    const ratio = (srcFps / targetFps).toFixed(6);
-    filters.push(`setpts=PTS*${ratio}`);
+  const colorConvert = buildColorConversionFilter(probe);
+  if (colorConvert) {
+    filters.push(colorConvert);
   }
-  filters.push(`fps=${targetFps}`);
-  filters.push(`scale=${width}:${height}:flags=lanczos:force_original_aspect_ratio=decrease:out_color_matrix=bt709:out_range=tv`);
-  filters.push(`pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black`);
+  const fpsDiff = srcFps > 0 && Math.abs(srcFps - targetFps) > 0.05;
+  if (retime === 'optical_flow' && fpsDiff && !skipOpticalFlowInFfmpeg) {
+    filters.push(`minterpolate=fps=${targetFps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1`);
+  } else {
+    if (muted && retime === 'smooth' && fpsDiff) {
+      const ratio = (srcFps / targetFps).toFixed(6);
+      filters.push(`setpts=PTS*${ratio}`);
+    }
+    filters.push(`fps=${targetFps}`);
+  }
+  if (hasReframe || fitMode === 'reframe') {
+    // 保留横屏完整画面（等比放大至覆盖目标竖屏高度/宽度）供剪辑精修执行平滑主体裁切轨迹，零拉伸零黑边
+    filters.push(`scale=${width}:${height}:flags=lanczos:force_original_aspect_ratio=increase:out_color_matrix=bt709:out_range=tv`);
+    filters.push('scale=trunc(iw/2)*2:trunc(ih/2)*2:flags=lanczos');
+  } else if (fitMode === 'cover') {
+    filters.push(`scale=${width}:${height}:flags=lanczos:force_original_aspect_ratio=increase:out_color_matrix=bt709:out_range=tv`);
+    filters.push(`crop=${width}:${height}:(iw-${width})/2:(ih-${height})/2`);
+  } else {
+    filters.push(`scale=${width}:${height}:flags=lanczos:force_original_aspect_ratio=decrease:out_color_matrix=bt709:out_range=tv`);
+    filters.push(`pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black`);
+  }
   filters.push('setsar=1');
-  filters.push('format=yuv420p');
+  filters.push(bitDepth === 10 ? 'format=yuv420p10le' : 'format=yuv420p');
   filters.push('setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709');
   return filters.join(',');
 }
@@ -137,8 +234,8 @@ async function normalizeSingleVideo({
   const targetH = Number(timeline.height || 1080);
   const targetFps = Number(timeline.fps || 24);
   const spdForTrim = Math.max(1, Number(v.speed ?? 1) || 1);
-  const audioLead = !v.muted ? Math.max(0, Number(v.audioLeadSec ?? 0)) * spdForTrim : 0;
-  const audioTail = !v.muted ? Math.max(0, Number(v.audioTailSec ?? 0)) * spdForTrim : 0;
+  const audioLead = !v.muted ? audioExtensionSeconds(v, 'Lead', targetFps) * spdForTrim : 0;
+  const audioTail = !v.muted ? audioExtensionSeconds(v, 'Tail', targetFps) * spdForTrim : 0;
   const rawVIn = Number(v.in ?? 0);
   if (v.out !== undefined && Number(v.out) <= rawVIn) {
     throw new Error(`镜头 ${shot.id} 视频裁切范围非法: out(${v.out}) <= in(${rawVIn})`);
@@ -153,17 +250,22 @@ async function normalizeSingleVideo({
     ? Math.min(probe.duration, Number((Math.ceil(Math.min(probe.duration, outSec + 0.5) * targetFps) / targetFps).toFixed(6)))
     : probe.duration;
   const isLowRes = probe.width < targetW || probe.height < targetH;
-  const isNativeTrue1080p = /(?:^|[\\/._-])(?:magi[-_]?2?|veo[-_]?3?)(?:[\\/._-]|$)|magi(?![cgn])|veo/iu.test(String(v.src || ''));
+  const { isNativeTrue1080p } = detectFake1080p(probe, v.src);
+  const fitMode = String(shot.fitMode ?? timeline.fitMode ?? (shot.reframe ? 'reframe' : 'contain')).toLowerCase();
+  const hasReframe = Boolean(shot.reframe);
+  const bitDepth = Number(timeline.bitDepth) === 10 ? 10 : 8;
+  const effectiveRetime = v.retime || timeline.retime || 'preserve_sync';
+  const colorConvertFilter = buildColorConversionFilter(probe);
+  // 仅当显式指定镜头强超、--强制超分 或 --强制超分镜头 all 时才对非原生 1080p 降采样重超，不再按 <4.5Mbps 误伤 2D 国漫/暗场真 1080p
   const shouldForceUpscale = !isLowRes && tier === 'master' && (
     v.forceUpscale === true
     || forceShotIds.has(shot.id)
-    || (forceAll && !isNativeTrue1080p)
-    || (forceUpscaleFlag && !isNativeTrue1080p && probe.bitRate > 0 && probe.bitRate < 4_500_000)
+    || ((forceAll || forceUpscaleFlag) && !isNativeTrue1080p)
   );
-  const isSmoothRetime = Boolean(v.muted) && v.retime === 'smooth' && probe.fps > 0 && Math.abs(probe.fps - targetFps) > 0.05;
+  const isSmoothRetime = Boolean(v.muted) && effectiveRetime === 'smooth' && probe.fps > 0 && Math.abs(probe.fps - targetFps) > 0.05;
   const timeScale = isSmoothRetime ? Number((probe.fps / targetFps).toFixed(6)) : 1;
   let reusableTopazMutedDiff = null;
-  if (tier === 'master') {
+  if (tier === 'master' && fitMode === 'contain' && !hasReframe && bitDepth === 8 && effectiveRetime !== 'optical_flow' && !colorConvertFilter) {
     const reused = findReusableUpscaledCache({
       projDir,
       manifest,
@@ -174,7 +276,7 @@ async function normalizeSingleVideo({
       targetH,
       targetFps,
       muted: Boolean(v.muted),
-      retime: v.retime || 'preserve_sync',
+      retime: effectiveRetime,
       expectedTimeScale: timeScale,
       allowMutedDiff: true,
     });
@@ -200,8 +302,12 @@ async function normalizeSingleVideo({
     targetH,
     targetFps,
     muted: Boolean(v.muted),
-    retime: v.retime || 'preserve_sync',
+    retime: effectiveRetime,
     tier: effectiveTier,
+    ...(fitMode !== 'contain' ? { fitMode } : {}),
+    ...(hasReframe ? { hasReframe: true } : {}),
+    ...(bitDepth === 10 ? { bitDepth: 10 } : {}),
+    ...(colorConvertFilter ? { colorConvert: colorConvertFilter } : {}),
   };
   const cacheKey = SHA(JSON.stringify(keyPayload)).slice(0, 24);
   const existing = manifest.entries[cacheKey];
@@ -269,7 +375,7 @@ async function normalizeSingleVideo({
       targetFps,
       muted: Boolean(v.muted),
       hasAudio: Boolean(outProbe.hasAudio),
-      retime: v.retime || 'preserve_sync',
+      retime: effectiveRetime,
       outputRel: outRel,
       outputSha256: outSha,
       sourceOffset: reusableTopazMutedDiff.sourceOffset ?? reusableTopazMutedDiff.trimStart ?? 0,
@@ -329,12 +435,25 @@ async function normalizeSingleVideo({
         const preRestoreScale = !isLowRes && shouldForceUpscale
           ? 'scale=trunc(iw/3)*2:trunc(ih/3)*2:flags=area,'
           : '';
+        const useTopazFi = effectiveRetime === 'optical_flow' && probe.fps > 0 && Math.abs(probe.fps - targetFps) > 0.05;
+        const topazFiFilter = useTopazFi
+          ? `tvai_fi=model=apo-8:fps=${targetFps}:device=0:vram=0.8:download=0,`
+          : '';
+        // 严守等比缩放（杜绝 16:9 -> 9:16 被强制拉伸 3.16 倍）；Full-Range(pc)/异色域在进 Topaz 前一次性转准 bt709+tv，杜绝二阶段双重压缩黑位发灰
+        const topazOutAspect = (hasReframe || fitMode === 'cover' || fitMode === 'reframe') ? 'increase' : 'decrease';
+        const preTopazColor = colorConvertFilter ? `${colorConvertFilter},` : '';
+        const needScale4ForVert = targetH > targetW && probe.height > 0 && probe.height * 2 < targetH && topazOutAspect === 'increase';
+        const preVertSideCrop = (needScale4ForVert && !hasReframe)
+          ? 'crop=min(iw\\,trunc(ih*0.92/2)*2):ih,'
+          : '';
+        const tvaiScale = needScale4ForVert ? 4 : 2;
         trimAppliedBeforeTopaz = needWindowTrim;
         const topazArgs = [
           '-y', '-hide_banner',
           '-i', srcAbs,
-          '-vf', `${topazPreTrim}${preRestoreScale}tvai_up=model=prob-4:scale=2:device=0:vram=0.9:download=0:estimate=0,scale=${targetW}:${targetH}:flags=lanczos`,
+          '-vf', `${topazPreTrim}${preTopazColor}${preRestoreScale}${preVertSideCrop}${topazFiFilter}tvai_up=model=prob-4:scale=${tvaiScale}:device=0:vram=0.9:download=0:estimate=0,scale=${targetW}:${targetH}:flags=lanczos:force_original_aspect_ratio=${topazOutAspect},scale=trunc(iw/2)*2:trunc(ih/2)*2:flags=lanczos`,
           '-c:v', 'prores_ks', '-profile:v', '3', '-pix_fmt', 'yuv422p10le',
+          '-color_range', 'tv', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709',
           '-an',
           tempUpscaledMov,
         ];
@@ -342,13 +461,14 @@ async function normalizeSingleVideo({
       });
       const movProbe = probeMedia(bins.ffprobe, tempUpscaledMov, bins.env);
       movProbeDuration = movProbe.duration || 0;
-      if (expectedSrcFrames > 0 && movProbe.videoFrames > 0) {
+      if (expectedSrcFrames > 0 && movProbe.videoFrames > 0 && effectiveRetime !== 'optical_flow') {
         const diffFrames = expectedSrcFrames - movProbe.videoFrames;
         if (diffFrames >= 1 && diffFrames <= 2) {
           topazDroppedTailSec = diffFrames / (probe.fps || targetFps);
         }
       }
       sourceForNorm = tempUpscaledMov;
+      var topazMovProbe = movProbe;
     }
 
     const keepAudio = !v.muted && probe.hasAudio;
@@ -358,6 +478,11 @@ async function normalizeSingleVideo({
       ffArgs.push('-i', srcAbs);
     }
     const applyFilterTrim = needWindowTrim && !trimAppliedBeforeTopaz;
+    const didTopazOpticalFlow = Boolean(tempUpscaledMov) && effectiveRetime === 'optical_flow' && probe.fps > 0 && Math.abs(probe.fps - targetFps) > 0.05;
+    // Topaz 已在输入端完成色域/范围转换并以 bt709+tv 写出 ProRes，二阶段只按 topazMovProbe 自身元数据判定，严禁回退原片 pc 范围导致黑位从 16 二次抬至 40
+    const colorProbe = tempUpscaledMov
+      ? (buildColorConversionFilter(topazMovProbe) ? topazMovProbe : null)
+      : probe;
 
     const vf = buildVideoScaleFilter({
       width: targetW,
@@ -365,18 +490,23 @@ async function normalizeSingleVideo({
       targetFps,
       srcFps: probe.fps,
       muted: Boolean(v.muted),
-      retime: v.retime || 'preserve_sync',
+      retime: effectiveRetime,
+      fitMode,
+      hasReframe,
+      bitDepth,
+      probe: colorProbe,
       preTrim: applyFilterTrim ? { start: trimStart, end: trimEnd } : null,
       srcTailPadSec: topazDroppedTailSec,
+      skipOpticalFlowInFfmpeg: didTopazOpticalFlow,
     });
     if (muxSourceAudio) {
       ffArgs.push('-map', '0:v:0', '-map', '1:a:0');
     }
     ffArgs.push(
       '-vf', vf,
-      '-c:v', 'libx264', '-profile:v', 'high', '-crf', '14', '-preset', 'fast',
+      '-c:v', 'libx264', '-profile:v', bitDepth === 10 ? 'high10' : 'high', '-crf', '14', '-preset', 'fast',
       '-g', String(targetFps), '-keyint_min', String(targetFps),
-      '-pix_fmt', 'yuv420p',
+      '-pix_fmt', bitDepth === 10 ? 'yuv420p10le' : 'yuv420p',
       '-color_range', 'tv', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709',
     );
 
@@ -434,7 +564,7 @@ async function normalizeSingleVideo({
     targetFps,
     muted: Boolean(v.muted),
     hasAudio: Boolean(outProbe.hasAudio),
-    retime: v.retime || 'preserve_sync',
+    retime: effectiveRetime,
     outputRel: outRel,
     outputSha256: outSha,
     sourceOffset: topazAudioTrim ? topazAudioTrim.start : trimStart,
@@ -494,14 +624,21 @@ async function normalizeSingleAudio({ projDir, manifest, item, role, bins }) {
   fs.mkdirSync(path.dirname(outAbs), { recursive: true });
 
   const afParts = [];
+  const preSeek = inSec > 0.15 ? Number((inSec - 0.1).toFixed(6)) : 0;
+  const relStart = Number((Math.max(0, inSec) - preSeek).toFixed(6));
+  if (outSec > inSec) {
+    const relEnd = Number((outSec - preSeek).toFixed(6));
+    afParts.push(`atrim=start=${relStart}:end=${relEnd}`, 'asetpts=PTS-STARTPTS');
+  } else if (relStart > 0) {
+    afParts.push(`atrim=start=${relStart}`, 'asetpts=PTS-STARTPTS');
+  }
   if (Math.abs(speed - 1) > 0.001) {
     afParts.push(...buildAtempoChain(speed));
   }
 
   const rawArgs = [
     '-y', '-hide_banner',
-    '-ss', String(inSec),
-    ...(outSec > inSec ? ['-to', String(outSec)] : []),
+    ...(preSeek > 0 ? ['-ss', String(preSeek)] : []),
     '-i', srcAbs,
     ...(afParts.length ? ['-af', afParts.join(',')] : []),
     '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s24le',
@@ -517,7 +654,7 @@ async function normalizeSingleAudio({ projDir, manifest, item, role, bins }) {
         await runExec(bins.ffmpeg, [
           '-y', '-hide_banner',
           '-i', tmpOutAbs,
-          '-af', `volume=${gainDb.toFixed(2)}dB,alimiter=limit=0.891:level=disabled`,
+          '-af', `volume=${gainDb.toFixed(2)}dB,aresample=192000,alimiter=limit=0.891:level=disabled,aresample=48000`,
           '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s24le',
           tmpLeveled,
         ], { env: bins.env });
@@ -554,9 +691,13 @@ async function normalizeSingleAudio({ projDir, manifest, item, role, bins }) {
  * Normalize all video and audio assets referenced by `timeline.json` with SHA-256 skip cache and serial GPU lock.
  */
 export async function 标准化媒体(ctx, req = {}) {
+  const projDir = resolveTargetDir(ctx, req.工程, path.join('交付', 'OpenFilm工程', '新建后期工程'), { writable: true });
+  return withOpenFilmWriteLock(projDir, '标准化', async () => normalizeProjectMedia(ctx, req, projDir));
+}
+
+async function normalizeProjectMedia(ctx, req, projDir) {
   const bins = resolveMediaBinaries(req._bins);
   const execFn = req._runExec || runExec;
-  const projDir = resolveTargetDir(ctx, req.工程, path.join('交付', 'OpenFilm工程', '新建后期工程'));
   const timelinePath = path.join(projDir, 'timeline.json');
   if (!fs.existsSync(timelinePath)) throw new Error(`找不到 timeline.json: ${timelinePath}`);
 
@@ -583,7 +724,7 @@ export async function 标准化媒体(ctx, req = {}) {
     缺失文件数: 0,
     超分片段数: 0,
   };
-  const resolvedRefs = { videos: {}, audios: {} };
+  const resolvedRefs = { videos: {}, audios: {}, cutaways: {} };
 
   for (const shot of timeline.shots || []) {
     if (shot.mode !== 'defect' && shot.status !== 'defect' && shot.video?.src) {
@@ -625,17 +766,62 @@ export async function 标准化媒体(ctx, req = {}) {
     }
   }
 
-  for (const [bucket, items] of Object.entries(timeline.audioTracks || {})) {
-    for (const item of items || []) {
+  // V2 Cutaways 也同步纳入标准化（保证 master 超分与 Flow 异色域 zscale 色彩一致）
+  for (let ci = 0; ci < (timeline.cutaways || []).length; ci++) {
+    const cw = timeline.cutaways[ci];
+    const cwVideo = cw?.video && typeof cw.video === 'object'
+      ? cw.video
+      : (cw?.src ? { src: cw.src, in: cw.in, out: cw.out, speed: cw.speed, muted: true } : null);
+    if (!cwVideo?.src) continue;
+    const cwKey = String(cw.id || `cut_${ci + 1}`);
+    const pseudoShot = {
+      id: `cut_${ci + 1}_${cwKey}`,
+      video: { ...cwVideo, muted: true },
+      fitMode: cw.fitMode,
+      reframe: cw.reframe,
+    };
+    const res = await normalizeSingleVideo({
+      projDir,
+      cacheDir,
+      manifest,
+      shot: pseudoShot,
+      timeline,
+      tier,
+      forceUpscaleFlag,
+      forceAll,
+      forceShotIds,
+      bins,
+      execFn,
+      gpuLockPath,
+    });
+    if (res.missing) stats.缺失文件数++;
+    else {
+      if (res.skipped) stats.视频跳过数++;
+      if (res.processed) {
+        stats.视频处理数++;
+        if (res.didTopaz) stats.超分片段数++;
+      }
+      resolvedRefs.cutaways[cwKey] = res.entry;
+    }
+  }
+
+  for (const [bucket, items] of iterTimelineAudioTracks(timeline.audioTracks)) {
+    for (let idx = 0; idx < (items || []).length; idx++) {
+      const item = items[idx];
       if (!item?.src) continue;
       const res = await normalizeSingleAudio({
-        projDir, manifest, item, role: item.track || bucket, bins,
+        projDir, manifest, item, role: item.track || item.section || item.kind || item.role || bucket, bins,
       });
       if (res.missing) stats.缺失文件数++;
       else {
         if (res.skipped) stats.音频跳过数++;
         if (res.processed) stats.音频处理数++;
-        resolvedRefs.audios[item.id || `${bucket}_${item.src}`] = res.entry;
+        const slotKey = item.id || `${bucket}_${idx}_${item.src}`;
+        resolvedRefs.audios[slotKey] = res.entry;
+        if (!item.id) {
+          const legacyKey = `${bucket}_${item.src}`;
+          if (!resolvedRefs.audios[legacyKey]) resolvedRefs.audios[legacyKey] = res.entry;
+        }
       }
     }
   }

@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { cleanSplitPrefix, computeSplitCrops, decodeRgb24, makeVideoSafeFourView, resolveMediaTools } from '../源码/制作送模四视图.mjs';
-import { isClear4ViewPath } from '../源码/verify_all_sync.mjs';
+import { isClear4ViewPath } from '../源码/同步检查.mjs';
 
 /** Synthesize a clean white-background 4-column character sheet via ffmpeg drawbox. */
 function makeSyntheticFourView(outPath, { sideFacing = 'right', width = 1024, height = 576 } = {}) {
@@ -199,6 +199,38 @@ test('CODE-12② 制作送模四视图：像素差分门禁失败时立即清理
       /目标小脸未生效/,
     );
     assert.equal(fs.existsSync(outImg), false, '门禁失败抛错后不得在磁盘保留半成品输出');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('制作送模四视图：--neutral-bg 暗场18%中性灰衬底拆分与输入输出同路径防自毁保护', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), '4v-neutral-'));
+  try {
+    const inImg = path.join(tmp, '暗场角色_清晰四视图.png');
+    makeSyntheticFourView(inImg, { sideFacing: 'right', width: 1024, height: 576 });
+
+    assert.throws(
+      () => makeVideoSafeFourView({ inputPath: inImg, outputPath: inImg }),
+      /禁止与输入原图相同/u,
+    );
+
+    const splitDir = path.join(tmp, 'neutral_split');
+    const res = makeVideoSafeFourView({
+      inputPath: inImg,
+      split: true,
+      splitDir,
+      neutralBg: true,
+    });
+    assert.equal(res.ok, true);
+    assert.equal(fs.existsSync(res.split.files.face), true);
+    assert.equal(fs.existsSync(res.split.neutralFiles.face), true);
+    const { ffmpeg } = resolveMediaTools();
+    const rgb = decodeRgb24(res.split.neutralFiles.face, ffmpeg);
+    assert.ok(rgb.length > 0);
+    // 左上角白底区域应被转为 18% 中性灰（不再是 255 刺眼纯白）
+    const cornerAvg = (rgb[0] + rgb[1] + rgb[2]) / 3;
+    assert.ok(cornerAvg < 220, `暗场中性灰衬底角落像素应明显低于纯白，实际 ${cornerAvg}`);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

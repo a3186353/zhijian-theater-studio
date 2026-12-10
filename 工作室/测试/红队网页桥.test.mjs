@@ -17,6 +17,7 @@ import {
   selectQualityFirstModel,
   parseNumericFlag,
   loadGeminiMcpConfig,
+  assertNoOutboundSecrets,
   withSerialCooldownLock,
   createMcpStdioClient,
   requestReviewViaMcp,
@@ -672,4 +673,20 @@ test('CODE-03: --遇阻跳过返回保留既有未过期退避且记录连续遇
   } finally {
     fs.rmSync(lockDir, { recursive: true, force: true });
   }
+});
+
+test('红队网页桥出站脱敏与防泄密护栏：拦截 API Key、Bearer Token 与 SQLite WAL 外传', () => {
+  assert.throws(
+    () => assertNoOutboundSecrets({ prompt: '这里混入了 sk-1234567890abcdef1234567890abcdef 密钥' }),
+    /安全拦截|禁止向外部网页端发送/u,
+  );
+  assert.throws(
+    () => assertNoOutboundSecrets({ prompt: 'Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig' }),
+    /安全拦截|禁止向外部网页端发送/u,
+  );
+  assert.throws(
+    () => assertNoOutboundSecrets({ prompt: '常规审稿', filePaths: ['项目/IP004/项目数据库.sqlite-wal'] }),
+    /安全拦截|禁止向外部网页端发送|sqlite/iu,
+  );
+  assert.doesNotThrow(() => assertNoOutboundSecrets({ prompt: '常规盲审正文，无敏感凭据。', filePaths: ['生产过程/盲审包/EP01.md'] }));
 });
