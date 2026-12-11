@@ -15,6 +15,7 @@ import { 派生采用分集产物 } from '../源码/分集派生与核验.mjs';
 import { auditStoryboardDirecting } from '../源码/导演体检.mjs';
 import { 检查OpenFilm工程, auditTimelineFilterAndSpeedHazards, collectVoiceBgmSnrWarnings } from '../源码/OpenFilm体检.mjs';
 import { auditProjectAssetParity } from '../源码/上下文审计.mjs';
+import { cleanEpisodeProjectResidue } from '../源码/后期/收尾清理.mjs';
 import { buildMasterAudioFilterGraph, isDuckTriggerEvent } from '../源码/后期/剪辑精修.mjs';
 import { renderLiveHudPage } from '../源码/后期/HUD模板.mjs';
 import { buildAssContent, wrapAssSubtitleText, 编译时间线 } from '../源码/后期/编译与分流.mjs';
@@ -745,6 +746,83 @@ test('C2–C5 门禁回归: 光流融脸/eval=frame抖动/低码压黑/人声BGM
     assert.ok(c5Issues.some(i => i.includes('KF_ORPHAN_2K.png')), `应检出未冻结终版2K首帧: ${c5Issues}`);
     assert.ok(c5Issues.some(i => i.includes('UI_ORPHAN_CARD.png')), `应检出未冻结UI卡: ${c5Issues}`);
     assert.ok(!c5Issues.some(i => i.includes('UI_SEEDED.png')), `已冻结采用资产不得误报: ${c5Issues}`);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('C6–C8 门禁与安全收尾清理回归: STATE滞后阻断/验收看板滞后/四源零引用清理与SHA保护中转目录', () => {
+  const tmpDir = fs.mkdtempSync(path.join(TEST_BASE, '.audit-c6c8-'));
+  try {
+    const init = 初始化(tmpDir, { 项目: 'AUDIT_C68', 名称: '收尾C6C8测试' });
+    const projDir = init.项目目录;
+    const finalDir = path.join(projDir, '交付', '定稿成片');
+    const setDir = path.join(projDir, '制作资料', '剧情与设定');
+    const boardDir = path.join(projDir, '文档', '验收看板');
+    fs.mkdirSync(finalDir, { recursive: true });
+    fs.mkdirSync(setDir, { recursive: true });
+    fs.mkdirSync(boardDir, { recursive: true });
+
+    // C6 & C7: 定稿双母版比看板新 5 分钟，且 STATE-001 仍把第 5 集标为「在制待终剪」
+    const htmlPath = path.join(boardDir, 'AUDIT_C68_Toonflow验收看板.html');
+    fs.writeFileSync(path.join(boardDir, '生成验收看板.mjs'), '// gen', 'utf8');
+    fs.writeFileSync(htmlPath, '<html>old</html>', 'utf8');
+    const oldTime = new Date(Date.now() - 300_000);
+    fs.utimesSync(htmlPath, oldTime, oldTime);
+
+    fs.writeFileSync(path.join(finalDir, 'AUDIT_正剧第5集_正式定稿_1080p_纯净母版.mp4'), 'clean');
+    fs.writeFileSync(path.join(finalDir, 'AUDIT_正剧第5集_正式定稿_1080p_手机大字字幕版.mp4'), 'sub');
+    const statePath = path.join(setDir, 'STATE-001_状态.md');
+    fs.writeFileSync(statePath, '| 集 | 说明 |\n| --- | --- |\n| **新第 5 集** *(在制待终剪)* | 旧合并态 |\n', 'utf8');
+
+    const bad = auditProjectAssetParity(projDir, tmpDir);
+    assert.ok(bad.some(i => i.includes('收尾状态滞后C6') && i.includes('第 5 集')), `应拦截 STATE-001 滞后: ${bad}`);
+    assert.ok(bad.some(i => i.includes('收尾看板滞后C7')), `应拦截过期 HTML 看板: ${bad}`);
+
+    // 修复 STATE-001 并刷新 HTML 看板 mtime 后清零
+    fs.writeFileSync(statePath, '| 集 | 说明 |\n| --- | --- |\n| **新第 5 集 5.4.7** *(1080p 正式定稿)* | 已定稿 |\n', 'utf8');
+    const nowTime = new Date(Date.now() + 1000);
+    fs.utimesSync(htmlPath, nowTime, nowTime);
+    const fixed = auditProjectAssetParity(projDir, tmpDir);
+    assert.ok(!fixed.some(i => i.includes('收尾状态滞后C6') || i.includes('收尾看板滞后C7')), `修复后不应误报: ${fixed}`);
+
+    // C8: 零引用清理、.pipeline-cache 保留 JSON、SHA-256 校验通过删重复 / 不符强保护
+    const epProj = path.join(projDir, '交付', 'OpenFilm工程', 'EP5_FINAL');
+    fs.mkdirSync(path.join(epProj, 'assets'), { recursive: true });
+    fs.mkdirSync(path.join(epProj, '.pipeline-cache', 'clips'), { recursive: true });
+    fs.mkdirSync(path.join(epProj, '.openfilm', 'cache'), { recursive: true });
+    fs.writeFileSync(path.join(epProj, 'film.html'), '<video src="assets/used.mp4"></video>', 'utf8');
+    fs.writeFileSync(path.join(epProj, 'assets', 'used.mp4'), 'USED_VIDEO');
+    fs.writeFileSync(path.join(epProj, 'assets', 'unused_old.wav'), 'OLD_UNUSED');
+    fs.writeFileSync(path.join(epProj, '.pipeline-cache', 'compiled_plan.json'), '{"ok":true}', 'utf8');
+    fs.writeFileSync(path.join(epProj, '.pipeline-cache', 'clips', 'tmp_render.mp4'), 'BIG_TEMP');
+    fs.writeFileSync(path.join(epProj, '.openfilm', 'cache', 'x.bin'), 'CACHE');
+
+    const dupDir = path.join(projDir, '生产过程', '回片素材', 'EP5_MATCHED');
+    const unvDir = path.join(projDir, '生产过程', '回片素材', 'EP5_MISMATCH');
+    const arcDir = path.join(projDir, '生产过程', '制作准备', 'Toonflow工作区', '02_回片', '第5集');
+    fs.mkdirSync(dupDir, { recursive: true });
+    fs.mkdirSync(unvDir, { recursive: true });
+    fs.mkdirSync(arcDir, { recursive: true });
+    fs.writeFileSync(path.join(dupDir, 'shot_a.mp4'), 'EXACT_BYTES_A');
+    fs.writeFileSync(path.join(arcDir, 'shot_a.mp4'), 'EXACT_BYTES_A');
+    fs.writeFileSync(path.join(unvDir, 'shot_b.mp4'), 'NEW_BYTES_B');
+    fs.writeFileSync(path.join(arcDir, 'shot_b.mp4'), 'DIFFERENT_BYTES_B');
+
+    const dry = cleanEpisodeProjectResidue({ projDir, episodeProjDir: epProj, dryRun: true });
+    assert.equal(dry.unreferencedAssets.length, 1);
+    assert.equal(dry.verifiedDuplicateTransferDirs.length, 1);
+    assert.equal(dry.protectedUnverifiedTransferDirs.length, 1);
+    assert.ok(fs.existsSync(path.join(epProj, 'assets', 'unused_old.wav')), 'dryRun 不得删盘');
+
+    const execRes = cleanEpisodeProjectResidue({ projDir, episodeProjDir: epProj, dryRun: false });
+    assert.equal(execRes.unreferencedAssets.length, 1);
+    assert.ok(fs.existsSync(path.join(epProj, 'assets', 'used.mp4')), '被引用的媒体必须保留');
+    assert.ok(!fs.existsSync(path.join(epProj, 'assets', 'unused_old.wav')), '零引用废媒体应已清理');
+    assert.ok(fs.existsSync(path.join(epProj, '.pipeline-cache', 'compiled_plan.json')), 'compiled_plan.json 必须保留');
+    assert.ok(!fs.existsSync(path.join(epProj, '.pipeline-cache', 'clips', 'tmp_render.mp4')), '体积缓存 mp4 应已清理');
+    assert.ok(!fs.existsSync(dupDir), 'SHA-256 100% 吻合的重复中转目录应已移除');
+    assert.ok(fs.existsSync(path.join(unvDir, 'shot_b.mp4')), 'SHA-256 不符的中转原片必须强保护保留');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

@@ -840,6 +840,56 @@ export function auditProjectAssetParity(projDir, rootDir = projDir) {
       }
     }
   }
+
+  // C6: 已定稿归档剧集的 STATE-* 集末结余不得仍滞留「在制/待终剪/待落盘/待重拍」防下集吃书
+  const finalDir = join(projDir, '交付', '定稿成片');
+  const finalizedEps = new Set();
+  let newestFinalMp4Mtime = 0;
+  if (existsSync(finalDir)) {
+    const cleanEps = new Set();
+    const subEps = new Set();
+    for (const e of readdirSync(finalDir, { withFileTypes: true })) {
+      if (!e.isFile() || !e.name.endsWith('.mp4')) continue;
+      const mtime = statSync(join(finalDir, e.name)).mtimeMs;
+      if (mtime > newestFinalMp4Mtime) newestFinalMp4Mtime = mtime;
+      const m = e.name.match(/第(\d+)集/u);
+      if (!m) continue;
+      const epNum = Number(m[1]);
+      if (/纯净母版/u.test(e.name)) cleanEps.add(epNum);
+      if (/字幕/u.test(e.name)) subEps.add(epNum);
+    }
+    for (const ep of cleanEps) if (subEps.has(ep)) finalizedEps.add(ep);
+  }
+  const settingDir = join(projDir, '制作资料', '剧情与设定');
+  if (finalizedEps.size > 0 && existsSync(settingDir)) {
+    for (const e of readdirSync(settingDir, { withFileTypes: true })) {
+      if (!e.isFile() || !/^STATE-.*\.md$/iu.test(e.name)) continue;
+      const stateAbs = join(settingDir, e.name);
+      const stateRel = relative(rootDir, stateAbs).replace(/\\/g, '/');
+      const lines = readFileSync(stateAbs, 'utf8').split(/\r?\n/);
+      for (const epNum of finalizedEps) {
+        const epRowRe = new RegExp(`^\\|\\s*\\*\\*[^|]*第\\s*${epNum}\\s*集`, 'u');
+        const row = lines.find(l => epRowRe.test(l));
+        if (row && /(?:在制待终剪|待落盘盲审|待终剪|待重拍)/u.test(row)) {
+          issues.push(`收尾状态滞后C6: ${stateRel} 中第 ${epNum} 集已归档正式双母版但仍标为在制/待终剪，易致下集备稿吃书`);
+        }
+      }
+    }
+  }
+
+  // C7: 存在验收看板生成器时，HTML 看板不得早于最新定稿成片超过 60s
+  const boardDir = join(projDir, '文档', '验收看板');
+  if (newestFinalMp4Mtime > 0 && existsSync(boardDir) && existsSync(join(boardDir, '生成验收看板.mjs'))) {
+    for (const e of readdirSync(boardDir, { withFileTypes: true })) {
+      if (!e.isFile() || !/验收看板\.html$/iu.test(e.name)) continue;
+      const htmlAbs = join(boardDir, e.name);
+      const htmlMtime = statSync(htmlAbs).mtimeMs;
+      if (newestFinalMp4Mtime - htmlMtime > 60_000) {
+        const rel = relative(rootDir, htmlAbs).replace(/\\/g, '/');
+        issues.push(`收尾看板滞后C7: ${rel} 早于最新定稿成片，请更新并重跑 生成验收看板.mjs`);
+      }
+    }
+  }
   return issues;
 }
 
