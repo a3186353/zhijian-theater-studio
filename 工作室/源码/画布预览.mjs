@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { 安全输出路径, 解析项目输入路径 } from './存储.mjs';
 import { discoverToonflowWorkspace } from './同步检查.mjs';
+import { commitFileBatchAtomically } from './分集派生与核验.mjs';
 import { extractCanonicalShotKey, naturalCompare, parseEpisodeNumber } from './连戏与批处理门禁.mjs';
 import { probeMedia, resolveMediaBinaries } from './后期/环境与锁.mjs';
 import { detectFake1080p } from './后期/标准化.mjs';
@@ -223,6 +224,8 @@ export function 构建原片索引(ctx, r = {}) {
     .sort((a, b) => naturalCompare(path.basename(a), path.basename(b)));
 
   const items = [];
+  const failedFiles = [];
+  let probeFatalErrors = 0;
   const keyGroups = new Map();
   for (const abs of files) {
     const rel = path.relative(ctx.dir, abs).replace(/\\/g, '/');
@@ -235,8 +238,24 @@ export function 构建原片索引(ctx, r = {}) {
       else if (/(?:^|\/)预告/u.test(relFromScan)) key = `TRAILER-${key}`;
     }
     let probe = null;
-    try { probe = probeMedia(bins.ffprobe, abs, bins.env); } catch { continue; }
-    if (!probe.hasVideo || probe.duration <= 0) continue;
+    try {
+      probe = probeMedia(bins.ffprobe, abs, bins.env);
+    } catch (err) {
+      const reason = String(err?.message || err || 'ffprobe 探测失败').trim();
+      if (err?.code === 'ENOENT' || /ENOENT|EACCES|spawn|找不到|无法启动|不是内部或外部命令/iu.test(reason)) {
+        probeFatalErrors += 1;
+      }
+      failedFiles.push({ file: base, rel, reason });
+      continue;
+    }
+    if (!probe?.hasVideo || !(probe.duration > 0)) {
+      failedFiles.push({
+        file: base,
+        rel,
+        reason: !probe?.hasVideo ? '无有效视频流' : `无效视频时长(${probe?.duration ?? 0}s)`,
+      });
+      continue;
+    }
     const fakeInfo = detectFake1080p(probe, abs);
     const rec = {
       key,
@@ -256,7 +275,40 @@ export function 构建原片索引(ctx, r = {}) {
     keyGroups.get(key).push(rec);
   }
 
+  const outAbs = r.输出
+    ? 安全输出路径(ctx.dir, r.输出)
+    : path.join(wsDir || path.join(ctx.dir, '生产过程', '制作准备'), '可复用视频原片索引.md');
+  const jsonAbs = /\.md$/iu.test(outAbs) ? outAbs.replace(/\.md$/iu, '.json') : `${outAbs}.json`;
   const multiVersionKeys = [...keyGroups.entries()].filter(([, arr]) => arr.length > 1).map(([k, arr]) => ({ key: k, count: arr.length }));
+
+  // 存在探针不可用或坏文件时：硬阻断并保住上一份有效索引，禁止写出残缺/空索引伪装成功
+  if (failedFiles.length > 0) {
+    const hadPreviousIndex = fs.existsSync(outAbs) || fs.existsSync(jsonAbs);
+    const probeUnavailable = probeFatalErrors > 0 && items.length === 0;
+    const errors = failedFiles.map(f => `[原片探测失败] ${f.file} (${f.rel}): ${f.reason}`);
+    if (probeUnavailable) {
+      errors.unshift(`[ffprobe 探针不可用] 无法探测目录中的 ${files.length} 个视频文件，已中止更新并保留原有索引`);
+    }
+    return {
+      状态: 'blocked',
+      项目编号: ctx.id,
+      演练: Boolean(r.演练),
+      扫描目录: path.relative(ctx.dir, scanDir).replace(/\\/g, '/'),
+      扫描文件数: files.length,
+      原片总数: items.length,
+      探测失败数: failedFiles.length,
+      探针不可用: probeUnavailable,
+      保留旧索引: hadPreviousIndex,
+      错误: errors,
+      探测失败明细: failedFiles,
+      多版本组数: multiVersionKeys.length,
+      疑似假1080p数: items.filter(x => x.likelyFake1080p).length,
+      输出文件: null,
+      索引JSON: null,
+      明细: items,
+    };
+  }
+
   const lines = [
     `# ${ctx.id} 可复用视频原片索引（ffprobe 自动扫描）`,
     '',
@@ -274,13 +326,10 @@ export function 构建原片索引(ctx, r = {}) {
   let outRel = null;
   let jsonRel = null;
   if (!r.演练) {
-    const outAbs = r.输出
-      ? 安全输出路径(ctx.dir, r.输出)
-      : path.join(wsDir || path.join(ctx.dir, '生产过程', '制作准备'), '可复用视频原片索引.md');
-    fs.mkdirSync(path.dirname(outAbs), { recursive: true });
-    fs.writeFileSync(outAbs, md, 'utf8');
-    const jsonAbs = /\.md$/iu.test(outAbs) ? outAbs.replace(/\.md$/iu, '.json') : `${outAbs}.json`;
-    fs.writeFileSync(jsonAbs, JSON.stringify({ projectId: ctx.id, generatedAt: new Date().toISOString(), items }, null, 2) + '\n', 'utf8');
+    commitFileBatchAtomically([
+      { targetPath: outAbs, content: md },
+      { targetPath: jsonAbs, content: JSON.stringify({ projectId: ctx.id, generatedAt: new Date().toISOString(), items }, null, 2) + '\n' },
+    ]);
     outRel = path.relative(ctx.dir, outAbs).replace(/\\/g, '/');
     jsonRel = path.relative(ctx.dir, jsonAbs).replace(/\\/g, '/');
   }
@@ -290,7 +339,11 @@ export function 构建原片索引(ctx, r = {}) {
     项目编号: ctx.id,
     演练: Boolean(r.演练),
     扫描目录: path.relative(ctx.dir, scanDir).replace(/\\/g, '/'),
+    扫描文件数: files.length,
     原片总数: items.length,
+    探测失败数: 0,
+    探针不可用: false,
+    探测失败明细: [],
     多版本组数: multiVersionKeys.length,
     疑似假1080p数: items.filter(x => x.likelyFake1080p).length,
     输出文件: outRel,

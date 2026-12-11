@@ -1,5 +1,6 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { dirname, join, relative, resolve } from 'node:path';
+import { basename, dirname, join, relative, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { isIgnoredPreviewSubdir } from './画布预览.mjs';
 import { scanAbstractMoralCensorship } from './合规刻度2026.mjs';
@@ -741,6 +742,7 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
           }
         }
       }
+      issues.push(...auditProjectAssetParity(projRoot, rootDir));
     }
   }
 
@@ -752,6 +754,93 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
     duplicates,
     issues,
   };
+}
+
+/**
+ * C5 收尾资产孤岛扫描：
+ * 1) 生产过程/回片素材/* 下的视频必须已归队至 Toonflow工作区/02_回片/；
+ * 2) 03_资产/分集关键帧/*\/终版2K首帧/*.{png,jpg} 与 03_资产/UI与HUD/UI_*.png 须已被 SQLite 某条已采用 MEDIA 快照冻结收录。
+ */
+export function auditProjectAssetParity(projDir, rootDir = projDir) {
+  const issues = [];
+  const normKey = s => (process.platform === 'win32' ? String(s).toLowerCase() : String(s));
+  const tfDir = join(projDir, '生产过程', '制作准备', 'Toonflow工作区');
+  const videoExtRe = /\.(mp4|mov|mkv|webm)$/iu;
+  const imgExtRe = /\.(png|jpe?g)$/iu;
+
+  const rawClipsRoot = join(projDir, '生产过程', '回片素材');
+  const archivedClipsRoot = join(tfDir, '02_回片');
+  if (existsSync(rawClipsRoot) && existsSync(archivedClipsRoot)) {
+    const archivedBases = new Set(
+      walkFiles(archivedClipsRoot).filter(f => videoExtRe.test(f)).map(f => normKey(basename(f))),
+    );
+    for (const f of walkFiles(rawClipsRoot)) {
+      if (!videoExtRe.test(f)) continue;
+      if (!archivedBases.has(normKey(basename(f)))) {
+        const rel = relative(rootDir, f).replace(/\\/g, '/');
+        issues.push(`收尾资产孤岛C5: ${rel} 尚未归入 Toonflow工作区/02_回片/ 建预览`);
+      }
+    }
+  }
+
+  const dbPath = join(projDir, '项目数据库.sqlite');
+  const frozenRoot = join(projDir, '冻结快照');
+  if (existsSync(dbPath) && existsSync(tfDir)) {
+    const adoptedMediaFiles = new Set();
+    let db = null;
+    try {
+      db = new DatabaseSync(dbPath, { readOnly: true });
+      const rows = db.prepare(
+        "SELECT a.编号 AS id, c.版本号 AS ver FROM 采用 c JOIN 资产 a ON a.编号 = c.资产编号 WHERE a.类型 = 'MEDIA'",
+      ).all();
+      for (const row of rows) {
+        const verDir = join(frozenRoot, row.id, row.ver);
+        if (!existsSync(verDir)) continue;
+        for (const f of walkFiles(verDir)) {
+          const b = basename(f);
+          if (b === 'asset.json') {
+            try {
+              const doc = JSON.parse(readFileSync(f, 'utf8'));
+              for (const att of (doc?.data?.附件列表 || [])) {
+                if (att?.文件) adoptedMediaFiles.add(normKey(basename(att.文件)));
+                if (att?.工作区路径) adoptedMediaFiles.add(normKey(basename(att.工作区路径)));
+              }
+            } catch { /* ignore malformed historical json */ }
+          } else {
+            adoptedMediaFiles.add(normKey(b));
+          }
+        }
+      }
+    } catch { /* ignore non-standard test db */ } finally {
+      if (db) db.close();
+    }
+    if (adoptedMediaFiles.size > 0) {
+      const kfRoot = join(tfDir, '03_资产', '分集关键帧');
+      if (existsSync(kfRoot)) {
+        for (const d of walkDirs(kfRoot)) {
+          if (basename(d) !== '终版2K首帧') continue;
+          for (const e of readdirSync(d, { withFileTypes: true })) {
+            if (!e.isFile() || !imgExtRe.test(e.name)) continue;
+            if (!adoptedMediaFiles.has(normKey(e.name))) {
+              const rel = relative(rootDir, join(d, e.name)).replace(/\\/g, '/');
+              issues.push(`收尾资产孤岛C5: ${rel} 尚未登记并冻结采用入 SQLite MEDIA 主库`);
+            }
+          }
+        }
+      }
+      const uiRoot = join(tfDir, '03_资产', 'UI与HUD');
+      if (existsSync(uiRoot)) {
+        for (const e of readdirSync(uiRoot, { withFileTypes: true })) {
+          if (!e.isFile() || !/^UI_.*\.png$/iu.test(e.name)) continue;
+          if (!adoptedMediaFiles.has(normKey(e.name))) {
+            const rel = relative(rootDir, join(uiRoot, e.name)).replace(/\\/g, '/');
+            issues.push(`收尾资产孤岛C5: ${rel} 尚未登记并冻结采用入 SQLite MEDIA 主库`);
+          }
+        }
+      }
+    }
+  }
+  return issues;
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))) {

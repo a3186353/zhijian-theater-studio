@@ -430,6 +430,104 @@ function buildTimelineAudioMetaMap(projDir, timeline) {
   return map;
 }
 
+export function auditTimelineFilterAndSpeedHazards(timeline) {
+  const warnings = [];
+  if (!timeline || typeof timeline !== 'object') return warnings;
+  const crfVal = Number(timeline?.render?.crf ?? timeline?.encode?.crf ?? timeline?.crf);
+  if (Number.isFinite(crfVal) && crfVal > 14 && String(timeline?.tier || '').toLowerCase() !== 'draft') {
+    warnings.push(`[画质压缩风险C3] 编码 CRF=${crfVal} > 14，复杂场景易现马赛克糊块，正式成片建议 <= 14`);
+  }
+  for (const sh of timeline.shots || []) {
+    const v = sh?.video || {};
+    const sid = sh?.id || path.basename(String(v.src || 'shot'));
+    const rawFilters = [v.vf, v.extraVf, v.filter, ...(Array.isArray(v.filters) ? v.filters : [])]
+      .filter(Boolean).map(String).join(',');
+    if (/scale=[^,;]*eval=frame/iu.test(rawFilters)) {
+      warnings.push(`[像素抖动风险C2] ${sid}: 滤镜含 scale=...eval=frame，yuv420p 偶像素步进必致 2px 画面抽搐，请改原幅直出或浮点平移`);
+    }
+    if (!v.allowOpticalFlow && (/minterpolate/iu.test(rawFilters) || (String(v.retime || '').toLowerCase() === 'optical_flow' && v.morphHazard === true))) {
+      warnings.push(`[光流融脸风险C2] ${sid}: 含高危 minterpolate/optical_flow 光流插帧，跨变脸或姿态突变必致融脸与断手鬼影，请改纯原帧慢放并保持突变尾段 1.0x 原帧`);
+    }
+    const brightMatch = rawFilters.match(/eq=[^,;]*brightness=\s*(-?\d+(?:\.\d+)?)/iu);
+    const brightVal = brightMatch ? Number(brightMatch[1]) : Number(v.color?.brightness ?? v.grade?.brightness);
+    if (Number.isFinite(brightVal) && brightVal <= -0.10 && !/curves=/iu.test(rawFilters)) {
+      warnings.push(`[暗部压死风险C3] ${sid}: 大幅负亮度压黑 (brightness=${brightVal}) 易致暗部结块发糊，建议改用锁定黑点的 curves 曲线调色`);
+    }
+  }
+  return warnings;
+}
+
+export function collectVoiceBgmSnrWarnings({ projDir, timeline, voiceItems, bgmItems = [], getBins, minSnrDb = 6.0 }) {
+  const warnings = [];
+  if (!voiceItems?.length) return warnings;
+  const tlMetaByKey = buildTimelineAudioMetaMap(projDir, timeline);
+  const readEffDb = (item, extraGainDb = 0) => {
+    const vol = Number(item.volume ?? 1);
+    if (!Number.isFinite(vol) || vol <= 0.001) return NaN;
+    const dur = item.clipEnd - item.clipStart;
+    if (!(dur >= 0.35 && dur <= 120.0)) return NaN;
+    if (!item.absPath || !fs.existsSync(item.absPath) || isAllZeroPcmWav(item.absPath)) return NaN;
+    try {
+      const rms = measureAudioRmsDb(getBins(), item.absPath, item.clipStart, item.clipEnd);
+      return Number.isFinite(rms) && rms > -55 && rms < 0 ? rms + 20 * Math.log10(vol) + extraGainDb : NaN;
+    } catch { return NaN; }
+  };
+  const isLead = item => /(?:vo_main|vo_system|vo_cosmic|voice)/iu.test(item.section);
+  const isDm = item => /danmaku/iu.test(item.section);
+  const duckCfg = timeline?.audioMix?.duckBgm ?? timeline?.mix?.duckBgm;
+  const duckEnabled = duckCfg !== false && duckCfg !== 0;
+  const duckDb = duckEnabled ? Math.abs(Number(duckCfg?.duckDb ?? duckCfg?.amountDb ?? (typeof duckCfg === 'number' ? duckCfg : 8))) : 0;
+
+  const leadMeasured = [];
+  const dmMeasured = [];
+  for (const item of voiceItems) {
+    const tlMeta = tlMetaByKey.get(`id:${item.id}`) || tlMetaByKey.get(`src:${item.src}`) || null;
+    if (tlMeta?.loudnessOk || tlMeta?.snrOk) continue;
+    const origSrc = `${item.src} ${item.id} ${tlMeta?.origSrc || ''}`;
+    if (/(?:_native|(?:^|[\s/\\])aud_seg\d+|(?:^|[\s/\\])crowd_|_crowd)/iu.test(origSrc)) continue;
+    const presetGain = String(tlMeta?.preset || '').trim().toLowerCase() === 'inner_os' ? 3.7 : 0;
+    const effDb = readEffDb(item, presetGain);
+    if (!Number.isFinite(effDb)) continue;
+    if (isLead(item)) leadMeasured.push({ item, effDb });
+    else if (isDm(item)) dmMeasured.push({ item, effDb });
+  }
+
+  if (leadMeasured.length >= 2 && dmMeasured.length > 0) {
+    const sorted = leadMeasured.map(x => x.effDb).sort((a, b) => a - b);
+    const medianLead = sorted[Math.floor(sorted.length / 2)];
+    for (const dm of dmMeasured) {
+      if (dm.effDb > medianLead + 1.0) {
+        warnings.push(`[弹幕压过主角人声C4] ${dm.item.id} (${dm.effDb.toFixed(1)}dB) 高于主对白中位 (${medianLead.toFixed(1)}dB)，规范要求弹幕压在主角干声下方 -2.5~-4.5 dB`);
+        break;
+      }
+    }
+  }
+
+  if (bgmItems.length > 0 && leadMeasured.length > 0) {
+    const bgmCache = new Map();
+    for (const lead of leadMeasured) {
+      for (const bgm of bgmItems) {
+        const ov = Math.min(lead.item.end, bgm.end) - Math.max(lead.item.start, bgm.start);
+        if (ov < 0.5) continue;
+        const ovStartInBgm = bgm.clipStart + Math.max(0, lead.item.start - bgm.start);
+        const ovEndInBgm = Math.min(bgm.clipEnd, ovStartInBgm + ov);
+        if (ovEndInBgm - ovStartInBgm < 0.4) continue;
+        const cKey = `${bgm.id}:${ovStartInBgm.toFixed(2)}:${ovEndInBgm.toFixed(2)}`;
+        let bgmEff = bgmCache.get(cKey);
+        if (bgmEff === undefined) {
+          bgmEff = readEffDb({ ...bgm, clipStart: ovStartInBgm, clipEnd: ovEndInBgm }, -duckDb);
+          bgmCache.set(cKey, bgmEff);
+        }
+        if (Number.isFinite(bgmEff) && bgmEff > -45 && (lead.effDb - bgmEff) < minSnrDb) {
+          warnings.push(`[人声配乐信噪比偏低C4] ${lead.item.id} (${lead.effDb.toFixed(1)}dB) 相对 ${bgm.id} (${bgmEff.toFixed(1)}dB) 净余量仅 ${(lead.effDb - bgmEff).toFixed(1)}dB < ${minSnrDb}dB，请压低 BGM 或加大 duckDb`);
+          break;
+        }
+      }
+    }
+  }
+  return warnings;
+}
+
 function collectVoiceLoudnessWarnings({ projDir, timeline, voiceItems, getBins, maxAdjacentJumpDb = 8.0 }) {
   const warnings = [];
   const measured = [];
@@ -1088,9 +1186,11 @@ export function auditOpenFilmProjectDir(
       videoTimeline.push({
         id: vidId,
         sourceShotId,
+        rel: rel || null,
         start: at,
         end: at + resolvedDur,
         dur: resolvedDur,
+        fps: probed?.fps && Number.isFinite(probed.fps) && probed.fps > 0 ? probed.fps : null,
         scene: shotMeta.scene,
         silentExempt: isSilentExempt,
         htmlTransitionIn,
@@ -1150,6 +1250,7 @@ export function auditOpenFilmProjectDir(
   }
 
   const voiceItems = [];
+  const bgmItems = [];
   const coverageAudioItems = [];
   const warnedSpeedIds = new Set();
   for (const track of activeTracks) {
@@ -1196,6 +1297,13 @@ export function auditOpenFilmProjectDir(
         clipEnd,
         volume: attrs.volume !== undefined ? Number(attrs.volume) : 1,
         trimOk: attrs['data-trim-ok'] === 'true',
+        syncShotId: attrs['data-sync-shot'] || null,
+        anchorShotId: attrs['data-anchor-shot'] || null,
+        anchorOffset: attrs['data-anchor-offset'] !== undefined && Number.isFinite(Number(attrs['data-anchor-offset']))
+          ? Number(attrs['data-anchor-offset'])
+          : null,
+        jlSource: nativeId || null,
+        bridgeOk: attrs['data-bridge-ok'] === 'true' || attrs['data-jl-bridge'] === 'true' || Boolean(nativeId),
         start: at,
         end: at + effectiveDur,
       };
@@ -1218,6 +1326,12 @@ export function auditOpenFilmProjectDir(
           warnedSpeedIds.add(item.id);
           warnings.push(`对白加速预警: ${secId}/${item.id} speed=${speed.toFixed(3)} > ${maxDialogueSpeed}（易导致语速失真与口型漂移）`);
         }
+      }
+      if (
+        Number(item.volume ?? 1) > 0.001
+        && (BGM_AUDIO_RE.test(secId) || BGM_AUDIO_RE.test(path.basename(rel)))
+      ) {
+        bgmItems.push(item);
       }
       if (
         Number(item.volume ?? 1) > 0.001
@@ -1407,18 +1521,66 @@ export function auditOpenFilmProjectDir(
       }
     }
 
-    // Check native/foley split-track audio drift vs actual compiled video shot cut (> 1 frame @ 24fps)
-    const driftToleranceSec = 0.045;
+    // Check native/foley/sync split-track audio drift vs actual compiled video shot cut (> 1 frame at effective timeline fps)
+    const htmlFpsMatch = html.match(/<(?:film|html)\b[^>]*\b(?:data-)?fps\s*=\s*["']?(\d+(?:\.\d+)?)["']?/iu);
+    const htmlDeclaredFps = htmlFpsMatch && Number.isFinite(Number(htmlFpsMatch[1])) && Number(htmlFpsMatch[1]) > 0
+      ? Number(htmlFpsMatch[1])
+      : null;
+    let probedVideoFps = videoTimeline.find(v => Number.isFinite(v.fps) && v.fps > 0)?.fps ?? null;
+    const planOrDocFps = handoffPlan?.fps ?? compiledPlan?.fps ?? timeline?.fps ?? htmlDeclaredFps ?? null;
+    if (!(Number.isFinite(Number(planOrDocFps)) && Number(planOrDocFps) > 0) && probedVideoFps === null) {
+      // 独立 film.html（无 timeline.json 且视频轨标 muted 带 #t 裁点时），补探首条实体视频源以取得真实帧率
+      for (const v of videoTimeline) {
+        if (!v.rel) continue;
+        const abs = path.resolve(projDir, v.rel);
+        if (!fs.existsSync(abs) || fs.statSync(abs).size <= 4096) continue;
+        try {
+          const bins = getBins();
+          const p = probeMedia(bins.ffprobe, abs, bins.env);
+          if (Number.isFinite(p?.fps) && p.fps > 0) {
+            probedVideoFps = p.fps;
+            break;
+          }
+        } catch { /* ignore unreadable stub */ }
+      }
+    }
+    const rawFps = Number(planOrDocFps ?? probedVideoFps ?? 24);
+    const effectiveFps = Number.isFinite(rawFps) && rawFps > 0 ? rawFps : 24;
+    const oneFrameSec = 1 / effectiveFps;
+    const driftToleranceSec = oneFrameSec + 0.0005;
+
+    const tlAudioMetaById = new Map();
+    if (timeline?.audioTracks) {
+      for (const [, trkItems] of iterTimelineAudioTracks(timeline.audioTracks)) {
+        for (const ev of trkItems || []) {
+          if (!ev?.id) continue;
+          tlAudioMetaById.set(String(ev.id), {
+            syncShotId: ev.syncShotId || null,
+            anchorShotId: ev.anchorShotId || null,
+            offsetSec: ev.offsetSec !== undefined && Number.isFinite(Number(ev.offsetSec)) ? Number(ev.offsetSec) : null,
+            bridgeOk: Boolean(ev.bridgeOk || ev.jlBridge || ev.allowDrift),
+          });
+        }
+      }
+    }
+
     for (const a of coverageAudioItems) {
-      const m = String(a.id || '').match(/^(?:nat|foley)_(.+)$/u);
-      if (!m) continue;
-      const shotId = m[1];
+      const tlMeta = tlAudioMetaById.get(String(a.id || ''));
+      if (a.bridgeOk || tlMeta?.bridgeOk) continue;
+      const nameMatch = String(a.id || '').match(/^(?:nat|foley)_(.+)$/u);
+      const isSyncNamed = Boolean(nameMatch);
+      const shotId = a.syncShotId
+        || tlMeta?.syncShotId
+        || (isSyncNamed ? (a.anchorShotId || tlMeta?.anchorShotId || nameMatch[1]) : null);
+      if (!shotId) continue;
       const v = videoById.get(shotId);
       if (!v) continue;
-      const drift = Math.abs(a.start - v.start);
+      const expectedOffset = a.anchorOffset ?? tlMeta?.offsetSec ?? 0;
+      const expectedStart = v.start + expectedOffset;
+      const drift = Math.abs(a.start - expectedStart);
       if (drift > driftToleranceSec) {
         errors.push(
-          `同期声与画面切点漂移阻断: ${a.section}/${a.id} at=${a.start.toFixed(3)}s 与 video/${shotId} start=${v.start.toFixed(3)}s 偏离 ${drift.toFixed(3)}s（超过 1 帧容差，请按视频真实帧长重锚时间线）`,
+          `同期声与画面切点漂移阻断: ${a.section}/${a.id} at=${a.start.toFixed(3)}s 与 video/${shotId} 期望起拍 ${expectedStart.toFixed(3)}s 偏离 ${drift.toFixed(3)}s（超过 ${effectiveFps}fps 1 帧容差 ${(oneFrameSec * 1000).toFixed(1)}ms，请按视频真实帧长重锚时间线；刻意 J/L-Cut 声桥请标 bridgeOk/data-bridge-ok="true"）`,
         );
       }
     }
@@ -1555,6 +1717,16 @@ export function auditOpenFilmProjectDir(
         getBins,
         maxAdjacentJumpDb: effectiveMaxJumpDb,
       }),
+    );
+  }
+
+  // Pro Editing QC 5 (C2/C3/C4): 光流融脸/像素抖动/低码压黑与人声配乐信噪比门禁
+  if (timeline) {
+    warnings.push(...auditTimelineFilterAndSpeedHazards(timeline));
+  }
+  if (checkVoiceLoudness && voiceItems.length > 0) {
+    warnings.push(
+      ...collectVoiceBgmSnrWarnings({ projDir, timeline, voiceItems, bgmItems, getBins }),
     );
   }
 

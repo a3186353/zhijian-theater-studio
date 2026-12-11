@@ -756,36 +756,98 @@ export function isDuckTriggerEvent(ev) {
   );
 }
 
-function buildSilenceDropFilters(silenceDrops = []) {
+const SILENCE_DROP_TRACK_ALIASES = Object.freeze({
+  bgm: 'track_bgm',
+  music: 'track_bgm',
+  track_bgm: 'track_bgm',
+  ambience: 'track_ambience',
+  amb: 'track_ambience',
+  track_amb: 'track_ambience',
+  track_ambience: 'track_ambience',
+  sfx: 'track_sfx',
+  track_sfx: 'track_sfx',
+  sfx_ui: 'track_sfx_ui',
+  track_sfx_ui: 'track_sfx_ui',
+  foley: 'video_embedded',
+  embedded: 'video_embedded',
+  video_embedded: 'video_embedded',
+  vo_main: 'track_vo_main',
+  voice: 'track_vo_main',
+  track_vo_main: 'track_vo_main',
+  vo_system: 'track_vo_system',
+  track_vo_system: 'track_vo_system',
+  vo_cosmic: 'track_vo_cosmic',
+  track_vo_cosmic: 'track_vo_cosmic',
+  danmaku: 'track_vo_danmaku',
+  danmakuvoices: 'track_vo_danmaku',
+  vo_danmaku: 'track_vo_danmaku',
+  track_vo_danmaku: 'track_vo_danmaku',
+  track_vo_dm: 'track_vo_danmaku',
+});
+
+function resolveSilenceDropTargetSections(tracks) {
+  const list = Array.isArray(tracks)
+    ? tracks
+    : (typeof tracks === 'string' && tracks.trim() ? [tracks] : null);
+  if (!list || !list.length) return new Set(['track_bgm']);
+  const sections = new Set();
+  for (const raw of list) {
+    const key = String(raw || '').trim().toLowerCase();
+    if (!key) continue;
+    if (key === 'all' || key === '*') {
+      sections.add('*');
+      continue;
+    }
+    sections.add(SILENCE_DROP_TRACK_ALIASES[key] || key);
+  }
+  return sections.size ? sections : new Set(['track_bgm']);
+}
+
+function parseSilenceDropEntries(silenceDrops = []) {
   if (!Array.isArray(silenceDrops) || !silenceDrops.length) return [];
-  const filters = [];
+  const entries = [];
   for (const drop of silenceDrops) {
     if (!drop || typeof drop !== 'object') continue;
     const at = finiteOr(drop.at ?? drop.start, NaN);
     const dur = finiteOr(drop.duration ?? drop.durationSec, NaN);
     const end = Number.isFinite(dur) && dur > 0 ? at + dur : finiteOr(drop.end, NaN);
     if (!Number.isFinite(at) || !Number.isFinite(end) || end <= at) continue;
-    const floorDb = clamp(finiteOr(drop.floorDb, -42), -80, -3);
+    const rawFloorDb = drop.floorDb !== undefined ? drop.floorDb : drop.duckDb;
+    const floorDb = clamp(finiteOr(rawFloorDb, -42), -80, -3);
     const floorVol = drop.floorVolume !== undefined
       ? clamp(finiteOr(drop.floorVolume, 0.01), 0, 0.8)
       : Math.pow(10, floorDb / 20);
-    const f = buildSmoothNotchFilter({
+    const fadeOutMs = finiteOr(drop.fadeOutMs, 35);
+    const fadeInMs = finiteOr(drop.fadeInMs, 60);
+    const filter = buildSmoothNotchFilter({
       start: at,
       end,
-      fadeOutMs: finiteOr(drop.fadeOutMs, 35),
-      fadeInMs: finiteOr(drop.fadeInMs, 60),
+      fadeOutMs,
+      fadeInMs,
       floorVolume: floorVol,
     });
-    if (f) filters.push(f);
+    if (!filter) continue;
+    entries.push({
+      start: at,
+      end,
+      padStart: Math.max(0, at - fadeOutMs / 1000 - 0.02),
+      padEnd: end + fadeInMs / 1000 + 0.02,
+      sections: resolveSilenceDropTargetSections(drop.tracks),
+      filter,
+    });
   }
-  return filters;
+  return entries;
+}
+
+function silenceDropAppliesToSection(entry, section) {
+  return entry.sections.has('*') || entry.sections.has(section);
 }
 
 /**
  * 构造整集混音滤镜图：
  * - 未开 duckBgm 且无 silenceDrops 时保持零额外开销平铺混音；
  * - 开启 `audioMix.duckBgm` 时自动建立 BGM 总线（含 2.8kHz 中频让位槽 + 可选 `splitBand` 分频保低音鼓点）+ 对白触发总线，通过 `sidechaincompress` 广播级自动闪避；
- * - 配置 `audioMix.silenceDrops` 时在重击/反转前自动将 BGM 抽静 0.2–0.4s，拉出电影级瞬间真空张力。
+ * - 配置 `audioMix.silenceDrops` 时在重击/反转前自动将指定轨道（默认 `bgm`，可通过 `tracks` 扩展至 `ambience`/`sfx`/`foley` 等，兼容 `floorDb` 与 `duckDb` 别名）抽静 0.2–0.4s，拉出电影级瞬间真空张力。
  */
 export function buildMasterAudioFilterGraph(
   activeEvents,
@@ -800,7 +862,10 @@ export function buildMasterAudioFilterGraph(
   const duckRaw = audioMix?.duckBgm;
   const duckEnabled = Boolean(duckRaw);
   const duckCfg = (duckRaw && typeof duckRaw === 'object') ? duckRaw : {};
-  const silenceDropFilters = buildSilenceDropFilters(audioMix?.silenceDrops);
+  const silenceDropEntries = parseSilenceDropEntries(audioMix?.silenceDrops);
+  const bgmSilenceDropFilters = silenceDropEntries
+    .filter(entry => silenceDropAppliesToSection(entry, 'track_bgm'))
+    .map(entry => entry.filter);
   const hasBgmEvent = activeEvents.some(ev => ev.section === 'track_bgm');
   const hasTrigEvent = activeEvents.some(isDuckTriggerEvent);
   const bgmMidCutDb = clamp(finiteOr(duckCfg.bgmMidCutDb, -2.5), -9, 0);
@@ -816,7 +881,23 @@ export function buildMasterAudioFilterGraph(
       : rawEv;
     const idx = i + 1;
     const lbl = `a${idx}`;
-    filterParts.push(buildAudioEventFilterChain(ev, idx, lbl, { projDir }));
+    // 对非 BGM 轨（如 ambience / sfx / foley）按时间窗重叠直接挂接匹配的 silenceDrops 挖槽（已位于 adelay 后的全局时间轴 t）
+    const evStart = Math.max(0, finiteOr(ev.at, 0));
+    const evSpeed = Number(ev.speed ?? 1) || 1;
+    const evDur = finiteOr(ev.duration, Math.max(0, finiteOr(ev.out, 0) - finiteOr(ev.in, 0)) / evSpeed);
+    const evEnd = evStart + Math.max(0, evDur) + (ev.reverb ? 2.5 : 0.05);
+    const nonBgmDropFilters = ev.section !== 'track_bgm'
+      ? silenceDropEntries
+          .filter(entry => silenceDropAppliesToSection(entry, ev.section) && entry.padEnd > evStart && entry.padStart < evEnd)
+          .map(entry => entry.filter)
+      : [];
+    if (nonBgmDropFilters.length) {
+      const preLbl = `${lbl}_pre`;
+      filterParts.push(buildAudioEventFilterChain(ev, idx, preLbl, { projDir }));
+      filterParts.push(`[${preLbl}]${nonBgmDropFilters.join(',')}[${lbl}]`);
+    } else {
+      filterParts.push(buildAudioEventFilterChain(ev, idx, lbl, { projDir }));
+    }
     allLabels.push(`[${lbl}]`);
     if (ev.section === 'track_bgm') {
       bgmLabels.push(`[${lbl}]`);
@@ -832,7 +913,7 @@ export function buildMasterAudioFilterGraph(
     : '';
   // 限幅上限收紧至 0.794 (-2.0 dBTP)，为下游 AAC 192k MDCT 有损编码预留 1.0 dB 采样间真峰回弹余量，确保成片 MP4 严控 <= -1.0 dBTP
   const masterTail = `atrim=0:${totalDuration.toFixed(6)},${gainStep}aresample=192000,alimiter=limit=0.794:attack=3:release=40:level=disabled,aresample=48000`;
-  const bgmDropChain = silenceDropFilters.length ? `,${silenceDropFilters.join(',')}` : '';
+  const bgmDropChain = bgmSilenceDropFilters.length ? `,${bgmSilenceDropFilters.join(',')}` : '';
 
   if (outputTarget === 'bgm_only' && (!duckEnabled || triggerLabels.length === 0)) {
     const onlyBgm = bgmLabels.length > 0 ? bgmLabels : [];
@@ -842,7 +923,7 @@ export function buildMasterAudioFilterGraph(
     return filterParts.join(';');
   }
 
-  if ((!duckEnabled || bgmLabels.length === 0 || triggerLabels.length === 0) && (!silenceDropFilters.length || bgmLabels.length === 0)) {
+  if ((!duckEnabled || bgmLabels.length === 0 || triggerLabels.length === 0) && (!bgmSilenceDropFilters.length || bgmLabels.length === 0)) {
     filterParts.push(
       `[0:a]${allLabels.join('')}amix=inputs=${allLabels.length + 1}:duration=first:dropout_transition=0:normalize=0,${masterTail}[aout]`
     );

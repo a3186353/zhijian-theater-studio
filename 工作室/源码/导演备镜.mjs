@@ -5,7 +5,7 @@ import { discoverToonflowWorkspace, probeAudioDurationSeconds } from './同步�
 import { isClear4ViewPath, MAX_REF_AUDIO_SECONDS } from './同步检查.mjs';
 import { 提取按需知识卡 } from './编剧备稿.mjs';
 import { loadProjectSyncPolicy } from './盲审打包与回填.mjs';
-import { parseScreenplayMarkdown } from './剧本解析.mjs';
+import { parseDialogueLine, parseScreenplayMarkdown } from './剧本解析.mjs';
 import { describeEffectiveEpisodeRouting, isHappyWanOiioiiPolicy } from './分集派生与核验.mjs';
 import {
   filterStageValidImages,
@@ -24,6 +24,33 @@ const B_TRACK_CUE_RE = /搏杀|智杀|猎杀|绝杀|高潮|对决|生死|爆发|
 
 const IGNORE_ASSET_DIRS = new Set(['02_回片', '已完结画布', '回收站', '.pipeline-cache', '废片', '备份', '淘汰', 'node_modules']);
 
+const FALLBACK_DIALOGUE_LINE_RE = /^\s*\*{0,2}[^*\n：:〔【(（]{1,20}\*{0,2}\s*[〔\[（(]\s*(?:画内|画外|开口|闭口|内心|心声|OS|旁白|系统|公告|弹幕|无线电|通话|对讲|电话|广播|低语)[^〕\]）)]*[〕\]）)]\s*\*{0,2}[：:\s　]/iu;
+const NEGATED_CLAUSE_RE = /^[\u4e00-\u9fa5A-Za-z0-9]{0,6}?(?:不(?:得(?!不)|要|用|拍|出现|含|走|涉及)|禁(?:止|用|拍)|严禁|避免|无(?:需|须)|并无|并非|不是)/u;
+const CONTINUITY_HANDOFF_RE = /承接上(?:一)?(?:集|场)|续接上(?:一)?(?:集|场)|紧接上(?:一)?(?:集|场)|上(?:一)?(?:集|场)(?:末|尾|遗留|未完|下坠|悬念)|集尾留问|下集首拍|接住上一场/u;
+
+/**
+ * 抽取场次的真实动作/戏眼信号文本：复用剧本解析真源剥离全部角色台词正文、书名号《…》与引号引文，
+ * 并滤除含短主语前缀的否定分句，避免道具书名或角色口头提及的词误判 B 轨与滥推无关知识卡。
+ */
+function extractSceneActionSignalText(sc) {
+  const nonDialogueBody = (sc.bodyLines || []).filter(line => {
+    const trimmed = String(line || '').trim();
+    if (!trimmed) return false;
+    return !parseDialogueLine(trimmed) && !FALLBACK_DIALOGUE_LINE_RE.test(trimmed);
+  });
+  const raw = [sc.heading, sc.eyeAndIrony, sc.causalChain, sc.dramaAnchors, ...nonDialogueBody]
+    .filter(Boolean)
+    .join('\n');
+  const stripped = raw
+    .replace(/《[^》\n]*》/gu, ' ')
+    .replace(/“[^”\n]*”|「[^」\n]*」|『[^』\n]*』|"[^"\n]*"/gu, ' ');
+  return stripped
+    .split(/[\n，。；！？]/u)
+    .map(part => part.trim())
+    .filter(part => part && !NEGATED_CLAUSE_RE.test(part))
+    .join('\n');
+}
+
 /**
  * 基于唯一剧本解析器产出导演案头拆解结构（场次、戏眼、必拍因果、台词硬时长账、4 红线与片内直出预判）。
  */
@@ -32,7 +59,7 @@ export function parseScriptForDirector(scriptText, syncPolicy = {}) {
   const speakerStats = new Map();
 
   const analyzedScenes = base.scenes.map(sc => {
-    const fullText = [sc.heading, sc.eyeAndIrony, sc.causalChain, sc.dramaAnchors, ...sc.bodyLines].join('\n');
+    const signalText = extractSceneActionSignalText(sc);
     const bodyOnly = sc.bodyLines.join('\n');
     const sceneSpokenChars = sc.dialogues.reduce((s, d) => s + d.pureChars, 0);
     const sceneMinSpeechSec = Number(sc.dialogues.reduce((s, d) => s + d.minSecNormal, 0).toFixed(2));
@@ -58,18 +85,19 @@ export function parseScriptForDirector(scriptText, syncPolicy = {}) {
     if (sc.dialogues.some(d => d.category === '画外公告')) directIo.push('世界广播/宏大公告直出');
     if (CROWD_CHEER_RE.test(bodyOnly)) directIo.push('群众中文欢呼/群戏现场人声直出（需中文台词时写明前景短句）');
 
-    const suggestedTrack = B_TRACK_CUE_RE.test(fullText) ? 'B 轨（高光反差）' : 'A 轨（快爽稳态）';
+    const suggestedTrack = B_TRACK_CUE_RE.test(signalText) ? 'B 轨（高光反差）' : 'A 轨（快爽稳态）';
     const recommendedCards = [];
     if (sc.index === 1) recommendedCards.push('卡51');
-    if (/巨兽|凶兽|怪兽|巨蟒|巨熊|妖兽|兽潮|庞然(?:大物|巨兽)|(?:体长|身高)逾?[两三四五六七八九十\d]+\s*米|(?:千斤|百千克)[^。！？\n]{0,12}(?:兽|熊|蟒|鳄|鹰|狼|怪)/u.test(fullText)) {
+    if (CONTINUITY_HANDOFF_RE.test(signalText)) recommendedCards.push('卡61');
+    if (/巨兽|凶兽|怪兽|巨蟒|巨熊|妖兽|兽潮|庞然(?:大物|巨兽)|(?:体长|身高)逾?[两三四五六七八九十\d]+\s*米|(?:千斤|百千克)[^。！？\n]{0,12}(?:兽|熊|蟒|鳄|鹰|狼|怪)/u.test(signalText)) {
       recommendedCards.push('卡41', '卡42');
     }
-    if (/突刺|挥砍|搏杀|猎杀|反杀|撞断|对决|绝杀/u.test(fullText)) recommendedCards.push('卡40', '卡43');
-    if (/对峙|谈判|试探|摊牌|逼选|博弈/u.test(fullText)) recommendedCards.push('卡13');
-    if (/搜身|卸武|包扎|止血|窄舱|窄岩|贴耳|呼吸拂过|呼吸压迫|眼神拉丝|扣住手?腕/u.test(fullText)) recommendedCards.push('卡50');
-    if (/倒计时|分钟内|时限|截标/u.test(fullText)) recommendedCards.push('卡46');
-    if (/饥饿|挨饿|断粮|让粮|让食|空碗|半块干粮/u.test(fullText)) recommendedCards.push('卡32');
-    else if (/遗物|旧照|信物|情感锚点|忍泪|相拥而泣/u.test(fullText)) recommendedCards.push('卡48');
+    if (/突刺|挥砍|搏杀|猎杀|反杀|撞断|对决|绝杀/u.test(signalText)) recommendedCards.push('卡40', '卡43');
+    if (/对峙|谈判|试探|摊牌|逼选|博弈/u.test(signalText)) recommendedCards.push('卡13');
+    if (/搜身|卸武|包扎|止血|窄舱|窄岩|贴耳|呼吸拂过|呼吸压迫|眼神拉丝|扣住手?腕/u.test(signalText)) recommendedCards.push('卡50');
+    if (/倒计时|分钟内|时限|截标/u.test(signalText)) recommendedCards.push('卡46');
+    if (/饥饿|挨饿|断粮|让粮|让食|空碗|半块干粮/u.test(signalText)) recommendedCards.push('卡32');
+    else if (/遗物|旧照|信物|情感锚点|忍泪|相拥而泣/u.test(signalText)) recommendedCards.push('卡48');
     const uniqueRecCards = [...new Set(recommendedCards)];
     const estSceneMinSec = Number((sceneMinSpeechSec + sc.silentActionSec + sc.dialogues.length * 0.45).toFixed(1));
     const estSceneMaxSec = Number((sceneMinSpeechSec * 1.25 + sc.silentActionSec + sc.dialogues.length * 0.75 + 2).toFixed(1));

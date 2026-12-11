@@ -64,14 +64,52 @@ export function 初始化(root, options) {
       fs.mkdirSync(本地路径(dir, sub), { recursive: true });
     }
     const aspectRatio = String(options.画幅 || options.aspectRatio || '9:16').trim() || '9:16';
-    const syncRulePath = 本地路径(dir, '配置/同步规则.json');
-    if (!fs.existsSync(syncRulePath)) {
-      fs.writeFileSync(syncRulePath, JSON.stringify({
+    const ratioMatch = aspectRatio.match(/^(\d+):(\d+)$/u);
+    if (!ratioMatch || Number(ratioMatch[1]) <= 0 || Number(ratioMatch[2]) <= 0) {
+      throw Error(`无效画幅参数：${aspectRatio}（支持如 9:16、16:9 等正整数比例）。`);
+    }
+    const primaryModelRaw = String(options.主力模型 || options.oiioiiPrimaryModel || 'HappyWan').trim();
+    let syncRule;
+    if (/^(?:happywan|wan)$/iu.test(primaryModelRaw)) {
+      syncRule = {
         enableOiiOii: true,
         aspectRatio,
         fps: 24,
         deliveryResolution: '1080p',
-      }, null, 2) + '\n', 'utf8');
+        oiioiiPrimaryModel: 'HappyWan',
+        oiioiiMinDurationSec: 2,
+        oiioiiMaxDurationSec: 45,
+      };
+    } else if (/^(?:happywan[-_\s]?prime)$/iu.test(primaryModelRaw)) {
+      syncRule = {
+        enableOiiOii: true,
+        aspectRatio,
+        fps: 24,
+        deliveryResolution: '1080p',
+        oiioiiPrimaryModel: 'HappyWanPrime',
+        oiioiiMinDurationSec: 2,
+        oiioiiMaxDurationSec: 45,
+      };
+    } else if (/^(?:legacy|magi-?2|old)$/iu.test(primaryModelRaw)) {
+      syncRule = {
+        enableOiiOii: true,
+        aspectRatio,
+        fps: 24,
+        deliveryResolution: '1080p',
+      };
+    } else if (/^(?:seedance(?:2\.?5)?|toonflow)$/iu.test(primaryModelRaw)) {
+      syncRule = {
+        enableOiiOii: false,
+        aspectRatio,
+        fps: 24,
+        deliveryResolution: '1080p',
+      };
+    } else {
+      throw Error(`不支持的主力模型参数：${primaryModelRaw}（允许值：HappyWan / HappyWanPrime / Seedance2.5 / Toonflow / legacy）。`);
+    }
+    const syncRulePath = 本地路径(dir, '配置/同步规则.json');
+    if (!fs.existsSync(syncRulePath)) {
+      fs.writeFileSync(syncRulePath, JSON.stringify(syncRule, null, 2) + '\n', 'utf8');
     }
     const readmePath = 本地路径(dir, 'README.md');
     if (!fs.existsSync(readmePath)) {

@@ -113,24 +113,59 @@ export function 提取按需知识卡(ctxDir, spec, targetDirAbs = null, { stric
     return { picked: [], missing, sections: [] };
   }
 
-  const files = [];
-  for (const ent of fs.readdirSync(kbRoot, { withFileTypes: true })) {
-    if (ent.isFile() && ent.name.endsWith('.md') && ent.name !== '00_index.md') {
-      files.push(path.join(kbRoot, ent.name));
+  const ARCHIVE_KB_FILE_RE = /(?:^|[_-])(?:归档|历史|旧版|备份|淘汰|废弃|archive|old|bak)(?:[_.-]|$)/iu;
+  const indexAbs = path.join(kbRoot, '00_index.md');
+  const registeredEntries = [];
+  if (fs.existsSync(indexAbs)) {
+    const indexRaw = fs.readFileSync(indexAbs, 'utf8');
+    // 仅扫描“已退役/合并记录”之前的路由表段落，严格区分 现役(active) / 冻结赛道可取(frozen_track) / 未登记或归档(ignored)
+    const activeSection = indexRaw.split(/^##\s+已退役/mu)[0] || indexRaw;
+    const seenRel = new Set();
+    for (const m of activeSection.matchAll(/\[[^\]]+\]\(([^)#\s]+\.md)(?:#[^)]*)?\)/gu)) {
+      const relRaw = decodeURIComponent(m[1]).replace(/\\/g, '/').trim();
+      if (!relRaw || relRaw.startsWith('..') || path.isAbsolute(relRaw)) continue;
+      if (relRaw === '00_index.md' || relRaw.endsWith('/README.md') || relRaw === 'README.md') continue;
+      const resolved = path.resolve(kbRoot, relRaw);
+      const relFromKb = path.relative(kbRoot, resolved).replace(/\\/g, '/');
+      if (relFromKb.startsWith('..') || path.isAbsolute(relFromKb)) continue;
+      if (!fs.existsSync(resolved) || seenRel.has(relFromKb)) continue;
+      seenRel.add(relFromKb);
+      registeredEntries.push({
+        fileAbs: resolved,
+        relSource: relFromKb,
+        status: relFromKb.startsWith('冻结卡片库/') ? 'frozen_track' : 'active',
+      });
     }
   }
-  const frozenDir = path.join(kbRoot, '冻结卡片库');
-  if (fs.existsSync(frozenDir)) {
-    for (const ent of fs.readdirSync(frozenDir, { withFileTypes: true })) {
-      if (ent.isFile() && ent.name.endsWith('.md') && ent.name !== 'README.md') {
-        files.push(path.join(frozenDir, ent.name));
+  if (!registeredEntries.length) {
+    // 兼容无 00_index.md 的临时测试夹具：仅扫描规范编号现役文件及冻结赛道文件，跳过归档/旧版文件
+    for (const ent of fs.readdirSync(kbRoot, { withFileTypes: true })) {
+      if (!ent.isFile() || !ent.name.endsWith('.md') || ent.name === '00_index.md') continue;
+      if (ARCHIVE_KB_FILE_RE.test(ent.name)) continue;
+      registeredEntries.push({
+        fileAbs: path.join(kbRoot, ent.name),
+        relSource: ent.name,
+        status: 'active',
+      });
+    }
+    const frozenDir = path.join(kbRoot, '冻结卡片库');
+    if (fs.existsSync(frozenDir)) {
+      for (const ent of fs.readdirSync(frozenDir, { withFileTypes: true })) {
+        if (!ent.isFile() || !ent.name.endsWith('.md') || ent.name === 'README.md') continue;
+        if (ARCHIVE_KB_FILE_RE.test(ent.name)) continue;
+        registeredEntries.push({
+          fileAbs: path.join(frozenDir, ent.name),
+          relSource: `冻结卡片库/${ent.name}`,
+          status: 'frozen_track',
+        });
       }
     }
   }
 
   const cardMap = new Map();
-  for (const fileAbs of files.sort()) {
-    const relSource = path.relative(kbRoot, fileAbs).replace(/\\/g, '/');
+  const duplicateCards = new Map();
+  for (const entry of registeredEntries.sort((a, b) => a.relSource.localeCompare(b.relSource))) {
+    const { fileAbs, relSource, status } = entry;
     const raw = fs.readFileSync(fileAbs, 'utf8');
     const blocks = raw.split(/(?=^###\s+)/gmu);
     for (const block of blocks) {
@@ -138,13 +173,17 @@ export function 提取按需知识卡(ctxDir, spec, targetDirAbs = null, { stric
       if (hm) {
         const num = Number(hm[1]);
         if (cardMap.has(num)) {
-          throw Error(`知识库存在重号卡片定义：卡 ${String(num).padStart(2, '0')}（${cardMap.get(num).source} 与 ${relSource}）`);
+          const prev = duplicateCards.get(num) || [cardMap.get(num).source];
+          if (!prev.includes(relSource)) prev.push(relSource);
+          duplicateCards.set(num, prev);
+          continue;
         }
         // 截断至下一个 ## 章节标题前，避免带入后续分类头
         const cleanBlock = block.split(/\r?\n(?=##\s)/u)[0].trim();
         cardMap.set(num, {
           fileAbs,
           source: relSource,
+          status,
           content: cleanBlock,
         });
       }
@@ -155,11 +194,15 @@ export function 提取按需知识卡(ctxDir, spec, targetDirAbs = null, { stric
   const missing = [];
   const sections = [];
   for (const t of targets) {
+    if (duplicateCards.has(t.num)) {
+      throw Error(`知识库存在重号卡片定义：卡 ${String(t.num).padStart(2, '0')}（${duplicateCards.get(t.num).join(' 与 ')}）`);
+    }
     const hit = cardMap.get(t.num);
     if (hit) {
       picked.push(t.label);
       const cardBody = targetDirAbs ? 重写嵌入相对链接(hit.content, path.dirname(hit.fileAbs), targetDirAbs) : hit.content;
-      sections.push(`> 来源：\`工作室/资料来源/知识库/${hit.source}\`\n\n${cardBody}`);
+      const statusLabel = hit.status === 'frozen_track' ? '（冻结赛道卡·显式挑取）' : '';
+      sections.push(`> 来源：\`工作室/资料来源/知识库/${hit.source}\`${statusLabel}\n\n${cardBody}`);
     } else {
       missing.push(t.label);
       sections.push(`> [未找到知识卡：${t.label}]`);

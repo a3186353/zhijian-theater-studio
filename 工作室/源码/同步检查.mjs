@@ -83,8 +83,8 @@ export function validatePromptLength(label, promptText, errors, warnings, limits
 }
 
 const BUILTIN_LEAKED_META_WORDS = Object.freeze([
-  '后期安全区', '后期贴图', '后期合成', '后期叠', '后期压字', '后期配音', '后期剪辑', '剪辑拼接', '字幕安全区', 'UI安全区',
-  '角标安全区', 'LIVE角标', '台标角标', '直播角标', '观众字幕', '色彩校正', '畸变校正', '旧标题残留',
+  '后期安全区', '后期贴图', '后期合成', '后期叠', '后期压字', '后期配音', '后期配乐', '后期剪辑', '剪辑拼接', '字幕安全区', 'UI安全区',
+  '角标安全区', 'LIVE角标', '台标角标', '直播角标', '观众字幕', '弹幕空间', '衔接下一镜', '待切下一镜', '色彩校正', '畸变校正', '旧标题残留',
   '旧版提示词', '旧版设定', '参考样音', '音色样音', '台词复读', '不生字幕', '仅取音色', '左栏面特', '正侧背定体态', '确保字迹',
   '严禁生成', '严禁出现', '绝不生成', '切勿生成', '禁止生成', '防污染', '干净底图', '黑条边栏',
   '蜡像感', '塑料蜡像',
@@ -99,8 +99,8 @@ export const LEAKED_META_WORDS = Object.freeze(
     : BUILTIN_LEAKED_META_WORDS).map(s => String(s).trim()).filter(Boolean),
 );
 
-// 结构型元词（含上下文判定）：仅拦截明确后期/模型工程指令，不误伤末世“临时安全区”、悬疑“漆黑屏幕无任何文字”或科幻“无边框玻璃”。
-const STRUCTURAL_LEAKED_META_SOURCE = String.raw`2D\s*飘字|(?:字幕|UI|角标|画幅|后期)安全区|(?:严禁|禁止|切勿|绝不)(?:穿模|变形|崩坏|崩脸|多手|多指|乱切|切镜|叠字|字幕|水印|角标|UI|贴图)|无任何(?:字幕|水印|角标|台标|UI|贴片|画外)|不生成(?:字幕|文字|UI|角标|音效|BGM)|\d+(?:\.\d+)?\s*(?:s|秒)[\s，,：:|｜]*接触释放|(?:[【\[（(]\s*(?:[^】\]）)\r\n]{0,16}[|｜\s·\-—])?(?:空当|强调|接触释放)\s*[】\]）)]|[|｜]\s*(?:空当|强调|接触释放)(?:\s*[|｜:：—\-】\]）)\r\n]|$)|(?:^|[\r\n;；。\s【\[（(]|(?:\d+|[①②③④⑤⑥⑦])[.)、．\s]*)(?:\*{1,2})?(?:空当|强调|接触释放)(?:\*{1,2})?\s*[:：|｜])`;
+// 结构型元词（含上下文判定）：仅拦截明确后期/模型工程指令、跨镜备注与否定式动作口语，不误伤末世“临时安全区”、悬疑“漆黑屏幕无任何文字”或科幻“无边框玻璃”。
+const STRUCTURAL_LEAKED_META_SOURCE = String.raw`2D\s*飘字|(?:字幕|UI|角标|画幅|后期)安全区|(?:衔接|待切|硬切)下一镜|(?:弹幕|后期|剪辑)空间|给后期.{0,12}(?:配乐|弹幕|音效|贴片)|根本不(?:踹|停|跑|切|动|眨|睁|笑|哭|爬)|(?:严禁|禁止|切勿|绝不)(?:穿模|变形|崩坏|崩脸|多手|多指|乱切|切镜|叠字|字幕|水印|角标|UI|贴图)|无任何(?:字幕|水印|角标|台标|UI|贴片|画外)|不生成(?:字幕|文字|UI|角标|音效|BGM)|\d+(?:\.\d+)?\s*(?:s|秒)[\s，,：:|｜]*接触释放|(?:[【\[（(]\s*(?:[^】\]）)\r\n]{0,16}[|｜\s·\-—])?(?:空当|强调|接触释放)\s*[】\]）)]|[|｜]\s*(?:空当|强调|接触释放)(?:\s*[|｜:：—\-】\]）)\r\n]|$)|(?:^|[\r\n;；。\s【\[（(]|(?:\d+|[①②③④⑤⑥⑦])[.)、．\s]*)(?:\*{1,2})?(?:空当|强调|接触释放)(?:\*{1,2})?\s*[:：|｜])`;
 
 export const DEFAULT_LEAKED_META_RE = new RegExp(
   `${LEAKED_META_WORDS.map(escapeRegexLiteral).join('|')}|${STRUCTURAL_LEAKED_META_SOURCE}`,
@@ -2322,6 +2322,7 @@ export async function 同步检查(ctx, options = {}) {
       let totalDirP0 = 0;
       let totalDirP1 = 0;
       const dirErrorPreviews = [];
+      const dirMissingDialogues = [];
       for (const ep of adoptedManifests.episodes) {
         const loaded = loadAdoptedEpStoryboardItems(ctx, {
           assetId: ep.assetId,
@@ -2335,7 +2336,7 @@ export async function 同步检查(ctx, options = {}) {
           projectDir: ctx.dir,
           sourceAbs: null,
           scriptAbs: scriptAbs && fs.existsSync(scriptAbs) ? scriptAbs : null,
-          requireScript: Boolean(loaded.scriptRel),
+          requireScript: true,
           exemptions: options.豁免清单 || null,
           epFilter: options.集 || null,
           preloadedItems: loaded.items,
@@ -2350,6 +2351,16 @@ export async function 同步检查(ctx, options = {}) {
         for (const de of rep.错误) {
           if (dirErrorPreviews.length < 6) dirErrorPreviews.push(`${ep.assetId}: ${de}`);
         }
+        for (const md of rep.剧本对账?.unexemptMissingDialogues || []) {
+          dirMissingDialogues.push({
+            assetId: ep.assetId,
+            lineNo: md.lineNo,
+            scene: md.scene,
+            speaker: md.speaker,
+            category: md.category,
+            spoken: md.spoken,
+          });
+        }
       }
       if (epSummaries.length > 0) {
         directorSummary = {
@@ -2358,6 +2369,7 @@ export async function 同步检查(ctx, options = {}) {
           P0硬阻断数: totalDirP0,
           P1导演预警数: totalDirP1,
           阻断预览: dirErrorPreviews,
+          ...(dirMissingDialogues.length > 0 ? { 漏拍台词明细: dirMissingDialogues } : {}),
         };
         if (totalDirP0 > 0) {
           allWarnings.push(

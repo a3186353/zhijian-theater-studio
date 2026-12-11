@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { collectUniqueMatches, 安全输出路径, 解析项目输入路径 } from './存储.mjs';
+import { collectUniqueMatches, 安全输出路径, 文件摘要, 解析项目输入路径 } from './存储.mjs';
 import {
   buildLeakedMetaRegex,
   DEFAULT_LEAKED_META_RE,
@@ -307,10 +307,10 @@ const bannedHudBases = (syncPolicy.bannedHudBasenames || []).map(s => String(s |
     ])];
     errors.push(`[违禁元词/否定词] ${seg} 正文命中黑名单元词：${metaHits.join('、')}`);
   }
-  // 首行画幅/时长与正文时间轴越界核查
+  // 首行画幅/时长与正文时间轴越界核查（兼容中文“秒”与英文“s”，避开 \b 不认中文字符的问题）
   const firstPromptLine = prompt.split('\n')[0] || '';
   if (dur !== null) {
-    const headDurMatch = firstPromptLine.match(/^\s*(\d+(?:\.\d+)?)\s*(?:s|秒)\b/iu);
+    const headDurMatch = firstPromptLine.match(/^\s*(\d+(?:\.\d+)?)\s*(?:s(?![a-z0-9_])|秒(?:钟)?)(?!\s*(?:后|时|处|内|起|至|[-–—~～]))/iu);
     if (headDurMatch && Math.abs(Number(headDurMatch[1]) - dur) >= 0.5) {
       errors.push(`[首行秒数不一致P0] ${seg} 首行声明 ${headDurMatch[1]}s 与节点配置时长 ${dur}s 不一致`);
     }
@@ -424,8 +424,8 @@ const bannedHudBases = (syncPolicy.bannedHudBasenames || []).map(s => String(s |
     const postTtsReason = String(item.postTtsReason || item.rawData?.post_tts_reason || item.rawData?.postTtsReason || '').trim();
     if (audioPlan === 'zero_ref_post_tts' && !postTtsReason) {
       warnings.push(`[零音后配缺局部原因预警] ${seg} 声明 audio_plan="zero_ref_post_tts" 但未填写 post_tts_reason 局部窗口原因`);
-    } else if (audioPlan !== 'zero_ref_post_tts' && speech.totalSpokenChars > 0 && audCount === 0 && imgCount > 0) {
-      errors.push(`[直出台词缺音色参考P0] ${seg} 含 ${speech.totalSpokenChars} 字直出台词且已绑定图片参考，但未绑定任何 @音频/{{ref}} 音色母版（必致视频模型随机变声；若确属后期配音须显式标 audio_plan="zero_ref_post_tts"）`);
+    } else if (audioPlan !== 'zero_ref_post_tts' && speech.totalSpokenChars > 0 && audCount === 0) {
+      errors.push(`[直出台词缺音色参考P0] ${seg} 含 ${speech.totalSpokenChars} 字直出台词（当前实绑 ${imgCount} 图 / 0 音），未绑定任何 @音频/{{ref}} 音色母版（必致视频模型随机变声；若确属后期配音须显式标 audio_plan="zero_ref_post_tts"）`);
       tags.push('[⚠️缺音色参考P0]');
     }
   }
@@ -455,7 +455,7 @@ const bannedHudBases = (syncPolicy.bannedHudBasenames || []).map(s => String(s |
   if (budget.状态 !== 'blocked' && jsonChars > targetJsonCap) {
     warnings.push(`[超序列化目标上限] ${seg} 展开/JSON 长度 ${jsonChars} 字符（正文 ${rawChars} 字）> 目标上限 ${targetJsonCap}（硬阻断 ${budget.长度.上限}），建议精简拆镜`);
   } else if (budget.状态 !== 'blocked' && rawChars > creativeCap) {
-    warnings.push(`[超创作硬顶] ${seg} 正文 ${rawChars} 字（JSON ${jsonChars} 字符）> 创作硬顶 ${creativeCap} 字，建议精简拆镜`);
+    warnings.push(`[超创作目标上限] ${seg} 正文 ${rawChars} 字（JSON ${jsonChars} 字符）> 创作目标上限 ${creativeCap} 字（展开预警 ${targetJsonCap} / 本地硬阻断 ${budget.长度.上限}），建议精简拆镜`);
   } else if (dur !== null && dur >= 20 && rawChars > longSweetMax + 300) {
     warnings.push(`[长段信息偏载预警] ${seg} (${dur}s) 正文 ${rawChars} 字超出长段推荐甜区上限 ${longSweetMax} 字，易导致后半拍动作退化或切拍过密`);
   }
@@ -588,30 +588,98 @@ export function auditSequenceDirecting(shotReports, items, { retainedShotSet = n
     }
   }
 
-  // 6. 相邻镜复用相同首帧 KF 硬跳切预警（检查全部图片槽位并兼容 KF01.png / 首帧 命名）
+  // 6. 相邻镜复用相同首帧 KF 硬跳切门禁（按真实字节 SHA-256 / 绑定资产版本 / 完整规范路径判定，杜绝同名异图误拦与异名同图漏拦）
   const isKfFilename = f => /(?:^|[_-])(?:KF|IF)\d*(?:[_.-]|$)|(?:首帧|起始帧|定帧)/iu.test(path.basename(String(f || '')));
-  const extractPrimaryKfKey = (it) => {
+  const isPlaceholderRefUri = u => /^hogi:\/\/(?:image|audio|video)\/(?:pending_|dryrun_)/iu.test(String(u || '').trim());
+  const kfHashCache = new Map();
+  const computeFileShaSafe = (absPath) => {
+    if (!absPath) return null;
+    const normKey = process.platform === 'win32' ? path.resolve(absPath).toLowerCase() : path.resolve(absPath);
+    if (kfHashCache.has(normKey)) return kfHashCache.get(normKey);
+    let digest = null;
+    try {
+      if (fs.existsSync(absPath) && fs.statSync(absPath).isFile()) {
+        digest = 文件摘要(absPath).sha256;
+      }
+    } catch { /* ignore unreadable ref */ }
+    kfHashCache.set(normKey, digest);
+    return digest;
+  };
+  const extractPrimaryKfIdentity = (it) => {
     for (const img of (it?.refs || []).filter(r => r.mediaType === 'image')) {
       const refKey = img?.rel || img?.file || '';
-      if (refKey && (img.isKeyFrame || isKfFilename(refKey))) return refKey;
+      if (!refKey && !img?.isKeyFrame && !img?.assetId && !img?.asset_id && !img?.sha256 && !img?.uri) continue;
+      if (img.isKeyFrame || isKfFilename(refKey)) {
+        const label = path.basename(refKey || img?.assetId || img?.asset_id || img?.uri || 'KF');
+        const declaredSha = (typeof img.sha256 === 'string' && /^[a-f0-9]{16,64}$/iu.test(img.sha256.trim()))
+          ? img.sha256.trim().toLowerCase()
+          : null;
+        const diskSha = (!declaredSha || declaredSha.length < 64) ? computeFileShaSafe(img.absPath) : null;
+        const sha = (diskSha && (!declaredSha || diskSha.startsWith(declaredSha))) ? diskSha : (declaredSha || diskSha);
+        const rawAssetId = String(img.assetId || img.asset_id || '').trim();
+        const assetKey = rawAssetId ? `${rawAssetId}@${String(img.version || '').trim()}` : null;
+        const rawUri = String(img.uri || '').trim();
+        const uri = rawUri && !isPlaceholderRefUri(rawUri) ? rawUri : null;
+        const rawPath = img.absPath
+          ? path.resolve(img.absPath)
+          : (refKey ? String(refKey).replace(/\\/g, '/').replace(/^(?:\.\/)+/u, '') : '');
+        const normPath = rawPath ? (process.platform === 'win32' ? rawPath.toLowerCase() : rawPath) : null;
+        return { sha, assetKey, uri, normPath, label, refKey, fromRef: true };
+      }
     }
     const pm = String(it?.prompt || '').match(/(?:^|[\s(（【"'/\\])((?:(?:KF|IF)\d*[_.-]?|[^\s)）】"'，。；,;]*?(?:首帧|起始帧))[^\s)）】"'，。；,;]*?\.(?:png|jpe?g|webp))/iu);
-    return pm ? pm[1] : '';
+    if (pm) {
+      const base = path.basename(pm[1]);
+      return { sha: null, assetKey: null, uri: null, normPath: null, label: base, refKey: pm[1], fromRef: false };
+    }
+    return null;
+  };
+  const shaPrefixEqual = (a, b) => Boolean(a && b && (a === b || (Math.min(a.length, b.length) >= 16 && (a.startsWith(b) || b.startsWith(a)))));
+  const matchBoundKfIdentity = (prevKf, curKf) => {
+    if (prevKf.sha && curKf.sha) {
+      return shaPrefixEqual(prevKf.sha, curKf.sha)
+        ? { matched: true, tag: prevKf.sha.slice(0, 12) }
+        : { matched: false, tag: null };
+    }
+    if (prevKf.assetKey && curKf.assetKey && prevKf.assetKey === curKf.assetKey) {
+      return { matched: true, tag: prevKf.assetKey };
+    }
+    if (prevKf.uri && curKf.uri && prevKf.uri === curKf.uri) {
+      return { matched: true, tag: prevKf.uri };
+    }
+    if (prevKf.normPath && curKf.normPath && prevKf.normPath === curKf.normPath) {
+      return { matched: true, tag: prevKf.label };
+    }
+    return { matched: false, tag: null };
   };
   for (let i = 1; i < activeItems.length; i++) {
     const prevIt = activeItems[i - 1];
     const curIt = activeItems[i];
-    const prevKey = extractPrimaryKfKey(prevIt);
-    const curKey = extractPrimaryKfKey(curIt);
-    if (prevKey && curKey && path.basename(prevKey) === path.basename(curKey)) {
-      const bothExempt = retainedShotSet
-        && retainedShotSet.has(String(prevIt.seg || '').toUpperCase())
-        && retainedShotSet.has(String(curIt.seg || '').toUpperCase());
-      const kfMsg = `${prevIt.seg} → ${curIt.seg} 实绑完全相同的首帧参考「${path.basename(curKey)}」，切镜时人物姿态与火光/环境必硬复位跳切 → 须改抽前镜实末帧续接或换 ≥30° 异角新首帧`;
+    const prevKf = extractPrimaryKfIdentity(prevIt);
+    const curKf = extractPrimaryKfIdentity(curIt);
+    if (!prevKf || !curKf) continue;
+    const bothExempt = retainedShotSet
+      && retainedShotSet.has(String(prevIt.seg || '').toUpperCase())
+      && retainedShotSet.has(String(curIt.seg || '').toUpperCase());
+    if (prevKf.fromRef && curKf.fromRef) {
+      const cmp = matchBoundKfIdentity(prevKf, curKf);
+      if (cmp.matched) {
+        const displayRef = prevKf.label === curKf.label
+          ? `「${curKf.label}」`
+          : `「${prevKf.label}」与「${curKf.label}」（同一资产/源图指纹 ${cmp.tag}）`;
+        const kfMsg = `${prevIt.seg} → ${curIt.seg} 实绑完全相同的首帧参考${displayRef}，切镜时人物姿态与火光/环境必硬复位跳切 → 须改抽前镜实末帧续接或换 ≥30° 异角新首帧`;
+        if (bothExempt) {
+          warnings.push(`[相邻镜复用相同首帧豁免留档] ${kfMsg}`);
+        } else {
+          errors.push(`[相邻镜复用相同首帧阻断P0] ${kfMsg}`);
+        }
+      }
+    } else if (prevKf.label.toLowerCase() === curKf.label.toLowerCase()) {
+      const kfMsg = `${prevIt.seg} → ${curIt.seg} 提示词提及同名首帧「${curKf.label}」（未绑定实体文件或资产版本，无法核实源图字节指纹）→ 请确认非同一张首帧复用`;
       if (bothExempt) {
         warnings.push(`[相邻镜复用相同首帧豁免留档] ${kfMsg}`);
       } else {
-        errors.push(`[相邻镜复用相同首帧阻断P0] ${kfMsg}`);
+        warnings.push(`[相邻镜同名首帧待核预警] ${kfMsg}`);
       }
     }
   }
@@ -1321,10 +1389,13 @@ export function loadAdoptedEpStoryboardItems(ctx, { assetId, version = null, syn
         file: rel ? path.basename(rel) : '',
         rel,
         absPath: abs,
+        sha256: ref.sha256 || null,
+        assetId: ref.asset_id || ref.assetId || null,
+        version: ref.version || null,
         bytes,
         isClear4View: mt === 'image' && isClear4ViewPath(rel, syncPolicy.clear4ViewPatterns),
         isWebp: mt === 'image' && /\.webp$/iu.test(rel),
-        isKeyFrame: /(?:^|[_-])(?:KF|IF)\d*(?:[_.-]|$)|(?:首帧|起始帧|定帧)/iu.test(path.basename(rel)),
+        isKeyFrame: Boolean(ref.isKeyFrame || /(?:^|[_-])(?:KF|IF)\d*(?:[_.-]|$)|(?:首帧|起始帧|定帧)/iu.test(path.basename(rel))),
         audioSec,
       };
     });
@@ -1577,6 +1648,13 @@ export function auditStoryboardDirecting({
       scriptReconcile.exemptCount = exemptHits.length;
       scriptReconcile.exemptProofs = exemptHits.map(h => ({ lineNo: h.lineNo, speaker: h.speaker, retainedShot: h.retainedShot }));
       scriptReconcile.unexemptMissingCount = unexemptMissing.length;
+      scriptReconcile.unexemptMissingDialogues = unexemptMissing.map(m => ({
+        lineNo: m.lineNo,
+        scene: m.scene,
+        speaker: m.speaker,
+        category: m.category,
+        spoken: m.spoken,
+      }));
       const totalDlg = scriptReconcile.totalScriptDialogues || 0;
       const effectiveMatched = scriptReconcile.matchedCount + exemptHits.length;
       const effectiveCoveragePct = totalDlg > 0 ? Number(((effectiveMatched / totalDlg) * 100).toFixed(1)) : 100;
@@ -1590,9 +1668,9 @@ export function auditStoryboardDirecting({
           .map(m => `L${m.lineNo}(${m.speaker}/${m.category}：「${m.spoken.slice(0, 14)}」)`)
           .join('；');
         const more = unexemptMissing.length > 5 ? ` 等共 ${unexemptMissing.length} 句` : '';
-        if (requireScript && effectiveCoveragePct < 95) {
+        if (requireScript) {
           errors.push(
-            `[剧本台词覆盖不足P0] 整集分镜有效台词覆盖率 ${effectiveCoveragePct}% < 95%（漏拍 ${unexemptMissing.length}/${totalDlg} 句）：${preview}${more}（严禁漏拍定稿剧本台词；若属局部补拍留用老片，必须通过 --豁免清单 提供留用镜号证明）`,
+            `[剧本台词覆盖不足P0] 整集分镜有效台词覆盖率 ${effectiveCoveragePct}% < 100%（未核销漏拍 ${unexemptMissing.length}/${totalDlg} 句）：${preview}${more}（严禁漏拍定稿剧本台词；若属局部补拍留用老片，必须通过 --豁免清单 提供留用镜号证明）`,
           );
         } else {
           warnings.push(

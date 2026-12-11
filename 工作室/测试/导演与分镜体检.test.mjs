@@ -671,10 +671,10 @@ test('视频一次成片率 7 类防崩、同首帧跳切/同场跳光、时间�
   fs.writeFileSync(path.join(kfDir, 'EP1-S02_8s_Magi2.txt'), `8 秒，16:9，1080p。${ueBoiler}午后暖阳金色光影。参考 @图片1(KF01_林地.png)。\n0–8s：35mm 中景极缓微推，画面浮现面板显示“获得奖励：力量 +20%，耐力 +30%，速度 +15%，护甲 +10%”。One continuous camera move, no cuts.\n`, 'utf8');
   fs.writeFileSync(path.join(kfDir, 'EP1-S03_8s_Magi2.txt'), `8 秒，16:9，1080p。${ueBoiler}阴冷雪光。\n0–8s：50mm 中近景稳步推进，林风拔出短刃跃起。One continuous camera move, no cuts.\n`, 'utf8');
   const kfRep = auditStoryboardDirecting({ projectDir: projDir, sourceAbs: kfDir });
-  assert.equal(kfRep.状态, 'blocked');
+  assert.equal(kfRep.状态, 'passed');
   assert.equal(kfRep.逐镜明细[0].shotSize, 'CU');
   assert.equal(kfRep.逐镜明细[0].cameraMove, 'PUSH');
-  assert.ok(kfRep.错误.some(e => e.includes('相邻镜复用相同首帧阻断P0')));
+  assert.ok(kfRep.警告.some(w => w.includes('相邻镜同名首帧待核预警')));
   assert.ok(kfRep.警告.some(w => w.includes('同场光色跳变预警')));
   assert.ok(kfRep.警告.some(w => w.includes('缓推复读预警')));
   assert.ok(!kfRep.警告.some(w => w.includes('爆窗')));

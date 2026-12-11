@@ -419,8 +419,14 @@ function normalizeManifestShot(rawShot, fallbackEp = null, ownerTag = '', defaul
       mediaType: ref.mediaType || inferredType,
       rel,
       sha256: ref.sha256 || null,
-      asset_id: ref.asset_id || null,
+      asset_id: ref.asset_id || ref.assetId || null,
       version: ref.version || null,
+      role: ref.role || null,
+      isKeyFrame: Boolean(
+        ref.isKeyFrame
+        || ref.is_key_frame
+        || /首帧|起始帧|定帧|first[_-]?frame|key[_-]?frame/iu.test(String(ref.role || '')),
+      ),
     };
   });
   const epNum = parseEpisodeNumber(seg) ?? parseEpisodeNumber(rawShot.ep ?? fallbackEp ?? '');

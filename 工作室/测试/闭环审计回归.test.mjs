@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { 初始化, 运行项目 } from '../源码/项目.mjs';
 import { 登记, 保存, 采用版本 } from '../源码/资产.mjs';
@@ -12,8 +13,12 @@ import { parseOpenFilmLook } from '../源码/后期/Look质检.mjs';
 import { loadStoryboardItems, 解析看片回执 } from '../源码/盲审打包与回填.mjs';
 import { 派生采用分集产物 } from '../源码/分集派生与核验.mjs';
 import { auditStoryboardDirecting } from '../源码/导演体检.mjs';
-import { 检查OpenFilm工程 } from '../源码/OpenFilm体检.mjs';
+import { 检查OpenFilm工程, auditTimelineFilterAndSpeedHazards, collectVoiceBgmSnrWarnings } from '../源码/OpenFilm体检.mjs';
+import { auditProjectAssetParity } from '../源码/上下文审计.mjs';
 import { buildMasterAudioFilterGraph, isDuckTriggerEvent } from '../源码/后期/剪辑精修.mjs';
+import { renderLiveHudPage } from '../源码/后期/HUD模板.mjs';
+import { buildAssContent, wrapAssSubtitleText, 编译时间线 } from '../源码/后期/编译与分流.mjs';
+import { resolveMediaBinaries } from '../源码/后期/环境与锁.mjs';
 
 const ROOT = path.resolve(fileURLToPath(new URL('../../', import.meta.url)));
 const TEST_BASE = path.join(ROOT, '工作室', '测试');
@@ -278,8 +283,8 @@ test('P0-2 / P1-C7a / P2: HappyWan oiioii_composition 正确归类、看片回�
         summary: '1条通过，1条Flow局修，1条补拍。',
         items: [
           { clip_id: 'S01.mp4', tier: '1_keep', summary: '正常通过', action: '保留' },
-          { clip_id: 'S02.mp4', tier: '3_post_fix', flow_pack_hint: '重绘右下角乱码', summary: '局部文字瑕疵', action: 'Flow局部重绘' },
-          { clip_id: 'S03.mp4', tier: '5_must_reroll', summary: '关键因果丢失', root_cause: 'prompt_bug', action: '补拍短段' },
+          { clip_id: 'S02.mp4', tier: '3_post_fix', repair_in_sec: 1.0, repair_out_sec: 4.5, flow_pack_hint: '重绘右下角乱码', summary: '局部文字瑕疵', action: 'Flow局部重绘' },
+          { clip_id: 'S03.mp4', tier: '5_must_reroll', summary: '关键因果丢失', root_cause: 'causal_missing', action: '补拍短段' },
         ],
       }, null, 2),
       '<<<END_MEDIA_AUDIT_JSON>>>',
@@ -511,4 +516,236 @@ test('盲审回归: isDuckTriggerEvent 与 bgm_only 无触发器滤镜图零悬�
     { totalDuration: 4, audioMix: { duckBgm: true }, outputTarget: 'bgm_only' },
   );
   assert.ok(gWithVo.includes('sidechaincompress'), `常规 track_vo_main 应触发 bgm_only 侧链压乐: ${gWithVo}`);
+});
+
+test('叠层与混音引擎修缮回归: live_hud 坐标对齐、silenceDrops 多轨/duckDb、系统字幕与单条 marginV、防拆词折行、3位小数帧对齐', async () => {
+  // 1. live_hud: .danmaku-dock 下沉至 bottom:168px / height:220px，baseCardY 对齐真实底边且无 948 硬编码
+  const liveHtml = renderLiveHudPage({
+    duration: 10,
+    fps: 24,
+    width: 1920,
+    height: 1080,
+    tempText: '异星寒林 -14℃',
+    windows: [
+      { start: 0.5, end: 4.0, tempText: '旧巴熊洞 · 暖火', comments: [{ at: 1.0, msg: '测试VIP', voiceVip: true }] },
+    ],
+  });
+  assert.ok(liveHtml.includes('.danmaku-dock { left: 50px; bottom: 168px; width: 980px; height: 220px;'), '1080p danmaku-dock 应下沉至 bottom:168px / height:220px');
+  assert.ok(!liveHtml.includes('const baseCardY = 948'), '不得再出现硬编码偏移 948px');
+  assert.ok(liveHtml.includes('vpBottomY: 912') && liveHtml.includes('const baseCardY = dockBottomY + dmShiftY + y;'), 'GOLD_RIM_MOTES 应使用缓存零回流底边坐标且兜底 1080-168=912');
+  assert.ok(liveHtml.includes('"tempText": "旧巴熊洞 · 暖火"') && liveHtml.includes('w.tempText ?? TIMELINE_CFG.tempText'), '窗口级 tempText 覆写应完整生效');
+  // 1b. v5.4.3+ 根治右上角抽搐、帧内回流、GPU合成MPO冲突与顶部粒子禁区回归锁
+  assert.ok(/\.dock-stage\s*\{[^}]*position:\s*absolute;/u.test(liveHtml), '.dock-stage 必须用 position:absolute 锚定 #liveLayer 而非浏览器 viewport');
+  assert.ok(!/\.dock-stage\s*\{[^}]*preserve-3d/u.test(liveHtml), '.dock-stage 应去除 preserve-3d 避免 D3D11 MPO 合成冲突');
+  assert.ok(/\.likes-dock\s*\{[^}]*position:\s*absolute;/u.test(liveHtml), '.likes-dock 必须用 position:absolute 锚定 #liveLayer');
+  assert.ok(liveHtml.includes('html[data-pass="combined"] .plate-bg,') && liveHtml.includes('mix-blend-mode: normal !important;'), 'live_hud combined 预览应禁用无效 backdrop-filter 与 mix-blend-mode:screen 防 Electron D3D11 MPO 闪烁');
+  assert.ok(liveHtml.includes('{ x: 1684, y: 220, w: 220, h: 660 }'), 'LIVE_ZONES 右侧粒子区必须避开顶部铭牌区（y>=160px）');
+  assert.ok(liveHtml.includes('float surfNodes = 0.0;'), '3D 地球应关闭 540p 下易闪点的表面显隐白点');
+  assert.ok(liveHtml.includes('width: 1920,') && liveHtml.includes('height: 1080,'), 'window.film 应声明显式 width/height 使 OpenFilm 识别为 reflows:false');
+  assert.ok(liveHtml.includes('disableFlicker: true') && liveHtml.includes('smoothExit: true'), 'live_hud 必须关闭 2 帧故障闪黑并启用同步渐隐退场');
+  assert.ok(liveHtml.includes('satBackMask = smoothstep(-0.8, 1.4, satRp.y)'), '3D 地球卫星背面遮挡必须使用 smoothstep 渐变消除 1 帧硬跳');
+  assert.ok(liveHtml.includes('lockStablePlateWidths()') && liveHtml.includes('measureStaticGeometry()'), 'live_hud 必须预锁跨窗文本宽度并缓存静态几何坐标');
+  const scriptMatch = liveHtml.match(/<script type="module">([\s\S]*?)<\/script>/u);
+  assert.ok(scriptMatch?.[1], 'live_hud 应包含可校验的 module 脚本');
+  const frameBodyIdx = scriptMatch[1].indexOf('frame(t) {');
+  assert.ok(frameBodyIdx > 0, '应存在 window.film.frame(t)');
+  const frameBody = scriptMatch[1].slice(frameBodyIdx);
+  assert.ok(!frameBody.includes('getBoundingClientRect('), 'window.film.frame(t) 内严禁每帧调用 getBoundingClientRect 触发强制回流');
+  assert.ok(!frameBody.includes('.style.height ='), 'window.film.frame(t) 内严禁每帧改 .style.height（应改用 scaleY）');
+  assert.ok(!frameBody.includes('.style.left ='), 'window.film.frame(t) 内严禁每帧改 .style.left（应改用 translate3d）');
+  assert.ok(!frameBody.includes('easeOutBack('), 'live_hud 四角括弧入场严禁使用 easeOutBack 过冲扫穿铭牌');
+  assert.ok(!frameBody.includes('rotateY('), 'live_hud 顶栏滑入应保持纯 2D translate3d 避免 3D 合成闪烁');
+  assert.ok(frameBody.includes('if (RENDER_PASS !== \'base\' && fxDirty)'), 'fxGlowCanvas 必须带 fxDirty 守卫避免空帧全屏 clearRect 标脏');
+  assert.ok(frameBody.indexOf('const nextTempText =') < frameBody.indexOf('telPlate.style.transform ='), 'tempText 更新必须在写 telPlate.style.transform 之前完成');
+
+  const tmpDir = fs.mkdtempSync(path.join(TEST_BASE, '.overlay-fixer-reg-'));
+  try {
+    const tmpScript = path.join(tmpDir, 'live_hud_check.mjs');
+    fs.writeFileSync(tmpScript, scriptMatch[1], 'utf8');
+    execFileSync(process.execPath, ['--check', tmpScript], { stdio: 'pipe' });
+
+    // 2. silenceDrops 支持 duckDb 别名 + tracks:['bgm','ambience'] + duckTrigger:false 弹幕不触发压乐 + 真实 FFmpeg 实测压低
+    assert.equal(isDuckTriggerEvent({ section: 'track_vo_danmaku' }), true);
+    assert.equal(isDuckTriggerEvent({ section: 'track_vo_danmaku', duckTrigger: false }), false);
+
+    const dropGraph = buildMasterAudioFilterGraph(
+      [
+        { id: 'bgm1', section: 'track_bgm', at: 0, in: 0, out: 3.0, duration: 3.0, volume: 0.6 },
+        { id: 'amb1', section: 'track_ambience', at: 0.5, in: 0, out: 2.5, duration: 2.5, volume: 0.6 },
+        { id: 'dm1', section: 'track_vo_danmaku', at: 1.0, in: 0, out: 1.0, duration: 1.0, volume: 0.5, preset: 'danmaku_l', duckTrigger: false },
+      ],
+      {
+        totalDuration: 3.0,
+        audioMix: {
+          duckBgm: { splitBand: true, splitHz: 180, threshold: 0.045, ratio: 2.8, attackMs: 25, releaseMs: 260 },
+          silenceDrops: [{ at: 1.2, duration: 0.6, duckDb: -24, tracks: ['bgm', 'ambience'], fadeOutMs: 25, fadeInMs: 25 }],
+        },
+      },
+    );
+    assert.ok(!dropGraph.includes('sidechaincompress'), '全部弹幕设 duckTrigger:false 且无其他触发轨时不应触发侧链压死 BGM');
+    assert.ok(dropGraph.includes('stereotools=balance_out=-0.14'), 'danmaku_l 预设应带轻左声像');
+    assert.ok(dropGraph.includes('[a2_pre]') && dropGraph.includes('0.0631'), 'silenceDrops 应支持 duckDb(-24dB≈0.0631) 并作用于 track_ambience');
+
+    // 实测 FFmpeg 运行：仅 ambience + bgm 双轨在 [1.2, 1.8] 均被 duckDb:-24 压低 ≥ 18dB
+    const bins = resolveMediaBinaries();
+    const ambOnlyDropGraph = buildMasterAudioFilterGraph(
+      [{ id: 'amb1', section: 'track_ambience', at: 0.4, in: 0, out: 2.6, duration: 2.6, volume: 0.5 }],
+      {
+        totalDuration: 3.0,
+        audioMix: {
+          silenceDrops: [{ at: 1.2, duration: 0.6, duckDb: -24, tracks: ['bgm', 'ambience'], fadeOutMs: 25, fadeInMs: 25 }],
+        },
+      },
+    );
+    const ambDropWav = path.join(tmpDir, 'amb_drop.wav');
+    execFileSync(bins.ffmpeg, [
+      '-y', '-v', 'error',
+      '-f', 'lavfi', '-t', '3.0', '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000',
+      '-f', 'lavfi', '-t', '2.6', '-i', 'sine=frequency=440:sample_rate=48000',
+      '-filter_complex', ambOnlyDropGraph,
+      '-map', '[aout]', '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s24le',
+      ambDropWav,
+    ], { env: bins.env });
+    const readRms = (wavAbs, s, e) => {
+      const r = spawnSync(bins.ffmpeg, ['-hide_banner', '-nostats', '-ss', String(s), '-to', String(e), '-i', wavAbs, '-af', 'astats=metadata=0:reset=0', '-f', 'null', '-'], { encoding: 'utf8', env: bins.env });
+      const vals = [...String(r.stderr || '').matchAll(/RMS level dB:\s*([-\d.]+)/giu)].map(m => Number(m[1]));
+      return vals[vals.length - 1];
+    };
+    const ambBefore = readRms(ambDropWav, 0.55, 1.05);
+    const ambDuring = readRms(ambDropWav, 1.30, 1.70);
+    const ambAfter = readRms(ambDropWav, 1.95, 2.50);
+    assert.ok(ambDuring < ambBefore - 18 && ambDuring < ambAfter - 18, `ambience 在 silenceDrop 窗内应被压低 ≥18dB: before=${ambBefore} during=${ambDuring} after=${ambAfter}`);
+
+    // 3. ASS 字幕样式 MobileSystem (冰青色) vs MobileInner (暖淡金色)、单条 marginV/fontSize、语义防拆词折行
+    const assText = buildAssContent('EP05_test', [
+      { start: 0.5, end: 2.0, text: '主角内心独白。', style: 'inner' },
+      { start: 2.2, end: 4.5, text: '检测到天浆果，返还20积分每千克。', style: 'system', marginV: 20, fontSize: 64 },
+      { start: 5.0, end: 7.0, text: '手写\\N强制换行', style: 'main' },
+    ], {}, { width: 1920, height: 1080 });
+    assert.ok(assText.includes('Style: MobileInner,') && assText.includes(',&H00B8E6FF,'), 'MobileInner 应为 ASS BGR 暖淡金色 (&H00B8E6FF)');
+    assert.ok(assText.includes('Style: MobileSystem,') && assText.includes(',&H00FFEC88,'), 'MobileSystem 应为 ASS BGR 冰青色 (&H00FFEC88)');
+    assert.ok(assText.includes(',MobileSystem,,0,0,20,,{\\fs64}'), '单条字幕应支持 marginV 覆写列与 fontSize 覆盖标签');
+    assert.ok(assText.includes('手写\\N强制换行'), '手写 \\N 短句应原样保留');
+
+    const w1 = wrapAssSubtitleText('咱闺女以后不得去京市认婆婆啊？', 12);
+    assert.ok(!w1.includes('去京\\N市'), `不得拆断「京市」: ${w1}`);
+    const w2 = wrapAssSubtitleText('说实话，你是冲人家属优先分配去的吧？', 16);
+    assert.ok(!w2.includes('冲人家\\N属') && w2.startsWith('说实话，\\N'), `应优先在逗号断行且不拆断「家属」: ${w2}`);
+    const w3 = wrapAssSubtitleText('被小猴子拿石头砸得哇哇叫的武道！', 14);
+    assert.ok(!w3.includes('拿\\N石头'), `不得拆断动宾「拿石头」: ${w3}`);
+
+    // 4. shots 3 位小数 out (122/24 = 5.083333 -> 写 5.083) 不再触发 Math.floor 丢 1 帧
+    const init = 初始化(tmpDir, { 项目: 'IP_FALIGN', 名称: '帧对齐回归测试' });
+    const projDir = path.join(init.项目目录, '交付', 'OpenFilm工程', 'EP_FALIGN');
+    fs.mkdirSync(path.join(projDir, 'raw'), { recursive: true });
+    const clipPath = path.join(projDir, 'raw', 'clip_8s.mp4');
+    execFileSync(bins.ffmpeg, [
+      '-y', '-v', 'error',
+      '-f', 'lavfi', '-i', 'color=c=navy:s=320x180:r=24:d=6.0',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-an',
+      clipPath,
+    ], { env: bins.env });
+    fs.writeFileSync(path.join(projDir, 'timeline.json'), JSON.stringify({
+      schemaVersion: '1.0',
+      episodeId: 'EP_FALIGN',
+      fps: 24,
+      width: 1920,
+      height: 1080,
+      shots: [
+        { id: 'S1_122f', video: { src: 'raw/clip_8s.mp4', in: 0, out: 5.083, muted: true } },
+        { id: 'S2_97f', video: { src: 'raw/clip_8s.mp4', in: 1.042, out: 5.083, muted: true } },
+      ],
+    }, null, 2), 'utf8');
+    const comp = await 编译时间线({ id: 'IP_FALIGN', dir: init.项目目录 }, { 工程: projDir, 跳过体检: true });
+    assert.equal(comp.状态, 'passed');
+    assert.equal(comp.总帧数, 122 + 97, `3 位小数帧边界写法应精准对齐 122+97=219 帧，不得丢 1 帧（实得 ${comp.总帧数}）`);
+    const plan = JSON.parse(fs.readFileSync(path.join(projDir, '.pipeline-cache', 'compiled_plan.json'), 'utf8'));
+    assert.equal(plan.solvedShots[0].durationFrames, 122);
+    assert.equal(plan.solvedShots[0].speed, 1);
+    assert.equal(plan.solvedShots[1].durationFrames, 97);
+    assert.equal(plan.solvedShots[1].speed, 1);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('C2–C5 门禁回归: 光流融脸/eval=frame抖动/低码压黑/人声BGM信噪比/弹幕压主角/收尾孤岛资产扫描', () => {
+  // C2 & C3: filter / speed / CRF / brightness crush hazards
+  const badTimeline = {
+    render: { crf: 23 },
+    shots: [
+      { id: 'S_jitter', video: { src: 'a.mp4', vf: 'scale=iw*1.04:ih*1.04:eval=frame,minterpolate=mi_mode=mci' } },
+      { id: 'S_crush', video: { src: 'b.mp4', vf: 'eq=brightness=-0.18:contrast=1.1' } },
+      { id: 'S_clean', video: { src: 'c.mp4', vf: 'curves=all=0/0 0.5/0.55 1/1' } },
+    ],
+  };
+  const hz = auditTimelineFilterAndSpeedHazards(badTimeline);
+  assert.ok(hz.some(w => w.includes('[像素抖动风险C2]') && w.includes('S_jitter')), `应拦截 eval=frame 抖动: ${hz}`);
+  assert.ok(hz.some(w => w.includes('[光流融脸风险C2]') && w.includes('S_jitter')), `应拦截 minterpolate 融脸: ${hz}`);
+  assert.ok(hz.some(w => w.includes('[画质压缩风险C3]') && w.includes('CRF=23')), `应拦截高 CRF 糊块: ${hz}`);
+  assert.ok(hz.some(w => w.includes('[暗部压死风险C3]') && w.includes('S_crush')), `应拦截 eq 压黑: ${hz}`);
+  assert.ok(!hz.some(w => w.includes('S_clean')), `正常 curves 镜头不得误报: ${hz}`);
+
+  const tmpDir = fs.mkdtempSync(path.join(TEST_BASE, '.audit-c2c5-'));
+  try {
+    // C4: VO vs BGM low SNR + Danmaku louder than lead VO
+    const bins = resolveMediaBinaries();
+    const quietVo = path.join(tmpDir, 'vo_quiet.wav');
+    const loudDm = path.join(tmpDir, 'dm_loud.wav');
+    const loudBgm = path.join(tmpDir, 'bgm_loud.wav');
+    execFileSync(bins.ffmpeg, ['-y', '-v', 'error', '-f', 'lavfi', '-t', '2.0', '-i', 'sine=frequency=440:sample_rate=48000', '-af', 'volume=-22dB', '-ar', '48000', '-ac', '1', quietVo], { env: bins.env });
+    execFileSync(bins.ffmpeg, ['-y', '-v', 'error', '-f', 'lavfi', '-t', '1.2', '-i', 'sine=frequency=520:sample_rate=48000', '-af', 'volume=-12dB', '-ar', '48000', '-ac', '1', loudDm], { env: bins.env });
+    execFileSync(bins.ffmpeg, ['-y', '-v', 'error', '-f', 'lavfi', '-t', '3.0', '-i', 'sine=frequency=220:sample_rate=48000', '-af', 'volume=-16dB', '-ar', '48000', '-ac', '2', loudBgm], { env: bins.env });
+
+    const snrWarns = collectVoiceBgmSnrWarnings({
+      projDir: tmpDir,
+      timeline: { audioMix: { duckBgm: false } },
+      voiceItems: [
+        { id: 'vo_1', section: 'vo_main', src: 'vo_quiet.wav', absPath: quietVo, volume: 1, clipStart: 0, clipEnd: 1.8, start: 0.2, end: 2.0 },
+        { id: 'vo_2', section: 'vo_main', src: 'vo_quiet.wav', absPath: quietVo, volume: 1, clipStart: 0, clipEnd: 1.8, start: 2.2, end: 4.0 },
+        { id: 'dm_1', section: 'danmaku_l', src: 'dm_loud.wav', absPath: loudDm, volume: 1, clipStart: 0, clipEnd: 1.0, start: 4.2, end: 5.2 },
+      ],
+      bgmItems: [
+        { id: 'bgm_1', section: 'bgm', src: 'bgm_loud.wav', absPath: loudBgm, volume: 1, clipStart: 0, clipEnd: 3.0, start: 0.0, end: 3.0 },
+      ],
+      getBins: () => bins,
+    });
+    assert.ok(snrWarns.some(w => w.includes('[弹幕压过主角人声C4]') && w.includes('dm_1')), `应拦截弹幕压过主角: ${snrWarns}`);
+    assert.ok(snrWarns.some(w => w.includes('[人声配乐信噪比偏低C4]') && w.includes('vo_1')), `应拦截 BGM 压人声: ${snrWarns}`);
+
+    // C5: Orphan footage & unfrozen 终版2K首帧 / UI_*.png
+    const init = 初始化(tmpDir, { 项目: 'AUDIT_C5', 名称: '孤岛资产测试' });
+    const projDir = init.项目目录;
+    const rawClipDir = path.join(projDir, '生产过程', '回片素材', 'EP5_5.4.0');
+    const tfDir = path.join(projDir, '生产过程', '制作准备', 'Toonflow工作区');
+    const kfFinalDir = path.join(tfDir, '03_资产', '分集关键帧', 'EP5', '终版2K首帧');
+    const uiDir = path.join(tfDir, '03_资产', 'UI与HUD');
+    fs.mkdirSync(rawClipDir, { recursive: true });
+    fs.mkdirSync(path.join(tfDir, '02_回片'), { recursive: true });
+    fs.mkdirSync(kfFinalDir, { recursive: true });
+    fs.mkdirSync(uiDir, { recursive: true });
+    fs.writeFileSync(path.join(rawClipDir, 'orphan_clip.mp4'), 'stub');
+    fs.writeFileSync(path.join(kfFinalDir, 'KF_ORPHAN_2K.png'), makePng(64, 64));
+    fs.writeFileSync(path.join(uiDir, 'UI_ORPHAN_CARD.png'), makePng(64, 64));
+    // Seed one adopted MEDIA so SQLite media audit activates
+    const seededImg = path.join(uiDir, 'UI_SEEDED.png');
+    fs.writeFileSync(seededImg, makePng(64, 64));
+    运行项目(tmpDir, 'AUDIT_C5', true, ctx => {
+      const reg = 登记(ctx, { 类型: 'MEDIA', 标题: '种子媒体', 幂等键: 'c5-seed' });
+      保存(ctx, {
+        资产编号: reg.资产编号,
+        版本号: '1.0.0',
+        文件: [{ 相对路径: 'UI_SEEDED.png', 来源相对路径: path.relative(projDir, seededImg).replace(/\\/g, '/') }],
+        资产正文对象: { project_id: 'AUDIT_C5', asset_id: reg.资产编号, type: 'MEDIA', version: '1.0.0', refs: [], data: { 附件列表: [{ 文件: 'UI_SEEDED.png' }] } },
+      });
+      采用版本(ctx, { 资产编号: reg.资产编号, 版本号: '1.0.0', 依据: '测试种子' });
+    });
+    const c5Issues = auditProjectAssetParity(projDir, tmpDir);
+    assert.ok(c5Issues.some(i => i.includes('orphan_clip.mp4')), `应检出孤岛回片: ${c5Issues}`);
+    assert.ok(c5Issues.some(i => i.includes('KF_ORPHAN_2K.png')), `应检出未冻结终版2K首帧: ${c5Issues}`);
+    assert.ok(c5Issues.some(i => i.includes('UI_ORPHAN_CARD.png')), `应检出未冻结UI卡: ${c5Issues}`);
+    assert.ok(!c5Issues.some(i => i.includes('UI_SEEDED.png')), `已冻结采用资产不得误报: ${c5Issues}`);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

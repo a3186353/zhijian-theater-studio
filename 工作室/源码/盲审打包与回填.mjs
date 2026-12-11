@@ -3264,6 +3264,17 @@ export const SIX_TIER_META = Object.freeze({
 });
 
 const VALID_VERDICTS = new Set(['PASS', 'PROVISIONAL', 'REVISE', 'REJECT']);
+export const VALID_MEDIA_AUDIT_ROOT_CAUSES = Object.freeze([
+  'ref_dirty',
+  'prompt_overload',
+  'axis_conflict',
+  'causal_missing',
+  'direct_io_missing',
+  'text_blur',
+]);
+const VALID_ROOT_CAUSE_SET = new Set(VALID_MEDIA_AUDIT_ROOT_CAUSES);
+const AUDIO_LIP_CHECK_KEY_RE = /(?:^|[_-])(?:lip|lipsync|mouth|voice|voiceover|audio|sound|silence_drop|jl_bridge|jl_cut|closed_mouth|os_mouth)|口型|唇同步|声桥|抽静|音画|人声|闭口/iu;
+const CHECK_CLAIMED_PASS_RE = /^(?:(?:pass|passed|ok|true|verified)(?:$|[\s(（:：,，;；])|通过|合格|正常|已核实|无误)/iu;
 
 function resolveInputPath(projectDir, rawPath, label) {
   if (!rawPath || !String(rawPath).trim()) {
@@ -4204,7 +4215,12 @@ function buildSafetySkipResult(skipObj) {
  */
 export function parseMediaAuditReply(
   replyText,
-  { expectedClipIds = null, expectedBaseVersion = null, expectedBaseSha256 = null } = {},
+  {
+    expectedClipIds = null,
+    expectedBaseVersion = null,
+    expectedBaseSha256 = null,
+    inspectedCapabilities = null,
+  } = {},
 ) {
   const raw = String(replyText ?? '').replace(/^\uFEFF/u, '').trim();
   if (!raw) throw new Error('看片回执内容为空。');
@@ -4303,21 +4319,110 @@ export function parseMediaAuditReply(
       throw new Error(`items[${idx}] (${clipId}) 包含未知分流档位 tier="${tier}"。`);
     }
     const meta = SIX_TIER_META[tier];
+    const inSec = toFiniteOrNull(it?.in_sec);
+    const outSec = toFiniteOrNull(it?.out_sec);
+    const repairInSec = toFiniteOrNull(it?.repair_in_sec);
+    const repairOutSec = toFiniteOrNull(it?.repair_out_sec);
+    const rootCause = String(it?.root_cause || '').trim();
+    const rawAction = String(it?.action || '').trim();
+    const flowPackHint = String(it?.flow_pack_hint || '').trim();
+    const summaryText = String(it?.summary || '').trim();
+
+    if (inSec !== null && inSec < 0) {
+      throw new Error(`items[${idx}] (${clipId}) in_sec=${inSec} 不能为负数。`);
+    }
+    if (outSec !== null && outSec <= 0) {
+      throw new Error(`items[${idx}] (${clipId}) out_sec=${outSec} 必须大于 0。`);
+    }
+    if (inSec !== null && outSec !== null && outSec <= inSec) {
+      throw new Error(`items[${idx}] (${clipId}) 裁切区间非法：in_sec=${inSec} >= out_sec=${outSec}。`);
+    }
+    if (repairInSec !== null || repairOutSec !== null) {
+      if (repairInSec === null || repairOutSec === null || repairInSec < 0 || repairOutSec <= repairInSec) {
+        throw new Error(`items[${idx}] (${clipId}) 局修区间非法：repair_in_sec=${it?.repair_in_sec} / repair_out_sec=${it?.repair_out_sec}（须满足 0 <= repair_in_sec < repair_out_sec）。`);
+      }
+    }
+    if (tier === '2_trim') {
+      if (inSec === null || outSec === null || inSec < 0 || outSec <= inSec) {
+        throw new Error(`items[${idx}] (${clipId}) tier="2_trim" 必须提供合法起止秒 in_sec 与 out_sec（0 <= in_sec < out_sec）。`);
+      }
+    }
+    if (tier === '3_post_fix') {
+      const isFlow3B = Boolean(flowPackHint) || /(?:^|\b)(?:3B|Google\s*Flow|Flow\s*局修)(?:\b|$)|局修|局部重绘/iu.test(rawAction);
+      if (isFlow3B) {
+        if (!flowPackHint) {
+          throw new Error(`items[${idx}] (${clipId}) tier="3_post_fix" (3B Flow 局修) 必须填写非空 flow_pack_hint 备料提示。`);
+        }
+        const windowSource = `${flowPackHint} ${summaryText}`;
+        const rangeMatch = windowSource.match(/(\d+(?:\.\d+)?)\s*(?:s|秒)?\s*[—\-–~～至]\s*(\d+(?:\.\d+)?)\s*(?:s|秒)/iu);
+        if (rangeMatch && Number(rangeMatch[2]) <= Number(rangeMatch[1])) {
+          throw new Error(`items[${idx}] (${clipId}) tier="3_post_fix" (3B Flow 局修) 文本区间非法：${rangeMatch[1]}s >= ${rangeMatch[2]}s。`);
+        }
+        const hasValidRange = Boolean(rangeMatch && Number(rangeMatch[2]) > Number(rangeMatch[1]));
+        const hasValidPoint = /(?:第\s*|@\s*)(\d+(?:\.\d+)?)\s*(?:s|秒)/iu.test(windowSource);
+        const hasExplicitWindow = (repairInSec !== null && repairOutSec !== null)
+          || (inSec !== null && outSec !== null)
+          || hasValidRange
+          || hasValidPoint;
+        if (!hasExplicitWindow) {
+          throw new Error(`items[${idx}] (${clipId}) tier="3_post_fix" (3B Flow 局修) 必须提供局修区间（repair_in_sec/repair_out_sec 或明确合法秒数范围）。`);
+        }
+      }
+    }
+    if (tier === '5_must_reroll') {
+      if (!VALID_ROOT_CAUSE_SET.has(rootCause)) {
+        throw new Error(
+          `items[${idx}] (${clipId}) tier="5_must_reroll" 必须提供合法根因 root_cause（当前 "${rootCause || '空'}"，允许枚举：${VALID_MEDIA_AUDIT_ROOT_CAUSES.join('/')}）。`,
+        );
+      }
+      if (!rawAction) {
+        throw new Error(`items[${idx}] (${clipId}) tier="5_must_reroll" 必须写明实际需重做的范围与处置 action。`);
+      }
+    }
+
     return {
       clip_id: clipId,
       tier,
       severity: String(it?.severity || meta.severity).trim(),
-      summary: String(it?.summary || '').trim(),
-      in_sec: toFiniteOrNull(it?.in_sec),
-      out_sec: toFiniteOrNull(it?.out_sec),
-      repair_in_sec: toFiniteOrNull(it?.repair_in_sec),
-      repair_out_sec: toFiniteOrNull(it?.repair_out_sec),
-      root_cause: String(it?.root_cause || '').trim(),
-      action: String(it?.action || meta.route).trim(),
-      flow_pack_hint: String(it?.flow_pack_hint || '').trim(),
+      summary: summaryText,
+      in_sec: inSec,
+      out_sec: outSec,
+      repair_in_sec: repairInSec,
+      repair_out_sec: repairOutSec,
+      root_cause: rootCause,
+      action: rawAction || meta.route,
+      flow_pack_hint: flowPackHint,
       checks: it?.checks && typeof it.checks === 'object' ? it.checks : {},
     };
   });
+
+  if (inspectedCapabilities && typeof inspectedCapabilities === 'object') {
+    const sentVideo = inspectedCapabilities.sentContinuousVideo !== false;
+    const sentAudio = inspectedCapabilities.sentAudioStream !== false;
+    const canLip = inspectedCapabilities.canVerifyLipSyncAndVoiceover !== false && sentVideo && sentAudio;
+    const canBridge = inspectedCapabilities.canVerifySilenceDropAndAudioBridge !== false && sentVideo && sentAudio;
+    const missingAudioSet = new Set((inspectedCapabilities.missingAudioClips || []).map(s => String(s || '').trim()));
+    if ((!sentVideo || !sentAudio) && verdict === 'PASS') {
+      throw new Error(
+        `看片回执越权签发拦截：当前送审包能力为 ${inspectedCapabilities.reviewStage || 'static_or_muted'}（连续视频=${sentVideo}，完整音轨=${sentAudio}），仅允许初筛待复核（最高 verdict="PROVISIONAL"），严禁签发 PASS。`,
+      );
+    }
+    for (const it of items) {
+      const clipAudioMissing = missingAudioSet.has(it.clip_id);
+      if (!canLip || !canBridge || clipAudioMissing) {
+        for (const [ck, cv] of Object.entries(it.checks || {})) {
+          if (!AUDIO_LIP_CHECK_KEY_RE.test(ck)) continue;
+          const valToTest = (cv && typeof cv === 'object') ? (cv.status ?? cv.result ?? cv.verdict ?? cv.pass ?? '') : cv;
+          const claimedPass = valToTest === true || CHECK_CLAIMED_PASS_RE.test(String(valToTest ?? '').trim());
+          if (claimedPass) {
+            throw new Error(
+              `看片回执能力越权拦截：片段 "${it.clip_id}" 未投喂连续视频或有效音轨，严禁将 ${ck} 签为 "${typeof cv === 'object' ? JSON.stringify(cv) : cv}"（仅可标 warn / na / unverified）。`,
+            );
+          }
+        }
+      }
+    }
+  }
 
   if (verdict === 'PASS') {
     const nonPass = items.filter(it => {
@@ -4505,7 +4610,46 @@ export function 解析看片回执(ctx, r = {}) {
     expectedClipIds,
     expectedBaseVersion,
     expectedBaseSha256,
+    inspectedCapabilities: manifest?.inspectedCapabilities || null,
   });
+
+  // 无论是否走 Flow 备料，只要送审清单登记了 clipSha256Map，普通回读一律逐条复核本机源片哈希，拦截偷换/覆盖片源
+  const videoDirAbs = r.视频 ? resolveInputPath(ctx.dir, r.视频, '视频') : null;
+  const resolvedClipPaths = new Map();
+  const resolveLocalClipAbs = (clipId) => {
+    let srcAbs = manifest?.clipPathMap?.[clipId] || null;
+    if ((!srcAbs || !fs.existsSync(srcAbs)) && videoDirAbs) {
+      if (fs.statSync(videoDirAbs).isDirectory()) {
+        if (path.isAbsolute(clipId) || /(?:^|[\\/])\.\.(?:[\\/]|$)/u.test(clipId)) {
+          throw new Error(`看片回执 clip_id 含非法越界路径，拒绝读取目录外视频：${clipId}`);
+        }
+        const cand = 本地路径(videoDirAbs, clipId);
+        if (fs.existsSync(cand)) srcAbs = cand;
+      } else if (fs.existsSync(videoDirAbs)) {
+        if (parsed.items.length === 1 || path.basename(videoDirAbs) === clipId) {
+          srcAbs = videoDirAbs;
+        }
+      }
+    }
+    return srcAbs;
+  };
+  if (!parsed.skipped && manifest?.clipSha256Map && typeof manifest.clipSha256Map === 'object') {
+    for (const it of parsed.items) {
+      const expectedClipSha = manifest.clipSha256Map[it.clip_id];
+      if (!expectedClipSha) continue;
+      const srcAbs = resolveLocalClipAbs(it.clip_id);
+      if (!srcAbs || !fs.existsSync(srcAbs)) {
+        throw new Error(`看片回执源片核验拦截：找不到送审清单登记的本地源片 "${it.clip_id}"，无法复核 SHA-256 指纹。`);
+      }
+      const actualSha = 文件摘要(srcAbs).sha256;
+      if (!matchesSha256Prefix(expectedClipSha, actualSha)) {
+        throw new Error(
+          `看片回执源片指纹漂移拦截：片段 "${it.clip_id}" 本地源视频已被覆盖变动（送审 sha256=${expectedClipSha.slice(0, 12)} != 当前=${actualSha.slice(0, 12)}），请先重新导出看片包核对。`,
+        );
+      }
+      resolvedClipPaths.set(it.clip_id, srcAbs);
+    }
+  }
 
   const tierCounts = Object.fromEntries(Object.keys(SIX_TIER_META).map(k => [k, 0]));
   let zeroCostCount = 0;
@@ -4595,7 +4739,6 @@ export function 解析看片回执(ctx, r = {}) {
   const shouldPrepFlow = Boolean(r.备料Flow) || parsed.items.some(it => it.tier === '3_post_fix' && Boolean(it.flow_pack_hint));
   if (shouldPrepFlow && !parsed.skipped) {
     const bins = resolveMediaBinaries();
-    const videoDirAbs = r.视频 ? resolveInputPath(ctx.dir, r.视频, '视频') : null;
     const rawFlowRoot = outAbs
       ? path.join(path.dirname(outAbs), 'exports', 'flow_pack')
       : path.join(path.dirname(receiptAbs), 'exports', 'flow_pack');
@@ -4604,28 +4747,8 @@ export function 解析看片回执(ctx, r = {}) {
     for (const it of parsed.items) {
       if (it.tier !== '3_post_fix') continue;
       if (!r.备料Flow && !it.flow_pack_hint) continue;
-      let srcAbs = manifest?.clipPathMap?.[it.clip_id] || null;
-      if ((!srcAbs || !fs.existsSync(srcAbs)) && videoDirAbs) {
-        if (fs.statSync(videoDirAbs).isDirectory()) {
-          if (path.isAbsolute(it.clip_id) || /(?:^|[\\/])\.\.(?:[\\/]|$)/u.test(it.clip_id)) {
-            throw new Error(`看片回执 clip_id 含非法越界路径，拒绝读取目录外视频：${it.clip_id}`);
-          }
-          const cand = 本地路径(videoDirAbs, it.clip_id);
-          if (fs.existsSync(cand)) srcAbs = cand;
-        } else if (fs.existsSync(videoDirAbs)) {
-          if (parsed.items.length === 1 || path.basename(videoDirAbs) === it.clip_id) {
-            srcAbs = videoDirAbs;
-          }
-        }
-      }
+      const srcAbs = resolvedClipPaths.get(it.clip_id) || resolveLocalClipAbs(it.clip_id);
       if (srcAbs && fs.existsSync(srcAbs)) {
-        const expectedClipSha = manifest?.clipSha256Map?.[it.clip_id];
-        if (expectedClipSha) {
-          const actualSha = 文件摘要(srcAbs).sha256;
-          if (!matchesSha256Prefix(expectedClipSha, actualSha)) {
-            throw new Error(`看片回执备料拦截：片段 "${it.clip_id}" 本地源视频已被覆盖变动（送审 sha256=${expectedClipSha.slice(0, 12)} != 当前=${actualSha.slice(0, 12)}），请先重新导出看片包核对。`);
-          }
-        }
         const built = prepareFlowFixPack({ item: it, srcVideoAbs: srcAbs, flowRootDir, bins, usedSegDirs });
         if (built) {
           flowPacks.push({

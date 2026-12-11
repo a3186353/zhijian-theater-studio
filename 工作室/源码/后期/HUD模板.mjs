@@ -569,7 +569,7 @@ function computeLifecycle(t, start, end, opts) {
       if (frameIdx < Math.max(2, Math.floor(scanFrames * 0.6))) {
         glitchX = detHash(frameIdx * 19 + Math.round(start * 100)) * glitchAmpPx * decay;
       }
-      flickerMul = frameIdx === 1 ? 0.80 : (frameIdx === 2 ? 0.94 : 1.0);
+      flickerMul = opts.disableFlicker ? 1.0 : (frameIdx === 1 ? 0.80 : (frameIdx === 2 ? 0.94 : 1.0));
       beamPct = p * 100;
       beamOp = Math.sin(clamp01(dtIn / scanDur) * Math.PI) * 0.88;
     }
@@ -590,19 +590,31 @@ function computeLifecycle(t, start, end, opts) {
 
   if (!opts.skipCollapse && collapseDur > 0 && dtOut < collapseDur) {
     collapseP = clamp01(1 - dtOut / collapseDur);
-    // Step 1 (0.00 -> 0.32): indicator LEDs & micro icons extinguish first
-    indicatorOut = 1 - clamp01(collapseP / 0.32);
-    // Step 2 (0.14 -> 0.56): text & numbers dim and micro-retract
-    contentOut = 1 - easeInCubic((collapseP - 0.14) / 0.42);
-    // Step 3 (0.30 -> 0.96): glass plate implodes horizontally into thin glowing core line
-    const pinchP = easeInCubic((collapseP - 0.30) / 0.66);
-    scaleX = Math.max(0.04, 1 - pinchP * 0.94);
-    scaleY = Math.max(0.18, 1 - pinchP * 0.72);
-    plateOut = 1 - easeInCubic((collapseP - 0.48) / 0.52);
-    // Center hairline flash during pinch (0.28 -> 0.94), controlled <= 0.86 to avoid white flash
-    const linePhase = clamp01((collapseP - 0.28) / 0.66);
-    collapseLineOp = Math.sin(linePhase * Math.PI) * 0.86;
-    collapseLineScaleX = Math.max(0.06, 1 - easeInCubic(linePhase) * 0.92);
+    if (opts.smoothExit) {
+      // Synchronized silky dissolve: indicator, text, and glass plate fade together with zero squish or hairline flash
+      const outFade = 1 - easeInCubic(collapseP);
+      indicatorOut = outFade;
+      contentOut = outFade;
+      plateOut = outFade;
+      scaleX = 1;
+      scaleY = 1;
+      collapseLineOp = 0;
+      collapseLineScaleX = 0;
+    } else {
+      // Step 1 (0.00 -> 0.32): indicator LEDs & micro icons extinguish first
+      indicatorOut = 1 - clamp01(collapseP / 0.32);
+      // Step 2 (0.14 -> 0.56): text & numbers dim and micro-retract
+      contentOut = 1 - easeInCubic((collapseP - 0.14) / 0.42);
+      // Step 3 (0.30 -> 0.96): glass plate implodes horizontally into thin glowing core line
+      const pinchP = easeInCubic((collapseP - 0.30) / 0.66);
+      scaleX = Math.max(0.04, 1 - pinchP * 0.94);
+      scaleY = Math.max(0.18, 1 - pinchP * 0.72);
+      plateOut = 1 - easeInCubic((collapseP - 0.48) / 0.52);
+      // Center hairline flash during pinch (0.28 -> 0.94), controlled <= 0.86 to avoid white flash
+      const linePhase = clamp01((collapseP - 0.28) / 0.66);
+      collapseLineOp = Math.sin(linePhase * Math.PI) * 0.86;
+      collapseLineScaleX = Math.max(0.06, 1 - easeInCubic(linePhase) * 0.92);
+    }
   }
 
   return {
@@ -1494,6 +1506,15 @@ function safeJson(obj) {
  */
 export function renderLiveHudPage(cfg) {
   const { W, H, isVertical } = resolveHudViewport(cfg);
+  const danmakuLeft = isVertical ? 36 : 50;
+  const danmakuBottom = Number.isFinite(Number(cfg.danmakuBottom))
+    ? Math.max(40, Math.round(Number(cfg.danmakuBottom)))
+    : (isVertical ? 380 : 168);
+  const danmakuHeight = Number.isFinite(Number(cfg.danmakuHeight))
+    ? Math.max(140, Math.round(Number(cfg.danmakuHeight)))
+    : 220;
+  const danmakuViewportH = Math.max(112, danmakuHeight - 28);
+  const danmakuRowStep = isVertical ? 60 : 56;
   const liveBaseTuning = {
     glowIntensity: 1.15,
     backdropBlurPx: 9,
@@ -1542,17 +1563,35 @@ export function renderLiveHudPage(cfg) {
 html, body {
   font-family: "VerifiedNotoSC", "Noto Sans SC", "Meiryo", "Yu Gothic UI", "Segoe UI", sans-serif;
 }
+/* live_hud combined preview: disable useless iframe backdrop-filter & mix-blend-mode:screen to prevent D3D11 DirectComposition MPO flicker over hardware <video> (1080p frosted glass & bloom are composited by FFmpeg dual-pass) */
+html[data-pass="combined"] .plate-bg,
+html[data-pass="combined"] .bubble-bg {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+html[data-pass="combined"] .glow-only,
+html[data-pass="combined"] #fxGlowCanvas {
+  mix-blend-mode: normal !important;
+}
 #liveLayer {
   position: fixed;
-  inset: 0;
+  left: 0;
+  top: 0;
   width: ${W}px;
   height: ${H}px;
   opacity: 0;
   pointer-events: none;
 }
+#liveLayer > #threeFxCanvas,
+#liveLayer > #fxGlowCanvas {
+  position: absolute;
+  left: 0;
+  top: 0;
+}
 .hud-svg {
-  position: fixed;
-  inset: 0;
+  position: absolute;
+  left: 0;
+  top: 0;
   width: ${W}px;
   height: ${H}px;
   z-index: 6;
@@ -1563,16 +1602,14 @@ html, body {
   transform-origin: center;
 }
 .dock-stage {
-  position: fixed;
+  position: absolute;
   z-index: 10;
-  perspective: var(--hud-persp);
-  transform-style: preserve-3d;
 }
 .live-dock { top: ${isVertical ? 156 : 32}px; left: ${isVertical ? 36 : 50}px; }
 .telemetry-dock { top: ${isVertical ? 236 : 32}px; right: ${isVertical ? 36 : 50}px; }
-.danmaku-dock { left: ${isVertical ? 36 : 50}px; bottom: ${isVertical ? 380 : 226}px; width: ${isVertical ? Math.max(520, W - 216) : 980}px; height: 296px; }
+.danmaku-dock { left: ${danmakuLeft}px; bottom: ${danmakuBottom}px; width: ${isVertical ? Math.max(520, W - 216) : 980}px; height: ${danmakuHeight}px; display: flex; flex-direction: column; justify-content: flex-end; }
 .likes-dock {
-  position: fixed;
+  position: absolute;
   right: ${isVertical ? 148 : 50}px;
   bottom: ${isVertical ? 380 : 42}px;
   width: 156px;
@@ -1584,7 +1621,6 @@ html, body {
   gap: 10px;
   pointer-events: none;
   z-index: 11;
-  perspective: var(--hud-persp);
 }
 
 /* Transparent sapphire-cyan holographic projection plates (never muddy dark blocks) */
@@ -1593,7 +1629,6 @@ html, body {
   height: 68px;
   display: inline-flex;
   align-items: center;
-  transform-style: preserve-3d;
   will-change: transform;
 }
 .live-plate { gap: 15px; padding: 0 26px 0 20px; transform-origin: left center; }
@@ -1665,6 +1700,9 @@ html, body {
 }
 .viewer-wrap { display: inline-flex; align-items: center; gap: 8px; font-variant-numeric: tabular-nums; }
 .viewer-num {
+  display: inline-block;
+  text-align: right;
+  white-space: nowrap;
   color: #d4f2ff;
   font-size: 22px;
   font-weight: 800;
@@ -1679,7 +1717,9 @@ html, body {
   display: inline-flex; align-items: flex-end; gap: 3px; height: 19px; margin-left: 2px; align-self: center;
 }
 .eq-bars span {
-  width: 3px; border-radius: 1px;
+  width: 3px; height: 18px; border-radius: 1px;
+  transform-origin: center bottom;
+  will-change: transform;
   background: linear-gradient(to top, #149cf0, #88ecff);
   box-shadow: 0 0 6px rgba(42, 194, 255, 0.74);
 }
@@ -1709,6 +1749,9 @@ html, body {
   text-shadow: 0 2px 6px rgba(0, 0, 0, 0.92);
 }
 .temp-txt {
+  display: inline-block;
+  text-align: right;
+  white-space: nowrap;
   color: #c2f2ff;
   font-size: 21px;
   font-weight: 800;
@@ -1719,21 +1762,21 @@ html, body {
 
 /* Bottom-Left: Minimal Caption + Ultra-Transparent Rounded Fading Danmaku */
 .danmaku-caption {
-  display: inline-flex; align-items: center; gap: 10px;
-  padding: 0 3px; margin-bottom: 10px;
-  color: rgba(110, 218, 255, 0.94); font-size: 18px; font-weight: 800; letter-spacing: 0.12em;
+  display: inline-flex; align-items: center; gap: 8px;
+  padding: 0 3px; margin-bottom: 6px;
+  color: rgba(110, 218, 255, 0.94); font-size: 16px; font-weight: 800; letter-spacing: 0.12em;
   text-shadow: 0 2px 6px rgba(0, 0, 0, 0.94);
 }
-.dc-tick { width: 12px; height: 3px; background: #2bc2ff; box-shadow: 0 0 9px #18a8ff; }
+.dc-tick { width: 11px; height: 3px; background: #2bc2ff; box-shadow: 0 0 9px #18a8ff; }
 .danmaku-viewport {
-  position: relative; width: ${isVertical ? Math.max(520, W - 196) : 1060}px; height: 256px; overflow: hidden;
-  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, rgba(0, 0, 0, 0.06) 14%, rgba(0, 0, 0, 0.28) 30%, rgba(0, 0, 0, 0.68) 48%, rgba(0, 0, 0, 0.94) 64%, #000 76%);
-  mask-image: linear-gradient(to bottom, transparent 0%, rgba(0, 0, 0, 0.06) 14%, rgba(0, 0, 0, 0.28) 30%, rgba(0, 0, 0, 0.68) 48%, rgba(0, 0, 0, 0.94) 64%, #000 76%);
+  position: relative; width: ${isVertical ? Math.max(520, W - 196) : 1060}px; height: ${danmakuViewportH}px; overflow: hidden;
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, rgba(0, 0, 0, 0.16) 10%, rgba(0, 0, 0, 0.72) 26%, rgba(0, 0, 0, 0.96) 42%, #000 54%);
+  mask-image: linear-gradient(to bottom, transparent 0%, rgba(0, 0, 0, 0.16) 10%, rgba(0, 0, 0, 0.72) 26%, rgba(0, 0, 0, 0.96) 42%, #000 54%);
 }
 .bubble {
   position: absolute; left: 0; bottom: 0; max-width: ${isVertical ? Math.max(500, W - 216) : 1040}px; white-space: nowrap;
-  display: inline-flex; align-items: center; gap: 10px; padding: 8.5px 52px 8.5px 18px;
-  border-radius: 14px; overflow: hidden; opacity: 0; transform-origin: left bottom;
+  display: inline-flex; align-items: center; gap: 9px; padding: 6.5px 44px 6.5px 15px;
+  border-radius: 13px; overflow: hidden; opacity: 0; transform-origin: left bottom;
 }
 .bubble > :not(.bubble-bg):not(.b-border):not(.b-sweep-clip):not(.b-glow-rim) { position: relative; z-index: 2; }
 .bubble-bg {
@@ -1758,12 +1801,13 @@ html, body {
   position: absolute; inset: 0; overflow: hidden; pointer-events: none; z-index: 3; border-radius: 14px;
 }
 .b-sweep {
-  position: absolute; top: -15%; bottom: -15%; width: 96px;
+  position: absolute; left: 0; top: -15%; bottom: -15%; width: 96px;
   background: linear-gradient(105deg, transparent 0%, rgba(255, 226, 138, 0.30) 50%, transparent 100%);
-  transform: skewX(-16deg); opacity: 0;
+  transform: translate3d(-96px, 0, 0) skewX(-16deg); opacity: 0;
+  will-change: transform, opacity;
 }
 .b-lvl {
-  flex-shrink: 0; font-size: 18px; font-weight: 900; font-variant-numeric: tabular-nums;
+  flex-shrink: 0; font-size: 16px; font-weight: 900; font-variant-numeric: tabular-nums;
   letter-spacing: 0.03em; color: #7ae4ff;
   text-shadow: 0 2px 5px rgba(0, 0, 0, 0.96), 0 0 10px rgba(0, 0, 0, 0.78);
 }
@@ -1771,7 +1815,7 @@ html, body {
 .lvl-mid { color: #40d0ff; }
 .lvl-high { color: #7ae4ff; }
 .b-nation {
-  flex-shrink: 0; font-size: 19px; font-weight: 800;
+  flex-shrink: 0; font-size: 17px; font-weight: 800;
   text-shadow: 0 2px 5px rgba(0, 0, 0, 0.96), 0 0 10px rgba(0, 0, 0, 0.78);
 }
 .nation-cn .b-nation { color: #40d4ff; }
@@ -1781,18 +1825,18 @@ html, body {
 .nation-kr .b-nation { color: #a8c6ff; }
 .nation-sys .b-nation { color: #ffd978; }
 .b-user {
-  flex-shrink: 0; color: #96e4ff; font-size: 21px; font-weight: 800;
+  flex-shrink: 0; color: #96e4ff; font-size: 19px; font-weight: 800;
   text-shadow: 0 2px 5px rgba(0, 0, 0, 0.96), 0 0 10px rgba(0, 0, 0, 0.78);
 }
 .b-msg {
-  color: #ffffff; font-size: 26px; font-weight: 700;
+  color: #ffffff; font-size: 23px; font-weight: 700;
   text-shadow: 0 2px 6px rgba(0, 0, 0, 0.98), 0 0 12px rgba(0, 10, 22, 0.85);
 }
 .b-sub {
-  margin-left: 4px; font-size: 20px; font-weight: 700; color: rgba(164, 232, 255, 0.92);
+  margin-left: 4px; font-size: 18px; font-weight: 700; color: rgba(164, 232, 255, 0.92);
   text-shadow: 0 2px 5px rgba(0, 0, 0, 0.96);
 }
-.bubble.voice-vip { padding: 9.5px 52px 9.5px 18px; }
+.bubble.voice-vip { padding: 7.5px 44px 7.5px 15px; }
 .bubble.voice-vip .bubble-bg {
   background: linear-gradient(90deg, rgba(38, 24, 6, 0.22) 0%, rgba(20, 14, 4, 0.08) 62%, transparent 96%);
 }
@@ -1804,14 +1848,14 @@ html, body {
 }
 .bubble.voice-vip .b-glow-rim { background: rgba(255, 220, 118, 0.92); filter: blur(5.5px); }
 .bubble.voice-vip .b-lvl {
-  padding: 2px 10px;
+  padding: 2px 9px;
   background: linear-gradient(90deg, #f5b82e, #ffdf73);
   border-radius: 5px; color: #241400; font-weight: 900; text-shadow: none;
 }
 .bubble.voice-vip .b-nation { color: #ffde82; }
-.bubble.voice-vip .b-user { color: #ffd466; font-size: 22px; font-weight: 900; }
+.bubble.voice-vip .b-user { color: #ffd466; font-size: 20px; font-weight: 900; }
 .bubble.voice-vip .b-msg {
-  color: #fffdf5; font-size: 27px; font-weight: 800;
+  color: #fffdf5; font-size: 24px; font-weight: 800;
   text-shadow: 0 2px 7px rgba(0, 0, 0, 0.98), 0 0 12px rgba(24, 14, 0, 0.70);
 }
 .post-speaker { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 22px; flex-shrink: 0; }
@@ -2139,11 +2183,11 @@ const winEls = TIMELINE_CFG.windows.map(w => {
 // Fine champagne-gold motes strictly along the outer bottom edge of speaking VIP cards (never over text!)
 const gmRng = makeRng(T.particleSeed + 313);
 const GOLD_RIM_MOTES = Array.from({ length: 14 }, () => ({
-  ox: 56 + gmRng() * 680,
-  oyOffset: (gmRng() - 0.5) * 8,
-  vx: 22 + gmRng() * 30,
-  vy: 8 + gmRng() * 14,
-  r: 1.3 + gmRng() * 1.6,
+  oxRatio: 0.06 + gmRng() * 0.84,
+  oyOffset: 1 + gmRng() * 4,
+  vx: 16 + gmRng() * 24,
+  vy: 2 + gmRng() * 5,
+  r: 1.3 + gmRng() * 1.5,
   phase: gmRng() * Math.PI * 2,
 }));
 
@@ -2178,6 +2222,20 @@ const FLOAT_REACTIONS = TIMELINE_CFG.showLikes
   : [];
 
 let lastFrameSig = '';
+let lastTempText = tempTxtEl.textContent;
+let lastHasTemp = Boolean(lastTempText);
+let lastViewerText = viewerVal.textContent;
+let lastLikesText = likesCountText ? likesCountText.textContent : '';
+const geom = {
+  globeBaseX: ${W - 540},
+  globeBaseY: ${isVertical ? 270 : 66},
+  heartBaseX: ${W - (isVertical ? 226 : 128)},
+  heartBaseY: ${H - (isVertical ? 440 : 118)},
+  vpBottomY: ${H - danmakuBottom},
+  vpTopY: ${H - danmakuBottom - danmakuViewportH},
+  vpLeftX: ${danmakuLeft},
+};
+
 function ensureFrames(force = false) {
   const sig = \`\${livePlate.offsetWidth}x\${livePlate.offsetHeight}|\${telPlate.offsetWidth}x\${telPlate.offsetHeight}\`;
   if (!force && sig === lastFrameSig) return;
@@ -2194,15 +2252,139 @@ function ensureFrames(force = false) {
   syncOctPlateFrame(telPlate, telFrameSvg, { ...common, id: 'tp', slantSide: 'left' });
 }
 
-// Outer 16% edges only: keep center 72%+ completely clean and free of particles
+function measureStaticGeometry() {
+  const layerRect = liveLayer.getBoundingClientRect();
+  const prevTelTf = telPlate.style.transform;
+  telPlate.style.transform = 'translate3d(0px, 0, 0)';
+  const gr = globeSlot.getBoundingClientRect();
+  if (gr.width > 10 && gr.height > 10) {
+    geom.globeBaseX = gr.left - layerRect.left + gr.width * 0.5;
+    geom.globeBaseY = gr.top - layerRect.top + gr.height * 0.5;
+  }
+  telPlate.style.transform = prevTelTf;
+
+  if (TIMELINE_CFG.showLikes && likesDock && likeHoloBox) {
+    const prevDockTf = likesDock.style.transform;
+    const prevBoxTf = likeHoloBox.style.transform;
+    likesDock.style.transform = 'none';
+    likeHoloBox.style.transform = 'none';
+    const hr = likeHoloBox.getBoundingClientRect();
+    if (hr.width > 10 && hr.height > 10) {
+      geom.heartBaseX = hr.left - layerRect.left + hr.width * 0.5;
+      geom.heartBaseY = hr.top - layerRect.top + hr.height * 0.5;
+    }
+    likesDock.style.transform = prevDockTf;
+    likeHoloBox.style.transform = prevBoxTf;
+  }
+
+  const prevDmTf = danmakuStage.style.transform;
+  danmakuStage.style.transform = 'none';
+  const vr = viewport.getBoundingClientRect();
+  if (vr.height > 10 && vr.width > 10) {
+    geom.vpBottomY = vr.bottom - layerRect.top;
+    geom.vpTopY = vr.top - layerRect.top;
+    geom.vpLeftX = vr.left - layerRect.left;
+  }
+  for (const g of winEls) {
+    for (const item of g.list) {
+      if (!item.c.voiceVip) continue;
+      const prevElTf = item.el.style.transform;
+      item.el.style.transform = 'none';
+      const bw = item.el.offsetWidth;
+      if (bw > 10) item.cachedWidth = bw;
+      item.el.style.transform = prevElTf;
+    }
+  }
+  danmakuStage.style.transform = prevDmTf;
+}
+
+function lockStablePlateWidths() {
+  // Lock #tempTxt width to max across global & all window tempText values so telPlate never resizes across windows
+  const tempCandidates = new Set();
+  if (TIMELINE_CFG.tempText) tempCandidates.add(String(TIMELINE_CFG.tempText));
+  for (const g of winEls) {
+    if (g.w.tempText) tempCandidates.add(String(g.w.tempText));
+  }
+  if (tempCandidates.size > 0) {
+    const prevText = tempTxtEl.textContent;
+    const prevDisp = tempTxtEl.style.display;
+    tempTxtEl.style.width = 'auto';
+    tempTxtEl.style.display = 'inline-block';
+    let maxTempW = 0;
+    for (const cand of tempCandidates) {
+      tempTxtEl.textContent = cand;
+      const wPx = tempTxtEl.offsetWidth + 1;
+      if (wPx > maxTempW) maxTempW = wPx;
+    }
+    tempTxtEl.textContent = prevText;
+    tempTxtEl.style.width = maxTempW > 0 ? \`\${maxTempW}px\` : '';
+    tempTxtEl.style.display = prevDisp;
+  }
+
+  // Lock #viewerVal width so livePlate never shifts when viewer counter ticks
+  const viewerCandidates = new Set([viewerVal.textContent || '1.28亿']);
+  for (const g of winEls) {
+    const baseYi = Number(g.w.baseYi ?? 1.28);
+    const dur = Math.max(0, Number(g.w.end) - Number(g.w.start));
+    const s0 = \`\${baseYi.toFixed(2)}亿\`;
+    const s1 = \`\${(baseYi + dur * 0.004).toFixed(2)}亿\`;
+    viewerCandidates.add(s0);
+    viewerCandidates.add(s1);
+    viewerCandidates.add(s1.replace(/\\d/g, '8'));
+  }
+  const prevViewer = viewerVal.textContent;
+  viewerVal.style.width = 'auto';
+  let maxViewerW = 0;
+  for (const cand of viewerCandidates) {
+    viewerVal.textContent = cand;
+    const wPx = viewerVal.offsetWidth + 1;
+    if (wPx > maxViewerW) maxViewerW = wPx;
+  }
+  viewerVal.textContent = prevViewer;
+  if (maxViewerW > 0) viewerVal.style.width = \`\${maxViewerW}px\`;
+
+  // Lock #likesCountText width so bottom-right pill never shifts
+  if (TIMELINE_CFG.showLikes && likesCountText) {
+    const likesCandidates = new Set([likesCountText.textContent || '842.6万']);
+    let accSec = 0;
+    for (const g of winEls) {
+      const dur = Math.max(0, Number(g.w.end) - Number(g.w.start));
+      const baseL = Number.isFinite(Number(g.w.baseLikesWan)) ? Number(g.w.baseLikesWan) : TIMELINE_CFG.baseLikesWan;
+      const sEnd = \`\${(baseL + (accSec + dur) * 4.8).toFixed(1)}万\`;
+      likesCandidates.add(sEnd);
+      likesCandidates.add(sEnd.replace(/\\d/g, '8'));
+      accSec += dur;
+    }
+    const prevLikes = likesCountText.textContent;
+    likesCountText.style.display = 'inline-block';
+    likesCountText.style.textAlign = 'center';
+    likesCountText.style.width = 'auto';
+    let maxLikesW = 0;
+    for (const cand of likesCandidates) {
+      likesCountText.textContent = cand;
+      const wPx = likesCountText.offsetWidth + 1;
+      if (wPx > maxLikesW) maxLikesW = wPx;
+    }
+    likesCountText.textContent = prevLikes;
+    if (maxLikesW > 0) likesCountText.style.width = \`\${maxLikesW}px\`;
+  }
+}
+
+function initStableLayoutAndGeometry(force = false) {
+  lockStablePlateWidths();
+  ensureFrames(force);
+  measureStaticGeometry();
+}
+
+// Outer 16% edges strictly below top HUD plates (y>=160px after dust spanH rise; never crosses livePlate/telPlate!)
 const LIVE_ZONES = ${isVertical
   ? `[
-  { x: 16, y: 150, w: ${Math.min(200, Math.round(W * 0.16))}, h: ${H - 300} },
-  { x: ${W - 16 - Math.min(200, Math.round(W * 0.16))}, y: 150, w: ${Math.min(200, Math.round(W * 0.16))}, h: ${H - 300} },
+  { x: 16, y: 340, w: ${Math.min(200, Math.round(W * 0.16))}, h: ${Math.max(300, H - 560)} },
+  { x: ${W - 16 - Math.min(200, Math.round(W * 0.16))}, y: 340, w: ${Math.min(200, Math.round(W * 0.16))}, h: ${Math.max(300, H - 560)} },
 ]`
   : `[
-  { x: 16, y: 80, w: 250, h: 920 },
-  { x: 1654, y: 80, w: 250, h: 920 },
+  { x: 16, y: 220, w: 220, h: 660 },
+  { x: 1684, y: 220, w: 220, h: 660 },
 ]`};
 const paintParticles = createHudParticleSystem({
   seed: T.particleSeed,
@@ -2255,7 +2437,7 @@ const threeReady = initThreeHudEngine(threeCanvas, {
     'float sphereArc(vec3 n, float signZ, vec3 mv, float off, vec2 p, float R, float nz) {',
     '  vec2 grad = (mv.xy - mv.z * signZ * (p / (R * max(0.24, nz)))) / R;',
     '  float distPx = abs(dot(n, mv) - off) / max(0.0001, length(grad));',
-    '  return 1.0 - smoothstep(0.32, 1.10, distPx);',
+    '  return 1.0 - smoothstep(0.45, 1.45, distPx);',
     '}',
     'float evalGrid(vec3 n, float signZ, vec2 p, float R, float nz, float t) {',
     '  vec3 m1 = planetToView(vec3(1.0, 0.0, 0.0), t);',
@@ -2291,37 +2473,32 @@ const threeReady = initThreeHudEngine(threeCanvas, {
     '  float gridBack = evalGrid(nBack, -1.0, p, R, nz, uTime) * sphereMask;',
     '  float fresnel = pow(clamp(1.0 - nz, 0.0, 1.0), 2.5) * sphereMask;',
     '  float rimLine = (1.0 - smoothstep(0.35, 1.15, abs(r - R))) * 0.92;',
-    '  // Surface telemetry nodes rotating on front hemisphere',
-    '  vec3 np1 = planetToView(normalize(vec3(0.55, 0.48, 0.68)), uTime);',
-    '  vec3 np2 = planetToView(normalize(vec3(-0.62, -0.34, 0.71)), uTime);',
-    '  float nodeVis1 = smoothstep(0.12, 0.35, np1.z);',
-    '  float nodeVis2 = smoothstep(0.12, 0.35, np2.z);',
-    '  float nd1 = (1.0 - smoothstep(0.6, 2.2, length(p - np1.xy * R))) * nodeVis1;',
-    '  float nd2 = (1.0 - smoothstep(0.6, 2.0, length(p - np2.xy * R))) * nodeVis2;',
-    '  float surfNodes = max(nd1, nd2) * sphereMask;',
+    '  // Surface telemetry nodes disabled (eliminates sub-pixel white blinking at 540p preview scale)',
+    '  float surfNodes = 0.0;',
     '  // Primary tilted orbit (inc=1.18 -> b=a*cos(inc) ~ 7.38, roll=-0.44 rad)',
     '  float a1 = 19.4, b1 = 7.38, roll1 = -0.44;',
     '  vec2 rp1 = rot2(p, -roll1);',
     '  float dRing1 = ellipseDist(rp1, a1, b1);',
-    '  float occ1 = rp1.y > 0.0 ? (1.0 - sphereMask * 0.88) : 1.0;',
-    '  float ring1Base = (1.0 - smoothstep(0.32, 1.18, dRing1)) * occ1;',
-    '  float ring1Glow = exp(-dRing1 * dRing1 / 3.8) * (rp1.y > 0.0 ? (1.0 - sphereMask * 0.85) : 1.0);',
+    '  float occ1 = mix(1.0, 1.0 - sphereMask * 0.88, smoothstep(-0.6, 0.8, rp1.y));',
+    '  float ring1Base = (1.0 - smoothstep(0.40, 1.40, dRing1)) * occ1;',
+    '  float ring1Glow = exp(-dRing1 * dRing1 / 3.8) * mix(1.0, 1.0 - sphereMask * 0.85, smoothstep(-0.6, 0.8, rp1.y));',
     '  // Secondary delicate counter-orbit',
     '  float a2 = 16.6, b2 = 7.82, roll2 = 0.52;',
     '  vec2 rp2 = rot2(p, -roll2);',
     '  float dRing2 = ellipseDist(rp2, a2, b2);',
-    '  float occ2 = rp2.y > 0.0 ? (1.0 - sphereMask * 0.90) : 1.0;',
-    '  float ring2Base = (1.0 - smoothstep(0.28, 1.02, dRing2)) * occ2 * 0.42;',
+    '  float occ2 = mix(1.0, 1.0 - sphereMask * 0.90, smoothstep(-0.6, 0.8, rp2.y));',
+    '  float ring2Base = (1.0 - smoothstep(0.36, 1.24, dRing2)) * occ2 * 0.42;',
     '  float ring2Glow = exp(-dRing2 * dRing2 / 3.2) * occ2 * 0.34;',
-    '  // Orbiting satellite + 4-point star flare',
+    '  // Orbiting satellite (smooth limb occlusion + restrained glow, zero strobe spikes)',
     '  float satAng = uTime * 1.25 + 0.9;',
     '  vec2 satRp = vec2(a1 * cos(satAng), b1 * sin(satAng));',
-    '  float satBack = (satRp.y > 0.0 && length(satRp) < R) ? 0.15 : 1.0;',
+    '  float satBackMask = smoothstep(-0.8, 1.4, satRp.y) * smoothstep(R + 1.4, R - 1.4, length(satRp));',
+    '  float satBack = mix(1.0, 0.22, satBackMask);',
     '  vec2 ds = rp1 - satRp;',
     '  float dSat = length(ds);',
-    '  float satCore = (1.0 - smoothstep(0.45, 1.95, dSat)) * satBack;',
-    '  float starCross = (exp(-abs(ds.x) * 1.15) * exp(-abs(ds.y) * 0.28) + exp(-abs(ds.y) * 1.15) * exp(-abs(ds.x) * 0.28)) * 0.65;',
-    '  float satHalo = (exp(-dSat * dSat / 6.2) * 0.68 + starCross) * satBack;',
+    '  float satCore = (1.0 - smoothstep(0.60, 2.20, dSat)) * satBack * 0.88;',
+    '  float starCross = (exp(-abs(ds.x) * 0.85) * exp(-abs(ds.y) * 0.42) + exp(-abs(ds.y) * 0.85) * exp(-abs(ds.x) * 0.42)) * 0.24;',
+    '  float satHalo = (exp(-dSat * dSat / 7.0) * 0.45 + starCross) * satBack;',
     '  if (uPass < 0.5) {',
     '    // Base pass: deep-sapphire glass planet + crisp lat/lon + rim + depth-occluded orbit',
     '    vec3 glassCol = mix(vec3(0.024, 0.094, 0.220), vec3(0.055, 0.275, 0.560), 0.35 + 0.65 * fresnel);',
@@ -2417,34 +2594,79 @@ const threeReady = initThreeHudEngine(threeCanvas, {
   }
 });
 
-const ROW_STEP = 68;
+const ROW_STEP = ${danmakuRowStep};
+// Steady calm telemetry indicators locked once at init (zero 24fps dirtying of #telPlate!)
+sigBars.forEach(barEl => { barEl.style.opacity = '0.96'; });
+linkDot.style.opacity = '0.95';
+liveCollapseLine.style.opacity = '0';
+telCollapseLine.style.opacity = '0';
+
+let wasActive = true;
+let fxDirty = true;
+let lastLayerOp = '';
+let lastCornerSig = '';
+let lastLivePlateOp = '';
+let lastLivePlateTf = '';
+let lastLiveIndOp = '';
+let lastLiveCntOp = '';
+let lastTelPlateOp = '';
+let lastTelPlateTf = '';
+let lastTelIndOp = '';
+let lastTelCntOp = '';
+let lastDmOp = '';
+let lastDmTf = '';
+
+initStableLayoutAndGeometry(true);
 const fontReady = document.fonts.load('700 26px VerifiedNotoSC').then(() => {
   lastFrameSig = '';
-  ensureFrames(true);
+  initStableLayoutAndGeometry(true);
 });
 
 window.film = {
   duration: TIMELINE_CFG.duration,
+  width: ${W},
+  height: ${H},
   ready: Promise.all([fontReady, threeReady]),
   frame(t) {
-    ensureFrames();
     let activeGroup = null;
     for (const g of winEls) {
       if (t >= g.w.start - 1e-5 && t < g.w.end - 1e-5) { activeGroup = g; break; }
     }
 
     if (!activeGroup) {
-      liveLayer.style.opacity = '0';
-      if (threeCtx) {
-        if (globeRig) { globeRig.globeBase.visible = false; globeRig.globeGlow.visible = false; }
-        if (heartRig) { heartRig.heartBaseRoot.visible = false; heartRig.heartGlowRoot.visible = false; }
-        threeCtx.renderFrame(t, 0, []);
+      if (wasActive) {
+        wasActive = false;
+        lastLayerOp = '0';
+        liveLayer.style.opacity = '0';
+        if (threeCtx) {
+          if (globeRig) { globeRig.globeBase.visible = false; globeRig.globeGlow.visible = false; }
+          if (heartRig) { heartRig.heartBaseRoot.visible = false; heartRig.heartGlowRoot.visible = false; }
+          threeCtx.renderFrame(t, 0, []);
+        }
+        if (RENDER_PASS !== 'base' && fxDirty) {
+          fxCtx.clearRect(0, 0, ${W}, ${H});
+          fxDirty = false;
+        }
       }
-      if (RENDER_PASS !== 'base') fxCtx.clearRect(0, 0, ${W}, ${H});
       return;
     }
 
     const w = activeGroup.w;
+    // Update window-level tempText BEFORE transforms; only rebuild SVG/geometry if visibility actually toggled
+    const nextTempText = w.tempText ?? TIMELINE_CFG.tempText ?? '';
+    const nextHasTemp = Boolean(nextTempText);
+    if (nextTempText !== lastTempText) {
+      lastTempText = nextTempText;
+      tempTxtEl.textContent = nextTempText;
+    }
+    if (nextHasTemp !== lastHasTemp) {
+      lastHasTemp = nextHasTemp;
+      tempTxtEl.style.display = nextHasTemp ? 'inline-block' : 'none';
+      tempSepEl.style.display = nextHasTemp ? '' : 'none';
+      ensureFrames(true);
+      measureStaticGeometry();
+    }
+
     const lc = computeLifecycle(t, w.start, w.end, {
       fps: TIMELINE_CFG.fps,
       scanFrames: T.entryScanFrames,
@@ -2452,18 +2674,28 @@ window.film = {
       collapseDur: T.collapseDurationSec,
       skipExpand: Boolean(w.skipExpand),
       skipCollapse: Boolean(w.skipCollapse),
+      disableFlicker: true,
+      smoothExit: true,
     });
 
     if (!lc.active) {
-      liveLayer.style.opacity = '0';
-      if (threeCtx) {
-        if (globeRig) { globeRig.globeBase.visible = false; globeRig.globeGlow.visible = false; }
-        if (heartRig) { heartRig.heartBaseRoot.visible = false; heartRig.heartGlowRoot.visible = false; }
-        threeCtx.renderFrame(t, 0, []);
+      if (wasActive) {
+        wasActive = false;
+        lastLayerOp = '0';
+        liveLayer.style.opacity = '0';
+        if (threeCtx) {
+          if (globeRig) { globeRig.globeBase.visible = false; globeRig.globeGlow.visible = false; }
+          if (heartRig) { heartRig.heartBaseRoot.visible = false; heartRig.heartGlowRoot.visible = false; }
+          threeCtx.renderFrame(t, 0, []);
+        }
+        if (RENDER_PASS !== 'base' && fxDirty) {
+          fxCtx.clearRect(0, 0, ${W}, ${H});
+          fxDirty = false;
+        }
       }
-      if (RENDER_PASS !== 'base') fxCtx.clearRect(0, 0, ${W}, ${H});
       return;
     }
+    wasActive = true;
 
     // soloDimWindows: smoothly dim HUD during protagonist dialogue/inner voice without collapsing
     let dimMul = 1;
@@ -2478,47 +2710,51 @@ window.film = {
       }
     }
 
-    liveLayer.style.opacity = dimMul.toFixed(3);
-
-    // 4 Corner Brackets glide smoothly (zero center scan hairline!)
-    const dtIn = t - w.start;
-    const dtOut = w.end - t;
-    const cExpand = w.skipExpand ? 1 : easeOutBack(clamp01(dtIn / 0.30));
-    const cCollapse = w.skipCollapse ? 0 : easeInCubic(clamp01((T.collapseDurationSec - dtOut) / T.collapseDurationSec));
-    const cOp = (w.skipExpand ? 1 : clamp01(dtIn / 0.12)) * (w.skipCollapse ? 1 : (1 - clamp01((T.collapseDurationSec - dtOut) / 0.12)));
-    const gatherX = (1 - cExpand) * 140 + cCollapse * 165;
-    const gatherY = (1 - cExpand) * 84 + cCollapse * 96;
-    for (const c of corners) {
-      c.el.style.opacity = cOp.toFixed(3);
-      c.el.style.transform = \`translate(\${(-c.dx * gatherX).toFixed(1)}px, \${(-c.dy * gatherY).toFixed(1)}px)\`;
+    const nextLayerOp = dimMul.toFixed(3);
+    if (nextLayerOp !== lastLayerOp) {
+      lastLayerOp = nextLayerOp;
+      liveLayer.style.opacity = nextLayerOp;
     }
 
-    // Top plates with subtle 1.8deg holographic visor tilt + clean slide expand/collapse
+    // 4 Corner Brackets glide gently from slightly outward into locked corners (zero overshoot / never crosses plates)
+    const dtIn = t - w.start;
+    const dtOut = w.end - t;
+    const cExpand = w.skipExpand ? 1 : easeDamped(clamp01(dtIn / 0.26));
+    const cCollapse = w.skipCollapse ? 0 : easeInCubic(clamp01((T.collapseDurationSec - dtOut) / T.collapseDurationSec));
+    const cOp = lc.plateOp;
+    const gatherX = (1 - cExpand) * 16 + cCollapse * 16;
+    const gatherY = (1 - cExpand) * 10 + cCollapse * 10;
+    const nextCornerSig = \`\${cOp.toFixed(3)}|\${gatherX.toFixed(1)}|\${gatherY.toFixed(1)}\`;
+    if (nextCornerSig !== lastCornerSig) {
+      lastCornerSig = nextCornerSig;
+      const cOpStr = cOp.toFixed(3);
+      for (const c of corners) {
+        c.el.style.opacity = cOpStr;
+        c.el.style.transform = \`translate(\${(c.dx * gatherX).toFixed(1)}px, \${(c.dy * gatherY).toFixed(1)}px)\`;
+      }
+    }
+
+    // Top plates: pure 2D synchronized slide with change-guards (zero 3D rotateY/preserve-3d GPU MPO conflict!)
     const pCollapse = w.skipCollapse ? 0 : easeInCubic(clamp01((T.collapseDurationSec - dtOut) / T.collapseDurationSec));
     const pExpand = w.skipExpand ? 1 : easeDamped(clamp01(dtIn / 0.26));
-    const shiftL = (1 - pExpand) * -28 - pCollapse * 22;
-    const shiftR = (1 - pExpand) * 28 + pCollapse * 22;
+    const shiftL = (1 - pExpand) * -16 - pCollapse * 16;
+    const shiftR = (1 - pExpand) * 16 + pCollapse * 16;
 
-    livePlate.style.opacity = lc.plateOp.toFixed(3);
-    livePlate.style.transform = \`translate3d(\${shiftL.toFixed(1)}px, 0, 0) rotateY(\${T.tiltYDeg.toFixed(2)}deg) scale(\${lc.scaleX.toFixed(3)}, \${lc.scaleY.toFixed(3)})\`;
-    liveIndicator.style.opacity = lc.indicatorOp.toFixed(3);
-    liveContent.style.opacity = lc.contentOp.toFixed(3);
-    liveCollapseLine.style.opacity = lc.collapseLineOp.toFixed(3);
-    liveCollapseLine.style.transform = \`scaleX(\${lc.collapseLineScaleX.toFixed(3)})\`;
+    const plateOpStr = lc.plateOp.toFixed(3);
+    const indOpStr = lc.indicatorOp.toFixed(3);
+    const cntOpStr = lc.contentOp.toFixed(3);
+    const nextLiveTf = \`translate3d(\${shiftL.toFixed(1)}px, 0, 0)\`;
+    const nextTelTf = \`translate3d(\${shiftR.toFixed(1)}px, 0, 0)\`;
 
-    telPlate.style.opacity = lc.plateOp.toFixed(3);
-    telPlate.style.transform = \`translate3d(\${shiftR.toFixed(1)}px, 0, 0) rotateY(\${(-T.tiltYDeg).toFixed(2)}deg) scale(\${lc.scaleX.toFixed(3)}, \${lc.scaleY.toFixed(3)})\`;
-    telIndicator.style.opacity = lc.indicatorOp.toFixed(3);
-    telContent.style.opacity = lc.contentOp.toFixed(3);
-    telCollapseLine.style.opacity = lc.collapseLineOp.toFixed(3);
-    telCollapseLine.style.transform = \`scaleX(\${lc.collapseLineScaleX.toFixed(3)})\`;
+    if (plateOpStr !== lastLivePlateOp) { lastLivePlateOp = plateOpStr; livePlate.style.opacity = plateOpStr; }
+    if (nextLiveTf !== lastLivePlateTf) { lastLivePlateTf = nextLiveTf; livePlate.style.transform = nextLiveTf; }
+    if (indOpStr !== lastLiveIndOp) { lastLiveIndOp = indOpStr; liveIndicator.style.opacity = indOpStr; }
+    if (cntOpStr !== lastLiveCntOp) { lastLiveCntOp = cntOpStr; liveContent.style.opacity = cntOpStr; }
 
-    const sigPhase = (t * 2.4) % 4;
-    sigBars.forEach((barEl, idx) => {
-      const dist = Math.abs(sigPhase - idx);
-      barEl.style.opacity = (0.64 + 0.36 * Math.max(0, 1 - dist)).toFixed(2);
-    });
-    linkDot.style.opacity = (0.68 + 0.32 * Math.sin(t * 4.5)).toFixed(2);
+    if (plateOpStr !== lastTelPlateOp) { lastTelPlateOp = plateOpStr; telPlate.style.opacity = plateOpStr; }
+    if (nextTelTf !== lastTelPlateTf) { lastTelPlateTf = nextTelTf; telPlate.style.transform = nextTelTf; }
+    if (indOpStr !== lastTelIndOp) { lastTelIndOp = indOpStr; telIndicator.style.opacity = indOpStr; }
+    if (cntOpStr !== lastTelCntOp) { lastTelCntOp = cntOpStr; telContent.style.opacity = cntOpStr; }
 
     const orbCycle = (t % 1.45) / 1.45;
     if (orbCycle < 0.78) {
@@ -2531,19 +2767,23 @@ window.film = {
     if (liveOrbGlow) {
       liveOrbGlow.style.opacity = (0.72 + 0.28 * Math.sin(orbCycle * Math.PI * 2 + 0.4)).toFixed(2);
     }
-    eqs[0].style.height = (5 + Math.abs(Math.sin(t * 8.4)) * 13).toFixed(1) + 'px';
-    eqs[1].style.height = (6 + Math.abs(Math.cos(t * 10.6 + 1.0)) * 12).toFixed(1) + 'px';
-    eqs[2].style.height = (4 + Math.abs(Math.sin(t * 12.2 + 2.2)) * 14).toFixed(1) + 'px';
-    eqs[3].style.height = (5 + Math.abs(Math.cos(t * 9.5 + 0.5)) * 12).toFixed(1) + 'px';
+    // Pure compositor scaleY animation (zero per-frame layout reflow)
+    eqs[0].style.transform = \`scaleY(\${((5 + Math.abs(Math.sin(t * 8.4)) * 13) / 18).toFixed(3)})\`;
+    eqs[1].style.transform = \`scaleY(\${((6 + Math.abs(Math.cos(t * 10.6 + 1.0)) * 12) / 18).toFixed(3)})\`;
+    eqs[2].style.transform = \`scaleY(\${((4 + Math.abs(Math.sin(t * 12.2 + 2.2)) * 14) / 18).toFixed(3)})\`;
+    eqs[3].style.transform = \`scaleY(\${((5 + Math.abs(Math.cos(t * 9.5 + 0.5)) * 12) / 18).toFixed(3)})\`;
 
-    const dmScaleY = Math.max(0.05, lc.plateOp * lc.scaleY);
-    danmakuStage.style.opacity = lc.plateOp.toFixed(3);
-    danmakuStage.style.transform = \`translateY(\${((1 - lc.plateOp) * 20).toFixed(1)}px) scaleY(\${dmScaleY.toFixed(3)})\`;
+    const dmShiftY = (1 - lc.plateOp) * 20;
+    const nextDmTf = \`translate3d(0, \${dmShiftY.toFixed(1)}px, 0)\`;
+    if (plateOpStr !== lastDmOp) { lastDmOp = plateOpStr; danmakuStage.style.opacity = plateOpStr; }
+    if (nextDmTf !== lastDmTf) { lastDmTf = nextDmTf; danmakuStage.style.transform = nextDmTf; }
 
+    let lkShiftY = 0;
     if (TIMELINE_CFG.showLikes) {
       const lkOp = lc.plateOp;
+      lkShiftY = (1 - lkOp) * 20;
       likesDock.style.opacity = lkOp.toFixed(3);
-      likesDock.style.transform = \`translateY(\${((1 - lkOp) * 20).toFixed(1)}px) scale(\${Math.max(0.25, 0.5 + 0.5 * lc.scaleX).toFixed(3)})\`;
+      likesDock.style.transform = \`translate3d(0, \${lkShiftY.toFixed(1)}px, 0)\`;
       let baseLikes = Number(w.baseLikesWan);
       let priorActiveSec = 0;
       if (!Number.isFinite(baseLikes)) {
@@ -2553,7 +2793,11 @@ window.film = {
           priorActiveSec += Math.max(0, Number(gPrev.w.end) - Number(gPrev.w.start));
         }
       }
-      likesCountText.textContent = \`\${(baseLikes + (priorActiveSec + dtIn) * 4.8).toFixed(1)}万\`;
+      const nextLikesText = \`\${(baseLikes + (priorActiveSec + dtIn) * 4.8).toFixed(1)}万\`;
+      if (nextLikesText !== lastLikesText) {
+        lastLikesText = nextLikesText;
+        likesCountText.textContent = nextLikesText;
+      }
       const tapCycle = (t % 0.38) / 0.38;
       const btnScale = tapCycle < 0.32 ? (1 + 0.11 * Math.sin((tapCycle / 0.32) * Math.PI)) : 1;
       likeHoloBox.style.transform = \`scale(\${btnScale.toFixed(3)})\`;
@@ -2576,25 +2820,22 @@ window.film = {
       }
     }
 
-    if (RENDER_PASS !== 'base') fxCtx.clearRect(0, 0, ${W}, ${H});
+    if (RENDER_PASS !== 'base' && fxDirty) {
+      fxCtx.clearRect(0, 0, ${W}, ${H});
+      fxDirty = false;
+    }
 
     for (const g of winEls) {
       if (g !== activeGroup) {
         for (const item of g.list) item.el.style.opacity = '0';
         continue;
       }
-      const nextTempText = g.w.tempText ?? TIMELINE_CFG.tempText ?? '';
-      if (tempTxtEl.textContent !== nextTempText) {
-        tempTxtEl.textContent = nextTempText;
-        tempTxtEl.style.display = nextTempText ? '' : 'none';
-        tempSepEl.style.display = nextTempText ? '' : 'none';
-        ensureFrames();
-      } else {
-        tempTxtEl.style.display = nextTempText ? '' : 'none';
-        tempSepEl.style.display = nextTempText ? '' : 'none';
-      }
       const baseYi = Number(g.w.baseYi ?? 1.28);
-      viewerVal.textContent = \`\${(baseYi + (t - g.w.start) * 0.004).toFixed(2)}亿\`;
+      const nextViewerText = \`\${(baseYi + (t - g.w.start) * 0.004).toFixed(2)}亿\`;
+      if (nextViewerText !== lastViewerText) {
+        lastViewerText = nextViewerText;
+        viewerVal.textContent = nextViewerText;
+      }
       const act = g.list.map(item => {
         const dt = t - Number(item.c.at || 0);
         const inWindow = dt >= 0 && t < Number(item.c.end ?? g.w.end);
@@ -2615,7 +2856,7 @@ window.film = {
             if (cur.dt >= 0 && cur.dt < 0.74) {
               const swP = cur.dt / 0.74;
               cur.item.sw.style.opacity = (Math.sin(swP * Math.PI) * 0.94).toFixed(3);
-              cur.item.sw.style.left = (-96 + swP * 860).toFixed(1) + 'px';
+              cur.item.sw.style.transform = \`translate3d(\${(-96 + swP * 860).toFixed(1)}px, 0, 0) skewX(-16deg)\`;
             } else {
               cur.item.sw.style.opacity = '0';
             }
@@ -2627,27 +2868,37 @@ window.film = {
           }
           const speakDur = Number(cur.item.c.voiceDur ?? cur.item.c.dur ?? 1.8);
           const isSpeaking = cur.dt >= 0.04 && cur.dt <= speakDur + 0.04;
-          cur.item.el.style.boxShadow = isSpeaking ? '0 0 20px rgba(255, 206, 84, 0.28)' : 'none';
+          if (cur.item.lastSpeaking !== isSpeaking) {
+            cur.item.lastSpeaking = isSpeaking;
+            cur.item.el.style.boxShadow = isSpeaking ? '0 0 20px rgba(255, 206, 84, 0.28)' : 'none';
+          }
 
-          // GOLD_RIM_MOTES strictly along the outer bottom edge of active VIP card
+          // GOLD_RIM_MOTES strictly along outer bottom edge of active VIP card (zero per-frame reflow!)
           if (RENDER_PASS !== 'base' && cur.dt >= 0 && cur.dt < 0.95 && lc.contentOp > 0.2) {
-            const ga = Math.sin((cur.dt / 0.95) * Math.PI) * 0.72 * lc.contentOp * dimMul;
-            const baseCardY = ${H - (isVertical ? 380 : 132)} + y;
-            fxCtx.save();
-            fxCtx.globalCompositeOperation = 'lighter';
-            for (const gm of GOLD_RIM_MOTES) {
-              const gx = gm.ox + gm.vx * cur.dt;
-              const gy = baseCardY + gm.oyOffset + gm.vy * cur.dt + Math.sin(cur.dt * 6 + gm.phase) * 4;
-              const grad = fxCtx.createRadialGradient(gx, gy, 0, gx, gy, gm.r * 2.3);
-              grad.addColorStop(0, \`rgba(255, 250, 224, \${ga.toFixed(3)})\`);
-              grad.addColorStop(0.5, \`rgba(255, 214, 108, \${(ga * 0.65).toFixed(3)})\`);
-              grad.addColorStop(1, 'rgba(255, 214, 108, 0)');
-              fxCtx.fillStyle = grad;
-              fxCtx.beginPath();
-              fxCtx.arc(gx, gy, gm.r * 2.3, 0, Math.PI * 2);
-              fxCtx.fill();
+            const dockBottomY = geom.vpBottomY;
+            const vpTopY = geom.vpTopY;
+            const baseCardY = dockBottomY + dmShiftY + y;
+            if (baseCardY >= vpTopY && baseCardY <= dockBottomY + dmShiftY + 4) {
+              const ga = Math.sin((cur.dt / 0.95) * Math.PI) * 0.72 * lc.contentOp * dimMul;
+              const cardLeft = geom.vpLeftX;
+              const cardWidth = (cur.item.cachedWidth || 680) * sc;
+              fxDirty = true;
+              fxCtx.save();
+              fxCtx.globalCompositeOperation = 'lighter';
+              for (const gm of GOLD_RIM_MOTES) {
+                const gx = Math.min(cardLeft + cardWidth - 6, cardLeft + gm.oxRatio * cardWidth + gm.vx * cur.dt);
+                const gy = baseCardY + gm.oyOffset + gm.vy * cur.dt + Math.sin(cur.dt * 6 + gm.phase) * 2;
+                const grad = fxCtx.createRadialGradient(gx, gy, 0, gx, gy, gm.r * 2.3);
+                grad.addColorStop(0, \`rgba(255, 250, 224, \${ga.toFixed(3)})\`);
+                grad.addColorStop(0.5, \`rgba(255, 214, 108, \${(ga * 0.65).toFixed(3)})\`);
+                grad.addColorStop(1, 'rgba(255, 214, 108, 0)');
+                fxCtx.fillStyle = grad;
+                fxCtx.beginPath();
+                fxCtx.arc(gx, gy, gm.r * 2.3, 0, Math.PI * 2);
+                fxCtx.fill();
+              }
+              fxCtx.restore();
             }
-            fxCtx.restore();
           }
         }
       }
@@ -2655,15 +2906,14 @@ window.film = {
 
     if (threeCtx) {
       if (globeRig) {
-        const gr = globeSlot.getBoundingClientRect();
-        const gx = gr.width > 10 ? (gr.left + gr.width * 0.5) : ${W - 540};
-        const gy = gr.height > 10 ? (gr.top + gr.height * 0.5) : ${isVertical ? 270 : 66};
+        const gx = geom.globeBaseX + shiftR;
+        const gy = geom.globeBaseY;
         const gPos = threeCtx.toWorld(gx, gy, 0);
         const gVis = lc.indicatorOp > 0.01;
         globeRig.globeBase.visible = gVis;
         globeRig.globeGlow.visible = gVis;
         if (gVis) {
-          const gSc = Math.max(0.05, (0.4 + 0.6 * lc.scaleX) * lc.indicatorOp);
+          const gSc = 0.88 + 0.12 * lc.indicatorOp;
           globeRig.globeBase.position.copy(gPos);
           globeRig.globeGlow.position.copy(gPos);
           globeRig.globeBase.scale.setScalar(gSc);
@@ -2676,9 +2926,8 @@ window.film = {
         }
       }
       if (heartRig && TIMELINE_CFG.showLikes) {
-        const rect = likeHoloBox.getBoundingClientRect();
-        const cx = rect.width > 10 ? (rect.left + rect.width * 0.5) : ${W - (isVertical ? 226 : 128)};
-        const cy = rect.height > 10 ? (rect.top + rect.height * 0.5) : ${H - (isVertical ? 440 : 118)};
+        const cx = geom.heartBaseX;
+        const cy = geom.heartBaseY + lkShiftY;
         const pos = threeCtx.toWorld(cx, cy, 0);
         const vis = lc.plateOp > 0.01;
         heartRig.heartBaseRoot.visible = vis;
@@ -2686,7 +2935,7 @@ window.film = {
         if (vis) {
           const tapCycle = (t % 0.38) / 0.38;
           const pulse = tapCycle < 0.32 ? (1 + 0.12 * Math.sin((tapCycle / 0.32) * Math.PI)) : 1;
-          const lifeSc = Math.max(0.08, (0.35 + 0.65 * lc.scaleX) * lc.plateOp);
+          const lifeSc = 0.88 + 0.12 * lc.plateOp;
           heartRig.heartBaseRoot.position.copy(pos);
           heartRig.heartGlowRoot.position.copy(pos);
           heartRig.heartBaseRoot.scale.setScalar(lifeSc);
@@ -2709,6 +2958,7 @@ window.film = {
       }
       threeCtx.renderFrame(t, lc.plateOp * dimMul, []);
     } else if (RENDER_PASS !== 'base') {
+      fxDirty = true;
       paintParticles(fxCtx, t, lc.plateOp * dimMul, []);
     }
   }
@@ -3121,8 +3371,11 @@ const threeReady = initThreeHudEngine(threeCanvas, {
 const fontReady = document.fonts.load('800 30px VerifiedNotoSC').then(() => {
   lastLayoutSig = '';
 });
+let sysWasActive = true;
 window.film = {
   duration: TIMELINE_CFG.duration,
+  width: ${W},
+  height: ${H},
   ready: Promise.all([fontReady, threeReady]),
   frame(t) {
     let active = null;
@@ -3130,12 +3383,15 @@ window.film = {
       if (t >= c.start - 1e-5 && t < c.end - 1e-5) { active = c; break; }
     }
     if (!active) {
-      bar.style.opacity = '0';
-      if (threeCtx) {
-        if (sysRig) { sysRig.sysBaseRoot.visible = sysRig.sysGlowRoot.visible = false; }
-        threeCtx.renderFrame(t, 0, []);
+      if (sysWasActive) {
+        sysWasActive = false;
+        bar.style.opacity = '0';
+        if (threeCtx) {
+          if (sysRig) { sysRig.sysBaseRoot.visible = sysRig.sysGlowRoot.visible = false; }
+          threeCtx.renderFrame(t, 0, []);
+        }
+        if (RENDER_PASS !== 'base') fxCtx.clearRect(0, 0, ${W}, ${H});
       }
-      if (RENDER_PASS !== 'base') fxCtx.clearRect(0, 0, ${W}, ${H});
       return;
     }
 
@@ -3149,14 +3405,18 @@ window.film = {
     });
 
     if (!lc.active) {
-      bar.style.opacity = '0';
-      if (threeCtx) {
-        if (sysRig) { sysRig.sysBaseRoot.visible = sysRig.sysGlowRoot.visible = false; }
-        threeCtx.renderFrame(t, 0, []);
+      if (sysWasActive) {
+        sysWasActive = false;
+        bar.style.opacity = '0';
+        if (threeCtx) {
+          if (sysRig) { sysRig.sysBaseRoot.visible = sysRig.sysGlowRoot.visible = false; }
+          threeCtx.renderFrame(t, 0, []);
+        }
+        if (RENDER_PASS !== 'base') fxCtx.clearRect(0, 0, ${W}, ${H});
       }
-      if (RENDER_PASS !== 'base') fxCtx.clearRect(0, 0, ${W}, ${H});
       return;
     }
+    sysWasActive = true;
 
     const isWarn = active.variant === 'warn';
     bar.classList.toggle('warn', isWarn);
@@ -3270,7 +3530,6 @@ window.film = {
       }
       threeCtx.renderFrame(t, 0, []);
     }
-    if (RENDER_PASS !== 'base') fxCtx.clearRect(0, 0, ${W}, ${H});
   }
 };
 window.film.frame(0);
@@ -3708,8 +3967,12 @@ const fontReady = document.fonts.load('700 28px VerifiedNotoSC').then(() => {
   lastLayoutSig = '';
   syncLocFrame();
 });
+let locWasActive = true;
+if (RENDER_PASS !== 'base') fxCtx.clearRect(0, 0, ${W}, ${H});
 window.film = {
   duration: TIMELINE_CFG.duration,
+  width: ${W},
+  height: ${H},
   ready: Promise.all([fontReady, threeReady]),
   frame(t) {
     let active = null;
@@ -3717,12 +3980,14 @@ window.film = {
       if (t >= c.start - 1e-5 && t < c.end - 1e-5) { active = c; break; }
     }
     if (!active) {
-      badge.style.opacity = '0';
-      if (threeCtx) {
-        if (locRig) { locRig.locBaseRoot.visible = locRig.locGlowRoot.visible = false; }
-        threeCtx.renderFrame(t, 0, []);
+      if (locWasActive) {
+        locWasActive = false;
+        badge.style.opacity = '0';
+        if (threeCtx) {
+          if (locRig) { locRig.locBaseRoot.visible = locRig.locGlowRoot.visible = false; }
+          threeCtx.renderFrame(t, 0, []);
+        }
       }
-      if (RENDER_PASS !== 'base') fxCtx.clearRect(0, 0, ${W}, ${H});
       return;
     }
 
@@ -3736,14 +4001,17 @@ window.film = {
     });
 
     if (!lc.active) {
-      badge.style.opacity = '0';
-      if (threeCtx) {
-        if (locRig) { locRig.locBaseRoot.visible = locRig.locGlowRoot.visible = false; }
-        threeCtx.renderFrame(t, 0, []);
+      if (locWasActive) {
+        locWasActive = false;
+        badge.style.opacity = '0';
+        if (threeCtx) {
+          if (locRig) { locRig.locBaseRoot.visible = locRig.locGlowRoot.visible = false; }
+          threeCtx.renderFrame(t, 0, []);
+        }
       }
-      if (RENDER_PASS !== 'base') fxCtx.clearRect(0, 0, ${W}, ${H});
       return;
     }
+    locWasActive = true;
 
     const kind = inferLocKind(active.text, active.kind);
     const kindFloat = kind === 'time' ? 1.0 : (kind === 'person' ? 2.0 : 0.0);
@@ -3803,7 +4071,6 @@ window.film = {
       }
       threeCtx.renderFrame(t, 0, []);
     }
-    if (RENDER_PASS !== 'base') fxCtx.clearRect(0, 0, ${W}, ${H});
   }
 };
 window.film.frame(0);
@@ -3906,6 +4173,8 @@ const preloadCuesReady = Promise.all(
 
 window.film = {
   duration: TIMELINE_CFG.duration,
+  width: ${W},
+  height: ${H},
   ready: Promise.all([threeReady, preloadCuesReady]),
   frame(t) {
     let active = null;

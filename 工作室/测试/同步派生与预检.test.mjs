@@ -86,7 +86,7 @@ function buildTempFixtureProject(prefix = '.同步测试-') {
   const projectId = 'SYNCTEST01';
   const initRes = spawnSync(
     process.execPath,
-    [path.join(temp, '工作室/入口/工作室.mjs'), '接入', '初始化', '--项目', projectId, '--名称', '四端同步夹具', '--画幅', '16:9', '--json'],
+    [path.join(temp, '工作室/入口/工作室.mjs'), '接入', '初始化', '--项目', projectId, '--名称', '四端同步夹具', '--画幅', '16:9', '--主力模型', 'legacy', '--json'],
     { cwd: temp, encoding: 'utf8', windowsHide: true },
   );
   assert.equal(initRes.status, 0, initRes.stderr);
@@ -320,6 +320,12 @@ function buildTempFixtureProject(prefix = '.同步测试-') {
   assert.equal(regEpRes.status, 0, regEpRes.stderr);
   const epAssetId = JSON.parse(regEpRes.stdout).结果.资产编号;
 
+  const scriptRel = '制作资料/剧本/第2集/EP02_剧本.md';
+  fs.mkdirSync(path.join(projectDir, '制作资料', '剧本', '第2集'), { recursive: true });
+  const scriptBody = '# 第 2 集《雪林测试》\n## 场 1｜雪林 · 夜\n雪夜独行，风雪掠过松枝。\n';
+  fs.writeFileSync(path.join(projectDir, scriptRel), scriptBody, 'utf8');
+  const scriptSha = createHash('sha256').update(scriptBody, 'utf8').digest('hex');
+
   const saveEpRel = 'save_ep.json';
   fs.writeFileSync(
     path.join(projectDir, saveEpRel),
@@ -335,6 +341,8 @@ function buildTempFixtureProject(prefix = '.同步测试-') {
         refs: [{ asset_id: stateAssetId, version: '1.0.0', role: '前集末态基线' }],
         data: {
           episode: 'EP02',
+          script_file: scriptRel,
+          script_sha256: scriptSha,
           prev_state: { asset_id: stateAssetId, version: '1.0.0' },
           canvas_file: '42 制作｜第2集.json',
           oiioii_dir: 'OiiOii短段手点入口',
@@ -1604,6 +1612,10 @@ test('sync --check 联动导演体检阻断，离线验证与付费手点结论�
   ].join('\n'), 'utf8');
   const scriptSha = 文件摘要(path.join(projDir, scriptRel)).sha256;
 
+  const voiceAbs = path.join(projDir, '生产过程', '制作准备', 'Toonflow工作区', '04_声音', 'v_main.wav');
+  fs.mkdirSync(path.dirname(voiceAbs), { recursive: true });
+  fs.writeFileSync(voiceAbs, makeWav(2.0));
+
   let epAssetId = '';
   let derivedCanvasRel = '';
   运行项目(tmpRoot, 'PJSYNC46', true, ctx => {
@@ -1615,7 +1627,11 @@ test('sync --check 联动导演体检阻断，离线验证与付费手点结论�
         project_id: 'PJSYNC46', asset_id: epAssetId, version: '1.0.0', type: 'EP', refs: [],
         data: {
           episode: 'EP01', script_file: scriptRel, script_sha256: scriptSha,
-          shots: [{ seg: 'EP01-SEG01', duration: 22, ratio: '16:9', platform: 'toonflow', resolution: '720p', prompt: '22 秒，16:9，720p。0-10s：固定中景，陆凛压紧棘轮 [画内开口]：“绞索已经咬死，拉闸！” 10-22s：苏璃翻越掩体卧倒。' }],
+          shots: [{
+            seg: 'EP01-SEG01', duration: 22, ratio: '16:9', platform: 'toonflow', resolution: '720p',
+            refs: [{ mediaType: 'audio', rel: '04_声音/v_main.wav' }],
+            prompt: '22 秒，16:9，720p。0-10s：固定中景，陆凛压紧棘轮 {{ref 1}}[画内开口]：“绞索已经咬死，拉闸！” 10-22s：苏璃翻越掩体卧倒。',
+          }],
         },
       },
     });
@@ -1638,7 +1654,11 @@ test('sync --check 联动导演体检阻断，离线验证与付费手点结论�
         project_id: 'PJSYNC46', asset_id: epAssetId, version: '1.1.0', type: 'EP', refs: [],
         data: {
           episode: 'EP01', script_file: scriptRel, script_sha256: scriptSha,
-          shots: [{ seg: 'EP01-SEG01', duration: 22, ratio: '16:9', platform: 'toonflow', resolution: '720p', prompt: '22 秒，16:9，720p。0-10s：固定中景，陆凛压紧棘轮 [闭口心声]：“绞索已经咬死，拉闸！” 10-22s：苏璃扣紧引信 [画内开口]：“三秒后引爆气密栓！”' }],
+          shots: [{
+            seg: 'EP01-SEG01', duration: 22, ratio: '16:9', platform: 'toonflow', resolution: '720p',
+            refs: [{ mediaType: 'audio', rel: '04_声音/v_main.wav' }],
+            prompt: '22 秒，16:9，720p。0-10s：固定中景，陆凛压紧棘轮 {{ref 1}}[闭口心声]：“绞索已经咬死，拉闸！” 10-22s：苏璃扣紧引信 {{ref 1}}[画内开口]：“三秒后引爆气密栓！”',
+          }],
         },
       },
     });
@@ -1739,12 +1759,16 @@ test('阶段资产版本锁 stageAssetRules、无头人台拦截、OiiOii 漂移
   // 无头人台双端阻断 + OiiOii 画幅/型号漂移 + 参考图自动锁哈希 & 偷换字节拦截 + 已出片保护
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sync-drift-lock-'));
   t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
-  const initRes = 初始化(tmpRoot, { 项目: 'PJ89', 名称: '漂移与哈希锁回归', 画幅: '16:9' });
+  const initRes = 初始化(tmpRoot, { 项目: 'PJ89', 名称: '漂移与哈希锁回归', 画幅: '16:9', 主力模型: 'legacy' });
   const projDir = initRes.项目目录;
   const wsDir = path.join(projDir, '生产过程', '制作准备', 'Toonflow工作区');
   const refPng = path.join(wsDir, '03_资产', 'hero_ref.png');
   fs.mkdirSync(path.dirname(refPng), { recursive: true });
   fs.writeFileSync(refPng, PNG_1X1);
+  const ep1ScriptRel = '制作资料/剧本/第1集/EP01_剧本.md';
+  fs.mkdirSync(path.join(projDir, '制作资料', '剧本', '第1集'), { recursive: true });
+  fs.writeFileSync(path.join(projDir, ep1ScriptRel), '# 第 1 集《冰缝突变》\n## 场 1｜雪原 · 日\n主角跃过冰缝裂口。\n', 'utf8');
+  const ep1ScriptSha = 文件摘要(path.join(projDir, ep1ScriptRel)).sha256;
 
   let epId;
   运行项目(tmpRoot, 'PJ89', true, ctx => {
@@ -1754,7 +1778,7 @@ test('阶段资产版本锁 stageAssetRules、无头人台拦截、OiiOii 漂移
       资产正文对象: {
         project_id: 'PJ89', asset_id: epId, version: '1.0.0', type: 'EP', refs: [],
         data: {
-          episode: 'EP01', canvas_file: 'EP01.json', oiioii_dir: 'OiiOii_EP01',
+          episode: 'EP01', script_file: ep1ScriptRel, script_sha256: ep1ScriptSha, canvas_file: 'EP01.json', oiioii_dir: 'OiiOii_EP01',
           shots: [{ seg: 'EP1-S01', title: '冰缝突变', duration: 8, aspect_ratio: '16:9', model: 'Magi-2', resolution: '1080p', prompt: '8 秒，16:9，1080p。参考 @图片1 主角跃过冰缝裂口。', refs: [{ mediaType: 'image', rel: '03_资产/hero_ref.png' }] }],
         },
       },

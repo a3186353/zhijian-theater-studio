@@ -170,29 +170,57 @@ export function computeTimelineMediaDigest(projDir, timeline, ctxDir = null, pro
 const CJK_NO_LINE_START_RE = /^[，。！？、；：”’》）】…—,.!?;:)\]}]/u;
 const CJK_NO_LINE_END_RE = /[“‘《（【(\[{]$/u;
 const NATURAL_BREAK_CHAR_RE = /[，、；：。！？,.!?;:\s　]/u;
+const CLOSE_BRACKET_RE = /[”’》）】」』]/u;
+const OPEN_BRACKET_RE = /[“‘《（【「『]/u;
+const ATTACH_RIGHT_CHAR_RE = /^[去拿冲把被让给向往从在对跟和与为连比按用凭趁朝这那每各本该小大老新很太真最更不没别也都就才还再又正刚要想能会可敢第两几半全整一二三四五六七八九十]$/u;
+const ATTACH_LEFT_CHAR_RE = /^[市省县区镇村国城里中上下前后内外边旁间处们的地得了着过吗呢吧啊呀哇嘛哦哈属级倍分秒年月日天克斤米度个只条根块口声次遍回趟场顿]$/u;
+const ASCII_WORD_CHAR_RE = /^[A-Za-z0-9._%+-]$/u;
+const ZH_WORD_SEGMENTER = (typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function')
+  ? new Intl.Segmenter('zh-CN', { granularity: 'word' })
+  : null;
 
 export function wrapAssSubtitleText(rawText, maxCharsPerLine = 16) {
   const cap = Math.max(8, Math.floor(maxCharsPerLine));
   const segments = String(rawText || '').split('\\N');
   const wrapped = [];
   for (const seg of segments) {
-    const chars = [...seg.trim()];
+    const trimmed = seg.trim();
+    const chars = [...trimmed];
     if (chars.length <= cap) {
       if (chars.length) wrapped.push(chars.join(''));
       continue;
     }
-    // 优先在中间区域找标点自然停顿，否则在中点做中文避头尾断行（严禁行首孤立标点与行尾开括号）
+    const wordBounds = new Set([0, chars.length]);
+    if (ZH_WORD_SEGMENTER) {
+      let charPos = 0;
+      for (const part of ZH_WORD_SEGMENTER.segment(trimmed)) {
+        charPos += [...part.segment].length;
+        wordBounds.add(charPos);
+      }
+    }
+    // 优先级：自然标点 > 引号/括号边界 > 中文分词边界（避免拆断「京市」「家属」「拿石头」等词组）> 句中平衡点，严守中文避头尾禁则
     const mid = Math.floor(chars.length / 2);
     let bestIdx = -1;
     let bestScore = Infinity;
-    const minBreak = Math.max(3, chars.length - cap - 1);
-    const maxBreak = Math.min(cap, chars.length - 2);
+    const rawMinBreak = Math.max(2, chars.length - cap);
+    const rawMaxBreak = Math.min(cap, chars.length - 2);
+    const minBreak = rawMinBreak <= rawMaxBreak ? rawMinBreak : Math.max(2, mid - 4);
+    const maxBreak = rawMinBreak <= rawMaxBreak ? rawMaxBreak : Math.min(chars.length - 2, mid + 4);
     for (let k = minBreak; k <= maxBreak; k++) {
       if (CJK_NO_LINE_START_RE.test(chars[k]) || CJK_NO_LINE_END_RE.test(chars[k - 1])) continue;
-      const afterPunct = NATURAL_BREAK_CHAR_RE.test(chars[k - 1]);
-      const dist = Math.abs(k - mid) - (afterPunct ? 3.5 : 0);
-      if (dist < bestScore) {
-        bestScore = dist;
+      let score = Math.abs(k - mid);
+      if (NATURAL_BREAK_CHAR_RE.test(chars[k - 1])) score -= 100;
+      else if (CLOSE_BRACKET_RE.test(chars[k - 1])) score -= 40;
+      else if (OPEN_BRACKET_RE.test(chars[k])) score -= 30;
+      if (ZH_WORD_SEGMENTER) {
+        if (wordBounds.has(k)) score -= 12;
+        else score += 18;
+      }
+      if (ASCII_WORD_CHAR_RE.test(chars[k - 1]) && ASCII_WORD_CHAR_RE.test(chars[k])) score += 25;
+      if (wordBounds.has(k - 1) && wordBounds.has(k) && ATTACH_RIGHT_CHAR_RE.test(chars[k - 1])) score += 8;
+      if (wordBounds.has(k) && wordBounds.has(k + 1) && ATTACH_LEFT_CHAR_RE.test(chars[k])) score += 10;
+      if (score < bestScore) {
+        bestScore = score;
         bestIdx = k;
       }
     }
@@ -220,11 +248,16 @@ export function buildAssContent(title, subs, styleCfg = {}, { width = 1920, heig
   const defMarginV = isVertical ? Math.round(playH * 0.14) : 54;
   const mainSize = Number(styleCfg.mainFontSize ?? defMainSize);
   const innerSize = Number(styleCfg.innerFontSize ?? defInnerSize);
+  const systemSize = Number(styleCfg.systemFontSize ?? innerSize);
   const spacing = Number(styleCfg.spacing ?? 3);
   const mainOutline = Number(styleCfg.mainOutline ?? 5.7);
   const innerOutline = Number(styleCfg.innerOutline ?? 5.4);
+  const systemOutline = Number(styleCfg.systemOutline ?? innerOutline);
   const mainShadow = Number(styleCfg.mainShadow ?? 2.7);
   const innerShadow = Number(styleCfg.innerShadow ?? 2.4);
+  const systemShadow = Number(styleCfg.systemShadow ?? innerShadow);
+  const innerColor = String(styleCfg.innerColor || '&H00B8E6FF').trim() || '&H00B8E6FF';
+  const systemColor = String(styleCfg.systemColor || '&H00FFEC88').trim() || '&H00FFEC88';
   const marginL = Number(styleCfg.marginL ?? defMarginL);
   const marginR = Number(styleCfg.marginR ?? defMarginR);
   const marginV = Number(styleCfg.marginV ?? defMarginV);
@@ -245,23 +278,41 @@ export function buildAssContent(title, subs, styleCfg = {}, { width = 1920, heig
     '[V4+ Styles]',
     'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
     `Style: MobileMain,${effFont},${mainSize},&H00FFFFFF,&H000000FF,&H00140B07,&H80000000,-1,0,0,0,100,100,${spacing},0,1,${mainOutline},${mainShadow},2,${marginL},${marginR},${marginV},1`,
-    `Style: MobileInner,${effFont},${innerSize},&H00FFE6B8,&H000000FF,&H00140B07,&H80000000,-1,0,0,0,100,100,${spacing},0,1,${innerOutline},${innerShadow},2,${marginL},${marginR},${marginV},1`,
+    `Style: MobileInner,${effFont},${innerSize},${innerColor},&H000000FF,&H00140B07,&H80000000,-1,0,0,0,100,100,${spacing},0,1,${innerOutline},${innerShadow},2,${marginL},${marginR},${marginV},1`,
+    `Style: MobileSystem,${effFont},${systemSize},${systemColor},&H000000FF,&H001E1106,&H80000000,-1,0,0,0,100,100,${spacing},0,1,${systemOutline},${systemShadow},2,${marginL},${marginR},${marginV},1`,
     `Style: SignNote,${effFont},${noteSize},&H00E8F8FF,&H000000FF,&H00140B07,&H70000000,-1,0,0,0,100,100,2,0,1,3.2,1.5,8,${marginL},${marginR},${noteMarginV},1`,
     '',
     '[Events]',
     'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
   ];
   const lines = subs.map(s => {
-    const style = s.style === 'sign_note' ? 'SignNote' : (s.style === 'inner' ? 'MobileInner' : 'MobileMain');
+    const styleKey = String(s.style || 'main').trim().toLowerCase();
+    const style = styleKey === 'sign_note'
+      ? 'SignNote'
+      : ((styleKey === 'system' || styleKey === 'sys')
+        ? 'MobileSystem'
+        : (styleKey === 'inner' ? 'MobileInner' : 'MobileMain'));
     const cueActor = String(s.cueId ?? s.forId ?? s.eventId ?? '').replace(/[,\r\n]/gu, '').trim();
+    const lineMarginL = (s.marginL !== undefined && s.marginL !== null && Number.isFinite(Number(s.marginL)))
+      ? Math.max(0, Math.round(Number(s.marginL)))
+      : 0;
+    const lineMarginR = (s.marginR !== undefined && s.marginR !== null && Number.isFinite(Number(s.marginR)))
+      ? Math.max(0, Math.round(Number(s.marginR)))
+      : 0;
+    const lineMarginV = (s.marginV !== undefined && s.marginV !== null && Number.isFinite(Number(s.marginV)))
+      ? Math.max(0, Math.round(Number(s.marginV)))
+      : 0;
     let text = String(s.text || '').replace(/\r?\n/g, '\\N');
     if (s.rawAss !== true) {
       text = text.replace(/\{/g, '｛').replace(/\}/g, '｝');
       if (style !== 'SignNote' && styleCfg.autoWrap !== false) {
         text = wrapAssSubtitleText(text, maxCharsPerLine);
       }
+      if (s.fontSize !== undefined && s.fontSize !== null && Number.isFinite(Number(s.fontSize)) && Number(s.fontSize) > 0) {
+        text = `{\\fs${Math.round(Number(s.fontSize))}}${text}`;
+      }
     }
-    return `Dialogue: 0,${formatAssTime(s.start)},${formatAssTime(s.end)},${style},${cueActor},0,0,0,,${text}`;
+    return `Dialogue: 0,${formatAssTime(s.start)},${formatAssTime(s.end)},${style},${cueActor},${lineMarginL},${lineMarginR},${lineMarginV},,${text}`;
   });
   return [...header, ...lines].join('\n') + '\n';
 }
@@ -589,11 +640,12 @@ async function compileProject(ctx, req, projDir, timelinePath, tx) {
     const timeScale = usedNormVideo ? Number(vRef?.timeScale || 1) : 1;
 
     let vProbeDur = 0;
+    let adjIn = 0;
     let videoAvailDur = 0;
     let videoExists = Boolean(useVideoAbs && fs.existsSync(useVideoAbs));
     if (videoExists) {
       vProbeDur = (usedNormVideo ? vRef?.duration : null) ?? probeMedia(bins.ffprobe, useVideoAbs, bins.env).duration;
-      const adjIn = Math.max(0, (rawIn - sourceOffset) * timeScale);
+      adjIn = Math.max(0, (rawIn - sourceOffset) * timeScale);
       const rawOut = shot.video?.out !== undefined
         ? Math.min(vProbeDur, (Number(shot.video.out) - sourceOffset) * timeScale)
         : vProbeDur;
@@ -606,11 +658,18 @@ async function compileProject(ctx, req, projDir, timelinePath, tx) {
       rawTargetDur = audioExists ? (voiceDur + padPre + padPost) : (videoAvailDur / (Number(shot.video?.speed || 1) || 1));
     }
     const roundedFrames = Math.max(1, Math.round(rawTargetDur * fps));
+    // 兼容 3 位小数写法的帧边界取整误差（±0.5ms 单端 / ±1.0ms 双端）：若底层媒体真实够长且仅差 <= 1.1ms，保持目标整帧数不丢 1 帧
+    const snapNearFrameBoundary = (
+      shot.video?.out !== undefined
+      && Math.abs((roundedFrames / fps) - rawTargetDur) <= 0.0011
+      && (adjIn + roundedFrames / fps) <= vProbeDur + 0.0011
+    );
     const durationFrames = (
       !hasExplicitDur
       && !audioExists
       && videoExists
       && shot.video?.speed === undefined
+      && !snapNearFrameBoundary
       && (roundedFrames / fps) > videoAvailDur + 1e-4
     )
       ? Math.max(1, Math.floor(rawTargetDur * fps + 1e-6))
@@ -663,7 +722,7 @@ async function compileProject(ctx, req, projDir, timelinePath, tx) {
       defectReason = defectReason || `缺失有效底片 (${shot.video?.src || '未指定'})`;
     } else {
       const neededSpeed = videoAvailDur / duration;
-      if (shot.video?.speed === undefined && neededSpeed < 1.0) {
+      if (shot.video?.speed === undefined && neededSpeed < 1.0 && Math.abs(neededSpeed - 1.0) > 0.001) {
         speed = Number(neededSpeed.toFixed(4));
       }
       if (speed < 0.80 && (shot.video?.retime || timeline.retime) !== 'optical_flow') {
@@ -894,11 +953,14 @@ async function compileProject(ctx, req, projDir, timelinePath, tx) {
       });
 
       if (shot.voice?.text || shot.voice?.zhText || shot.voice?.zhSubtitle) {
+        const autoSubStyle = /系统|system|宇宙|cosmic/iu.test(String(shot.voice.style || shot.voice.track || ''))
+          ? 'system'
+          : (/内心|OS/i.test(shot.voice.style || '') ? 'inner' : 'main');
         autoSubs.push({
           start: voiceAt,
           end: Number((voiceAt + voiceDur).toFixed(6)),
           text: String(shot.voice.zhText ?? shot.voice.zhSubtitle ?? shot.voice.text),
-          style: /内心|OS/i.test(shot.voice.style || '') ? 'inner' : 'main',
+          style: autoSubStyle,
         });
       }
     }
@@ -1100,6 +1162,9 @@ async function compileProject(ctx, req, projDir, timelinePath, tx) {
         speed: aSpeed,
         sourceSpeed,
         ...(anchorId ? { anchorShotId: anchorId } : {}),
+        ...(item.syncShotId ? { syncShotId: String(item.syncShotId).trim() } : {}),
+        ...(item.offsetSec !== undefined ? { offsetSec: Number(item.offsetSec) } : {}),
+        ...((item.bridgeOk || item.jlBridge || item.allowDrift) ? { bridgeOk: true } : {}),
         volume: Number(item.volume ?? 1),
         ...(item.fadeIn !== undefined ? { fadeIn: Number(item.fadeIn) } : {}),
         ...(item.fadeOut !== undefined ? { fadeOut: Number(item.fadeOut) } : {}),
@@ -1537,12 +1602,16 @@ async function compileProject(ctx, req, projDir, timelinePath, tx) {
       const faded = a.fadeIn !== undefined || a.fadeOut !== undefined;
       const fades = faded ? JSON.stringify([Number(a.fadeIn ?? 0), Number(a.fadeOut ?? 0)]) : '';
       const override = faded ? ` overrides="${escapeFilmAttr('[{"fade":' + fades + '}]')}" data-generated-fade="${escapeFilmAttr(fades)}"` : '';
-      return `  <audio id="${escapeFilmAttr(a.id)}" src="${escapeFilmAttr(a.srcRel)}#t=${a.in.toFixed(3)},${a.out.toFixed(3)}" at="${a.at.toFixed(3)}"${spdAttr} volume="${a.volume}"${override}></audio>`;
+      const syncAttr = a.syncShotId ? ` data-sync-shot="${escapeFilmAttr(a.syncShotId)}"` : '';
+      const anchorAttr = a.anchorShotId ? ` data-anchor-shot="${escapeFilmAttr(a.anchorShotId)}"` : '';
+      const offsetAttr = (a.offsetSec !== undefined && Number.isFinite(Number(a.offsetSec))) ? ` data-anchor-offset="${Number(a.offsetSec)}"` : '';
+      const bridgeAttr = a.bridgeOk ? ' data-bridge-ok="true"' : '';
+      return `  <audio id="${escapeFilmAttr(a.id)}" src="${escapeFilmAttr(a.srcRel)}#t=${a.in.toFixed(3)},${a.out.toFixed(3)}" at="${a.at.toFixed(3)}"${spdAttr} volume="${a.volume}"${syncAttr}${anchorAttr}${offsetAttr}${bridgeAttr}${override}></audio>`;
     }).join('\n')}\n</section>`;
   }).filter(Boolean).join('\n');
 
   const filmHtml = applyDeclaredOpenFilmOverrides(`<!doctype html>
-<html>
+<html data-fps="${fps}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=${width}, height=${height}">
