@@ -478,13 +478,14 @@ export async function withSerialCooldownLock(
 const SENSITIVE_ENV_KEY_RE = /(?:API_KEY|UPSTREAM_KEY|SECRET|PASSWORD|PRIVATE_KEY|TOKEN|CREDENTIAL|COOKIE)/iu;
 const FORBIDDEN_SECRET_FILENAME_RE = /^(?:\.env(?:\..+)?|\.npmrc|\.netrc|\.pypirc|\.git-credentials|mcp_config\.json|credentials\.json|cookies\.(?:json|sqlite|txt)|id_(?:rsa|ed25519|ecdsa))$/iu;
 const FORBIDDEN_SECRET_EXT_RE = /\.(?:key|pem|p12|pfx|har|kdbx|sqlite3?(?:-(?:wal|shm|journal))?|db(?:-(?:wal|shm|journal))?|wal|shm|journal)$/iu;
-const TEXT_ATTACHMENT_SCAN_RE = /\.(?:txt|md|json|jsonl|ya?ml|toml|ini|cfg|conf|env|js|mjs|cjs|ts|ps1|sh|log|bak|html|htm|xml|csv|tsv)$/iu;
+const TEXT_ATTACHMENT_SCAN_RE = /\.(?:txt|md|json|jsonl|ya?ml|toml|ini|cfg|conf|env|js|mjs|cjs|ts|ps1|sh|log|bak|html|htm|xml|csv|tsv|ass|srt|vtt)$/iu;
 const OUTBOUND_SECRET_CONTENT_PATTERNS = [
+  ['本机盘符路径', /(?<![A-Za-z0-9_])[A-Za-z]:[\\/](?!\/)/u],
   ['PEM 私钥', /-----BEGIN [A-Z ]*PRIVATE KEY-----/u],
   ['OpenAI/兼容 API Key', /\bsk-[A-Za-z0-9_-]{20,}\b/u],
   ['Google API Key', /\bAIza[0-9A-Za-z_-]{30,}\b/u],
   ['GitHub Token', /\bgh[pousr]_[A-Za-z0-9]{24,}\b/u],
-  ['Bearer JWT 令牌', /\bBearer\s+eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/u],
+  ['Bearer 令牌', /\bbearer\s+[a-z0-9._~+\/=-]{12,}/iu],
   ['Authorization 请求头', /\bauthorization["']?\s*[:=]\s*["']?bearer\s+[a-z0-9._~+\/=-]{12,}/iu],
   ['上游生图或平台密钥', /\b(?:TOONFLOW_IMAGE_UPSTREAM_KEY|OIIOII_TOKEN|TOONFLOW_MCP_TOKEN)\s*[:=]\s*["']?[A-Za-z0-9._-]{12,}/u],
   ['通用密钥字段赋值', /["']?(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret)["']?\s*[:=]\s*["'][A-Za-z0-9._-]{20,}["']/iu],

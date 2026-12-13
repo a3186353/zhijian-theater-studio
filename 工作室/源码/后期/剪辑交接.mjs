@@ -347,7 +347,8 @@ function auditComments({ timeline, editorial, plan, clips, beats, hash, projDir,
           }
         } else if (voice?.disposition === 'text-only') {
           if (voiceClip && hasAudibleGain(voiceClip, [voiceClip.in, voiceClip.out])) errors.push(`${detail} 降为纯字后仍有发声轨`);
-          if (voice.reason && (!editorialText(voice.reviewedBy) || !['dry-failed', 'mix-failed'].includes(voice.reason))) {
+          const downgraded = ['reason', 'reviewedBy', 'eventId', 'sourceSha256', 'allowedFrames'].some(key => Object.hasOwn(voice, key));
+          if (downgraded && (!editorialText(voice.reviewedBy) || !['dry-failed', 'mix-failed'].includes(voice.reason))) {
             errors.push(`${detail} 语音降级缺少实际处置原因或复核人`);
           }
         }
@@ -371,6 +372,11 @@ function auditComments({ timeline, editorial, plan, clips, beats, hash, projDir,
 export function auditOpenFilmHandoff({ ctx, projDir, timeline, plan, html, formal = false }) {
   const issues = (Array.isArray(timeline?.importWarnings) ? timeline.importWarnings : [])
     .map(warning => `工程导入待复核：${warning}`);
+  for (const shot of plan?.solvedShots ?? timeline?.shots ?? []) {
+    if (shot.mode === 'defect' || shot.status === 'defect') {
+      issues.push(`镜头 ${shot.id} 仍为缺片占位，仅可预览，请补齐素材后重新编译`);
+    }
+  }
   const beats = [];
   let truth = { errors: [] };
   const identity = timeline?.editorialIdentity;
@@ -482,7 +488,7 @@ export function auditOpenFilmReleaseEvidence({ projDir, handoff, outputs, receip
     if (item?.verdict !== 'PASS' || !validFrames(item.textFrames) || !contains(item.textFrames, comment.textFrames)
       || !editorialText(item.evidence) || (comment.voiceFrames && (item.dryAudio !== 'PASS' || item.mixedAudio !== 'PASS'
         || !validFrames(item.voiceFrames) || !contains(item.voiceFrames, comment.voiceFrames)))
-      || (comment.reason && (item.disposition !== 'text-only' || item.reason !== comment.reason))
+      || ((comment.reason || item.reason) && (item.disposition !== 'text-only' || item.reason !== comment.reason))
       || (comment.reactionWindows?.length && !comment.reactionWindows.every(reaction =>
         Array.isArray(item.reactionWindows) && item.reactionWindows.some(window => window?.shotId === reaction.shotId
           && validFrames(window.frames) && contains(window.frames, reaction.frames))))) {

@@ -7,7 +7,7 @@ import { SHA, 写入派生文稿, 安全输出路径, 本地路径, 读JSON, 文
 import { wavDurationSeconds } from './同步检查.mjs';
 import { loadAdoptedEpisodeManifests } from './分集派生与核验.mjs';
 import { parseEpisodeNumber } from './连戏与批处理门禁.mjs';
-import { auditReleaseEncoding, MASTER_ENCODE_ARGS } from './后期/交付编码.mjs';
+import { auditReleaseEncoding, classifyReleaseMaster, MASTER_ENCODE_ARGS } from './后期/交付编码.mjs';
 import { auditAudioReviewWindows } from './后期/声画动态.mjs';
 import { measureLoudnessAsync, probeMedia, resolveMediaBinaries } from './后期/环境与锁.mjs';
 import { auditChineseSubtitleAlignment, iterTimelineAudioTracks, probeFrameSignalStats, resolveSilenceDropTargetSections, SILENCE_DROP_TRACK_ALIASES, snapshotRenderEffects } from './后期/剪辑精修.mjs';
@@ -2266,7 +2266,8 @@ function auditPublishedAttachments(pack, unit, checkedFiles) {
   return errors;
 }
 
-function verifyReleaseEditorialEvidence(ctx, fileReports, bundles, signedBy, bins, measuredFiles) {
+async function verifyReleaseEditorialEvidence(ctx, fileReports, bundles, signedBy, bins, measuredFiles) {
+  const { requiredAudioStemRoles } = await import('./后期/渲染.mjs');
   const checked = new Set();
   const checkedFiles = new Map();
   const errors = [];
@@ -2325,6 +2326,13 @@ function verifyReleaseEditorialEvidence(ctx, fileReports, bundles, signedBy, bin
     if (!provenance.timeline.dependencyHash || effectivePlan.nativeState.dependencySha256 !== provenance.timeline.dependencyHash) {
       errors.push(`${report.unit} 有效工程的素材或页面依赖已变化，须重新核对封版`);
       continue;
+    }
+    try {
+      for (const role of requiredAudioStemRoles(effectivePlan, bins)) {
+        if (!outputs.stemFingerprints?.[role]) errors.push(`${report.unit} 缺少工程实际使用的声音分轨 ${role}`);
+      }
+    } catch {
+      errors.push(`${report.unit} 无法复核工程实际使用的声音分轨`);
     }
     const bands = auditUsableBands({ projDir, timeline, plan: effectivePlan, formal: true });
     errors.push(...bands.errors.map(error => `${report.unit} ${error}`));
@@ -2700,9 +2708,7 @@ export async function 核验平台发布包(ctx, r = {}) {
       }
     }
     const stem = path.basename(vf, path.extname(vf));
-    const isCleanMaster = /纯净母版|(?:^|[\s._-])(?:clean|no[-_.\s]?sub(?:titles?)?|without[-_.\s]?sub(?:titles?)?)(?:$|[\s._-])|(?:无|去|不含|免|非).{0,3}字幕/iu.test(stem);
-    const hasNegatedSub = /(?:无|去|不含|免|非).{0,3}字幕|(?:^|[\s._-])(?:no|without|non)[-_.\s]?sub(?:titles?|bed|s)?(?:$|[\s._-])|(?:^|[\s._-])sub[-_.\s]?zero(?:$|[\s._-])/iu.test(stem);
-    const isSubMaster = !hasNegatedSub && (/字幕|(?:^|[\s._-])sub(?:titles?|bed|s)?(?:$|[\s._-])/iu.test(stem));
+    const { isCleanMaster, isSubMaster } = classifyReleaseMaster(stem);
 
     if (!probe.hasVideo || probe.width < 720 || probe.height < 720) {
       errors.push(`[分辨率不达标P0] ${rel}: ${probe.width}x${probe.height} 低于上线交付底线`);
@@ -2874,7 +2880,7 @@ export async function 核验平台发布包(ctx, r = {}) {
       if (typeof signDoc?.signedBy !== 'string' || !signDoc.signedBy.trim()) signErrors.push('签发单缺少封版确认人 signedBy');
       if (!Number.isFinite(Date.parse(signDoc?.signedAt))) signErrors.push('签发单缺少有效的封版时间 signedAt');
       if (!signErrors.length && !errors.length) {
-        signErrors.push(...verifyReleaseEditorialEvidence(ctx, fileReports, bundles, String(signDoc.signedBy).trim(), bins, measuredFiles));
+        signErrors.push(...await verifyReleaseEditorialEvidence(ctx, fileReports, bundles, String(signDoc.signedBy).trim(), bins, measuredFiles));
         if (releaseFileStamp(signAbs)?.sha256 !== signSnapshot.sha256) signErrors.push('发布签发单在核验期间发生变更');
       }
       if (signErrors.length > 0) {

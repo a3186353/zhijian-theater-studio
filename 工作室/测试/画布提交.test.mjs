@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { stripMigratedVgNodes, commitFileBatchAtomically, runBuildPipeline } from '../源码/分集派生与核验.mjs';
-import { 刷新画布预览 } from '../源码/画布预览.mjs';
+import { 刷新画布预览, 构建原片索引 } from '../源码/画布预览.mjs';
 
 function fixture(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(),'canvas-write-'));
@@ -158,6 +158,17 @@ test('刷新预览只在改写既有画布时要求独立快照，演练、无�
   fs.writeFileSync(path.join(dir,'读回.json'),JSON.stringify({'回片/00 预览.json':JSON.parse(before)}));
   assert.equal(refresh({内存画布:'读回.json'}).更新画布数,1);
   assert.equal(refresh().新增挂载节点数,0);
+});
+
+test('下游预览和原片索引的默认输出也不能写入冻结快照', t => {
+  const dir = fixture(t), ctx = {dir,id:'PJTEST'};
+  const frozen = path.join(dir,'冻结快照'), clips = path.join(frozen,'02_回片');
+  fs.mkdirSync(clips,{recursive:true});
+  assert.throws(() => 构建原片索引(ctx,{工作区:frozen}), /禁止覆写项目主源或冻结快照/u);
+  fs.writeFileSync(path.join(clips,'a.mp4'),'stub');
+  assert.throws(() => 刷新画布预览(ctx,{工作区:'冻结快照'}), /禁止覆写项目主源或冻结快照/u);
+  assert.deepEqual(fs.readdirSync(frozen),['02_回片']);
+  assert.deepEqual(fs.readdirSync(clips),['a.mp4']);
 });
 
 test('刷新预览不改非画布的 00 文件，也不留下前面目录的半批结果', t => {

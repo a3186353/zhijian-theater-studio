@@ -15,7 +15,7 @@ import { resolveMediaBinaries } from '../源码/后期/环境与锁.mjs';
 import { snapshotRenderEffects } from '../源码/后期/剪辑精修.mjs';
 import { computeTimelineMediaDigest } from '../源码/后期/编译与分流.mjs';
 import { OPENFILM_LOOK_VERSION } from '../源码/后期/原生CLI.mjs';
-import { 一键出片, 渲染时间线 } from '../源码/后期/渲染.mjs';
+import { 一键出片, 渲染时间线, requiredAudioStemRoles } from '../源码/后期/渲染.mjs';
 import { SHA, 文件摘要 } from '../源码/存储.mjs';
 
 const projectId = 'PJOFM0';
@@ -254,9 +254,48 @@ test('弹幕声明失败降为纯字时核验原因、复核人、残留发声�
       }
     }
     const fallback = { disposition: 'text-only', reviewedBy: '声音审片' };
+    assert.equal(assess({ disposition: 'text-only' }).status, 'passed');
+    for (const incomplete of [fallback, { ...fallback, reason: '' }, { ...fallback, reason: null },
+      { disposition: 'text-only', eventId: 'water-voice', sourceSha256: SHA('voice') }]) {
+      blocked(assess(incomplete), /water-chat.*语音降级.*原因/u);
+    }
+    blocked(review(native, { ...reviewed, disposition: 'text-only', reason: 'mix-failed' }), /water-chat.*降级回执/u);
     blocked(assess({ ...fallback, reason: 'other' }), /water-chat.*语音降级.*原因/u);
     const audio = '<section id="track_vo_danmaku"><audio id="water-voice" src="assets/water.wav#t=0,0.5" at="0.25"></audio></section>';
     blocked(assess({ ...fallback, reason: 'mix-failed', eventId: 'water-voice' }, audio), /water-chat.*降为纯字后仍有发声轨/u);
+  });
+});
+
+test('未绑节拍的缺片占位可预览，正式交接和签发须等补片', t => {
+  const f = fixture(t);
+  const { timeline, plan, html } = cut([...oldRows, ['extra', 'EP05-S01']]);
+  timeline.beatBindings.pop();
+  const shot = plan.solvedShots.at(-1);
+  const source = shot.assetRel;
+  Object.assign(shot, { mode: 'defect', status: 'defect', assetRel: 'assets/defect_EP05-S01.mp4' });
+  f.read(ctx => {
+    timeline.editorialIdentity = readAdoptedEditorialHandoff(ctx, f.assetId).adopted;
+    const assess = formal => auditOpenFilmHandoff({ ctx, projDir: f.projDir, timeline, plan, html: html(), formal });
+    assert.deepEqual(assess(false).errors, []);
+    const draft = formal => auditOpenFilmHandoff({ ctx, projDir: f.projDir, timeline, formal });
+    timeline.shots.at(-1).mode = 'defect';
+    assert.deepEqual(draft(false).errors, []);
+    assert.match(draft(true).errors.join(), /EP05-S01.*缺片占位/u);
+    delete timeline.shots.at(-1).mode;
+    const missing = assess(true);
+    assert.equal(missing.status, 'blocked');
+    assert.match(missing.errors.join(), /EP05-S01.*缺片占位/u);
+    Object.assign(shot, { mode: 'direct', status: 'ok', assetRel: source });
+    const fixed = assess(true);
+    assert.equal(fixed.status, 'passed', fixed.errors.join());
+    const outputs = { cleanMaster: { sha256: SHA('clean') }, subMaster: { sha256: SHA('subtitles') } };
+    const sign = handoff => auditOpenFilmReleaseEvidence({ projDir: f.projDir, handoff, outputs, receipt: {
+      reviewedBy: '独立审片', reviewedAt: '2026-12-11', verdict: 'PASS', handoffSha256: handoff.digest,
+      masters: outputs, passes: { silentStory: true, isolatedAudio: true, continuousPlayback: true },
+      beats: handoff.beats.map(b => ({ beatId: b.beatId, verdict: 'PASS', evidence: b.fact, windows: b.bindings })),
+    } });
+    assert.equal(sign(missing).status, 'blocked');
+    assert.equal(sign(fixed).status, 'passed');
   });
 });
 
@@ -332,6 +371,14 @@ test('独立声轨可触发公播弹幕，实景反应须覆盖登记帧窗并�
     receipt.comments[0].reactionWindows = comment.reactionWindows;
     assert.equal(auditOpenFilmReleaseEvidence({ projDir: f.projDir, handoff, outputs, receipt }).status, 'passed');
   });
+});
+
+test('签发分轨按生效工程核对，缺声源时不要求空轨', () => {
+  const plan = { solvedShots: [], audioEvents: [{ section: 'track_bgm', duration: 0 }] };
+  assert.deepEqual(requiredAudioStemRoles(plan), ['full_mix']);
+  plan.audioEvents.push({ id: 'v', section: 'track_vo_main', duration: 2 }, { id: 'm', section: 'track_bgm', duration: 1 });
+  plan.nativeAudioEvents = [{ id: 'a', section: 'track_ambience', in: 0, out: 2 }];
+  assert.deepEqual(requiredAudioStemRoles(plan), ['full_mix', 'dialogue', 'sfx_amb', 'bgm']);
 });
 
 for (const oldExport of [false, true]) test(oldExport ?
@@ -418,18 +465,20 @@ for (const oldExport of [false, true]) test(oldExport ?
     vtt: stampWritten('exports/EP05_手机字幕.vtt', 'WEBVTT\n\n'),
   };
   const stemFile = 'exports/stems/EP05_stem_full_mix.wav';
-  const stems = { full_mix: stampWritten(stemFile, 'fixture audio stream') };
+  const stems = { full_mix: stampWritten(stemFile, 'fixture audio stream'),
+    dialogue: stampWritten('exports/stems/EP05_stem_dialogue.wav', 'fixture dialogue') };
   const batchKey = 'a'.repeat(24);
   const legacyArtifacts = artifacts => Object.fromEntries(Object.entries(artifacts).map(([role, media]) => [role, {
     ...media, file: media.file.replace(/^exports\//u, `render_reviews/${batchKey}/candidate/`),
   }]));
-  const technicalReceipt = stampWritten('exports/technical.json', {
+  const stampTechnical = () => stampWritten('exports/technical.json', {
     batchKey, status: 'passed', filmSha256, qualityGates, editorialHandoff: handoff,
     outputs: legacyArtifacts(outputs), subtitles: legacyArtifacts(subtitles), stems: legacyArtifacts(stems),
   });
-  write('exports/render_provenance.json', {
+  const writeBatch = technicalReceipt => write('exports/render_provenance.json', {
     schemaVersion: 2, batchKey, tier: 'master',
-    outputs: { ...outputs, subtitles, stems: { full_mix: stemFile }, stemFingerprints: stems, technicalReceipt },
+    outputs: { ...outputs, subtitles, stems: Object.fromEntries(Object.entries(stems).map(([role, s]) => [role, s.file])),
+      stemFingerprints: stems, technicalReceipt },
     editorialHandoff: handoff, finalReview: { receiptSha256 },
     timeline: { timelineSha256, filmSha256, dependencyHash: effective.nativeState.dependencySha256,
       mediaDigest: computeTimelineMediaDigest(projDir, timeline, f.dir) },
@@ -443,6 +492,17 @@ for (const oldExport of [false, true]) test(oldExport ?
   const 签发单 = path.relative(f.dir, write('签发.json', sign)).replaceAll('\\', '/');
   const 工程 = path.relative(f.dir, projDir).replaceAll('\\', '/');
   const assess = () => f.read(ctx => 核验平台发布包(ctx, { 工程, 签发单, _bins: bins }));
+  if (!oldExport) {
+    const { dialogue } = stems;
+    delete stems.dialogue;
+    writeBatch(stampTechnical());
+    const incomplete = await assess();
+    assert.equal(incomplete.状态, 'blocked');
+    assert.match(incomplete.错误.join(), /缺少.*分轨 dialogue/u);
+    stems.dialogue = dialogue;
+  }
+  const technicalReceipt = stampTechnical();
+  writeBatch(technicalReceipt);
   if (oldExport) {
     const bad = await f.read(ctx => 核验平台发布包(ctx, { 工程, 签发单, 正式母版:false, _bins:bins }));
     assert.equal(bad.状态,'blocked');

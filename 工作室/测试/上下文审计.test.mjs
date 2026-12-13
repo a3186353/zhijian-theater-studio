@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { auditContextGovernance, checkWebHelperThresholds } from '../源码/上下文审计.mjs';
+import { auditContextGovernance, auditProjectAssetParity, checkWebHelperThresholds } from '../源码/上下文审计.mjs';
 import { DEFAULT_PROMPT_POLICY } from '../源码/镜头正文.mjs';
 
 const ROOT = path.resolve(fileURLToPath(new URL('../../', import.meta.url)));
@@ -197,6 +197,23 @@ test('真实工作区通过上下文审计：整树≤55KB、单Skill≤6.5KB、
   assert.ok(agentsBytes <= 5000, `AGENTS.md 字节 ${agentsBytes} 超过 5000`);
   assert.equal(res.brokenLinks.length, 0);
   assert.equal(res.duplicates.length, 0);
+});
+
+test('收尾 C6 核对 README 和 STATE 的完片声明，规划与剧本定稿不要求双母版', t => {
+  const tmp = fs.mkdtempSync(path.join(ROOT,'工作室','测试','.审计测试-'));
+  t.after(() => fs.rmSync(tmp,{recursive:true,force:true}));
+  const settings = path.join(tmp,'制作资料','剧情与设定'), final = path.join(tmp,'交付','定稿成片');
+  for (const dir of [settings, final]) fs.mkdirSync(dir,{recursive:true});
+  fs.writeFileSync(path.join(tmp,'README.md'),'- 正剧第 5 集已完成\n- 第6集剧本定稿\n- 第7集预告已完成\n');
+  fs.writeFileSync(path.join(settings,'STATE-001_状态.md'),
+    '| 集 | 说明 |\n| --- | --- |\n| **新第 5 集 5.4.7** *(1080p 正式定稿)* | 已定稿 |\n| EP06 规划预填态 | 台词已完成 |\n');
+  const audit = () => auditProjectAssetParity(tmp);
+  assert.equal(audit().length,2);
+  fs.writeFileSync(path.join(final,'第5集_纯净母版.mp4'),'clean');
+  for (const file of ['第5集_预告字幕版.mp4','第50集_字幕版.mp4','EP05_无字幕版.mp4']) fs.writeFileSync(path.join(final,file),'wrong');
+  assert.equal(audit().length,2);
+  fs.writeFileSync(path.join(final,'第5集_字幕版.mp4'),'sub');
+  assert.deepEqual(audit(),[]);
 });
 
 test('提示词策略.json 唯一真源、3份网页盲审提示词规范与 CLI 静态依赖树完整性', () => {

@@ -174,7 +174,7 @@ export function 刷新画布预览(ctx, req = {}) {
         verifyCanvasSnapshot(primaryPath, relative, expectedSha256,
           typeof req.内存画布 === 'string' ? 本地路径(ctx.dir, req.内存画布) : req.内存画布);
       }
-      writes.push({targetPath: primaryPath, expectedSha256, content: JSON.stringify(canvas, null, 2) + '\n'});
+      writes.push({targetPath: 安全输出路径(ctx.dir, primaryPath), expectedSha256, content: JSON.stringify(canvas, null, 2) + '\n'});
     }
     if (isNewFile) createdCount++;
     else updatedCount++;
@@ -288,9 +288,8 @@ export function 构建原片索引(ctx, r = {}) {
     keyGroups.get(key).push(rec);
   }
 
-  const outAbs = r.输出
-    ? 安全输出路径(ctx.dir, r.输出)
-    : path.join(wsDir || path.join(ctx.dir, '生产过程', '制作准备'), '可复用视频原片索引.md');
+  const outAbs = 安全输出路径(ctx.dir, r.输出 ||
+    path.join(wsDir || path.join(ctx.dir, '生产过程', '制作准备'), '可复用视频原片索引.md'));
   const jsonAbs = /\.md$/iu.test(outAbs) ? outAbs.replace(/\.md$/iu, '.json') : `${outAbs}.json`;
   const multiVersionKeys = [...keyGroups.entries()].filter(([, arr]) => arr.length > 1).map(([k, arr]) => ({ key: k, count: arr.length }));
 

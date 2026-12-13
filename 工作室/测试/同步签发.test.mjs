@@ -9,14 +9,16 @@ import { 文件摘要 } from '../源码/存储.mjs';
 import { 同步检查, createOfflineMockProvider } from '../源码/同步检查.mjs';
 
 // 用真实临时库和已冻结版本检验最终交接，所有节点只过本地模拟预检。
-function fixture(t, { shots = [{ seg: 'EP01-S01' }], standalone = false, referenced = false, refFields = {} } = {}) {
+function fixture(t, { shots = [{ seg: 'EP01-S01' }], standalone = false, referenced = false, refFields = {}, prevState } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sync-handoff-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const id = 'PJSIGN';
   const { 项目目录: dir } = 初始化(root, { 项目: id, 名称: '手点交接' });
   fs.writeFileSync(path.join(dir, '配置', '同步规则.json'), JSON.stringify({ enableOiiOii: false, aspectRatio: '16:9' }));
-  const script = '制作资料/剧本/EP01.md';
-  fs.writeFileSync(path.join(dir, script), '# 第1集《渡口》\n## 场 1｜渡口 · 晨\n晨光落在表盘上。\n');
+  const episode = prevState ? 'EP02' : 'EP01';
+  const title = prevState ? '第2集' : '第1集';
+  const script = '制作资料/剧本/' + episode + '.md';
+  fs.writeFileSync(path.join(dir, script), '# ' + title + '《渡口》\n## 场 1｜渡口 · 晨\n晨光落在表盘上。\n');
   const shot = { duration: 20, ratio: '16:9', resolution: '720p', prompt: '20秒，16:9，720p。0-20s：固定中景，晨光落在表盘上，秒针转动。' };
   const extra = { ...shot, seg: 'EP01-S03' };
   const inline = shots.map(item => ({ ...shot, ...item }));
@@ -27,7 +29,7 @@ function fixture(t, { shots = [{ seg: 'EP01-S01' }], standalone = false, referen
     id: seg, type: 'remote-videoGenerationNode',
     data: { ...data, label: seg, model: '["newApiVideo","seedance2.5-301010-face"]' },
   }));
-  fs.writeFileSync(path.join(workspace, '11 制作｜正剧第1集.json'), JSON.stringify({ toonflowCanvas: true, nodes, edges: [] }));
+  fs.writeFileSync(path.join(workspace, '11 制作｜正剧' + title + '.json'), JSON.stringify({ toonflowCanvas: true, nodes, edges: [] }));
   const epId = 运行项目(root, id, true, ctx => {
     function adopt(type, title, data, refs = []) {
       const { 资产编号 } = 登记(ctx, { 类型: type, 标题: title, 幂等键: type + title });
@@ -38,9 +40,11 @@ function fixture(t, { shots = [{ seg: 'EP01-S01' }], standalone = false, referen
     }
     const ref = standalone || referenced ? adopt('SHOT', extra.seg, {...extra,...refFields}) : null;
     if (!inline.length && !referenced) return null;
-    return adopt('EP', '第1集', {
-      episode: 'EP01', script_file: script, script_sha256: 文件摘要(path.join(dir, script)).sha256, shots: inline,
-    }, referenced ? [ref] : []).asset_id;
+    const refs = referenced ? [ref] : [];
+    if (prevState) refs.push(adopt('STATE', '状态台账', prevState));
+    return adopt('EP', title, {
+      episode, script_file: script, script_sha256: 文件摘要(path.join(dir, script)).sha256, shots: inline,
+    }, refs).asset_id;
   });
   const check = (options = {}) => 运行项目(root, id, false, ctx => 同步检查(ctx, {
     provider: createOfflineMockProvider(), oiioii: () => assert.fail('禁止外联'), ...options,
@@ -55,6 +59,33 @@ function assertBlocked(report, reason) {
   assert.match(report.送生成交接结论, /^blocked_by_/);
   assert.match([...report.错误, ...report.导演体检摘要.阻断预览].join('\n'), reason);
 }
+
+test('同步签发：STATE 续写不影响旧集，上集尾态改版后须重审并重新绑定', async t => {
+  const content = [
+    '| 集 | 现行版本 | 入 | 出 | 知情边界 | 数值余额 | 集末外观 |',
+    '| --- | --- | --- | --- | --- | --- | --- |',
+    '| EP01 | 1.0.0 | 雪林 | 搭棚取暖 | 未知外界 | 积分 50 | 冬装 |',
+  ].join('\n');
+  const { root, id, epId, check } = fixture(t, { shots: [{ seg: 'EP02-S01' }], prevState: { content } });
+  const ep = 运行项目(root, id, false, ctx => 精确版本(ctx, epId, '1.0.0').body);
+  const stateId = ep.refs[0].asset_id;
+  const revise = (资产编号, 基于版本, 版本号, patch) => 运行项目(root, id, true, ctx => {
+    const body = 精确版本(ctx, 资产编号, 基于版本).body;
+    保存(ctx, { 资产编号, 版本号, 资产正文对象: { ...body, ...patch, version: 版本号 } });
+    采用版本(ctx, { 资产编号, 版本号, 基于版本, 依据: '复核后采用' });
+  });
+  const ready = async () => assert.equal((await check({ 集: 'EP02' })).送生成交接结论, 'ready_for_paid_generation');
+  await ready();
+  const appended = content + '\n| EP02 | 1.0.0 | 渡口 | 过河 | 地点未知 | 积分 40 | 冬装 |';
+  revise(stateId, '1.0.0', '1.1.0', { data: { content: appended } });
+  await ready();
+  revise(stateId, '1.1.0', '1.2.0', { data: { content: appended.replace('搭棚取暖', '离开营地') } });
+  for (const offline of [false, true]) {
+    assertBlocked(await check({ 集: 'EP02', offline }), /上集.*复核/);
+  }
+  revise(epId, '1.0.0', '1.1.0', { refs: [{ asset_id: stateId, version: '1.2.0' }] });
+  await ready();
+});
 
 test('同步签发：纯 Toonflow 的采用分集含引用 SHOT，在线可手点，离线仅核本地', async t => {
   const { check, epId } = fixture(t, { referenced: true });

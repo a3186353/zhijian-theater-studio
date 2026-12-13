@@ -1052,6 +1052,14 @@ function collectAudioStemEvents(activeEvents) {
     .map(([role, sections]) => [role, activeEvents.filter(ev => sections.includes(ev.section))]));
 }
 
+function expectedStemRoles(stemEvents) {
+  return ['full_mix', ...Object.keys(stemEvents).filter(role => stemEvents[role].length)];
+}
+
+export function requiredAudioStemRoles(plan, bins) {
+  return expectedStemRoles(collectAudioStemEvents(collectActiveAudioEvents(plan, bins)));
+}
+
 async function exportDeliverableAudioStems({ projDir, candidateDir, plan, activeEvents, stemEvents, outAudioWav, appliedMasterGainDb = 0, bins }) {
   const stemsDir = path.join(candidateDir, 'stems');
   fs.mkdirSync(stemsDir, { recursive: true });
@@ -1129,7 +1137,7 @@ function readReusableCandidate({ projDir, candidateDir, episodeId, stemEvents, r
         || look.outputs[role].sha256 !== artifact.sha256) return null;
   }
   if (!isDeepStrictEqual(receipt.subtitles, subtitles)) return null;
-  const expectedRoles = ['full_mix', ...Object.keys(stemEvents).filter(role => stemEvents[role].length)];
+  const expectedRoles = expectedStemRoles(stemEvents);
   if (Object.keys(receipt.stems).length !== expectedRoles.length || expectedRoles.some(role =>
     receipt.stems[role]?.file !== toProjRelSlash(projDir, audioStemPath(candidateDir, episodeId, role))
   )) return null;

@@ -5,6 +5,8 @@ import { basename, dirname, join, posix, relative, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { isIgnoredPreviewSubdir } from './画布预览.mjs';
+import { parseEpisodeNumber } from './连戏与批处理门禁.mjs';
+import { classifyReleaseMaster } from './后期/交付编码.mjs';
 import { scanAbstractMoralCensorship } from './合规刻度2026.mjs';
 import { OPENFILM_CARD_SOURCE, parseOpenFilmCards } from './后期/工程技能.mjs';
 
@@ -1144,23 +1146,39 @@ export function auditProjectAssetParity(projDir, rootDir = projDir) {
     const subEps = new Set();
     for (const e of readdirSync(finalDir, { withFileTypes: true })) {
       if (!e.isFile() || !e.name.endsWith('.mp4')) continue;
-      const mtime = statSync(join(finalDir, e.name)).mtimeMs;
-      if (mtime > newestFinalMp4Mtime) newestFinalMp4Mtime = mtime;
-      const m = e.name.match(/第(\d+)集/u);
-      if (!m) continue;
-      const epNum = Number(m[1]);
-      if (/纯净母版/u.test(e.name)) cleanEps.add(epNum);
-      if (/字幕/u.test(e.name)) subEps.add(epNum);
+      const {mtimeMs, size} = statSync(join(finalDir, e.name));
+      if (mtimeMs > newestFinalMp4Mtime) newestFinalMp4Mtime = mtimeMs;
+      if (/预告|预览|样片|草稿|占位/u.test(e.name)) continue;
+      const epNum = parseEpisodeNumber(e.name);
+      if (!epNum || !size) continue;
+      const { isCleanMaster, isSubMaster } = classifyReleaseMaster(basename(e.name, '.mp4'));
+      if (isCleanMaster) cleanEps.add(epNum);
+      else if (isSubMaster) subEps.add(epNum);
     }
     for (const ep of cleanEps) if (subEps.has(ep)) finalizedEps.add(ep);
   }
+  // 只核对明确的集级完片声明，不据剧情正文、剧本定稿或普通状态行推断完成。
+  const checkCompletion = (lines, source) => {
+    for (const raw of lines) {
+      const line = raw.replace(/[*_\x60]/gu, '').replace(/^[\s#+|-]+/u, '');
+      const heading = line.match(/^(?:正剧)?(?:新\s*)?(?:第\s*[零〇一二三四五六七八九十百两\d]+\s*集|EP\s*\d+)/iu);
+      if (!heading) continue;
+      const status = line.slice(heading[0].length).trim().replace(/^\d+(?:\.\d+)+/u, '');
+      if (!/^[（(:：|·\s-]*(?:1080p\s*)?(?:成片)?(?:正式定稿|已定稿|已完成|已完结)\s*(?:$|[）)|，。；])/iu.test(status)) continue;
+      const ep = parseEpisodeNumber(heading[0]);
+      if (ep && !finalizedEps.has(ep)) issues.push('收尾状态抢跑C6: ' + source + ' 第 ' + ep + ' 集已标完成，但未见定稿纯净母版和字幕版齐套');
+    }
+  };
+  const readme = join(projDir, 'README.md');
+  if (existsSync(readme)) checkCompletion(readFileSync(readme, 'utf8').split(/\r?\n/), relative(rootDir, readme));
   const settingDir = join(projDir, '制作资料', '剧情与设定');
-  if (finalizedEps.size > 0 && existsSync(settingDir)) {
+  if (existsSync(settingDir)) {
     for (const e of readdirSync(settingDir, { withFileTypes: true })) {
       if (!e.isFile() || !/^STATE-.*\.md$/iu.test(e.name)) continue;
       const stateAbs = join(settingDir, e.name);
       const stateRel = relative(rootDir, stateAbs).replace(/\\/g, '/');
       const lines = readFileSync(stateAbs, 'utf8').split(/\r?\n/);
+      checkCompletion(lines.filter(line => /^\s*\|/u.test(line)), stateRel);
       for (const epNum of finalizedEps) {
         const epRowRe = new RegExp(`^\\|\\s*\\*\\*[^|]*第\\s*${epNum}\\s*集`, 'u');
         const row = lines.find(l => epRowRe.test(l));

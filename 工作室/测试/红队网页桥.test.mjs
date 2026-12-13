@@ -62,6 +62,28 @@ test('盲审档位：畸形探测不送审，出站与回执逐次核实', async
   assert.equal(calls,1);
 });
 
+test('盲审档位：正文或附件内的本机盘符、明文 Bearer 不得送出', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'review-local-'));
+  t.after(() => fs.rmSync(dir, {recursive:true, force:true}));
+  const file = path.join(dir, '材料.md');
+  for (const ext of ['ass', 'srt', 'vtt']) {
+    const subtitle = path.join(dir, '片尾.' + ext);
+    fs.writeFileSync(subtitle, '素材 D:/assets/clip.wav');
+    assert.throws(() => assertNoOutboundSecrets({filePaths:[subtitle]}), {code:'OUTBOUND_SECRET_BLOCKED'});
+  }
+  let calls = 0;
+  const client = {callTool(){ calls++; return '模拟收件'; }};
+  for (const text of ['素材库 F:\\样片\\环境音.wav', '源图 D:/assets/frame.png', 'MCP Bearer ' + 'x'.repeat(40)]) {
+    fs.writeFileSync(file, text);
+    for (const payload of [{prompt:text}, {prompt:'试读', filePaths:[file]}]) {
+      await assert.rejects(requestReviewViaMcp(client, payload), {code:'OUTBOUND_SECRET_BLOCKED'});
+    }
+  }
+  assert.equal(calls, 0);
+  fs.writeFileSync(file, '相对路径 assets/frame.png，说明 https://example.org/demo');
+  assert.doesNotThrow(() => assertNoOutboundSecrets({ filePaths:[file] }));
+});
+
 test('盲审档位：新增的附加说明也要核对出站内容', async () => {
   let calls=0;
   const client = {callTool:()=>++calls===1 ? {response:''} : {response:'纸面评价'}};

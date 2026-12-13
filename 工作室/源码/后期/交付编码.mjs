@@ -74,3 +74,10 @@ export function auditReleaseEncoding({ file, probe, formal = false, aspect } = {
   warnings.push('CRF 15 待核，成片探测无法证明编码参数，请核对同批导出记录');
   return result;
 }
+
+export function classifyReleaseMaster(stem) {
+  const isCleanMaster = /纯净母版|(?:^|[\s._-])(?:clean|no[-_.\s]?sub(?:titles?)?|without[-_.\s]?sub(?:titles?)?)(?:$|[\s._-])|(?:无|去|不含|免|非).{0,3}字幕/iu.test(stem);
+  const hasNegatedSub = /(?:无|去|不含|免|非).{0,3}字幕|(?:^|[\s._-])(?:no|without|non)[-_.\s]?sub(?:titles?|bed|s)?(?:$|[\s._-])|(?:^|[\s._-])sub[-_.\s]?zero(?:$|[\s._-])/iu.test(stem);
+  const isSubMaster = !hasNegatedSub && (/字幕|(?:^|[\s._-])sub(?:titles?|bed|s)?(?:$|[\s._-])/iu.test(stem));
+  return { isCleanMaster, isSubMaster };
+}

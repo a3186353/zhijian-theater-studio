@@ -4,7 +4,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import { pathToFileURL } from 'node:url';
-import { parseArgs } from 'node:util';
+import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { SHA, 安全输出路径, 本地路径, 文件摘要, 读取项目同步规则 } from './存储.mjs';
 import { 当前引用, 精确版本 } from './资产.mjs';
 import { readAdoptedEditorialHandoff } from './后期/采用版剪辑交接.mjs';
@@ -501,6 +501,32 @@ function compareSemverTriple(a, b) {
   return 0;
 }
 
+function readEpisodeState(ctx, assetId, version, epNum, historical = false) {
+  const snap = 精确版本(ctx, assetId, version);
+  const data = snap.body?.data || {};
+  let text = typeof data.content === 'string' ? data.content : '';
+  if (!text) {
+    const md = Object.keys(snap.files).find(k => /\.md$/iu.test(k));
+    if (md) text = fs.readFileSync(本地路径(snap.dir, md), 'utf8');
+  }
+  if (!text && data.source_file) {
+    // 历史版本不能拿今天同路径的文件冒充当时的上集末态。
+    const bytes = fs.readFileSync(本地路径(ctx.dir, data.source_file));
+    if ((historical && !data.sha256) || (data.sha256 && SHA(bytes) !== data.sha256)) {
+      throw Error(`STATE 磁盘哈希与冻结快照不符或缺失 (${assetId}@${version})`);
+    }
+    text = bytes.toString('utf8');
+  }
+  if (!text.trim()) {
+    const n = parseExplicitEpNum(data.epNum) ?? parseEpisodeNumber(data.episode ?? data.ep ?? '');
+    return n === epNum ? data : null;
+  }
+  const parsed = parseStateLedger(text);
+  if (!parsed.ok) throw Error(`STATE 台账校验未通过 (${assetId}@${version}): ${parsed.errors.join('；')}`);
+  const row = parsed.rows.find(r => r.epNum === epNum && !r.isPreFilled);
+  return row ? { header: parsed.headerCells, cells: row.cells } : null;
+}
+
 function validatePrevEpisodeStateBinding({
   ctx,
   ownerTag,
@@ -540,40 +566,12 @@ function validatePrevEpisodeStateBinding({
     if (epNum !== null && epNum > 1) {
       const expectedPrevEp = epNum - 1;
       try {
-        const stateSnap = 精确版本(ctx, sRef.asset_id, sRef.version);
-        const sData = stateSnap.body?.data || {};
-        let stateText = typeof sData.content === 'string' ? sData.content : '';
-        if (!stateText) {
-          const snapMdKey = Object.keys(stateSnap.files || {}).find(k => k !== 'asset.json' && /\.md$/iu.test(k));
-          if (snapMdKey) {
-            stateText = fs.readFileSync(本地路径(stateSnap.dir, snapMdKey), 'utf8');
-          }
-        }
-        if (!stateText && sData.source_file) {
-          const diskStateAbs = 本地路径(ctx.dir, sData.source_file);
-          if (!fs.existsSync(diskStateAbs)) {
-            errors.push(`已采用${ownerKind} ${ownerTag} 绑定的 STATE 磁盘文件缺失 (${sRef.asset_id}@${sRef.version}): ${sData.source_file}`);
-            continue;
-          }
-          if (curState.版本号 === sRef.version && sData.sha256 && 文件摘要(diskStateAbs).sha256 !== sData.sha256) {
-            errors.push(`已采用${ownerKind} ${ownerTag} 绑定的 STATE 磁盘哈希与冻结快照漂移 (${sRef.asset_id}@${sRef.version}): ${sData.source_file}`);
-            continue;
-          }
-          stateText = fs.readFileSync(diskStateAbs, 'utf8');
-        }
-        if (stateText.trim()) {
-          const parsedState = parseStateLedger(stateText);
-          if (!parsedState.ok) {
-            errors.push(`已采用${ownerKind} ${ownerTag} 绑定的 STATE 台账校验未通过 (${sRef.asset_id}@${sRef.version}): ${parsedState.errors.join('；')}`);
-          } else if (parsedState.rows.some(row => row.epNum === expectedPrevEp && !row.isPreFilled)) {
-            hasPrevEpisodeStateCoverage = true;
-          }
-        } else {
-          const jsonEp = parseExplicitEpNum(sData.epNum)
-            ?? parseEpisodeNumber(sData.episode ?? sData.ep ?? '');
-          if (jsonEp === expectedPrevEp) {
-            hasPrevEpisodeStateCoverage = true;
-          }
+        const historical = sRef.version !== curState.版本号;
+        const bound = readEpisodeState(ctx, sRef.asset_id, sRef.version, expectedPrevEp, historical);
+        if (!bound) continue;
+        hasPrevEpisodeStateCoverage = true;
+        if (historical && !isDeepStrictEqual(bound, readEpisodeState(ctx, sRef.asset_id, curState.版本号, expectedPrevEp))) {
+          errors.push(`已采用${ownerKind} ${ownerTag} 的上集（第${expectedPrevEp}集）末态已变更或失效（${sRef.asset_id}@${sRef.version} → ${curState.版本号}），请复核开场并重新绑定后采用`);
         }
       } catch (err) {
         errors.push(`已采用${ownerKind} ${ownerTag} 绑定的 STATE 快照读取失败 (${sRef.asset_id}@${sRef.version}): ${err.message}`);

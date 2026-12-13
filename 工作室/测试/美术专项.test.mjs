@@ -6,7 +6,7 @@ import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { crc32 } from 'node:zlib';
-import { auditBoundImageRefs, imageReadiness, makeVideoSafeFourView, resolveMediaTools } from '../源码/制作送模四视图.mjs';
+import { auditBoundImageRefs, commitSplitImages, imageReadiness, makeVideoSafeFourView, resolveMediaTools } from '../源码/制作送模四视图.mjs';
 import { checkHandoffSheets, checkOiioiiManifestAndRemote, checkToonflowCanvases, imageHeader, isClear4ViewPath, runNewApiVideoPreflight, verifyAllSync } from '../源码/同步检查.mjs';
 
 const PNG_1X1 = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABAQAAAAA3bvkkAAAACklEQVR42mNgAAAAAgAB5Sfe/AAAAABJRU5ErkJggg==', 'base64');
@@ -27,6 +27,23 @@ function board(file, width = 1024, height = 576, color = 'white', offset = 0) {
   execFileSync(ffmpeg, ['-v', 'error', '-f', 'lavfi', '-i', `color=c=${color}:s=1024x576`,
     '-vf', [...blocks, `scale=${width}:${height}`].join(','), '-frames:v', '1', file], { windowsHide: true });
 }
+
+test('送模图片：曾入库的拆图同内容重跑复用，后序旧图冲突时不留下半批', t => {
+  const dir = sandbox(t);
+  const old = { targetPath: path.join(dir,'甲_正面全身.png'), content: PNG_1X1 };
+  const fresh = { targetPath: path.join(dir,'甲_脸部特写.png'), content: PNG_1X1 };
+  fs.writeFileSync(old.targetPath,old.content);
+  assert.throws(() => commitSplitImages([fresh, { ...old, content: Buffer.from('改版') }]), /禁止覆盖旧图/u);
+  assert.deepEqual(fs.readFileSync(old.targetPath),old.content);
+  assert.equal(fs.existsSync(fresh.targetPath),false);
+  const sheet = { targetPath: path.join(dir,'主图.png'), content: PNG_1X1, expectedSha256: null };
+  fs.writeFileSync(sheet.targetPath, '并行改版');
+  assert.throws(() => commitSplitImages([fresh], sheet));
+  assert.equal(fs.existsSync(fresh.targetPath), false);
+  assert.equal(fs.readFileSync(sheet.targetPath, 'utf8'), '并行改版');
+  commitSplitImages([fresh,old]);
+  assert.deepEqual(fs.readFileSync(fresh.targetPath),fresh.content);
+});
 
 test('四视图：灰底送模副本使用补边后各自的尺寸、字节和短边提示', t => {
   const root = sandbox(t);

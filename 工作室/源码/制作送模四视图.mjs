@@ -2,6 +2,8 @@
 import fs from 'node:fs';
 import { isHeadlessMannequinAsset } from './连戏与批处理门禁.mjs';
 import { checkRequiredRefs } from './声明参考核验.mjs';
+import { commitFileBatchAtomically } from './分集派生与核验.mjs';
+import { 文件摘要 } from './存储.mjs';
 import path from 'node:path';
 import os from 'node:os';
 import { execFileSync } from 'node:child_process';
@@ -736,15 +738,28 @@ function measuredSplitSize(file, key, w, h, ffprobe) {
   return { width, height, ...imageReadiness(width, height, bytes), bytes, sizeMiB: Number((bytes / (1024 * 1024)).toFixed(2)) };
 }
 
-function splitFourViewOutputs({ outDir, prefix, specs }, cols, W, H, ffmpeg, ffprobe) {
+export function commitSplitImages(images, sheet) {
+  const writes = [];
+  for (const { targetPath, content } of images) {
+    if (!fs.existsSync(targetPath)) {
+      writes.push({ targetPath, content, expectedSha256: null });
+    } else if (!fs.readFileSync(targetPath).equals(content)) {
+      throw Error('已有拆图与本次内容不同，禁止覆盖旧图，请另选拆图前缀或目录：' + targetPath);
+    }
+  }
+  if (sheet) writes.push(sheet);
+  commitFileBatchAtomically(writes);
+}
+
+function splitFourViewOutputs({ outDir, prefix, specs }, cols, W, H, ffmpeg, ffprobe, tempDir) {
   const crops = computeSplitCrops(cols, W, H);
-  fs.mkdirSync(outDir, { recursive: true });
+  const images = [];
   const files = {};
   const sizes = {};
   const neutralFiles = {};
   const neutralSizes = {};
   for (const spec of specs) {
-    const s = { ...spec, crop: crops[spec.key] };
+    const s = { ...spec, crop: crops[spec.key], file: path.join(tempDir, spec.key + '.png') };
     execFileSync(ffmpeg, [
       '-y', '-v', 'error',
       '-i', s.src,
@@ -752,8 +767,9 @@ function splitFourViewOutputs({ outDir, prefix, specs }, cols, W, H, ffmpeg, ffp
       '-frames:v', '1',
       s.file,
     ]);
-    files[s.key] = s.file;
+    files[s.key] = spec.file;
     sizes[s.key] = measuredSplitSize(s.file, s.key, s.crop.w, s.crop.h, ffprobe);
+    images.push({ targetPath: spec.file, content: fs.readFileSync(s.file) });
 
     if (s.neutralFile) {
       // 导出真 18% 中性灰底（#7F7F7F）、偶数分辨率且消除抗锯齿发丝白边的送模副本：
@@ -762,7 +778,7 @@ function splitFourViewOutputs({ outDir, prefix, specs }, cols, W, H, ffmpeg, ffp
       const padH = Math.ceil(s.crop.h / 2) * 2;
       const ox = Math.floor((padW - s.crop.w) / 2);
       const oy = Math.floor((padH - s.crop.h) / 2);
-      const nFile = s.neutralFile;
+      const nFile = path.join(tempDir, spec.key + '_neutral.png');
       const w = s.crop.w;
       const h = s.crop.h;
       const rawRgb = execFileSync(ffmpeg, [
@@ -870,11 +886,12 @@ function splitFourViewOutputs({ outDir, prefix, specs }, cols, W, H, ffmpeg, ffp
         '-frames:v', '1',
         nFile,
       ], { input: outRgb });
-      neutralFiles[s.key] = nFile;
+      neutralFiles[s.key] = spec.neutralFile;
       neutralSizes[s.key] = measuredSplitSize(nFile, s.key, padW, padH, ffprobe);
+      images.push({ targetPath: spec.neutralFile, content: fs.readFileSync(nFile) });
     }
   }
-  return { dir: outDir, prefix, crops, files, sizes, ...(Object.keys(neutralFiles).length ? { neutralFiles, neutralSizes } : {}) };
+  return { images, info: { dir: outDir, prefix, crops, files, sizes, ...(Object.keys(neutralFiles).length ? { neutralFiles, neutralSizes } : {}) } };
 }
 
 function buildCropPreview(origPath, outPath, previewPath, W, H, plan, ffmpeg) {
@@ -935,6 +952,7 @@ export function makeVideoSafeFourView({
     absOut, previewPath && path.resolve(previewPath),
     ...(splitPlan?.specs.flatMap(s => [s.file, s.neutralFile]) || []),
   ]);
+  const sheetHash = splitPlan && fs.existsSync(absOut) ? 文件摘要(absOut).sha256 : null;
   const { ffmpeg, ffprobe } = resolveMediaTools();
   const { width: W, height: H } = probeImageSize(absIn, ffprobe);
   const origRgb = decodeRgb24(absIn, ffmpeg);
@@ -952,7 +970,7 @@ export function makeVideoSafeFourView({
     path.dirname(absOut),
     `.tmp_4view_${process.pid}_${Date.now()}_${path.basename(absOut)}`,
   );
-  let diff;
+  let diff, splitInfo = null;
   try {
     execFileSync(ffmpeg, [
       '-y', '-v', 'error',
@@ -974,7 +992,17 @@ export function makeVideoSafeFourView({
     if (diff.frontChanged === 0 || diff.sideChanged === 0) {
       throw new Error(`目标小脸未生效! frontChanged=${diff.frontChanged}, sideChanged=${diff.sideChanged}`);
     }
-    fs.renameSync(tmpOut, absOut);
+    if (splitPlan) {
+      const stage = fs.mkdtempSync(path.join(os.tmpdir(), '4vsplit-'));
+      try {
+        for (const spec of splitPlan.specs) if (spec.src === absOut) spec.src = tmpOut;
+        const { images, info } = splitFourViewOutputs(splitPlan, plan.cols, W, H, ffmpeg, ffprobe, stage);
+        commitSplitImages(images, { targetPath: absOut, content: fs.readFileSync(tmpOut), expectedSha256: sheetHash });
+        splitInfo = info;
+      } finally {
+        fs.rmSync(stage, { recursive: true, force: true });
+      }
+    } else fs.renameSync(tmpOut, absOut);
   } finally {
     fs.rmSync(tmpOut, { force: true });
   }
@@ -983,7 +1011,6 @@ export function makeVideoSafeFourView({
     buildCropPreview(absIn, absOut, path.resolve(previewPath), W, H, plan, ffmpeg);
   }
 
-  const splitInfo = splitPlan ? splitFourViewOutputs(splitPlan, plan.cols, W, H, ffmpeg, ffprobe) : null;
   const warnings = [];
   if (Math.abs(W * 9 / (H * 16) - 1) > 0.01) warnings.push(`母版 ${W}×${H} 偏离 16:9，请核对版式。`);
   if (Math.min(...plan.bg) < 245) warnings.push(`边角采样 RGB(${plan.bg.join(',')})，请核对母版白底。`);
