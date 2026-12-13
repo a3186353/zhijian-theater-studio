@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { SHA } from '../存储.mjs';
+import { assertOpenFilmWritable } from './环境与锁.mjs';
 
 export const OPENFILM_CARD_SOURCE = '工作室/资料来源/知识库/05_后期剪辑与OpenFilm.md';
 const REPO_ROOT = fileURLToPath(new URL('../../../', import.meta.url));
@@ -15,7 +16,7 @@ export function parseOpenFilmCards(text) {
 }
 
 export function syncOpenFilmProjectSkill(projDir, repoRoot = REPO_ROOT) {
-  const destination = path.join(projDir, SKILL_REL);
+  const destination = assertOpenFilmWritable(path.join(projDir, SKILL_REL));
   const current = fs.existsSync(destination) ? fs.readFileSync(destination, 'utf8') : '';
   if (fs.existsSync(destination) && (!GENERATED.test(current.slice(0, 800)) || current.includes('<!-- MANUAL-LOCK -->'))) {
     return { path: SKILL_REL, generated: false, status: 'manual', authorization: 'studio_confirmation_required', agentAvailability: 'unverified' };

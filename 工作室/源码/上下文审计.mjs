@@ -1,10 +1,24 @@
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { basename, dirname, join, relative, resolve } from 'node:path';
+import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { openSync, readSync, closeSync, existsSync, lstatSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { basename, dirname, join, posix, relative, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { isIgnoredPreviewSubdir } from './画布预览.mjs';
 import { scanAbstractMoralCensorship } from './合规刻度2026.mjs';
 import { OPENFILM_CARD_SOURCE, parseOpenFilmCards } from './后期/工程技能.mjs';
+
+export function contextLimits(opts = {}) {
+  return {
+    skillMaxBytes: opts.skillMaxBytes ?? 6500,
+    refMaxBytes: opts.refMaxBytes ?? 6500,
+    assetsMaxBytes: opts.assetsMaxBytes ?? 5500,
+    totalMaxBytes: opts.totalMaxBytes ?? 55000,
+    agentsMaxBytes: opts.agentsMaxBytes ?? 5000,
+    recordMaxBytes: opts.recordMaxBytes ?? 10240,
+    dupMinLen: opts.dupMinLen ?? 26,
+  };
+}
 
 const REQUIRED_SKILLS = [
   'comic-studio',
@@ -60,28 +74,44 @@ const normalizeNumberText = text => String(text).replace(/(\d),(?=\d{3}\b)/g, '$
  */
 export function checkWebHelperThresholds(rootDir, policy) {
   const problems = [];
-  const num = v => String(v);
   const shortBand = policy.短镜推荐甜区 || [];
   const longBand = policy.长镜推荐甜区 || [];
   const speech = policy.语速档位字每秒 || {};
   const breath = policy.对白气口上限 || {};
-  const fmt1 = v => (Number.isInteger(v) ? `${v}.0` : String(v));
+  const rate = [
+    [/([\d.]+)–([\d.]+)字[\/／]秒提醒/u, [speech.偏快提醒,speech.爆窗阻断]],
+    [/[且，]>([\d.]+)字[\/／]秒判P0/u, [speech.爆窗阻断]],
+  ];
   const promptsRelDir = '工作室/源码/红队网页桥/prompts';
-  const promptsDir = join(rootDir, '工作室', '源码', '红队网页桥', 'prompts');
+  const promptsDir = join(rootDir,promptsRelDir);
   const specs = [
     {
       file: '漫剧分镜质检助手_提示词.md',
-      required: [...shortBand, ...longBand, policy.创作硬顶, policy.目标长度上限, policy.本地长度上限]
-        .filter(v => v !== undefined).map(num)
-        .concat(policy.参考音频总长上限秒 !== undefined ? [fmt1(policy.参考音频总长上限秒)] : []),
+      metadata: [/字速预算（([^)）]+)）/u, [...shortBand,...longBand,policy.创作硬顶,policy.目标长度上限,policy.本地长度上限,policy.参考音频总长上限秒]],
+      values: [
+        [/短镜甜区([\d.]+)–([\d.]+)字/u,shortBand],
+        [/长段(?:甜区)?([\d.]+)–([\d.]+)字/u,longBand],
+        [/创作硬顶([\d.]+)(?![\d.])/u,[policy.创作硬顶]],
+        [/展开预警([\d.]+)(?![\d.])/u,[policy.目标长度上限]],
+        [/本地硬阻断([\d.]+)(?![\d.])/u,[policy.本地长度上限]],
+        [/参考音频≤([\d.]+)(?:s|秒)/u,[policy.参考音频总长上限秒]],
+        [/<([\d.]+)(?:s|秒)碎秒/u,[policy.碎秒最小跨度秒]],
+        ...rate,
+      ],
     },
     {
       file: '漫剧剧本审校助手_提示词.md',
-      required: [breath.画内开口, breath['画外与OS']].filter(v => v !== undefined).map(num)
-        .concat([...(speech.慢抒情 || []), ...(speech.常态 || [])].map(fmt1))
-        .concat(speech.爆窗阻断 !== undefined ? [fmt1(speech.爆窗阻断)] : []),
+      metadata: [/气口语速（([^)）]+)）/u,[breath.画内开口,breath['画外与OS'],speech.慢抒情?.[0],speech.爆窗阻断]],
+      values: [
+        [/画内[^，。；\n]*?≤([\d.]+)字/u,[breath.画内开口]],
+        [/画外[^，。；\n]*?≤([\d.]+)字/u,[breath['画外与OS']]],
+        [/慢(?:抒情)?([\d.]+)–([\d.]+)/u,speech.慢抒情 || []],
+        [/常态([\d.]+)–([\d.]+)/u,speech.常态 || []],
+        ...rate,
+      ],
     },
   ];
+
   const obsolete = [/(?<!\d)1800(?!\d)/u, /(?<!\d)2600(?!\d)/u, /(?<!\d)3600(?!\d)/u, /(?<!\d)600\s*[–—~～-]\s*1000(?!\d)/u, /(?<!\d)1200\s*[–—~～-]\s*2400(?!\d)/u];
   const checkedFiles = new Set();
   for (const spec of specs) {
@@ -89,11 +119,25 @@ export function checkWebHelperThresholds(rootDir, policy) {
     const abs = join(promptsDir, spec.file);
     if (!existsSync(abs)) continue;
     const text = normalizeNumberText(readFileSync(abs, 'utf8'));
-    for (const v of [...new Set(spec.required)]) {
-      if (!new RegExp(`(?<![\\d.])${v.replace('.', '\\.')}(?![\\d])`, 'u').test(text)) {
-        problems.push(`${promptsRelDir}/${spec.file} 缺少与 提示词策略.json 一致的阈值 ${v}`);
+    const [format,limits] = spec.metadata;
+    const summary = parseFrontmatter(text).description?.match(format)?.[1];
+    if (summary && limits.every(Number.isFinite)) {
+      const values = [...summary.matchAll(/\d+(?:\.\d+)?/gu)].map(m=>Number(m[0]));
+      if (limits.length !== values.length || limits.some((n,i)=>n!==values[i]) ||
+          (spec.file.includes('分镜') && !/(?:s|秒)$/u.test(summary))) {
+        problems.push(promptsRelDir+'/'+spec.file+' 的说明摘要与提示词策略.json 阈值不一致');
       }
     }
+    const body = text.replace(/^---\r?\n[\s\S]*?\r?\n---/u,'')
+      .replace(/[\x60* \t]/gu,'').replace(/(?<=\d)[—~～-](?=\d)/gu,'–');
+    for (const [pattern,expected] of spec.values) {
+      if (!expected.length || expected.some(n => n === undefined)) continue;
+      const values = body.match(pattern)?.slice(1).map(Number);
+      if (values?.length !== expected.length || expected.some((n,i) => n !== values[i])) {
+        problems.push(promptsRelDir+'/'+spec.file+' 缺少与 提示词策略.json 一致的阈值 '+expected.join('–'));
+      }
+    }
+
     for (const re of obsolete) {
       const m = text.match(re);
       if (m) problems.push(`${promptsRelDir}/${spec.file} 仍含已废止的旧提示词预算口径: ${m[0]}`);
@@ -160,6 +204,262 @@ function parseFrontmatter(text) {
   return data;
 }
 
+function tableCells(line) {
+  const text = line.trim();
+  if (!text.startsWith('|') || !text.endsWith('|')) return [];
+  return text.slice(1,-1).split(/(?<!\\)\|/u).map(s => s.trim());
+}
+
+function outsideCardExamples(text) {
+  let fence = '';
+  return text.split(/\r?\n/u).filter(line => {
+    const mark = /^ {0,3}(\x60{3,}|~{3,})(.*)$/u.exec(line);
+    if (!mark) return !fence;
+    if (!fence) fence = mark[1];
+    else if (mark[1].startsWith(fence) && !mark[2].trim()) fence = '';
+    return false;
+  }).join('\n');
+}
+
+function auditCardIndex(dir, docs, issues) {
+  const index = join(dir, '00_index.md');
+  if (!existsSync(index)) {
+    issues.push('知识卡索引缺失');
+    return;
+  }
+  const active = outsideCardExamples(readFileSync(index, 'utf8')).split(/^ {0,3}##[ \t]+已退役/mu)[0];
+  const routes = new Map(), seen = new Set();
+  for (const line of active.split(/\r?\n/u)) {
+    const [spec, title, , link] = tableCells(line);
+    if (!/^卡\s*\d/u.test(spec)) continue;
+    const m = /^卡\s*(\d+)(?:[–—~至-](\d+))?$/u.exec(spec);
+    const file = /\]\(([^)#]+\.md)(?:#[^)]*)?\)$/u.exec(link)?.[1];
+    if (!m || !file || !Number.isSafeInteger(+m[1]) || +m[1] < 1 ||
+        (m[2] && (!Number.isSafeInteger(+m[2]) || +m[2] < +m[1] || +m[2] - +m[1] > 60))) {
+      issues.push('知识卡登记格式错误：' + spec);
+      continue;
+    }
+    for (let n = +m[1]; n <= +(m[2] ?? m[1]); n++) {
+      if (routes.has(n)) issues.push('知识卡索引重号：' + n);
+      routes.set(n, { file, title });
+    }
+  }
+  let frozen = 0;
+  for (const doc of docs) {
+    const file = relative(dir, doc).replaceAll('\\', '/');
+    if (file === '冻结卡片库/README.md') {
+      const schema = readFileSync(doc, 'utf8').match(/^\x60{3}markdown\s*\n(.*?)^\x60{3}/msu)?.[1] ?? '';
+      if (!/^### 卡 [1-9]\d*｜/mu.test(schema)) issues.push('知识卡冻结模板缺卡号');
+      for (const field of ['适用赛道','冻结日期','原出处 / 授权','触发痛点','核心做法','正反对比示例']) {
+        if (!schema.includes('- **' + field)) issues.push('知识卡冻结模板缺少' + field);
+      }
+    }
+    if (basename(doc) === 'README.md' || doc === index) continue;
+    const text = outsideCardExamples(readFileSync(doc, 'utf8'));
+    for (const [, raw, title, body] of text.matchAll(/^ {0,3}###[ \t]+卡\s*(\d+)｜([^\r\n]+)\r?\n([\s\S]*?)(?=^ {0,3}#{1,3}\s|$(?![\s\S]))/gmu)) {
+      const n = Number(raw), row = routes.get(n);
+      if (seen.has(n) || row?.file !== file) issues.push('知识卡重号、漏登或错册：' + n);
+      seen.add(n);
+      if (file.startsWith('冻结卡片库/')) frozen++;
+      if (file === '06_拉片技法.md') {
+        if (!title.trim() || row?.title !== title.trim()) issues.push('知识卡标题不一致：' + n);
+        const fields = new Map([...body.matchAll(/^- \*\*([^*\r\n]+)\*\*([^\r\n]*)$/gmu)]
+          .map(([,key,value]) => [key, value.replace(/^[：:\s]+/u, '')]));
+        for (const field of ['触发','做法','交接与验收','片例证据']) {
+          if (!fields.get(field)) issues.push('知识卡 ' + n + ' 缺少' + field);
+        }
+        if (!/\]\([^)]+\.md#[^)]+\)/u.test(fields.get('片例证据'))) issues.push('知识卡 ' + n + ' 缺片例锚点');
+      }
+    }
+  }
+  for (const n of routes.keys()) if (!seen.has(n)) issues.push('知识卡登记无正文：' + n);
+  const counts = /现役\s*(\d+)\s*张[^\r\n]*冻结赛道\s*(\d+)\s*张/u.exec(active);
+  if (!counts || +counts[1] !== seen.size - frozen || +counts[2] !== frozen) issues.push('知识卡现役或冻结总数不符');
+}
+
+function readSkillTable(indexText, dirs, issues) {
+  const rows = new Map();
+  let fence = '', table = false, heading = false;
+  for (const line of indexText.split(/\r?\n/u)) {
+    const marker = /^ {0,3}(`{3,}|~{3,})/u.exec(line)?.[1];
+    if (fence) {
+      if (marker?.startsWith(fence) && line.trim() === marker) fence = '';
+      continue;
+    }
+    if (marker) { fence = marker; table = heading = false; continue; }
+    const cells = /^(?: {4}|\t)/u.test(line) ? [] : tableCells(line);
+    if (heading) {
+      table = cells.length === 5 && cells.every(s => /^:?-+:?$/u.test(s));
+      heading = false;
+      continue;
+    }
+    if (cells.length === 5 && cells[0] === 'Skill' && cells[1] === '版本') { heading = true; continue; }
+    if (!cells.length) { table = false; continue; }
+    if (!table || /^:?-+:?$/u.test(cells[0])) continue;
+    const link = /^\[([^\]]+)\]\(([^/]+)\/SKILL\.md\)$/u.exec(cells[0]);
+    const dir = link?.[2];
+    if (!link || link[1] !== dir || !dirs.includes(dir) || rows.has(dir)) {
+      issues.push('SKILL-INDEX.md 路由表重复或名称、目录不匹配: ' + cells[0]);
+      continue;
+    }
+    if (cells.length !== 5 || cells.some(s => !s)) {
+      issues.push('SKILL-INDEX.md 路由表中 ' + dir + ' 的版本、职责、触发词或排除项不完整');
+    }
+    rows.set(dir, cells);
+  }
+  return rows;
+}
+
+const PITFALL_PATH = '工作室/避坑池.md';
+
+function checkAdditions(base, current, issues) {
+  const lines = s => s.replace(/\r\n/g, '\n').split('\n');
+  const before = lines(base), after = lines(current);
+  const heading = before.findIndex(s => /^##\s+.*待消化记录/u.test(s));
+  let end = before.findIndex((s, i) => i > heading && s.startsWith('|'));
+  if (heading < 0 || end < 0) { issues.push('基线缺少待消化表'); return []; }
+  while (before[end]?.startsWith('|')) end++;
+  const count = after.length - before.length;
+  if (count < 0 || before.some((s, i) => s !== after[i < end ? i : i+count])) {
+    issues.push(PITFALL_PATH + ' 仅可向待消化表尾追加记录');
+    return [];
+  }
+  const review = [];
+  for (let i=end; i<end+count; i++) {
+    const row = tableCells(after[i]);
+    if (row.length !== 6 || row.some(s => !s) || !/^[1-9]\d*$/u.test(row[4]) || !Number.isSafeInteger(+row[4])) {
+      issues.push(PITFALL_PATH + ' 第' + (i+1) + '行须有六个非空字段和正整数次数');
+    } else if (+row[4] >= 2) review.push({ line:i+1, count:+row[4] });
+  }
+  return review;
+}
+
+// 仅在日常制作任务指定起始提交时使用。架构维护仍运行常规审计。
+export function auditProductionChanges(root, base) {
+  const issues = [];
+  let review = [];
+  const git = (...args) => execFileSync('git',args,{cwd:root, encoding:'utf8',windowsHide:true,stdio:['ignore','pipe','pipe']});
+  if (!/^(?:[a-f\d]{40}|[a-f\d]{64})$/iu.test(base || '')) {
+    return {ok:false,issues:['需要制作前的完整提交 SHA'],review};
+  }
+  try {
+    if (git('rev-parse','--show-prefix').trim() || git('cat-file','-t',base).trim() !== 'commit') throw Error();
+    const paths = ['AGENTS.md','.agents/skills','工作室/资料来源/知识库',PITFALL_PATH];
+    const changed = staged => git('diff','--no-renames','--name-only','-z',...(staged ? ['--cached'] : []),base,'--',...paths).split('\0');
+    const staged = changed(true);
+    const all = new Set([...staged,...changed(false),...git('ls-files','--others','--exclude-standard','-z','--',...paths).split('\0')]);
+    for (const file of all) {
+      if (!file) continue;
+      if (file !== PITFALL_PATH) { issues.push('制作期间只读: ' + file); continue; }
+      const before = git('show',base+':'+file);
+      if (staged.includes(file)) review = checkAdditions(before,git('show',':'+file),issues);
+      const abs = join(root,file);
+      if (!lstatSync(abs).isFile()) throw Error();
+      for (const entry of checkAdditions(before,readFileSync(abs,'utf8'),issues)) {
+        if (!review.some(r => r.line === entry.line && r.count === entry.count)) review.push(entry);
+      }
+    }
+  } catch { issues.push('无法核对制作基线或受保护文件，请在 Git 根目录检查提交与文件状态'); }
+  return {ok:!issues.length, issues:[...new Set(issues)], review};
+}
+
+// 对有行号的受限读操作，只按本地枚举名核对指纹和行集，不用日志路径构造文件名。
+function verifyLimitedReads(events, root, issues) {
+  const hits = events.flatMap(e => [e,e?.结果]).flatMap(r => Array.isArray(r?.hits) ? r.hits : [])
+    .filter(h => typeof h?.p === 'string' && Array.isArray(h.lines) && h.lines.length &&
+      /(?:^|[\\/])(?:任务记录[\\/].+\.md|创作方法出处\.md)$/iu.test(h.p));
+  if (!hits.length) return;
+  const isDir = p => lstatSync(p,{throwIfNoEntry:false})?.isDirectory();
+  const records = d => isDir(d) ? walkFiles(d).filter(f => /\.md$/iu.test(f) && lstatSync(f).isFile()) : [];
+  const candidates = records(join(root,'任务记录'));
+  const source = join(root,'工作室','资料来源');
+  if (isDir(join(root,'工作室')) && isDir(source)) candidates.push(join(source,'创作方法出处.md'));
+  const projects = join(root,'项目');
+  if (isDir(projects)) for (const entry of readdirSync(projects,{withFileTypes:true})) {
+    if (entry.isDirectory()) candidates.push(...records(join(projects,entry.name,'任务记录')));
+  }
+  const key = s => posix.normalize(s.replaceAll('\\','/')).toLowerCase();
+  const names = new Map(), collected = new Map();
+  for (const f of candidates) {
+    for (const alias of [resolve(f),relative(root,f)]) names.set(key(alias),f);
+  }
+  for (const h of hits) {
+    const f = names.get(key(h.p));
+    if (!f) { issues.push('受限资料不在本库可核范围'); continue; }
+    if (!collected.has(f)) collected.set(f,[]);
+    collected.get(f).push(h);
+  }
+  for (const [f,rows] of collected) {
+    try {
+      const st = lstatSync(f);
+      if (!st.isFile() || st.nlink > 1) throw Error();
+      const lines = new Set(rows.flatMap(h => h.lines));
+      const hash = createHash('sha256'), block = Buffer.alloc(16384);
+      let line = 1, touched = false, all = true;
+      const fd = openSync(f,'r');
+      try {
+        let n;
+        while ((n = readSync(fd, block)) > 0) {
+          hash.update(block.subarray(0,n));
+          for (const byte of block.subarray(0,n)) {
+            if (byte === 10) line++;
+            else if (byte !== 13 && byte !== 32 && byte !== 9) {
+              touched = true;
+              if (!lines.has(line)) all = false;
+            }
+          }
+        }
+      } finally { closeSync(fd); }
+      const digest = hash.digest('hex');
+      if (rows.some(h => h.sha !== digest) || [...lines].some(n => n > line)) throw Error();
+      if (touched && all) {
+        issues.push('任务记录或创作方法出处已回传全文');
+      }
+    } catch { issues.push('受限资料的行号或版本无法核对'); }
+  }
+}
+
+function verifiedReads(events, root, issues) {
+  verifyLimitedReads(events,root,issues);
+  // 只访问受信根目录中的现役 Skill，绝不按日志提供的路径打开文件。
+  const loaded = new Map();
+  for (const event of events) for (const row of [event,event?.结果]) {
+    if (!Array.isArray(row?.hits)) continue;
+    for (const h of row.hits) {
+      if (!Array.isArray(h?.lines) || !h.lines.length || typeof h.p !== 'string') continue;
+      const key = posix.normalize(h.p.replaceAll('\\','/'));
+      const match = /(?:^|\/)\.agents\/skills\/([^/]+)\/SKILL\.md$/iu.exec(key);
+      if (!match) continue;
+      const name = match[1].toLowerCase();
+      const expected = '.agents/skills/'+name+'/skill.md';
+      const keys = [expected,posix.join(resolve(root).replaceAll('\\','/').toLowerCase(),expected)];
+      if (!keys.includes(key.toLowerCase()) || !REQUIRED_SKILLS.includes(name)) { issues.push('未登记的 Skill 实读记录'); continue; }
+      if (!loaded.has(name)) loaded.set(name,[]);
+      loaded.get(name).push(h);
+    }
+  }
+  const result = [];
+  for (const [name,hits] of loaded) {
+    try {
+      let file = root;
+      for (const segment of ['.agents','skills',name,'SKILL.md']) {
+        file = join(file,segment);
+        if (lstatSync(file).isSymbolicLink()) throw Error();
+      }
+      const body = readFileSync(file,'utf8'), fm = parseFrontmatter(body);
+      const hash = createHash('sha256').update(body).digest('hex');
+      const lines = new Set(hits.flatMap(h => h.lines));
+      const length = body.split(/\r?\n/u).length;
+      if (!fm.version || fm.name !== name || hits.some(h => h.sha !== hash) ||
+          [...lines].some(n => !Number.isSafeInteger(n) || n < 1 || n > length)) throw Error();
+      result.push({name,version:fm.version,lines:lines.size});
+    } catch { issues.push(name+' 实读版本、摘要或行号无法核实'); }
+  }
+  return issues.length ? [] : result;
+}
+
+
+
 function normalizeSentence(raw) {
   return raw
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
@@ -189,15 +489,7 @@ function walkDirs(dir) {
  * @param {object} [opts] 体积限额覆盖项
  */
 export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
-  const limits = {
-    skillMaxBytes: opts.skillMaxBytes ?? 6500,
-    refMaxBytes: opts.refMaxBytes ?? 6500,
-    assetsMaxBytes: opts.assetsMaxBytes ?? 5500,
-    totalMaxBytes: opts.totalMaxBytes ?? 55000,
-    agentsMaxBytes: opts.agentsMaxBytes ?? 5000,
-    recordMaxBytes: opts.recordMaxBytes ?? 10240,
-    dupMinLen: opts.dupMinLen ?? 26,
-  };
+  const limits = contextLimits(opts);
   const issues = [];
   const agentsPath = join(rootDir, 'AGENTS.md');
   if (existsSync(agentsPath)) {
@@ -260,6 +552,8 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
   const skillDirs = readdirSync(skillsRoot, { withFileTypes: true })
     .filter(e => e.isDirectory())
     .map(e => e.name);
+  const registered = readSkillTable(indexText,skillDirs,issues);
+  const skills = [];
   for (const reqSkill of REQUIRED_SKILLS) {
     if (!skillDirs.includes(reqSkill)) issues.push(`缺少现役 Skill 目录: ${reqSkill}`);
   }
@@ -272,18 +566,13 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
     const fm = parseFrontmatter(readFileSync(skillMdPath, 'utf8'));
     if (!fm.name) issues.push(`${dir}/SKILL.md 缺少 frontmatter name`);
     if (!fm.version) issues.push(`${dir}/SKILL.md 缺少 frontmatter version`);
-    const regRow = indexText.split(/\r?\n/).find(l => l.includes(`(${dir}/SKILL.md)`));
-    if (!regRow) {
-      issues.push(`未登记的新/孤立 Skill 禁止加载: ${dir} 未出现在 SKILL-INDEX.md 路由表中`);
-    } else {
-      const cells = regRow.split('|').map(s => s.trim()).filter(Boolean);
-      if (cells.length < 5 || !cells[3] || !cells[4]) {
-        issues.push(`SKILL-INDEX.md 中 ${dir} 的触发词或排除项不完整`);
-      }
-      if (fm.version && cells[1] && cells[1] !== fm.version) {
-        issues.push(`SKILL-INDEX.md 版本号与本体不一致: ${dir} (INDEX=${cells[1]} vs SKILL.md=${fm.version})`);
-      }
-    }
+    if (fm.name && fm.name !== dir) issues.push(dir + '/SKILL.md Skill 名称与目录不符');
+    const cells = registered.get(dir);
+    if (!cells) {
+      issues.push('未登记的新/孤立 Skill 禁止加载: ' + dir + ' 未出现在 SKILL-INDEX.md 路由表中');
+    } else if (fm.version && cells[1] !== fm.version) {
+      issues.push('SKILL-INDEX.md 版本号与本体不一致: ' + dir + ' (INDEX=' + cells[1] + ' vs SKILL.md=' + fm.version + ')');
+    } else if (fm.name === dir && fm.version) skills.push({name:dir,version:fm.version});
   }
 
   // 3. OpenFilm、预算表与关键规则自洽守卫
@@ -417,16 +706,12 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
   );
   const configDocs = listMdInDir(join(rootDir, '配置'));
   const sourceDocsDir = join(rootDir, '工作室', '资料来源');
-  const sourceDocs = [
-    ...listMdInDir(sourceDocsDir),
-    ...listMdInDir(join(sourceDocsDir, '电影视听分册')),
-  ];
   const knowledgeDir = join(sourceDocsDir, '知识库');
-  const knowledgeDocs = [
-    ...listMdInDir(knowledgeDir),
-    ...listMdInDir(join(knowledgeDir, '冻结卡片库')),
-  ];
+  const sourceDocs = walkFiles(sourceDocsDir).filter(p => p.endsWith('.md') && lstatSync(p).isFile());
+  const knowledgeDocs = sourceDocs.filter(p => !relative(knowledgeDir, p).startsWith('..'));
+  if (existsSync(knowledgeDir)) auditCardIndex(knowledgeDir, knowledgeDocs, issues);
   const openFilmCardFile = join(rootDir, OPENFILM_CARD_SOURCE);
+  if (existsSync(knowledgeDir) && !existsSync(openFilmCardFile)) issues.push('OpenFilm 知识卡文件缺失');
   if (existsSync(openFilmCardFile)) {
     const cards = parseOpenFilmCards(readFileSync(openFilmCardFile, 'utf8'));
     if (cards.length !== 5 || cards.some(({ id }, index) => id !== index + 54)) {
@@ -505,7 +790,6 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
     join(rootDir, '工作室', '入口', '使用.md'),
     ...configDocs,
     ...sourceDocs,
-    ...knowledgeDocs,
     ...docsFiles,
     ...templateDocs,
     ...exampleDocs,
@@ -602,11 +886,7 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
   const seenSentences = new Map();
   const duplicates = [];
   const dupScanFiles = [...new Set([
-    ...allSkillFiles.filter(p => {
-      if (!p.endsWith('.md')) return false;
-      const rel = relative(skillsRoot, p).replace(/\\/g, '/');
-      return rel !== 'SKILL-INDEX.md';
-    }),
+    ...allSkillFiles.filter(p => p.endsWith('.md')),
     join(rootDir, 'AGENTS.md'),
     join(rootDir, '工作室', '制作工作流.md'),
     join(rootDir, '配置', '模型路由策略.md'),
@@ -615,19 +895,24 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
     join(rootDir, 'docs', '工具与声画运维手册.md'),
     ...templateDocs,
     ...sourceDocs,
-    openFilmCardFile,
   ])].filter(p => existsSync(p));
 
+  const filmGuide = join(sourceDocsDir, '电影视听分册', '05_后期剪辑与声画精修实战手册.md');
+  const manual = new Set(), excerpts = new Set();
   for (const abs of dupScanFiles) {
     const rel = relative(rootDir, abs).replace(/\\/g, '/');
-    const body = readFileSync(abs, 'utf8')
-      .replace(/^---[\s\S]*?---/, '')
-      .replace(/`{3,}[\s\S]*?`{3,}/gu, '');
+    const body = outsideCardExamples(readFileSync(abs, 'utf8').replace(/^---\r?\n[\s\S]*?\n---(?:\r?\n|$)/u, ''));
     for (const rawLine of body.split(/\r?\n/)) {
       if (/^#{1,6}\s|^`{3,}|^\|[\s-:|]+\|$/.test(rawLine.trim())) continue;
       for (const piece of rawLine.split(/[。！？；;\n]/)) {
         const norm = normalizeSentence(piece);
         if (norm.length < limits.dupMinLen) continue;
+        const chars = [...norm];
+        if (chars.length < limits.dupMinLen) continue;
+        if ((abs === filmGuide || abs === openFilmCardFile) && limits.dupMinLen > 0) {
+          const bucket = abs === filmGuide ? manual : excerpts;
+          for (let i = 0; i + limits.dupMinLen <= chars.length; i++) bucket.add(chars.slice(i, i + limits.dupMinLen).join(''));
+        }
         if (!seenSentences.has(norm)) {
           seenSentences.set(norm, { rel, raw: piece.trim() });
         } else {
@@ -637,6 +922,14 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
           }
         }
       }
+    }
+  }
+  if (existsSync(filmGuide) && existsSync(openFilmCardFile)) {
+    for (const fragment of excerpts) if (manual.has(fragment)) {
+      if (!duplicates.some(d => d.includes(basename(filmGuide)) && d.includes(basename(openFilmCardFile)))) {
+        duplicates.push('后期知识卡与手册存在连续 ' + limits.dupMinLen + ' 个相同字符');
+      }
+      break;
     }
   }
   for (const d of duplicates) issues.push(d);
@@ -750,6 +1043,7 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
     ok: issues.length === 0,
     totalBytes,
     fileSizes,
+    skills,
     brokenLinks,
     duplicates,
     issues,
@@ -893,9 +1187,74 @@ export function auditProjectAssetParity(projDir, rootDir = projDir) {
   return issues;
 }
 
+// 一次任务一份记录。只统计工具确认返回的行和备稿、备镜包的实取卡号，不按路径读文件。
+export function auditReadTrace(events, root) {
+  const issues = [], files = new Map(), cards = new Set();
+  if (!events.length) issues.push('无读取或出包记录');
+  const inspect = (data, fail) => {
+    if (!data || typeof data !== 'object') { fail('无效记录'); return; }
+    const summary = typeof data.输出文件 === 'string' && data.输出文件.trim() &&
+      (Array.isArray(data.目标章节) || (typeof data.剧本路径 === 'string' && Array.isArray(data.场次拆解)));
+    if (Array.isArray(data.hits)) {
+      for (const hit of data.hits) {
+        if (typeof hit?.p !== 'string' || !hit.p.trim() || !Array.isArray(hit.lines)
+          || !hit.lines.every(line => Number.isSafeInteger(line) && line > 0)) {
+          fail('无效路径或行号');
+          continue;
+        }
+        if (!hit.lines.length) continue;
+        const key = posix.normalize(hit.p.replaceAll('\\','/'));
+        if (/(?:^|\/)知识库\/.+\.md$/iu.test(key)) fail('知识库正文须通过备稿包或备镜包取卡');
+        if (!files.has(key)) files.set(key, new Set());
+        for (const line of hit.lines) files.get(key).add(line);
+      }
+    } else if ('hits' in data || !(summary || '命中知识卡' in data || typeof data.备稿正文 === 'string' || typeof data.备镜包正文 === 'string')) {
+      fail('缺少读取命中或出包结果');
+    }
+    if ('命中知识卡' in data) {
+      if (!Array.isArray(data.命中知识卡)) { fail('命中知识卡须为数组'); return; }
+      for (const label of data.命中知识卡) {
+        const n = typeof label === 'string' && /^卡\s*(\d+)$/u.exec(label);
+        if (!n || !Number.isSafeInteger(Number(n[1])) || Number(n[1]) < 1) fail('无效知识卡编号');
+        else cards.add(Number(n[1]));
+      }
+    }
+  };
+  for (const [i, event] of events.entries()) {
+    const fail = reason => issues.push('第' + (i + 1) + '条：' + reason);
+    if (event && typeof event === 'object' && '结果' in event) {
+      if ('hits' in event || '命中知识卡' in event) inspect(event,fail);
+      inspect(event.结果,fail);
+    } else inspect(event,fail);
+  }
+  const volumes = new Set([...files.keys()].flatMap(key => /(?:^|\/)电影视听分册\/([^/]+\.md)$/iu.exec(key)?.slice(1) ?? []));
+  if (volumes.size > 2) issues.push('单次任务读取电影视听分册超过两册');
+  if (cards.size > 1) issues.push('单次智能体任务取卡超过一张');
+  const returnedLines = [...files.values()].reduce((s,lines) => s + lines.size,0);
+  const skills = root ? verifiedReads(events,root,issues) : undefined;
+  return { ok: !issues.length, issues, skills, cards:[...cards], returnedFiles:files.size, returnedLines };
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))) {
+  if (process.argv.length === 3 && process.argv[2] === '--预算') {
+    console.log(JSON.stringify(contextLimits()));
+  } else if (process.argv[2] === '--制作基线') {
+    const report = auditProductionChanges(resolve('.'),process.argv[3]);
+    console.log(JSON.stringify(report));
+    if (!report.ok) process.exitCode = 1;
+  } else if (process.argv[2] === '--读取记录') {
+    const rows = readFileSync(0, 'utf8').replace(/^\uFEFF/u, '').split(/\r?\n/u).filter(s=>s.trim());
+    const report = auditReadTrace(rows.map(s => { try { return JSON.parse(s); } catch { return null; } }), process.argv.includes('--核对版本') ? resolve('.') : undefined);
+    console.log(JSON.stringify(report));
+    if (!report.ok) process.exitCode = 1;
+  } else {
+    runAudit();
+  }
+}
+
+function runAudit() {
   const report = auditContextGovernance(resolve('.'));
-  console.log(`Skill 树总计: ${report.totalBytes} B / 55000 B | 文件数: ${report.fileSizes.length} | 问题数: ${report.issues.length}`);
+  console.log(`Skill 树总计: ${report.totalBytes} B / ${contextLimits().totalMaxBytes} B | 文件数: ${report.fileSizes.length} | 问题数: ${report.issues.length}`);
   if (!report.ok) {
     for (const item of report.issues) console.error('FAIL:', item);
     process.exit(1);

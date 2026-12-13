@@ -1,3 +1,6 @@
+import { verifiedWebReviewModel } from '../模型路由核验.mjs';
+import { checkBatchBudget } from './附件预算.mjs';
+import { probeMedia, resolveMediaBinaries } from '../后期/环境与锁.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -5,7 +8,7 @@ import readline from 'node:readline';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { 安全输出路径 } from '../存储.mjs';
+import { 写入派生文稿, 安全输出路径 } from '../存储.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const studioRoot = path.resolve(here, '..', '..', '..');
@@ -66,7 +69,7 @@ const MCP_THINKING_MAP = Object.freeze({
  * - 支持新版 Gemini 4（4 Carbon / 4 Neon / 4 Hydrogen / Auto）与旧版（4 Argon / 3.1 Pro / 3.8 Flash / 3.5 Flash-Lite）；
  * - 留空或传 keep/保持/默认 时返回 mcpModel: null，默认直接沿用浏览器当前已选模型（不点菜单探测，降风控）；
  * - 显式传 quality-first/择强 时返回 autoSelect: true，才触发一次 gemini_status 自动择强；
- * - 传入未知拼写时标出 unknown: true，由上层打印提示并沿用当前模型。
+ * - 解析与授权分离，实际发送前再核验型号和推理档位。
  */
 export function resolveReviewModelMode(raw) {
   if (raw === undefined || raw === null) {
@@ -96,6 +99,14 @@ export function resolveThinkingLevel(raw, { defaultLevel = DEFAULT_THINKING_LEVE
 }
 
 const WEAK_MODEL_RE = /(flash-?lite|flash|hydrogen|\bfast\b|快速|日常)/i;
+const HIGH_REVIEW_MODEL = /^(?:gemini[ -])?4[ -](?:neon|carbon)(?:[ -](?:high|xhigh))?$/iu;
+
+function checkReviewMode(model, level) {
+  if (model && (WEAK_MODEL_RE.test(model) || /argon|orchestrator|^auto$/iu.test(model))) {
+    throw new Error('盲审模型档位不符，请核对实际模型后转高配复审。');
+  }
+  if (level && !/^high$/iu.test(level)) throw new Error('盲审思考深度必须为 high。');
+}
 
 /**
  * 效果优先模型选择：
@@ -115,10 +126,13 @@ export function selectQualityFirstModel(status, rawModel) {
     return { mcpModel: explicit.mcpModel, warning: '', source: 'explicit' };
   }
 
-  const available = Array.isArray(status?.models_available) ? status.models_available.map(String) : [];
+  const available = Array.isArray(status?.models_available)
+    ? status.models_available.filter(m => typeof m === 'string').map(m => m.trim()) : [];
   const active = String(status?.active_model || '').trim();
-  const hasNeon = available.some(m => /\b4\s*neon\b|\bneon\b/i.test(m));
-  const hasCarbon = available.some(m => /\b4\s*carbon\b|\bcarbon\b/i.test(m));
+  const names = available.filter(m => !WEAK_MODEL_RE.test(m) && !/argon|orchestrator/iu.test(m))
+    .map(m => m.replace(/^.*\s+-\s+/u, '')).filter(m => HIGH_REVIEW_MODEL.test(m));
+  const hasNeon = names.some(m => /neon/iu.test(m));
+  const hasCarbon = names.some(m => /carbon/iu.test(m));
   const hasArgon = available.some(m => /\b4\s*argon\b|\bargon\b/i.test(m));
   const hasPro = available.some(m => /\b3\.1\s*pro\b|\bpro\b/i.test(m) && !/flash/i.test(m));
 
@@ -471,6 +485,7 @@ const OUTBOUND_SECRET_CONTENT_PATTERNS = [
   ['Google API Key', /\bAIza[0-9A-Za-z_-]{30,}\b/u],
   ['GitHub Token', /\bgh[pousr]_[A-Za-z0-9]{24,}\b/u],
   ['Bearer JWT 令牌', /\bBearer\s+eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/u],
+  ['Authorization 请求头', /\bauthorization["']?\s*[:=]\s*["']?bearer\s+[a-z0-9._~+\/=-]{12,}/iu],
   ['上游生图或平台密钥', /\b(?:TOONFLOW_IMAGE_UPSTREAM_KEY|OIIOII_TOKEN|TOONFLOW_MCP_TOKEN)\s*[:=]\s*["']?[A-Za-z0-9._-]{12,}/u],
   ['通用密钥字段赋值', /["']?(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret)["']?\s*[:=]\s*["'][A-Za-z0-9._-]{20,}["']/iu],
   ['MCP 十六进制令牌', /"mcp"\s*:\s*\{[\s\S]{0,600}?"token"\s*:\s*"[0-9a-f]{32,}"/iu],
@@ -535,8 +550,18 @@ export function assertNoOutboundSecrets({ prompt = '', filePaths = [], inlineSou
     if (srcFp) validateReferencedPath(srcFp);
   }
 
-  for (const fp of filePaths || []) {
-    const { base } = validateReferencedPath(fp);
+  const batch = (filePaths || []).map(fp => {
+    validateReferencedPath(fp);
+    return { size: fs.statSync(fp, { throwIfNoEntry: false })?.size };
+  });
+  checkBatchBudget(batch);
+  for (const [index, fp] of (filePaths || []).entries()) {
+    const base = path.basename(fp);
+    if (/\.(mp4|mov|mkv|webm|avi|m4v)$/iu.test(base)) {
+      const { ffprobe, env } = resolveMediaBinaries();
+      batch[index].videoSeconds = probeMedia(ffprobe, path.resolve(fp), env).duration;
+      checkBatchBudget(batch);
+    }
     if (TEXT_ATTACHMENT_SCAN_RE.test(base) && fs.existsSync(fp)) {
       const st = fs.statSync(fp);
       if (st.isFile() && st.size > 0) {
@@ -783,9 +808,8 @@ export async function requestReviewViaMcp(
   const filePaths = Array.isArray(payload?.filePaths) ? payload.filePaths.filter(Boolean) : [];
 
   const explicitModel = resolveReviewModelMode(payload?.modelMode);
-  if (explicitModel.unknown) {
-    onWarn?.(`[红队盲审-参数提示] 未识别的模型名 "${explicitModel.requestedLabel}"，将直接沿用网页端当前已选模型。`);
-  }
+  if (explicitModel.unknown) throw new Error('盲审模型名无法识别，请检查参数。');
+  checkReviewMode(explicitModel.mcpModel, thinkingLevel);
   let selectedModel = explicitModel.mcpModel;
   let statusSnapshot = null;
 
@@ -797,14 +821,16 @@ export async function requestReviewViaMcp(
       onWebTouched?.();
       statusSnapshot = await client.callTool('gemini_status', {}, { timeoutMs: 30000 });
       madePriorToolCall = true;
-      const picked = selectQualityFirstModel(statusSnapshot, payload?.modelMode);
-      selectedModel = picked.mcpModel;
-      if (picked.warning) {
-        onWarn?.(`[红队盲审-效果优先预警] ${picked.warning}`);
-      }
-    } catch {
-      // 状态探测失败不阻断后续发送，由 gemini_chat 本身报错或沿用当前高配档
+    } catch (cause) {
+      throw new Error('盲审模型探测失败，未发送正文。', { cause });
     }
+    if (statusSnapshot && Object.hasOwn(statusSnapshot,'logged_in') && statusSnapshot.logged_in !== true) {
+      throw new Error('网页登录状态无效，未发送正文。');
+    }
+    const picked = selectQualityFirstModel(statusSnapshot, payload?.modelMode);
+    const qualityModel = [picked.mcpModel, statusSnapshot?.active_model].find(v => typeof v === 'string' && HIGH_REVIEW_MODEL.test(v));
+    if (!qualityModel) throw new Error('未探测到可用的高配盲审模型，未发送正文。');
+    selectedModel = /neon/iu.test(qualityModel) ? '4 Neon' : '4 Carbon';
   }
 
   if (madePriorToolCall && stepIntervalMs > 0) {
@@ -841,7 +867,15 @@ export async function requestReviewViaMcp(
   };
 
   onWebTouched?.();
-  const extractReply = r => (typeof r === 'string' ? r : String(r?.response ?? r?.reply ?? ''));
+  let modeError;
+  const extractReply = r => {
+    try {
+      checkReviewMode(typeof r?.model === 'string' ? r.model.trim() : null,
+        typeof r?.thinking_level === 'string' ? r.thinking_level.trim() : null);
+    } catch (e) { modeError = e; }
+    const text = typeof r === 'string' ? r : (r?.response ?? r?.reply);
+    return typeof text === 'string' ? text : '';
+  };
   let rawResult = await client.callTool(toolName, toolArgs, { timeoutMs: timeoutMs + 60000 });
   let reply = extractReply(rawResult);
   const recoveredByContinue = false;
@@ -849,12 +883,13 @@ export async function requestReviewViaMcp(
   const firstChatId = (typeof rawResult === 'object' && rawResult?.chat_id) || null;
 
   let blockCheck = evaluateReplyBlock(reply);
-  if (blockCheck.blocked && allowFreshRetry) {
+  if (!modeError && blockCheck.blocked && allowFreshRetry) {
     const waitMs = stepIntervalMs > 0 ? Math.max(Math.min(stepIntervalMs, 5000), stepIntervalMs === DEFAULT_STEP_INTERVAL_MS ? 5000 : stepIntervalMs) : 0;
     onWarn?.(`[红队盲审-断链换新窗重试] 首轮命中异常（${blockCheck.reason}），严禁在污染会话原地发「继续」，正废弃旧会话并新开空白窗附加客观中性说明重试 1 次……`);
     if (waitMs > 0) await pause(waitMs);
-    onWebTouched?.();
     const retryPrompt = buildNeutralRetryPrompt(prompt, neutralContext);
+    assertNoOutboundSecrets({ prompt: retryPrompt, filePaths });
+    onWebTouched?.();
     const freshResult = await client.callTool(
       toolName,
       {
@@ -898,9 +933,9 @@ export async function requestReviewViaMcp(
     }
   }
 
-  const actualModel = (typeof rawResult === 'object' && rawResult?.model)
-    ? String(rawResult.model)
-    : (selectedModel || statusSnapshot?.active_model || explicitModel.requestedLabel || '网页当前默认模型');
+  if (modeError) throw modeError;
+  const actualModel = typeof rawResult?.model === 'string' ? rawResult.model.trim() || null : null;
+  const actualThinking = typeof rawResult?.thinking_level === 'string' ? rawResult.thinking_level.trim() || null : null;
 
   if (blockCheck.blocked) {
     if (skipOnBlocked) {
@@ -929,7 +964,7 @@ export async function requestReviewViaMcp(
           blockedLogPath,
           reply: String(reply || '').trim(),
           modelMode: actualModel,
-          thinkingLevel: (typeof rawResult === 'object' && rawResult?.thinking_level) || thinkingLevel || null,
+          thinkingLevel: actualThinking,
           durationSeconds: typeof rawResult === 'object' ? (rawResult?.duration_seconds ?? null) : null,
           pageUrl: (typeof rawResult === 'object' && rawResult?.page_url) || DEFAULT_GEMINI_URL,
           chatId,
@@ -967,6 +1002,8 @@ export async function requestReviewViaMcp(
     throw err;
   }
 
+  const modelVerified = verifiedWebReviewModel(actualModel, actualThinking);
+  if (!modelVerified) onWarn?.('回执未证实高配盲审模型和推理档位，须人工核实。');
   if (deleteAfterChat && cleanup && !deleted) {
     onWarn?.(`[红队盲审-对话清理提示] 未能自动清理本次审查对话 (${cleanup.reason || '未知原因'})，不影响已获取的审稿回执。`);
   }
@@ -977,7 +1014,10 @@ export async function requestReviewViaMcp(
       skipped: false,
       reply,
       modelMode: actualModel,
-      thinkingLevel: (typeof rawResult === 'object' && rawResult?.thinking_level) || thinkingLevel || null,
+      thinkingLevel: actualThinking,
+      requestedModel: selectedModel,
+      requestedThinkingLevel: thinkingLevel,
+      modelVerified,
       durationSeconds: typeof rawResult === 'object' ? (rawResult?.duration_seconds ?? null) : null,
       pageUrl: (typeof rawResult === 'object' && rawResult?.page_url) || DEFAULT_GEMINI_URL,
       chatId,
@@ -1251,11 +1291,7 @@ async function review(values) {
       const targetAbs = path.isAbsolute(cleanedOut) ? cleanedOut : path.resolve(studioRoot, cleanedOut);
       const outAbs = 安全输出路径(null, targetAbs, { studioRoot });
       fs.mkdirSync(path.dirname(outAbs), { recursive: true });
-      fs.writeFileSync(
-        outAbs,
-        `# 遇阻跳过回执（manual_check_safety_blocked）\n\n<<<MEDIA_AUDIT_JSON>>>\n${skipPayload}\n<<<END_MEDIA_AUDIT_JSON>>>\n`,
-        'utf8',
-      );
+      写入派生文稿(outAbs, `# 遇阻跳过回执（manual_check_safety_blocked）\n\n<<<MEDIA_AUDIT_JSON>>>\n${skipPayload}\n<<<END_MEDIA_AUDIT_JSON>>>\n`);
     }
     console.log(skipPayload);
     return;
@@ -1270,9 +1306,10 @@ async function review(values) {
     const headerBlock =
       `# 红队网页盲审回执\n\n` +
       `- 来源页面：${data.pageUrl || DEFAULT_GEMINI_URL}\n` +
-      `- 模型档位：${data.modelMode || '网页当前默认模型'}\n` +
+      `- 模型档位：${data.modelMode || '未回传'}\n` +
+      `- 思考深度：${data.thinkingLevel || '未回传'}（${data.modelVerified ? '回执可核' : '待人工核实'}）\n` +
       `- 生成时间：${new Date().toISOString()}\n\n---\n\n`;
-    fs.writeFileSync(outAbs, headerBlock + data.reply + '\n', 'utf8');
+    写入派生文稿(outAbs, headerBlock + data.reply + '\n');
   }
 
   console.log(data.reply);

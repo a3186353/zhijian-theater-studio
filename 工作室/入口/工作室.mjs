@@ -31,7 +31,7 @@ const actions = {
   '编剧 导出设定快照': [false, '最大章 输出', 导出设定快照],
   '导演 备镜包': [false, '剧本 上集 工作区 挑卡 输出', 生成导演备镜包],
   '导演 派生分集': [false, '资产 资产编号 版本 版本号 工作区 画布文件 OiiOii目录 输出交接单 内存画布 纯Toonflow 允许改已出片 允许覆盖已出片', 派生采用分集产物],
-  '画布 刷新预览': [false, '工作区 目录 演练', 刷新画布预览],
+  '画布 刷新预览': [false, '工作区 目录 演练 内存画布', 刷新画布预览],
   '接入 原文预演': [false, '来源相对路径 原文SHA256 编码 模式 章节起始行', (c,r) => 导入(c,r,true)],
   '接入 导入原文': [true, '来源相对路径 原文SHA256 编码 模式 章节起始行', (c,r) => 导入(c,r,false)],
   '接入 核验原文': [false, '导入编号', 核验原文],
@@ -77,9 +77,9 @@ const actions = {
     if (report.错误数) report.状态 = 'blocked';
     return report;
   }],
-  '质检 剧本工程': [false, '剧本 目标时长 输出', 检查剧本工程],
+  '质检 剧本工程': [false, '剧本 目标时长 正式定稿 改编清单 输出', 检查剧本工程],
   '质检 分镜工程': [false, '来源 资产 版本 剧本 豁免清单 集 仅待生成 输出', 检查分镜工程],
-  '质检 发布核验': [false, '视频 工程 集 画幅 标题 简介 签发单 输出', 核验平台发布包],
+  '质检 发布核验': [false, '视频 工程 集 画幅 标题 简介 签发单 审片代理 正式母版 输出', 核验平台发布包],
   '制片 原片索引': [false, '目录 工作区 演练 输出', 构建原片索引],
   '后期 起稿': [false, '工程 来源工程 来源HTML 音频目录 底片目录 采用清单 帧率 画幅 比例 保留原声 静音底片 输出 档位 分集资产', 起稿时间线],
   '后期 排雷': [false, '工程 首窗 尾窗 仅待排', 排查可用带],
@@ -92,7 +92,7 @@ const actions = {
   '盲审 导出分镜': [false, '来源 集 仅待生成 干声已锁 底稿版本 输出', 导出分镜盲审包],
   '盲审 回填分镜': [false, '目标 回执 底稿版本 底稿哈希 演练 允许改已出片', 回填分镜Patch],
   '盲审 导出看片包': [false, '视频 分镜 场次说明 间隔 单页帧数 包含视频 代理视频 高敏转本地 底稿版本 输出', 导出看片盲审包],
-  '盲审 解析看片回执': [false, '回执 清单 期望片段 视频 备料Flow 底稿版本 底稿哈希 输出', 解析看片回执]
+  '盲审 解析看片回执': [false, '回执 清单 期望片段 视频 备料Flow 备审片证据 底稿版本 底稿哈希 输出', 解析看片回执]
 };
 function resolveProjectForSync(explicitId) {
   if (explicitId) return 文字(explicitId, '--项目');
@@ -104,17 +104,51 @@ function resolveProjectForSync(explicitId) {
   if (candidates.length === 1) return candidates[0];
   throw Error('请通过 --项目 <编号> 显式指定要核对的项目。');
 }
+const builtins = {
+  '接入 初始化': ['名称','幂等键','画幅','主力模型'],
+  '接入 状态': ['资产'],
+  '接入 读取版本': ['资产','版本'],
+  '质检 章节正文': ['资产','版本'],
+  sync: ['check','offline','工作区','OiiOii目录','集','豁免清单'],
+};
+const jsonOnly = new Set(['接入 原文预演','接入 导入原文','接入 核验原文','接入 建立章节','接入 登记资产','接入 保存版本','质检 采用']);
+const aliases = {
+  '接入 同步设定': { 幂等键:'幂等键' },
+  '接入 导出分章': { 导入:'导入编号', 输出:'输出目录' },
+};
+const flags = new Set(['正式定稿','备审片证据','正式母版','帮助','help','json','check','offline','纯Toonflow','跳过验收','跳过体检','强制超分','保留原声','静音底片','演练','仅待生成','干声已锁','允许改已出片','允许覆盖已出片','包含视频','代理视频','高敏转本地','备料Flow','仅待排','开启Look闸门']);
+const commands = new Map(Object.entries(builtins).map(([name, keys]) => [name, { keys }]));
+for (const [name, [, fields]] of Object.entries(actions)) {
+  const request = fields.split(' ');
+  if (!name.startsWith('后期 ')) request.push('幂等键');
+  const keys = jsonOnly.has(name) ? [] : aliases[name] ? Object.keys(aliases[name])
+    : fields.split(' ').filter(k => name !== '导演 派生分集' || !['资产编号','版本号'].includes(k));
+  commands.set(name, { keys: ['请求', ...keys], request });
+}
+const optionType = k => flags.has(k) ? 'boolean' : 'string';
+const globalKeys = ['项目','json','帮助','help'];
+const optionKeys = [...globalKeys, ...Array.from(commands.values(), c => c.keys).flat()];
+const options = Object.fromEntries(optionKeys.map(k => [k, { type: optionType(k) }]));
 async function command() {
-  const strings = ['项目','请求','名称','幂等键','资产','版本','工作区','OiiOii目录','画布文件','输出交接单','内存画布','导入','输出','章','上集','角色','挑卡','最大章','工程','来源工程','来源HTML','音频目录','底片目录','采用清单','档位','帧率','画幅','主力模型','比例','目录','强制超分镜头','剧本','豁免清单','集','目标时长','类型','行号','拆附件目录','回执','来源','目标','视频','分镜','场次说明','间隔','单页帧数','清单','期望片段','底稿版本','底稿哈希','标题','简介','签发单','分集资产','首窗','尾窗'];
-  const flags = ['帮助','help','json','check','offline','纯Toonflow','跳过验收','跳过体检','强制超分','保留原声','静音底片','演练','仅待生成','干声已锁','允许改已出片','允许覆盖已出片','包含视频','代理视频','高敏转本地','备料Flow','仅待排','开启Look闸门'];
-  const { values, positionals } = parseArgs({ allowPositionals: true, options: Object.fromEntries([
-    ...strings.map(k => [k, { type: 'string' }]), ...flags.map(k => [k, { type: 'boolean' }])
-  ]) });
-  if (values.帮助 || values.help || !positionals.length) return { 使用: 'node 工作室/入口/工作室.mjs <命令> <动作> --项目 <编号>',
-    命令: ['接入 初始化','接入 状态','接入 读取版本','质检 章节正文','sync --check',...Object.keys(actions)], 请求说明: '工作室/入口/使用.md' };
+  const { values, positionals, tokens } = parseArgs({ tokens: true, allowPositionals: true, options });
   const action = positionals.join(' ');
+  const spec = commands.get(action);
+  if (values.帮助 || values.help || !positionals.length) {
+    if (spec) return {
+      命令: action, 参数: Object.fromEntries([...globalKeys, ...spec.keys].map(k => ['--'+k, optionType(k)])),
+      请求字段: spec.request, 必须传请求: jsonOnly.has(action),
+    };
+    return { 使用: 'node 工作室/入口/工作室.mjs <命令> <动作> --项目 <编号>',
+      命令: Array.from(commands.keys(), k => k === 'sync' ? 'sync --check' : k), 请求说明: '工作室/入口/使用.md' };
+  }
+  if (tokens.filter(t => t.kind === 'option' && t.name === '挑卡').length > 1) {
+    throw Error('重复指定 --挑卡，多卡请用逗号或区间一次传入。');
+  }
+  if (!spec) throw Error('未知命令：' + action);
+  for (const k of Object.keys(values)) {
+    if (!globalKeys.includes(k) && !spec.keys.includes(k)) throw Error((action === 'sync' ? 'sync ' : '该动作') + '不接受 --' + k);
+  }
   if (action === 'sync') {
-    for (const k of Object.keys(values)) if (!['项目','json','check','offline','工作区','OiiOii目录','集','豁免清单'].includes(k)) throw Error('sync 不接受 --' + k);
     if (!values.check) throw Error('手点前校验请显式使用：studio sync --check [--项目 <编号>]');
     const id = resolveProjectForSync(values.项目);
     const result = await 运行项目(root, id, false, c => 同步检查(c, {
@@ -127,36 +161,6 @@ async function command() {
     return result;
   }
   const id = 文字(values.项目, '--项目');
-  const directArgs = {
-    '接入 同步设定': ['请求','幂等键'],
-    '接入 导出分章': ['请求','导入','输出'],
-    '编剧 备稿包': ['请求','章','上集','角色','挑卡','输出'],
-    '编剧 导出设定快照': ['请求','最大章','输出'],
-    '导演 备镜包': ['请求','剧本','上集','工作区','挑卡','输出'],
-    '导演 派生分集': ['请求','资产','版本','工作区','画布文件','OiiOii目录','输出交接单','内存画布','纯Toonflow','允许改已出片','允许覆盖已出片'],
-    '画布 刷新预览': ['请求','工作区','目录','演练'],
-    '质检 OpenFilm工程': ['请求','工程','档位','开启Look闸门'],
-    '质检 剧本工程': ['请求','剧本','目标时长','输出'],
-    '质检 分镜工程': ['请求','来源','资产','版本','剧本','豁免清单','集','仅待生成','输出'],
-    '质检 发布核验': ['请求','视频','工程','集','画幅','标题','简介','签发单','输出'],
-    '制片 原片索引': ['请求','目录','工作区','演练','输出'],
-    '后期 起稿': ['请求','工程','来源工程','来源HTML','音频目录','底片目录','采用清单','帧率','画幅','比例','保留原声','静音底片','输出','档位','分集资产'],
-    '后期 排雷': ['请求','工程','首窗','尾窗','仅待排'],
-    '后期 标准化': ['请求','工程','档位','强制超分','强制超分镜头'],
-    '后期 编译': ['请求','工程','档位','跳过体检'],
-    '后期 渲染': ['请求','工程','档位','跳过验收','强制超分','强制超分镜头'],
-    '后期 一键出片': ['请求','工程','档位','跳过验收','强制超分','强制超分镜头'],
-    '盲审 导出剧本': ['请求','剧本','集','上集','目标时长','类型','行号','底稿版本','输出','拆附件目录'],
-    '盲审 回填剧本': ['请求','剧本','回执','底稿版本','底稿哈希','演练'],
-    '盲审 导出分镜': ['请求','来源','集','仅待生成','干声已锁','底稿版本','输出'],
-    '盲审 回填分镜': ['请求','目标','回执','底稿版本','底稿哈希','演练','允许改已出片'],
-    '盲审 导出看片包': ['请求','视频','分镜','场次说明','间隔','单页帧数','包含视频','代理视频','高敏转本地','底稿版本','输出'],
-    '盲审 解析看片回执': ['请求','回执','清单','期望片段','视频','备料Flow','底稿版本','底稿哈希','输出'],
-  };
-  const applicable = action === '接入 初始化' ? ['名称','幂等键','画幅','主力模型'] : action === '接入 状态' ? ['资产']
-    : ['质检 章节正文','接入 读取版本'].includes(action) ? ['资产','版本']
-    : directArgs[action] ?? ['请求'];
-  for (const k of Object.keys(values)) if (!['项目','json',...applicable].includes(k)) throw Error('该动作不接受 --' + k);
   if (action === '接入 初始化') return 初始化(root, values);
   if (action === '接入 状态') return 运行项目(root,id,false,c => 项目状态(c,values.资产));
   if (action === '质检 章节正文') return 运行项目(root,id,false,c => 校验章节(c,values.资产,values.版本));
@@ -164,103 +168,28 @@ async function command() {
     const result = 精确版本(c,values.资产,values.版本);
     return { 资产正文对象: result.body, 版本目录: result.dir, 文件: result.files, 清单SHA256: result.清单SHA256 };
   });
-  if (!Object.hasOwn(actions, action)) throw Error('未知命令：' + action);
-  const [write, fields, handler] = actions[action];
-  if (action.startsWith('后期 ')) {
-    const projCtx = 运行项目(root, id, false, c => ({ dir: c.dir, id: c.id, name: c.name, uuid: c.uuid }));
+  const [write, , handler] = actions[action];
+  const readRequest = dir => {
     let request = {};
     if (values.请求) {
-      const loaded = 读JSON(本地路径(projCtx.dir, values.请求));
+      const loaded = 读JSON(本地路径(dir, values.请求));
       if (!loaded || typeof loaded !== 'object' || Array.isArray(loaded)) throw Error('请求须为 JSON 对象。');
       request = { ...loaded };
+    } else if (jsonOnly.has(action)) {
+      throw Error('命令「' + action + '」需要 --请求 <作品目录内相对 JSON 路径>');
     }
-    for (const k of ['工程','来源工程','来源HTML','音频目录','底片目录','采用清单','档位','帧率','画幅','比例','输出','强制超分镜头','分集资产','首窗','尾窗']) {
-      if (values[k] !== undefined) request[k] = values[k];
+    for (const k of spec.keys) {
+      if (k !== '请求' && values[k] !== undefined) request[aliases[action]?.[k] ?? k] = values[k];
     }
-    if (values.跳过验收) request.跳过验收 = true;
-    if (values.跳过体检) request.跳过体检 = true;
-    if (values.强制超分) request.强制超分 = true;
-    if (values.保留原声) request.保留原声 = true;
-    if (values.静音底片) request.静音底片 = true;
-    if (values.仅待排) request.仅待排 = true;
-    if (!request || typeof request !== 'object' || Array.isArray(request)) throw Error('请求须为 JSON 对象。');
-    const allowed = new Set(fields.split(' ').filter(Boolean));
-    for (const k of Object.keys(request)) if (!allowed.has(k)) throw Error('该动作不接受请求字段：' + k);
-    return await handler(projCtx, request);
+    for (const k of Object.keys(request)) if (!spec.request.includes(k)) throw Error('该动作不接受请求字段：' + k);
+    return request;
+  };
+  if (action.startsWith('后期 ')) {
+    const projCtx = 运行项目(root, id, false, c => ({ dir: c.dir, id: c.id, name: c.name, uuid: c.uuid }));
+    return await handler(projCtx, readRequest(projCtx.dir));
   }
   return 运行项目(root,id,write,c => {
-    const buildCliOverrides = () => {
-      const ov = {};
-      if (values.幂等键 !== undefined) ov.幂等键 = values.幂等键;
-      if (action === '接入 导出分章') {
-        if (values.导入 !== undefined) ov.导入编号 = values.导入;
-        if (values.输出 !== undefined) ov.输出目录 = values.输出;
-      } else if (action === '编剧 备稿包') {
-        if (values.章 !== undefined) ov.章 = values.章;
-        for (const k of ['上集','角色','挑卡','输出']) if (values[k] !== undefined) ov[k] = values[k];
-      } else if (action === '编剧 导出设定快照') {
-        for (const k of ['最大章','输出']) if (values[k] !== undefined) ov[k] = values[k];
-      } else if (action === '导演 备镜包') {
-        for (const k of ['剧本','上集','工作区','挑卡','输出']) if (values[k] !== undefined) ov[k] = values[k];
-      } else if (action === '导演 派生分集') {
-        for (const k of ['资产','版本','工作区','画布文件','OiiOii目录','输出交接单','内存画布']) if (values[k] !== undefined) ov[k] = values[k];
-        if (values.纯Toonflow) ov.纯Toonflow = true;
-        if (values.允许改已出片) ov.允许改已出片 = true;
-        if (values.允许覆盖已出片) ov.允许覆盖已出片 = true;
-      } else if (action === '画布 刷新预览') {
-        for (const k of ['工作区','目录']) if (values[k] !== undefined) ov[k] = values[k];
-        if (values.演练) ov.演练 = true;
-      } else if (action === '质检 OpenFilm工程') {
-        for (const k of ['工程','档位']) if (values[k] !== undefined) ov[k] = values[k];
-        if (values.开启Look闸门) ov.开启Look闸门 = true;
-      } else if (action === '质检 剧本工程') {
-        for (const k of ['剧本','目标时长','输出']) if (values[k] !== undefined) ov[k] = values[k];
-      } else if (action === '质检 分镜工程') {
-        for (const k of ['来源','资产','版本','剧本','豁免清单','集','输出']) if (values[k] !== undefined) ov[k] = values[k];
-        if (values.仅待生成) ov.仅待生成 = true;
-      } else if (action === '质检 发布核验') {
-        for (const k of ['视频','工程','集','画幅','标题','简介','签发单','输出']) if (values[k] !== undefined) ov[k] = values[k];
-      } else if (action === '制片 原片索引') {
-        for (const k of ['目录','工作区','输出']) if (values[k] !== undefined) ov[k] = values[k];
-        if (values.演练) ov.演练 = true;
-      } else if (action === '盲审 导出剧本') {
-        for (const k of ['剧本','集','上集','目标时长','类型','行号','底稿版本','输出','拆附件目录']) if (values[k] !== undefined) ov[k] = values[k];
-      } else if (action === '盲审 回填剧本') {
-        for (const k of ['剧本','回执','底稿版本','底稿哈希']) if (values[k] !== undefined) ov[k] = values[k];
-        if (values.演练) ov.演练 = true;
-      } else if (action === '盲审 导出分镜') {
-        for (const k of ['来源','集','底稿版本','输出']) if (values[k] !== undefined) ov[k] = values[k];
-        if (values.仅待生成) ov.仅待生成 = true;
-        if (values.干声已锁) ov.干声已锁 = true;
-      } else if (action === '盲审 回填分镜') {
-        for (const k of ['目标','回执','底稿版本','底稿哈希']) if (values[k] !== undefined) ov[k] = values[k];
-        if (values.演练) ov.演练 = true;
-        if (values.允许改已出片) ov.允许改已出片 = true;
-      } else if (action === '盲审 导出看片包') {
-        for (const k of ['视频','分镜','场次说明','间隔','单页帧数','底稿版本','输出']) if (values[k] !== undefined) ov[k] = values[k];
-        if (values.包含视频) ov.包含视频 = true;
-        if (values.代理视频) ov.代理视频 = true;
-        if (values.高敏转本地) ov.高敏转本地 = true;
-      } else if (action === '盲审 解析看片回执') {
-        for (const k of ['回执','清单','期望片段','视频','底稿版本','底稿哈希','输出']) if (values[k] !== undefined) ov[k] = values[k];
-        if (values.备料Flow) ov.备料Flow = true;
-      }
-      return ov;
-    };
-    let request;
-    if (values.请求) {
-      const loaded = 读JSON(本地路径(c.dir, values.请求));
-      if (!loaded || typeof loaded !== 'object' || Array.isArray(loaded)) throw Error('请求须为 JSON 对象。');
-      request = { ...loaded, ...buildCliOverrides() };
-    } else if (Object.hasOwn(directArgs, action)) {
-      request = buildCliOverrides();
-      if (action === '编剧 备稿包' && request.章 === undefined) request.章 = values.章;
-    } else {
-      throw Error(`命令「${action}」需要 --请求 <作品目录内相对 JSON 路径>`);
-    }
-    if (!request || typeof request !== 'object' || Array.isArray(request)) throw Error('请求须为 JSON 对象。');
-    const allowed = new Set([...fields.split(' '),'幂等键']);
-    for (const k of Object.keys(request)) if (!allowed.has(k)) throw Error('该动作不接受请求字段：' + k);
+    const request = readRequest(c.dir);
     if (action === '接入 登记资产') 文字(request.幂等键, '登记幂等键');
     if (!write || request.幂等键 === undefined) return handler(c, request);
     const key = 文字(request.幂等键, '幂等键');

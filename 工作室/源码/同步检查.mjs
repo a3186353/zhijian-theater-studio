@@ -1,11 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { crc32 } from 'node:zlib';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { 文件摘要, 本地路径, 读取项目同步规则 } from './存储.mjs';
 import { 精确版本 } from './资产.mjs';
-import { resolveMediaTools } from './制作送模四视图.mjs';
+import { resolveMediaTools, imageTooLarge, imageReadiness } from './制作送模四视图.mjs';
 import { DEFAULT_PROMPT_POLICY, 统计提示词分段预算, 格式化分段超限明细 } from './镜头正文.mjs';
 import {
   detectShadowSettingFiles,
@@ -124,16 +125,24 @@ function extractVisualActionBody(text) {
  * 找出提示词动作段中跨度 < 最小跨度（默认 0.8s）的按秒碎时间段（如 `0–0.4s`）。
  * 自动跳过【声音】/【摄影机】段落与对话引号，避免误伤正常拟音与首尾切点。
  */
-export function findFragmentSecondRanges(text, { source = FRAGMENT_RANGE_SOURCE, minSpan = FRAGMENT_MIN_SPAN } = {}) {
+export function findFragmentSecondRanges(text, { source = FRAGMENT_RANGE_SOURCE, minSpan = FRAGMENT_MIN_SPAN, consecutive = false } = {}) {
   const seen = new Set();
   const hits = [];
+  let previousEnd;
   const cleaned = stripDialogueQuotes(extractVisualActionBody(text))
     .replace(/(?:持续|定格|维持|悬停|停留|微顿|停顿|喘息|屏息|凝滞|静默|留白|约|大约|精剪取|裁取|截取)\s*\d+(?:\.\d+)?\s*[–—~～\-]\s*\d+(?:\.\d+)?\s*(?:s|秒)/gu, ' ');
   const re = new RegExp(source, 'gu');
   for (const m of cleaned.matchAll(re)) {
     const start = Number(m[1]);
     const end = Number(m[2]);
+    if (consecutive && previousEnd !== start) {
+      if (hits.length >= 3) return hits;
+      hits.length = 0;
+      seen.clear();
+    }
+    previousEnd = undefined;
     if (Number.isFinite(start) && Number.isFinite(end) && end > start && Math.round((end - start) * 1000) / 1000 < minSpan) {
+      previousEnd = end;
       const hit = m[0].trim();
       if (!seen.has(hit)) {
         seen.add(hit);
@@ -141,7 +150,11 @@ export function findFragmentSecondRanges(text, { source = FRAGMENT_RANGE_SOURCE,
       }
     }
   }
-  return hits;
+  return consecutive && hits.length < 3 ? [] : hits;
+}
+
+export function findFragmentRun(text) {
+  return findFragmentSecondRanges(text, { consecutive: true });
 }
 
 export const DEFAULT_CLEAR_4VIEW_REGEX = /清晰四视图/u;
@@ -191,7 +204,7 @@ export function isClear4ViewPath(filePath, patterns = DEFAULT_CLEAR_4VIEW_PATTER
   if (base.includes('清晰四视图') && !base.includes('送模四视图')) return true;
   // ② 合规“*_送模四视图”及拆出的四栏单图后缀不限目录名一律放行
   if (/_?送模四视图(?:[_.-][a-z0-9]+)?\.(?:png|jpe?g|webp)$/iu.test(base)) return false;
-  if (/_(?:脸部特写|正面全身|侧面全身|背面全身|face|front|side|back)(?:_面部模糊)?\.(?:png|jpe?g|webp)$/iu.test(base)) {
+  if (/_(?:脸部特写|正面全身|侧面全身|背面全身|face|front|side|back)(?:_面部模糊)?(?:_中性灰送模)?\.(?:png|jpe?g|webp)$/iu.test(base)) {
     return false;
   }
   // ③ 其余按项目 clear4ViewPatterns 匹配
@@ -423,6 +436,7 @@ export function checkToonflowCanvases({
         const prompt = String(n.data?.prompt || '');
         const promptHash = sha256Text(prompt);
         let audSum = 0;
+        let imageBytes = 0;
         const refFiles = [];
         let edgeError = null;
         try {
@@ -431,11 +445,16 @@ export function checkToonflowCanvases({
             const src = nodeMap.get(edge.source);
             const slot = resolveSourceOutput(src, edge, label);
             if (slot.mediaType !== 'text') {
-              const abs = path.resolve(toonsDir, slot.rel);
+              const pendingImage = slot.mediaType === 'image' && !nodeLife.hasGenerated;
+              const abs = pendingImage ? submissionImagePath(toonsDir, slot.rel) : path.resolve(toonsDir, slot.rel);
               if (!fs.existsSync(abs)) {
                 throw new Error(`Missing source file: ${slot.rel}`);
               }
               refFiles.push({ mediaType: slot.mediaType, rel: slot.rel });
+              if (pendingImage) {
+                const image = checkSubmissionImage(errors, `${jf} ${seg} ${slot.rel}`, abs, src.data?.outputs?.image?.value?.mimeType);
+                if (image) imageBytes += image.data.byteLength;
+              }
               if (slot.mediaType === 'audio') {
                 audSum += durationReader(abs);
               }
@@ -518,10 +537,12 @@ export function checkToonflowCanvases({
         }
         const modelId = Array.isArray(modelTuple) ? (modelTuple[1] || modelTuple[0]) : modelTuple;
         if (!hasGenerated) {
+          const batchError = imageBatchError(modelTuple, imageBytes);
+          if (batchError) errors.push(`${jf} ${seg} ${batchError}`);
           const resErr = validateModelResolution(`${jf} ${seg}`, modelId, rawResolution);
           if (resErr) errors.push(resErr);
           validatePromptLength(`${jf} ${seg}`, prompt, errors, warnings, { ...PROMPT_LENGTH_LIMITS, durationSec: dur }, tips);
-          const fragHits = findFragmentSecondRanges(prompt);
+          const fragHits = findFragmentRun(prompt);
           if (fragHits.length >= 3) {
             warnings.push(`${jf} ${seg} 动作段含 ${fragHits.length} 处 < 0.8s 碎秒拍（建议按连贯动作合并）: ${fragHits.join(',')}`);
           }
@@ -575,6 +596,7 @@ export function checkOiioiiManifestAndRemote({
   draftsResult,
   composition,
   uploadCache = {},
+  uploadSha256 = {},
   checklistMarkdown = null,
   liveAssets = null,
   knownWorkspaceAssetIds = null,
@@ -822,8 +844,31 @@ export function checkOiioiiManifestAndRemote({
       errors.push(`${segLabel}: drafts_result duration=${entryDur} != composition duration=${compDur}`);
     }
 
-    const expectedRefs = Array.isArray(entry.refUris) ? entry.refUris : [];
-    const compRefs = (compNode.references || []).map(r => r.uri);
+    const references = Array.isArray(compNode.references) ? compNode.references : [];
+    if (compNode.references != null && !Array.isArray(compNode.references)) {
+      errors.push(segLabel + '：composition.references 须为数组');
+    }
+    const workspaceSlots = new Set();
+    const expectedRefs = (Array.isArray(entry.refUris) ? entry.refUris : []).map((uri, i) => {
+      const ref = references[i];
+      // 旧远端合并记录可按工作区资产 ID 绑定，无上传 URI 和本地媒体槽。
+      if (ref?.kind === 'workspace_asset' && ref.uri == null && uri == null && entry.refLocalPaths?.[i] == null
+          && typeof ref.asset_id === 'string' && ref.asset_id.trim()
+          && typeof ref.asset_type === 'string' && ref.asset_type.trim()) {
+        workspaceSlots.add(i);
+        return uri;
+      }
+      const kind = typeof uri === 'string' && /^hogi:\/\/(image|audio|video)\/[^/?#\\\s][^\\\s]*$/u.exec(uri)?.[1];
+      if (!kind) {
+        errors.push(segLabel + '：第 ' + (i + 1) + ' 个参考 URI 无效');
+        return '';
+      }
+      if (ref?.media_type != null && ref.media_type !== kind) {
+        errors.push(segLabel + '：第 ' + (i + 1) + ' 个参考 URI 与 media_type 不符');
+      }
+      return uri;
+    });
+    const compRefs = references.map(r => r?.uri);
     if (!Array.isArray(entry.refUris) && compRefs.length > 0) {
       errors.push(`${segLabel}: drafts_result entry missing refUris array for ${compRefs.length} bound reference(s)`);
     }
@@ -837,31 +882,50 @@ export function checkOiioiiManifestAndRemote({
     if (Array.isArray(entry.refLocalPaths)) {
       effectiveLocalPaths = entry.refLocalPaths;
     } else if (expectedRefs.length > 0 && toonsDir) {
-      if (expectedRefs.every(u => reverseUploadCache.has(u))) {
-        effectiveLocalPaths = expectedRefs.map(u => reverseUploadCache.get(u));
-      } else {
-        errors.push(`${segLabel}: drafts_result entry missing refLocalPaths (and uploadCache has no local path mapping) for ${expectedRefs.length} bound reference(s)`);
-      }
+      effectiveLocalPaths = expectedRefs.map((uri, i) => workspaceSlots.has(i) ? null : reverseUploadCache.get(uri));
     }
     if (Array.isArray(effectiveLocalPaths)) {
       if (effectiveLocalPaths.length !== expectedRefs.length) {
         errors.push(`${segLabel}: refLocalPaths count ${effectiveLocalPaths.length} != refUris count ${expectedRefs.length}`);
       }
+      if (entry.refSha256s != null && (!Array.isArray(entry.refSha256s) || entry.refSha256s.length !== expectedRefs.length)) {
+        errors.push(segLabel + '：清单 SHA-256 数量与绑定槽位不符');
+      }
       for (let i = 0; i < effectiveLocalPaths.length; i++) {
+        if (workspaceSlots.has(i)) continue;
         const rel = effectiveLocalPaths[i];
         const uri = expectedRefs[i];
+        if (typeof rel !== 'string' || !rel.trim()) {
+          errors.push(segLabel + '：第 ' + (i + 1) + ' 个参考路径无效或缺失（refLocalPaths / uploadCache）');
+          continue;
+        }
         if (uploadCache && Object.keys(uploadCache).length > 0 && uploadCache[rel] !== uri) {
           errors.push(`${segLabel}: upload cache mismatch for ${rel} (${uploadCache[rel]} != ${uri})`);
         }
         if (toonsDir) {
-          const abs = path.resolve(toonsDir, rel);
+          let abs;
+          try { abs = 本地路径(toonsDir, rel); }
+          catch (err) {
+            errors.push(segLabel + '：参考路径无效，' + err.message);
+            continue;
+          }
           if (!fs.existsSync(abs)) {
             errors.push(`${segLabel}: missing local reference file ${rel}`);
           } else if (uri?.startsWith('hogi://audio/')) {
             audSum += durationReader(abs);
+          } else if (uri?.startsWith('hogi://image/')) {
+            const label = segLabel + ' ' + rel;
+            const image = checkSubmissionImage(errors, label, abs);
+            if (image) checkImageHashes(image.data, entry.refSha256s?.[i], uploadSha256?.[rel], label, errors, warnings);
           }
         }
         if (!uri || uri.startsWith('hogi://image/')) {
+          if (!bannedHudUris.has(uri) && bannedHudBasenames?.includes(path.posix.basename(rel.replaceAll('\\', '/')))) {
+            errors.push(segLabel + ': binds banned HUD file ' + rel);
+          }
+          if (!clearUris.has(uri) && isClear4ViewPath(rel, clear4ViewPatterns)) {
+            errors.push(segLabel + ': uses clear 4-view: ' + rel);
+          }
           if (isHeadlessMannequinAsset(rel)) {
             errors.push(`${segLabel}: [无头服装人台禁送模拦截] 误绑「${path.posix.basename(String(rel).replace(/\\/g, '/'))}」（仅供静态换装，严禁送视频模型）`);
           }
@@ -927,7 +991,7 @@ export function checkOiioiiManifestAndRemote({
     const canonicalPrompt = compileOiiOiiPromptTags(compNode.prompt, expectedRefs);
     const expectedPromptHash = sha256Text(canonicalPrompt);
     validatePromptLength(segLabel, canonicalPrompt, errors, warnings);
-    const fragHits = findFragmentSecondRanges(canonicalPrompt);
+    const fragHits = findFragmentRun(canonicalPrompt);
     if (fragHits.length >= 3) {
       warnings.push(`${segLabel}: 动作段含 ${fragHits.length} 处 < 0.8s 碎秒拍（建议按连贯动作合并）: ${fragHits.join(',')}`);
     }
@@ -1142,6 +1206,7 @@ export function verifyAllSync({
     const dPath = path.join(dir, 'oiioii_drafts_result.json');
     const cPath = path.join(dir, 'oiioii_composition.json');
     const uPath = path.join(dir, 'oiioii_upload_cache.json');
+    const shaPath = path.join(dir, '.oiioii_upload_sha256.json');
     let dr = null;
     let comp = null;
     let cache = {};
@@ -1170,9 +1235,19 @@ export function verifyAllSync({
         parseFailed = true;
       }
     }
+    let uploadSha256 = {};
+    if (fs.existsSync(shaPath) && Array.isArray(dr?.mapping) && dr.mapping.some(isOiioiiPendingEntry)) {
+      try {
+        uploadSha256 = JSON.parse(fs.readFileSync(shaPath, 'utf8'));
+        if (!uploadSha256 || typeof uploadSha256 !== 'object' || Array.isArray(uploadSha256)) throw Error('需要路径与 SHA-256 对照表');
+      } catch (err) {
+        manifestParseErrors.push(labelPrefix + 'Invalid JSON in .oiioii_upload_sha256.json: ' + err.message);
+        parseFailed = true;
+      }
+    }
     const mdNames = fs.existsSync(dir) ? pickOiioiiChecklistMarkdowns(fs.readdirSync(dir)) : [];
     const mdText = mdNames.length ? fs.readFileSync(path.join(dir, mdNames[0]), 'utf8') : null;
-    return { dir, isSibling, labelPrefix, draftsResult: dr, composition: comp, uploadCache: cache, checklistMarkdown: mdText, parseFailed };
+    return { dir, isSibling, labelPrefix, draftsResult: dr, composition: comp, uploadCache: cache, uploadSha256, checklistMarkdown: mdText, parseFailed };
   };
 
   const manifestBundles = shouldCheckOiioii
@@ -1347,6 +1422,7 @@ export function verifyAllSync({
         draftsResult: bundle.draftsResult,
         composition: bundle.composition,
         uploadCache: bundle.uploadCache,
+        uploadSha256: bundle.uploadSha256,
         checklistMarkdown: bundle.checklistMarkdown,
         liveAssets: wsId && liveAssetsByWs.has(wsId) ? liveAssetsByWs.get(wsId) : null,
         knownWorkspaceAssetIds: wsId ? knownIdsByWs.get(wsId) : null,
@@ -1434,7 +1510,6 @@ function discoverActiveEpisodeCanvases(workspaceDir, episodeCanvasRegex = DEFAUL
     .sort();
 }
 
-const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_AUDIO_BYTES = 50 * 1024 * 1024;
 const MAX_VIDEO_BYTES = 90 * 1024 * 1024;
 
@@ -1450,6 +1525,95 @@ const MIME_BY_EXT = {
 
 export function mimeFromPath(p) {
   return MIME_BY_EXT[path.extname(p).toLowerCase()] || 'application/octet-stream';
+}
+
+// Verify the actual container before assigning a MIME type. Pixel/pose review stays separate.
+const PNG_IHDR = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
+export function imageHeader(bytes) {
+  if (bytes.length >= 33 && bytes.subarray(0, 16).equals(PNG_IHDR) &&
+      bytes.readUInt32BE(16) > 0 && bytes.readUInt32BE(20) > 0) {
+    let hasPixels = false;
+    for (let offset = 8; offset + 12 <= bytes.length;) {
+      const size = bytes.readUInt32BE(offset);
+      const type = bytes.toString('latin1', offset + 4, offset + 8);
+      const crcAt = offset + 8 + size;
+      if (crcAt + 4 > bytes.length) return null;
+      // 只核对影响解码的关键块，损坏的附加元数据不影响送模。
+      if (['IHDR', 'PLTE', 'IDAT', 'IEND'].includes(type)
+        && crc32(bytes.subarray(offset + 4, crcAt)) !== bytes.readUInt32BE(crcAt)) return null;
+      offset = crcAt + 4;
+      if (type === 'IDAT' && size) hasPixels = true;
+      if (type === 'IEND') return hasPixels && !size
+        ? { type: 'image/png', width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20) } : null;
+    }
+  }
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) {
+    let frame = null;
+    for (let pos = 2; bytes[pos] === 0xff;) {
+      while (bytes[pos] === 0xff) pos++;
+      const marker = bytes[pos++];
+      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+      if (pos + 2 > bytes.length) break;
+      const size = bytes.readUInt16BE(pos);
+      if (size < 2 || pos + size > bytes.length) break;
+      if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker)) {
+        if (size < 11 || size !== 8 + 3 * bytes[pos + 7]) return null;
+        frame = { type: 'image/jpeg', height: bytes.readUInt16BE(pos + 3), width: bytes.readUInt16BE(pos + 5) };
+      }
+      if (marker === 0xda && (size < 8 || size !== 6 + 2 * bytes[pos + 2])) return null;
+      pos += size;
+      if (marker === 0xda) {
+        return frame?.width && frame.height && bytes.indexOf(Buffer.from([0xff, 0xd9]), pos) > pos ? frame : null;
+      }
+    }
+  }
+  return null;
+}
+
+function submissionImagePath(dir, ref) {
+  return 本地路径(dir, path.isAbsolute(ref) ? path.relative(dir, ref) : ref);
+}
+
+function imageBatchError(modelTuple, bytes) {
+  if (Array.isArray(modelTuple) && modelTuple[0] === 'newApiVideo'
+      && modelTuple[1] === 'seedance2.5-301010-face' && bytes > 50 * 1024 * 1024) {
+    return `参考图整批超过 50 MiB（${bytes} bytes）`;
+  }
+}
+
+function readSubmissionImage(file, mimeHint, hasGenerated = false) {
+  if (/\.webp$/iu.test(file)) throw new Error('.webp image forbidden. Convert to PNG/JPG first.');
+  const size = fs.statSync(file).size;
+  if (imageTooLarge(size)) throw new Error(`参考图须小于 10 MiB（${size} bytes）`);
+  const bytes = fs.readFileSync(file);
+  if (hasGenerated) return { data: bytes, mimeType: mimeHint || mimeFromPath(file) };
+  const { type, width, height } = imageHeader(bytes) || {};
+  if (!type || type !== mimeFromPath(file)) throw new Error('参考图格式不符或不完整，文件内容与扩展名须同为 PNG 或 JPEG。');
+  if (imageReadiness(width, height, size).belowMinDim300) {
+    throw new Error(`参考图过窄（${width}×${height}），短边须 ≥300px。`);
+  }
+  const mime = String(mimeHint || '').split(';')[0].trim().toLowerCase().replace(/^image\/jpg$/, 'image/jpeg');
+  if (mime && mime !== 'application/octet-stream' && mime !== type) {
+    throw new Error(`参考图 MIME 冲突：声明 ${mime}，实际 ${type}`);
+  }
+  return { data: bytes, mimeType: type };
+}
+
+function checkSubmissionImage(errors, label, file, mimeHint) {
+  try { return readSubmissionImage(file, mimeHint); }
+  catch (err) { errors.push(`${label}：${err.message}`); }
+}
+
+function checkImageHashes(bytes, declared, cached, label, errors, warnings) {
+  // 派生清单可用 null 标记从冻结版本回查的素材。已登记的两份摘要必须各自匹配。
+  if (declared == null && cached === undefined) {
+    warnings.push(label + '：未登记图片 SHA-256，无法核实缓存与本地是否一致');
+    return;
+  }
+  const actual = createHash('sha256').update(bytes).digest('hex');
+  const matches = value => typeof value === 'string' && value.toLowerCase() === actual;
+  if (declared != null && !matches(declared)) errors.push(label + '：清单 SHA-256 与本地图片不符');
+  if (cached !== undefined && !matches(cached)) errors.push(label + '：上传缓存 SHA-256 与本地图片不符');
 }
 
 /**
@@ -1644,6 +1808,7 @@ export async function runNewApiVideoPreflight({
 
         const incomingEdges = orderIncomingEdges(vg, canvas.edges || []);
         const images = [];
+        let imageBytes = 0;
         const audios = [];
         const videos = [];
         const refOrder = [];
@@ -1704,21 +1869,18 @@ export async function runNewApiVideoPreflight({
               if (hasGenerated) { skipHistoricalArchiveNode = true; break; }
               throw new Error(`PREFLIGHT BLOCKED on ${canvasName} :: ${vg.data?.label || vg.id}: remote image URL not readable offline (${rel}).`);
             }
-            const abs = path.isAbsolute(rel) ? rel : path.join(workspaceDir, rel);
-            if (!fs.existsSync(abs) && hasGenerated) { skipHistoricalArchiveNode = true; break; }
-            if (/\.webp$/i.test(abs)) {
-              throw new Error(`PREFLIGHT BLOCKED on ${canvasName} :: ${vg.data?.label || vg.id}: .webp image forbidden (${rel}). Convert to PNG/JPG first.`);
+            try {
+              const abs = hasGenerated ? path.resolve(workspaceDir, rel) : submissionImagePath(workspaceDir, rel);
+              if (hasGenerated && !fs.existsSync(abs)) { skipHistoricalArchiveNode = true; break; }
+              const image = readSubmissionImage(abs, src.data?.outputs?.image?.value?.mimeType, hasGenerated);
+              imageBytes += image.data.byteLength;
+              const batchError = !hasGenerated && imageBatchError(modelTuple, imageBytes);
+              if (batchError) throw new Error(batchError);
+              images.push({ type: 'binary', ...image });
+            } catch (err) {
+              throw new Error(`PREFLIGHT BLOCKED on ${canvasName} :: ${vg.data?.label || vg.id}: image ${rel} ${err.message}`);
             }
-            const bytes = new Uint8Array(fs.readFileSync(abs));
-            if (bytes.byteLength > MAX_IMAGE_BYTES) {
-              throw new Error(`PREFLIGHT BLOCKED on ${canvasName} :: ${vg.data?.label || vg.id}: image ${rel} exceeds 10 MiB (${bytes.byteLength} bytes).`);
-            }
-            const idx = images.length;
-            images.push({
-              type: 'binary',
-              data: bytes,
-              mimeType: src.data?.outputs?.image?.value?.mimeType || mimeFromPath(abs),
-            });
+            const idx = images.length - 1;
             refOrder.push({ type: 'image', index: idx });
           } else if (handle === 'video') {
             const rel = resolvedFromOut?.rel || src.data?.outputs?.video?.value?.url || src.data?.video?.url;
@@ -1974,13 +2136,14 @@ export function checkHandoffSheets(ctx, errors, warnings, passes, syncPolicy = {
   if (!sheets.length) return;
   const effectiveMetaRe = buildLeakedMetaRegex(DEFAULT_LEAKED_META_RE, syncPolicy.extraLeakedMetaPatterns || []);
   let refsChecked = 0;
+  const errorCount = errors.length;
   for (const sheetAbs of sheets) {
     const relSheet = path.relative(ctx.dir, sheetAbs).replace(/\\/g, '/');
     const text = fs.readFileSync(sheetAbs, 'utf8').replace(/```[\s\S]*?```/gu, '');
     for (const m of text.matchAll(/\[[^\]]+\]\(<([^>]+)>\)|\[[^\]]+\]\(((?:[^()\s]+|\([^()\s]*\))+)\)/gu)) {
       const target = (m[1] ?? m[2]).trim().split('#')[0];
       if (!target || /^(https?:|mailto:|conversation:)/i.test(target)) continue;
-      if (!/\.(txt|png|jpe?g|webp|wav|mp3|m4a)$/iu.test(target)) continue;
+      if (!/\.(txt|png|jpe?g|webp|gif|bmp|avif|heic|tiff?|wav|mp3|m4a)$/iu.test(target)) continue;
       let absTarget;
       if (/^file:\/\//i.test(target)) {
         try {
@@ -2002,7 +2165,8 @@ export function checkHandoffSheets(ctx, errors, warnings, passes, syncPolicy = {
       const ext = path.extname(absTarget).toLowerCase();
       if (ext === '.webp') {
         errors.push(`手点交接单禁用 .webp 参考图 (${relSheet} -> ${target})`);
-      } else if (['.png', '.jpg', '.jpeg'].includes(ext)) {
+      } else if (/^\.(?:png|jpe?g|gif|bmp|avif|heic|tiff?)$/u.test(ext)) {
+        checkSubmissionImage(errors, `手点交接单 ${relSheet} -> ${target}`, absTarget);
         if (isClear4ViewPath(absTarget, syncPolicy.clear4ViewPatterns)) {
           errors.push(`手点交接单严禁使用清晰四视图原版直出 (${relSheet} -> ${target})`);
         }
@@ -2050,7 +2214,7 @@ export function checkHandoffSheets(ctx, errors, warnings, passes, syncPolicy = {
           const hits = promptNoDlg.match(new RegExp(effectiveMetaRe.source, 'gu')) || [];
           errors.push(`${relSheet} -> ${path.basename(absTarget)} 含泄露元词/否定词: ${[...new Set(hits)].join(',')}`);
         }
-        const fragHits = findFragmentSecondRanges(txtContent);
+        const fragHits = findFragmentRun(txtContent);
         if (fragHits.length >= 3) {
           warnings.push(`${relSheet} -> ${path.basename(absTarget)} 动作段含 ${fragHits.length} 处 < 0.8s 碎秒拍: ${fragHits.join(',')}`);
         }
@@ -2076,7 +2240,7 @@ export function checkHandoffSheets(ctx, errors, warnings, passes, syncPolicy = {
       }
     }
   }
-  if (refsChecked > 0) {
+  if (refsChecked > 0 && errors.length === errorCount) {
     passes.push(`独立手点交接单预检通过：核对 ${sheets.length} 份交接单 / ${refsChecked} 条净稿与参考附件。`);
   }
 }
@@ -2146,6 +2310,28 @@ export function discoverToonflowWorkspace(projectDir, explicitWorkspace) {
   return withJson ? path.join(prepRoot, withJson.name) : null;
 }
 
+// 仅签发在线交接时要求每个目标镜头都经过所属采用分集的导演体检。
+function liveCoverageError({ episodes, standaloneShots, episodeFilter }, reviewedByEpisode) {
+  if (standaloneShots.length) {
+    return `导演体检未覆盖独立镜头 ${standaloneShots[0].seg}，请将镜头绑定到采用分集后重新核验。`;
+  }
+  if (!episodes.length) return '导演体检未覆盖任何采用分集。';
+  for (const ep of episodes) {
+    const numbers = new Set([parseEpisodeNumber(episodeFilter), ep.epNum, parseEpisodeNumber(ep.episode)].filter(n => n != null));
+    for (const { label, numbers: declared } of ep.declarations) {
+      for (const n of declared) numbers.add(n);
+      if (numbers.size > 1) return `集号冲突 [${ep.ownerTag} :: ${label}]：${[...numbers].join('、')}，请核对分集与镜头归属。`;
+    }
+    const reviewed = reviewedByEpisode.get(ep.ownerTag);
+    for (const shot of ep.shots) {
+      if (shot.epNum != null) numbers.add(shot.epNum);
+      if (numbers.size > 1) return `集号冲突 [${ep.ownerTag} :: ${shot.seg}]：${[...numbers].join('、')}，请核对分集与镜头归属。`;
+      if (!reviewed?.has(shot.seg)) return `导演体检未覆盖采用镜头 [${ep.ownerTag} :: ${shot.seg}]。`;
+    }
+    if (reviewed?.size !== ep.shots.length) return `导演体检镜号重复或数量不符 [${ep.ownerTag}]。`;
+  }
+}
+
 /**
  * Verify SSOT integrity (`项目数据库.sqlite` + `冻结快照/`), then validate one-way compiled artifacts
  * (Toonflow local canvases + OiiOii manifests/remote) for duration, prompt SHA-256 hash, and ref IDs.
@@ -2156,7 +2342,8 @@ export async function 同步检查(ctx, options = {}) {
   const ssotPasses = [];
 
   // 1. SSOT integrity: every adopted asset version must verify cleanly against 冻结快照/ and disk source_file hash.
-  const adopted = ctx.db.prepare('SELECT 资产编号, 版本号, 依据 FROM 采用 ORDER BY 资产编号').all();
+  const readAdopted = db => db.prepare('SELECT 资产编号, 版本号, 时间UTC FROM 采用 ORDER BY 资产编号').all();
+  const adopted = readAdopted(ctx.db);
   const adoptedMap = new Map(adopted.map(r => [r.资产编号, r.版本号]));
   const adoptedSourceFiles = new Map();
   let sourceDriftChecked = 0;
@@ -2311,9 +2498,9 @@ export async function 同步检查(ctx, options = {}) {
       ? [`采用镜头清单对账通过：核验版本 [${adoptedShotCheck.verifiedVersions.join(', ')}]，共 ${adoptedShotCheck.verifiedShots.length} 个镜头去向与内容哈希一致。`]
       : []),
   ];
-  const ok = allErrors.length === 0;
 
   // 5. 联合导演分镜体检回执（消除“同步绿灯但导演体检 P0 阻断”双回执割裂风险）
+  const reviewedByEpisode = new Map();
   let directorSummary = { 状态: 'not_applicable', 已检采用版本: [], P0硬阻断数: 0, P1导演预警数: 0, 阻断预览: [] };
   if (adoptedManifests.episodes.length > 0) {
     try {
@@ -2346,6 +2533,7 @@ export async function 同步检查(ctx, options = {}) {
           extraErrors: (loaded.bindingErrors || []).map(msg => `[EP快照绑定失败P0] ${msg}`),
         });
         epSummaries.push(`${ep.assetId}@${ep.version}`);
+        reviewedByEpisode.set(ep.ownerTag, new Set(rep.逐镜明细.map(item => item.seg)));
         totalDirP0 += rep.统计.P0硬阻断数;
         totalDirP1 += rep.统计.P1导演预警数;
         for (const de of rep.错误) {
@@ -2390,6 +2578,22 @@ export async function 同步检查(ctx, options = {}) {
 
   const isOffline = syncReport.模式 === 'offline';
   const directorReady = directorSummary.状态 !== 'blocked';
+  if (!isOffline && directorReady && !allErrors.length) {
+    const issue = liveCoverageError(adoptedManifests, reviewedByEpisode);
+    if (issue) allErrors.push(issue);
+    else {
+      // 原只读事务在 WAL 下仍会读到旧快照，签发前用新连接确认项目与采用版本。
+      try {
+        const { 运行项目 } = await import('./项目.mjs');
+        const unchanged = 运行项目(path.resolve(ctx.dir, '../..'), ctx.id, false, latest =>
+          latest.uuid === ctx.uuid && JSON.stringify(readAdopted(latest.db)) === JSON.stringify(adopted));
+        if (!unchanged) allErrors.push('同步期间项目或采用版本发生变更，请重新执行在线同步。');
+      } catch (err) {
+        allErrors.push(`无法复核最新采用版本：${err.message}`);
+      }
+    }
+  }
+  const ok = allErrors.length === 0;
   const handoffConclusion = !ok
     ? 'blocked_by_sync'
     : (!directorReady

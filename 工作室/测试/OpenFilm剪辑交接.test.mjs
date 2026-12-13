@@ -1,3 +1,4 @@
+import { MASTER_ENCODE_ARGS } from '../源码/后期/交付编码.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -201,6 +202,64 @@ test('弹幕按揭晓帧、可见画域和原声保护校验，降纯字与同�
   });
 });
 
+test('弹幕声明失败降为纯字时核验原因、复核人、残留发声轨和终审一致性，原生静字可放行', t => {
+  const f = fixture(t);
+  const { plan, html, timeline } = cut(oldRows);
+  const comment = {
+    commentId: 'water-chat', text: '他在验水？', textFrames: [6, 24],
+    trigger: { beatId: 'water', frame: 4, action: '田啸鉴水', audience: 'visible' },
+  };
+  const cue = { commentId: comment.commentId, msg: comment.text, at: 0.25, end: 1 };
+  plan.editorialOverlays = [{ id: 'hud', windows: [{ start: 0, end: 2, comments: [cue] }] }];
+  const overlay = '<section id="layer_overlays"><iframe id="hud" src="pages/hud.html" at="0"></iframe></section>';
+  const outputs = { cleanMaster: { sha256: SHA('clean') }, subMaster: { sha256: SHA('subtitles') } };
+  const reviewed = { commentId: comment.commentId, verdict: 'PASS', evidence: '鉴水后弹出静字', textFrames: comment.textFrames };
+  const review = (handoff, item) => auditOpenFilmReleaseEvidence({
+    projDir: f.projDir, handoff, outputs, receipt: {
+      reviewedBy: '独立盲审', reviewedAt: '2026-12-11T10:00:00+08:00', verdict: 'PASS', handoffSha256: handoff.digest,
+      masters: outputs, passes: { silentStory: true, isolatedAudio: true, continuousPlayback: true },
+      beats: handoff.beats.map(beat => ({ beatId: beat.beatId, verdict: 'PASS', evidence: beat.fact, windows: beat.bindings })),
+      comments: [item],
+    },
+  });
+  const blocked = (report, pattern) => {
+    assert.equal(report.status, 'blocked');
+    assert.match(report.errors.join('\n'), pattern);
+  };
+  f.read(ctx => {
+    timeline.editorialIdentity = readAdoptedEditorialHandoff(ctx, f.assetId).adopted;
+    const assess = (voice, audio = '') => auditOpenFilmHandoff({
+      ctx, projDir: f.projDir, plan, html: html(overlay, audio), formal: true,
+      timeline: { ...timeline, comments: [voice ? { ...comment, voice } : comment] },
+    });
+    const native = assess();
+    assert.equal(native.status, 'passed', native.errors.join('\n'));
+    assert.equal(native.comments[0].reason, null);
+    assert.equal(review(native, reviewed).status, 'passed');
+
+    for (const reason of ['dry-failed', 'mix-failed']) {
+      const voice = { disposition: 'text-only', reason, reviewedBy: '声音审片' };
+      const handoff = assess(voice);
+      assert.equal(handoff.status, 'passed', handoff.errors.join('\n'));
+      assert.equal(handoff.comments[0].reason, reason);
+      assert.equal(handoff.comments[0].voice.reviewedBy, voice.reviewedBy);
+      for (const reviewedBy of [undefined, null, '  ']) {
+        blocked(assess({ ...voice, reviewedBy }), /water-chat.*语音降级.*复核人/u);
+      }
+      const item = { ...reviewed, disposition: 'text-only', reason };
+      assert.equal(review(handoff, item).status, 'passed');
+      const other = reason === 'dry-failed' ? 'mix-failed' : 'dry-failed';
+      for (const change of [{ disposition: 'voiced' }, { disposition: undefined }, { reason: other }, { reason: undefined }]) {
+        blocked(review(handoff, { ...item, ...change }), /water-chat.*降级回执/u);
+      }
+    }
+    const fallback = { disposition: 'text-only', reviewedBy: '声音审片' };
+    blocked(assess({ ...fallback, reason: 'other' }), /water-chat.*语音降级.*原因/u);
+    const audio = '<section id="track_vo_danmaku"><audio id="water-voice" src="assets/water.wav#t=0,0.5" at="0.25"></audio></section>';
+    blocked(assess({ ...fallback, reason: 'mix-failed', eventId: 'water-voice' }, audio), /water-chat.*降为纯字后仍有发声轨/u);
+  });
+});
+
 test('终审逐节拍核对并绑定两份独立母版，任一替换后旧回执失效', t => {
   const f = fixture(t);
   f.adoptAlternative();
@@ -217,6 +276,15 @@ test('终审逐节拍核对并绑定两份独立母版，任一替换后旧回�
     };
     const assess = () => auditOpenFilmReleaseEvidence({ projDir: f.projDir, handoff, outputs, receipt, signedBy: '签发人' });
     assert.equal(assess().status, 'passed', assess().errors.join('\n'));
+    for (const key of Object.keys(receipt.passes)) {
+      for (const value of [null, false, 'true', undefined]) {
+        receipt.passes[key] = value;
+        const failed=assess();
+        assert.equal(failed.status,'blocked');
+        assert.ok(failed.errors.some(s=>s.includes(key)));
+      }
+      receipt.passes[key]=true;
+    }
     outputs.subMaster.sha256 = SHA('another rendition');
     assert.match(assess().errors.join('\n'), /subMaster.*哈希/u);
     receipt.beats = receipt.beats.filter(beat => beat.beatId !== 'hunt-response');
@@ -266,7 +334,9 @@ test('独立声轨可触发公播弹幕，实景反应须覆盖登记帧窗并�
   });
 });
 
-test('发布核验对实编码双文件、采用版、工程依赖与独立终审联合签发', async t => {
+for (const oldExport of [false, true]) test(oldExport ?
+  '发布核验即使双母版及回执指纹全对也拒签不合规成片，显式 false 不得绕过' :
+  '发布核验对实编码双文件、采用版、工程依赖与独立终审联合签发', async t => {
   const f = fixture(t);
   const { projDir } = f;
   const { timeline, plan, html } = cut(oldRows);
@@ -293,9 +363,9 @@ test('发布核验对实编码双文件、采用版、工程依赖与独立终�
     execFileSync(bins.ffmpeg, [
       '-y', '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', `color=c=${color}:s=1920x1080:r=24:d=4`,
       '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=4',
-      '-af', 'loudnorm=I=-14:TP=-1.5:LRA=7', '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
-      '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709',
-      '-c:a', 'aac', '-ar', '48000', '-shortest', actual,
+      '-af', 'loudnorm=I=-14:TP=-1.5:LRA=7', ...(oldExport ? [
+        '-c:v','libx264','-preset','ultrafast','-pix_fmt','yuv420p','-colorspace','bt709','-color_primaries','bt709','-color_trc','bt709','-c:a','aac',
+      ] : MASTER_ENCODE_ARGS), '-ar', '48000', '-shortest', actual,
     ], { env: bins.env, windowsHide: true });
     outputs[role] = { file: relative, sha256: fileStamp(actual) };
   }
@@ -373,9 +443,46 @@ test('发布核验对实编码双文件、采用版、工程依赖与独立终�
   const 签发单 = path.relative(f.dir, write('签发.json', sign)).replaceAll('\\', '/');
   const 工程 = path.relative(f.dir, projDir).replaceAll('\\', '/');
   const assess = () => f.read(ctx => 核验平台发布包(ctx, { 工程, 签发单, _bins: bins }));
+  if (oldExport) {
+    const bad = await f.read(ctx => 核验平台发布包(ctx, { 工程, 签发单, 正式母版:false, _bins:bins }));
+    assert.equal(bad.状态,'blocked');
+    assert.equal(bad.签发回执, undefined);
+    assert.equal(bad.成片明细.length,2);
+    assert.equal(bad.错误.filter(e=>/faststart/u.test(e)).length,2);
+    assert.equal(bad.错误.filter(e=>/H\.264 High/u.test(e)).length,2);
+    assert.ok(bad.错误.every(e=>e.startsWith('[母版编码P0]')),bad.错误.join());
+    return;
+  }
   const accepted = await assess();
   assert.equal(accepted.状态, 'signed_for_release', accepted.错误.join('\n'));
   assert.equal(accepted.签发回执.verifiedFileCount, 2);
+  for (const rel of ['film.html',stemFile]) {
+    const p=path.join(projDir,rel);
+    const original=fs.readFileSync(p);
+    const 输出=path.relative(f.dir,p);
+    await assert.rejects(f.read(ctx=>核验平台发布包(ctx,{工程,签发单,输出,_bins:bins})),/覆盖/u);
+    assert.deepEqual(fs.readFileSync(p),original);
+  }
+  assert.ok(accepted.成片明细.every(r=>r.encoding.faststart && r.encoding.profile==='High' && r.encoding.crfRecord==='unverified'));
+  assert.match(accepted.待核项.join(),/CRF 15/u);
+  const record = (args) => {
+    const p=path.join(projDir,'exports/render_provenance.json');
+    const prov=JSON.parse(fs.readFileSync(p,'utf8'));
+    const tech=JSON.parse(fs.readFileSync(path.join(projDir,'exports/technical.json'),'utf8'));
+    prov.qualityGates.masterEncodeArgs=args;
+    tech.qualityGates.masterEncodeArgs=args;
+    Object.assign(technicalReceipt,stampWritten('exports/technical.json',tech));
+    prov.outputs.technicalReceipt=technicalReceipt;
+    write('exports/render_provenance.json',prov);
+  };
+  record(MASTER_ENCODE_ARGS.map(s=>s==='15'?'25':s));
+  const mismatch=await assess();
+  assert.match(mismatch.错误.join(),/同批母版编码参数/u);
+  assert.equal(mismatch.签发回执,undefined);
+  record(MASTER_ENCODE_ARGS);
+  const withCrf=await assess();
+  assert.equal(withCrf.状态,'signed_for_release',withCrf.错误.join());
+  assert.ok(withCrf.成片明细.every(r=>r.encoding.crfRecord==='batch_crf_15'));
   write('final_review.json', { ...receipt, verdict: 'PENDING' });
   assert.equal((await assess()).状态, 'signed_for_release');
 
@@ -419,7 +526,7 @@ test('发布核验对实编码双文件、采用版、工程依赖与独立终�
   assert.match(rejected.错误.join('\n'), /依赖已变化/u);
 });
 
-test('正式渲染待独立终审后成组发布，一份技术失败时保留上次母版', async t => {
+test('正式渲染待独立终审后成组发布，一份技术失败时保留上次母版，所有 look 调用禁用 --apply', async t => {
   const baseBins = resolveMediaBinaries();
   const f = fixture(t, (filename, id) => {
     if (!oldRows.some(row => row[1] === id)) {
@@ -440,6 +547,7 @@ test('正式渲染待独立终审后成组发布，一份技术失败时保留�
   fs.writeFileSync(openfilmStub, `
 import fs from 'node:fs';
 const args = process.argv.slice(2);
+fs.appendFileSync(new URL('./openfilm-argv.jsonl', import.meta.url), JSON.stringify(args) + '\\n');
 if (args[0] === '--version') console.log('${OPENFILM_LOOK_VERSION}');
 else if (args[0] === 'film' && args[1] === 'look' && args[2] === '--loudness=-14') {
   console.log('✓ 95 frames drawn twice, in two shuffled orders: same t, same picture');
@@ -472,6 +580,7 @@ else if (args[0] === 'film' && args[1] === 'look' && args[2] === '--loudness=-14
   assert.ok(candidates.every(media => fs.existsSync(path.join(projDir, media.file))));
   const technicalPath = path.join(first.证据目录, 'technical.json');
   const candidateTechnical = JSON.parse(fs.readFileSync(technicalPath, 'utf8'));
+  assert.deepEqual(candidateTechnical.qualityGates.masterEncodeArgs, MASTER_ENCODE_ARGS);
   const dialogue = candidateTechnical.stems.dialogue;
   assert.ok(dialogue);
   const { dialogue: _omitted, ...remainingStems } = candidateTechnical.stems;
@@ -505,6 +614,8 @@ else if (args[0] === 'film' && args[1] === 'look' && args[2] === '--loudness=-14
     assert.equal(provenance.outputs[role].sha256, rebuiltStem.待审母版[role].sha256);
   }
   const technical = JSON.parse(fs.readFileSync(path.join(exportsDir, 'technical.json'), 'utf8'));
+  assert.deepEqual(technical.qualityGates.masterEncodeArgs, MASTER_ENCODE_ARGS);
+  assert.deepEqual(provenance.qualityGates.masterEncodeArgs, MASTER_ENCODE_ARGS);
   const publishedArtifacts = [...Object.values(technical.outputs), ...Object.values(technical.subtitles), ...Object.values(technical.stems)];
   for (const artifact of publishedArtifacts) {
     assert.match(artifact.file, /^exports\//u);
@@ -550,4 +661,15 @@ else if (args[0] === 'film' && args[1] === 'look' && args[2] === '--loudness=-14
   assert.equal(fs.readFileSync(notes, 'utf8'), '手工附件');
   assert.ok(publishedArtifacts.every(artifact => !fs.existsSync(path.join(projDir, artifact.file))));
   assert.ok(fs.existsSync(path.join(first.证据目录, 'technical.json')));
+
+  const calls = fs.readFileSync(path.join(projDir, 'openfilm-argv.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  const looks = calls.filter(args => args[0] === 'film' && args[1] === 'look');
+  assert.ok(looks.some(args => args.includes('--loudness=-14')), '未捕获响度预检');
+  for (const media of candidates) {
+    const target = path.resolve(projDir, media.file);
+    assert.ok(looks.some(args => args.includes('--full') && args.includes(target)), `未捕获母版逐帧检查 ${target}`);
+  }
+  for (const args of calls) {
+    for (const arg of args) assert.doesNotMatch(arg, /^--apply(?:=|$)/u, JSON.stringify(args));
+  }
 });

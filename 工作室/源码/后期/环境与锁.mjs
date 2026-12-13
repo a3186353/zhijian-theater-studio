@@ -270,6 +270,8 @@ export function probeMedia(ffprobeBin, filePath, env = process.env) {
     fpsRaw: v?.r_frame_rate || '',
     fpsNum: fpsInfo.num,
     fpsDen: fpsInfo.den,
+    videoCodec: v?.codec_name || '',
+    videoProfile: v?.profile || '',
     pixFmt: v?.pix_fmt || '',
     colorRange: v?.color_range || 'unknown',
     colorSpace: v?.color_space || 'unknown',

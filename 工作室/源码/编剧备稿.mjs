@@ -1,8 +1,9 @@
 import fs from 'node:fs';
+import { rawTableCells, ledgerLines } from './卡片表格.mjs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { 本地路径, SHA, 安全输出路径 } from './存储.mjs';
+import { 本地路径, SHA, 写入派生文稿, 安全输出路径 } from './存储.mjs';
 import { 登记, 保存, 精确版本, 采用版本 } from './资产.mjs';
 import {
   analyzeLedgerRowLifecycle,
@@ -16,6 +17,8 @@ import {
   matchesEpisodeBoundary,
   naturalCompare,
   parseEpisodeNumber,
+  parseCardChapter,
+  parseLedgerFirstChapter,
   parseZhOrArabicInt,
   resolvePrevEpisodeFromLedger,
   validateStateLedgerSchema,
@@ -25,7 +28,7 @@ import {
 const REPO_ROOT = fileURLToPath(new URL('../../', import.meta.url));
 
 function 解析知识卡编号列表(spec) {
-  if (spec == null || String(spec).trim() === '') return [];
+  if (spec === undefined) return [];
   const nums = [];
   const seen = new Set();
   const normalized = String(spec)
@@ -52,6 +55,7 @@ function 解析知识卡编号列表(spec) {
       nums.push({ num: n, label: id });
     }
   }
+  if (!nums.length) throw Error('显式 --挑卡 不能为空。');
   return nums;
 }
 
@@ -95,17 +99,44 @@ function 重写嵌入相对链接(markdown, sourceDirAbs, targetDirAbs) {
   );
 }
 
+// 只用围栏外的行定位索引和标题，切片仍从原文取，保留本卡示例和换行。
+function* 知识卡结构行(raw, source) {
+  let fence = null;
+  for (const { 0: line, index } of raw.matchAll(/^[^\r\n]+/gmu)) {
+    const mark = /^ {0,3}(`{3,}|~{3,})(.*)$/u.exec(line);
+    if (fence) {
+      if (mark && mark[1].startsWith(fence) && !mark[2].trim()) fence = null;
+    } else if (mark && (mark[1][0] === '~' || !mark[2].includes('`'))) {
+      fence = mark[1];
+    } else {
+      yield { line, index };
+    }
+  }
+  if (fence) throw Error('知识卡代码围栏未闭合：' + source);
+}
+
+function* 知识卡索引项(activeSection, wanted) {
+  const link = /\[[^\]]+\]\(([^)#\s]+\.md)(?:#[^)]*)?\)/gu;
+  // 无卡号表的旧索引仅登记文件，兼容原取法。
+  if (!/^\s*\|\s*卡(?:号|\s*\d)/mu.test(activeSection)) {
+    for (const [, source] of activeSection.matchAll(link)) yield { source, ids: [] };
+    return;
+  }
+  for (const [, spec, row] of activeSection.matchAll(/^\s*\|\s*(卡\s*\d[^|\r\n]*)\|(.+)$/gmu)) {
+    const ids = 解析知识卡编号列表(spec).filter(t => wanted.has(t.num));
+    if (!ids.length) continue;
+    const source = [...row.matchAll(link)].at(-1)?.[1];
+    if (source) yield { source, ids };
+  }
+}
+
 export function 提取按需知识卡(ctxDir, spec, targetDirAbs = null, { strict = true } = {}) {
   const targets = 解析知识卡编号列表(spec);
   if (!targets.length) return { picked: [], missing: [], sections: [] };
-  const candidateRoots = [
-    path.join(path.resolve(ctxDir, '../..'), '工作室', '资料来源', '知识库'),
-    path.join(REPO_ROOT, '工作室', '资料来源', '知识库'),
-    path.join(process.cwd(), '工作室', '资料来源', '知识库'),
-    path.join(path.resolve(process.cwd(), '../..'), '工作室', '资料来源', '知识库'),
-  ];
-  const kbRoot = candidateRoots.find(d => fs.existsSync(d));
-  if (!kbRoot) {
+  const kbRel = '工作室/资料来源/知识库';
+  const root = [path.resolve(ctxDir, '../..'), REPO_ROOT, process.cwd(), path.resolve(process.cwd(), '../..')]
+    .find(d => fs.existsSync(path.join(d, kbRel)));
+  if (!root) {
     const missing = targets.map(t => t.label);
     if (strict && missing.length > 0) {
       throw Error(`显式 --挑卡 找不到知识库目录，未命中知识卡：${missing.join('、')}`);
@@ -114,20 +145,31 @@ export function 提取按需知识卡(ctxDir, spec, targetDirAbs = null, { stric
   }
 
   const ARCHIVE_KB_FILE_RE = /(?:^|[_-])(?:归档|历史|旧版|备份|淘汰|废弃|archive|old|bak)(?:[_.-]|$)/iu;
-  const indexAbs = path.join(kbRoot, '00_index.md');
+  const kbRoot = 本地路径(root, kbRel);
+  const indexAbs = 本地路径(kbRoot, '00_index.md');
   const registeredEntries = [];
+  const wanted = new Set(targets.map(t => t.num));
+  const routes = new Map();
   if (fs.existsSync(indexAbs)) {
-    const indexRaw = fs.readFileSync(indexAbs, 'utf8');
+    const indexRaw = fs.readFileSync(indexAbs, 'utf8').replace(/^\uFEFF/u, '');
     // 仅扫描“已退役/合并记录”之前的路由表段落，严格区分 现役(active) / 冻结赛道可取(frozen_track) / 未登记或归档(ignored)
-    const activeSection = indexRaw.split(/^##\s+已退役/mu)[0] || indexRaw;
+    const activeLines = [];
+    for (const { line } of 知识卡结构行(indexRaw, '00_index.md')) {
+      if (/^ {0,3}##[ \t]+已退役/u.test(line)) break;
+      activeLines.push(line);
+    }
     const seenRel = new Set();
-    for (const m of activeSection.matchAll(/\[[^\]]+\]\(([^)#\s]+\.md)(?:#[^)]*)?\)/gu)) {
-      const relRaw = decodeURIComponent(m[1]).replace(/\\/g, '/').trim();
+    for (const { source, ids } of 知识卡索引项(activeLines.join('\n'), wanted)) {
+      const relRaw = decodeURIComponent(source).replace(/\\/g, '/').trim();
       if (!relRaw || relRaw.startsWith('..') || path.isAbsolute(relRaw)) continue;
       if (relRaw === '00_index.md' || relRaw.endsWith('/README.md') || relRaw === 'README.md') continue;
-      const resolved = path.resolve(kbRoot, relRaw);
+      const resolved = 本地路径(kbRoot, relRaw);
       const relFromKb = path.relative(kbRoot, resolved).replace(/\\/g, '/');
       if (relFromKb.startsWith('..') || path.isAbsolute(relFromKb)) continue;
+      for (const { num, label } of ids) {
+        if (routes.has(num)) throw Error('00_index.md 重号登记：' + label);
+        routes.set(num, relFromKb);
+      }
       if (!fs.existsSync(resolved) || seenRel.has(relFromKb)) continue;
       seenRel.add(relFromKb);
       registeredEntries.push({
@@ -137,7 +179,7 @@ export function 提取按需知识卡(ctxDir, spec, targetDirAbs = null, { stric
       });
     }
   }
-  if (!registeredEntries.length) {
+  if (!fs.existsSync(indexAbs)) {
     // 兼容无 00_index.md 的临时测试夹具：仅扫描规范编号现役文件及冻结赛道文件，跳过归档/旧版文件
     for (const ent of fs.readdirSync(kbRoot, { withFileTypes: true })) {
       if (!ent.isFile() || !ent.name.endsWith('.md') || ent.name === '00_index.md') continue;
@@ -148,7 +190,7 @@ export function 提取按需知识卡(ctxDir, spec, targetDirAbs = null, { stric
         status: 'active',
       });
     }
-    const frozenDir = path.join(kbRoot, '冻结卡片库');
+    const frozenDir = 本地路径(kbRoot, '冻结卡片库');
     if (fs.existsSync(frozenDir)) {
       for (const ent of fs.readdirSync(frozenDir, { withFileTypes: true })) {
         if (!ent.isFile() || !ent.name.endsWith('.md') || ent.name === 'README.md') continue;
@@ -166,25 +208,27 @@ export function 提取按需知识卡(ctxDir, spec, targetDirAbs = null, { stric
   const duplicateCards = new Map();
   for (const entry of registeredEntries.sort((a, b) => a.relSource.localeCompare(b.relSource))) {
     const { fileAbs, relSource, status } = entry;
-    const raw = fs.readFileSync(fileAbs, 'utf8');
-    const blocks = raw.split(/(?=^###\s+)/gmu);
-    for (const block of blocks) {
-      const hm = block.match(/^###\s+卡\s*0*(\d+)\b/u);
+    const raw = fs.readFileSync(fileAbs, 'utf8').replace(/^\uFEFF/u, '');
+    const headings = [];
+    for (const row of 知识卡结构行(raw, relSource)) {
+      if (/^ {0,3}#{1,3}(?:[ \t]|$)/u.test(row.line)) headings.push(row);
+    }
+    for (const [i, { line, index }] of headings.entries()) {
+      const hm = line.match(/^ {0,3}###[ \t]+卡\s*0*(\d+)\b/u);
       if (hm) {
         const num = Number(hm[1]);
+        if (!wanted.has(num) || (routes.size && routes.get(num) !== relSource)) continue;
         if (cardMap.has(num)) {
           const prev = duplicateCards.get(num) || [cardMap.get(num).source];
           if (!prev.includes(relSource)) prev.push(relSource);
           duplicateCards.set(num, prev);
           continue;
         }
-        // 截断至下一个 ## 章节标题前，避免带入后续分类头
-        const cleanBlock = block.split(/\r?\n(?=##\s)/u)[0].trim();
         cardMap.set(num, {
           fileAbs,
           source: relSource,
           status,
-          content: cleanBlock,
+          content: raw.slice(index, headings[i + 1]?.index).trim(),
         });
       }
     }
@@ -209,7 +253,9 @@ export function 提取按需知识卡(ctxDir, spec, targetDirAbs = null, { stric
     }
   }
   if (strict && missing.length > 0) {
-    throw Error(`显式 --挑卡 存在未命中知识卡：${missing.join('、')}（已阻断出包，请核对卡号）`);
+    const details = targets.filter(t => !cardMap.has(t.num))
+      .map(t => t.label + '（' + (routes.get(t.num) || '未登记或已退役') + '）');
+    throw Error('显式 --挑卡 存在未命中知识卡：' + details.join('、'));
   }
   return { picked, missing, sections };
 }
@@ -289,10 +335,11 @@ function 选取最新版本文件(files) {
 }
 
 function 提取世界观阶段(worldText, maxCh, { forScreenwriter = false, minCh = 1 } = {}) {
-  const lines = worldText.split(/\r?\n/u);
+  const lines = ledgerLines(worldText);
   const out = [];
   const blocked = [];
   let inStageTable = false;
+  let stageColumn = 0;
   let isScheduleTable = false;
   let tableHeaderSeen = false;
   let skipScreenwriterSection = false;
@@ -419,8 +466,12 @@ function 提取世界观阶段(worldText, maxCh, { forScreenwriter = false, minC
         .replace(/[（(][^）)\n]*(?:HUD|L-Cut|低通漏音|送模模糊|四视图)[^）)\n]*[）)]/gu, '');
     }
     if (trimmed.startsWith('|')) {
-      const cells = trimmed.split('|').slice(1, -1).map(s => s.trim());
-      if (cells.length >= 2 && /^(时点|起始章|章节|原著节点|节点)/u.test(cells[0])) {
+      const cells = rawTableCells(trimmed);
+      const labels = cells.map(s => s.replace(/[*\x60]/gu, '').trim());
+      const chapterColumn = labels.findIndex(s => /^起始章(?:节)?(?:$|[（(])/u.test(s));
+      const isHeader = !inStageTable || /^\s*\|[\s:-]*-[\s:|-]*$/u.test(lines[i + 1] ?? '');
+      if (isHeader && cells.length >= 2 && (chapterColumn >= 0 || /^(时点|起始章|章节|原著节点|节点)/u.test(labels[0]))) {
+        stageColumn = Math.max(0, chapterColumn);
         inStageTable = true;
         isScheduleTable = cells.some(c => /排期|视觉拍法|返还内容/u.test(c));
         tableHeaderSeen = false;
@@ -433,25 +484,30 @@ function 提取世界观阶段(worldText, maxCh, { forScreenwriter = false, minC
         continue;
       }
       if (inStageTable) {
-        const first = cells[0] ?? '';
-        const cleanFirst = first.replace(/\*\*/gu, '').trim();
+        const cleanFirst = (labels[stageColumn] ?? '').normalize('NFKC');
         const zhStageRe = new RegExp(`^第\\s*(${ZH_OR_ARABIC_NUM_PATTERN})(?:\\s*[—\\-–~至]\\s*第?\\s*(${ZH_OR_ARABIC_NUM_PATTERN}))?\\s*章`, 'u');
         const zhM = cleanFirst.match(zhStageRe);
         const cm = cleanFirst.match(/^Ch\s*0*(\d+)(?:\s*[—\-–~+至-]\s*(?:Ch\s*)?0*(\d+))?/iu)
           ?? cleanFirst.match(/^0*(\d+)(?:\s*[-–~]\s*0*(\d+))?$/u);
+        const single = parseCardChapter(cleanFirst);
+        if (single > maxCh) {
+          blocked.push(cleanFirst);
+          continue;
+        }
         if (zhM || cm) {
           const startCh = zhM ? parseZhOrArabicInt(zhM[1]) : Number(cm[1]);
           const rawEnd = zhM ? (zhM[2] !== undefined ? parseZhOrArabicInt(zhM[2]) : undefined) : (cm[2] !== undefined ? Number(cm[2]) : undefined);
           const endCh = rawEnd !== undefined && rawEnd !== null ? rawEnd : (/\+/u.test(cleanFirst) ? Infinity : startCh);
           if (startCh !== null && startCh > maxCh) {
-            blocked.push(cleanFirst);
+            blocked.push((zhM ?? cm)[0]);
             continue;
           }
           if (forScreenwriter && isScheduleTable && endCh !== null && endCh < minCh) {
             continue;
           }
         }
-        out.push(line);
+        const visible = cells.map((cell, idx) => idx === stageColumn ? cell : 过滤台账单元格未来剧透(cell, maxCh));
+        out.push(visible.some((v, i) => v !== cells[i]) ? '| ' + visible.join(' | ') + ' |' : line);
         continue;
       }
       if (cells.length >= 2 && hasChapterRef(line)) {
@@ -527,10 +583,27 @@ function 提取角色名称集合(fileName, content) {
 }
 
 function 提取角色首现章号(content) {
-  const fm = content.match(/^---\r?\n([\s\S]*?)\r?\n---/u);
-  if (!fm) return null;
-  const m = fm[1].match(/^first_chapter\s*:\s*0*(\d+)\b/mu);
-  return m ? Number(m[1]) : null;
+  const fm = content.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/u);
+  // 旧卡可未填首现章。有声明却读不出唯一章号时，只能在未限章的全量快照里查原卡。
+  if (!fm) return content.startsWith('---') && /first_chapter/iu.test(content) ? Infinity : null;
+  const rows = fm[1].split(/\r?\n/u).filter(s => /^\s*["']?first_chapter\b/iu.test(s));
+  if (!rows.length) return null;
+  const m = rows.length === 1 && /^first_chapter\s*:\s*(\d+)\s*$/u.exec(rows[0]);
+  return m && Number.isSafeInteger(+m[1]) && +m[1] > 0 ? +m[1] : Infinity;
+}
+
+function 显式匹配名(name, content) {
+  const fm = content.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/u);
+  if (!fm) {
+    if (content.startsWith('---')) return [];
+    return [...new Set([...提取角色名称集合('',content), name.replace(/\.md$/iu,'').replace(/^\d+_/u,'')])];
+  }
+  const rows = fm[1].split(/\r?\n/u);
+  const names = rows.filter(s=>/^\s*["']?name\b/iu.test(s));
+  const lists = rows.filter(s=>/^\s*["']?aliases\b/iu.test(s));
+  const main = names.length === 1 && /^name\s*:\s*([^,，、/[\]]+)$/u.exec(names[0]);
+  if (!main || lists.length > 1 || (lists.length && !/^aliases\s*:\s*\[.*\]\s*$/u.test(lists[0]))) return [];
+  return 提取角色名称集合('', ['---',...names,...lists,'---'].join('\n'));
 }
 
 function 统计角色去重出场次数(aliases, combinedText, isCreatureCard = false) {
@@ -548,39 +621,39 @@ function 统计角色去重出场次数(aliases, combinedText, isCreatureCard = 
   return [...combinedText.matchAll(unionRe)].length;
 }
 
-function 筛选出场角色卡(roleEntriesOrDir, combinedText, explicitRoles, maxCh = Infinity, { skipWorldDuplicates = false } = {}) {
-  let entries = [];
-  if (Array.isArray(roleEntriesOrDir)) {
-    entries = roleEntriesOrDir
-      .filter(e => e && e.name)
-      .map(e => ({
-        name: e.name,
-        abs: e.abs || null,
-        content: String(e.content ?? (e.abs && fs.existsSync(e.abs) ? fs.readFileSync(e.abs, 'utf8') : '')).trim(),
-      }))
-      .sort((a, b) => a.name.localeCompare(b.name));
-  } else if (roleEntriesOrDir && fs.existsSync(roleEntriesOrDir)) {
-    entries = fs.readdirSync(roleEntriesOrDir)
-      .filter(n => n.endsWith('.md'))
-      .sort()
-      .map(name => ({
-        name,
-        abs: path.join(roleEntriesOrDir, name),
-        content: fs.readFileSync(path.join(roleEntriesOrDir, name), 'utf8').trim(),
-      }));
+function 筛选出场角色卡(roleEntries, combinedText, explicitRoles, maxCh = Infinity) {
+  const entries = roleEntries.map(e => ({ ...e, content: String(e.content ?? '').trim() }))
+    .sort((a,b) => a.name.localeCompare(b.name));
+  // 显式点名是交接清单，禁止用文件名片段或同名的未来角色补位。
+  if (explicitRoles !== undefined) {
+    const want = Array.isArray(explicitRoles) ? explicitRoles :
+      typeof explicitRoles === 'string' ? explicitRoles.split(/[,，]/u) : [];
+    if (!want.length || want.some(s => typeof s !== 'string' || !s.trim())) throw Error('显式角色须为非空名称或资产号列表');
+    const visible = [];
+    for (const { name, assetId, abs, content } of entries) {
+      if (!content || 提取角色首现章号(content) > maxCh) continue;
+      const aliases = 显式匹配名(name, content);
+      if (!aliases.length) continue;
+      visible.push({ assetId, file:name, abs, aliases, content, compact:false });
+    }
+    const selected = new Set();
+    for (const [i,token] of want.entries()) {
+      const key = token.trim();
+      const explicitId = /-CHAR-\d+$/iu.test(key) || entries.some(c=>c.assetId===key);
+      const matches = visible.filter(c => explicitId ? c.assetId === key : c.aliases.includes(key));
+      if (matches.length !== 1) throw Error('显式角色第 '+(i+1)+' 项未能唯一匹配当前章内已采用的角色卡，请核对建卡、采用和首现章，重名时用资产号');
+      selected.add(matches[0]);
+    }
+    return {selected:visible.filter(c=>selected.has(c)), allNames:visible.map(c=>c.aliases[0])};
   }
-  if (!entries.length) return { selected: [], allNames: [] };
-  const want = explicitRoles
-    ? (Array.isArray(explicitRoles) ? explicitRoles : String(explicitRoles).split(/[,，]/u)).map(s => s.trim()).filter(Boolean)
-    : null;
-  const mentionsBothParents = !want && /(?:爸妈|父母|爹娘|二老|老两口|一家三口|一家四口)/u.test(combinedText);
+  const mentionsBothParents = /(?:爸妈|父母|爹娘|二老|老两口|一家三口|一家四口)/u.test(combinedText);
 
   const selected = [];
   const allNames = [];
   for (const { name, abs, content } of entries) {
     const aliases = 提取角色名称集合(name, content);
     const firstCh = 提取角色首现章号(content);
-    if (!want && Number.isFinite(maxCh) && firstCh !== null && firstCh > maxCh) {
+    if (Number.isFinite(maxCh) && firstCh !== null && firstCh > maxCh) {
       continue;
     }
     const isCreatureCard = /重要生物静态卡|\|\s*\*\*生物定位\*\*\s*\|/u.test(content);
@@ -590,11 +663,8 @@ function 筛选出场角色卡(roleEntriesOrDir, combinedText, explicitRoles, ma
     const isParentCard = mentionsBothParents && aliases.some(a => /(?:父|母|爸|妈)$/u.test(a));
     const isLeadCard = /^01_/u.test(name);
     const mentionCount = 统计角色去重出场次数(aliases, combinedText, isCreatureCard);
-    const hit = want
-      ? want.some(w => aliases.some(a => a === w || a.includes(w) || w.includes(a)) || name.includes(w))
-      : (isParentCard || mentionCount > 0);
-    if (hit) {
-      const compact = !want && !isLeadCard && (isSystemMechCard || mentionCount < 15);
+    if (isParentCard || mentionCount > 0) {
+      const compact = !isLeadCard && (isSystemMechCard || mentionCount < 15);
       selected.push({ file: name, abs, aliases, content, mentionCount, compact });
     }
   }
@@ -612,7 +682,7 @@ function 清洗角色卡正文(raw, maxCh = Infinity, { forScreenwriter = false,
   for (const line of stripped.split(/\r?\n/u)) {
     const t = line.trim();
     if (t.startsWith('|')) {
-      const cells = t.split('|').slice(1, -1).map(s => s.trim());
+      const cells = rawTableCells(t);
       if (cells.length === 2 && forScreenwriter && (/^字段$/u.test(cells[0].replace(/\*\*/gu, '')) || cells.every(c => /^:?-{2,}:?$/u.test(c)))) {
         continue;
       }
@@ -657,13 +727,15 @@ function 清洗角色卡正文(raw, maxCh = Infinity, { forScreenwriter = false,
   return out.join('\n').trim();
 }
 
-function 提取索引卡(indexDirAbs, minCh, maxCh) {
+function 提取索引卡(indexDirAbs, chapters) {
   if (!fs.existsSync(indexDirAbs)) return [];
+  const target = new Set(chapters);
+  const minCh = chapters[0], maxCh = chapters.at(-1);
   const windowMin = Math.max(1, minCh - 1);
   const windowMax = maxCh + 2;
   const cards = [];
-  const splitHeadingRe = new RegExp(`(?=^###\\s*第\\s*${ZH_OR_ARABIC_NUM_PATTERN}\\s*章)`, 'gmu');
-  const matchHeadingRe = new RegExp(`^###\\s*第\\s*(${ZH_OR_ARABIC_NUM_PATTERN})\\s*章(.*)$`, 'mu');
+  const splitHeadingRe = new RegExp(`(?=^ {0,3}###\\s*第\\s*${ZH_OR_ARABIC_NUM_PATTERN}\\s*章)`, 'gmu');
+  const matchHeadingRe = new RegExp(`^ {0,3}###\\s*第\\s*(${ZH_OR_ARABIC_NUM_PATTERN})\\s*章(.*)$`, 'mu');
   for (const name of fs.readdirSync(indexDirAbs).filter(n => n.endsWith('.md')).sort(naturalCompare)) {
     const raw = fs.readFileSync(path.join(indexDirAbs, name), 'utf8').trim();
     const sections = raw.split(splitHeadingRe);
@@ -687,16 +759,19 @@ function 提取索引卡(indexDirAbs, minCh, maxCh) {
       if (ch < windowMin) {
         foldedPastCount++;
       } else if (ch <= windowMax) {
+        const isNext = !target.has(ch) && (target.has(ch - 1) || target.has(ch - 2));
+        if (!target.has(ch) && !target.has(ch + 1) && !isNext) continue;
         chNos.push(ch);
         const clipBullet = s => (s.length > 220 ? `${s.slice(0, 218)}…` : s);
-        if (ch > maxCh) {
+        if (isNext) {
           const restLines = sec.slice(hm[0].length).trim().split(/\r?\n/u).filter(Boolean).slice(0, 2).map(clipBullet);
           const briefRest = restLines.length ? `\n${restLines.join('\n')}` : '';
           kept.push(`### 第${hm[1]}章${hm[2]}【下集衔接防撞车预警：严禁提前写出或透支道具】${briefRest}`);
-        } else if (ch < minCh) {
+        } else if (!target.has(ch)) {
           const restLines = sec.slice(hm[0].length).trim().split(/\r?\n/u).filter(Boolean).slice(0, 2).map(clipBullet);
           const briefRest = restLines.length ? `\n${restLines.join('\n')}` : '';
-          kept.push(`### 第${hm[1]}章${hm[2]}【上集已拍前情锚点】${briefRest}`);
+          const label = ch < minCh ? '上集已拍前情锚点' : '相邻章前情参考';
+          kept.push(`### 第${hm[1]}章${hm[2]}【${label}】${briefRest}`);
         } else {
           // 目标章保留金句、知情变化、伏笔与禁区（最多 4 行），避免遗失原著金句与认知差
           const allRest = sec.slice(hm[0].length).trim().split(/\r?\n/u).filter(Boolean);
@@ -730,12 +805,14 @@ function 格式化已校验上集状态表(parsedLedger, matchedRow, { forScreen
   const rows = [...parsedLedger.rawHeaderLines, matchedRow.raw];
   if (dropVerColIdx < 0) return rows.join('\n');
   return rows.map(r => {
-    const cells = r.trim().split('|').slice(1, -1).map(s => s.trim()).filter((_, idx) => idx !== dropVerColIdx);
+    const cells = rawTableCells(r).filter((_, idx) => idx !== dropVerColIdx);
     return `| ${cells.join(' | ')} |`;
   }).join('\n');
 }
 
 function 提取台账首现章号(cell) {
+  const first = parseLedgerFirstChapter(cell);
+  if (first > 0) return first;
   const text = String(cell ?? '').replace(/\*\*/gu, '').trim();
   const ranges = extractChapterRanges(text, { stripNegated: false });
   if (ranges.length) return ranges[0][0];
@@ -798,13 +875,30 @@ function 过滤台账单元格未来剧透(cell, maxCh) {
   return result || `[> 第 ${maxCh} 章已屏蔽]`;
 }
 
+function 解析伏笔列(cells) {
+  const headers = cells.map(c => c.replace(/[*\x60]/gu, '').trim());
+  const planted = headers.findIndex(c => /^埋设章/u.test(c));
+  if (planted < 0) return null;
+  const payoff = headers.findIndex(c => /^(?:计划)?回收章/u.test(c));
+  const outcome = headers.map((c, i) => i === payoff || /^(?:状态|回收代价|反转设计)/u.test(c));
+  return { planted, payoff, outcome };
+}
+
+function 过滤台账行(cells, maxCh, foreshadow) {
+  const pending = foreshadow && foreshadow.payoff >= 0 && 含未来章节引用(cells[foreshadow.payoff] ?? '', maxCh);
+  return cells.map((cell, i) => pending && foreshadow.outcome[i]
+    ? '[未到回收章]'
+    : 过滤台账单元格未来剧透(cell, maxCh));
+}
+
 function 提取按章过滤台账(tableText, maxCh, itemLabel = '道具/生物', { forScreenwriter = false, minCh = 1, combinedText = '' } = {}) {
-  const lines = tableText.split(/\r?\n/u);
+  const lines = ledgerLines(tableText);
   const out = [];
   const blockedChapters = [];
   let inTable = false;
   let chColIdx = -1;
   let nameColIdx = -1;
+  let foreshadow = null;
   let dropColSet = new Set();
   let sepSeen = false;
   const foldedEarlyNames = [];
@@ -818,9 +912,10 @@ function 提取按章过滤台账(tableText, maxCh, itemLabel = '道具/生物',
     const trimmed = line.trim();
     if (forScreenwriter && /^>\s*本台账为/u.test(trimmed)) continue;
     if (trimmed.startsWith('|')) {
-      const cells = trimmed.split('|').slice(1, -1).map(s => s.trim());
+      const cells = rawTableCells(trimmed);
       if (!inTable) {
-        const idx = cells.findIndex(c => /首次|出现章|起始章/u.test(c));
+        foreshadow = 解析伏笔列(cells);
+        const idx = foreshadow?.planted ?? cells.findIndex(c => /首次|首现章|出现章|起始章/u.test(c));
         if (idx !== -1) {
           inTable = true;
           chColIdx = idx;
@@ -852,13 +947,14 @@ function 提取按章过滤台账(tableText, maxCh, itemLabel = '道具/生物',
       }
       if (inTable && chColIdx >= 0) {
         const cell = cells[chColIdx] ?? '';
-        const chNum = 提取台账首现章号(cell);
+          // 埋设章/集可能只填了 EP，不能把集号当作章号。
+          const chNum = foreshadow ? extractChapterRanges(cell)[0]?.[0] ?? null : 提取台账首现章号(cell);
         if (chNum !== null && chNum > maxCh) {
           blockedChapters.push(`第${chNum}章`);
           continue;
         }
         // 必须先剥离 >maxCh 的未来剧透，再评估当前生命周期（严防“已在第25章耗尽”在第10集提前杀死现役道具）
-        const filteredCells = cells.map(c => 过滤台账单元格未来剧透(c, maxCh));
+          const filteredCells = 过滤台账行(cells, maxCh, foreshadow);
         if (forScreenwriter && minCh >= 5 && chNum !== null && chNum < minCh) {
           const fullNameCell = (nameColIdx >= 0 ? filteredCells[nameColIdx] : '').replace(/\*\*/gu, '').trim();
           const rawName = fullNameCell.split(/[（(/]/u)[0].trim();
@@ -934,9 +1030,8 @@ function 提取道具台账(propText, maxCh, opts = {}) {
   return 提取按章过滤台账(propText, maxCh, '道具/生物', opts);
 }
 
-function 提取高潮预警(plotText, minCh, maxCh) {
+function 提取高潮预警(plotText, chapters) {
   const warnings = [];
-  const chPattern = /第\s*(\d+)(?:\s*[—\-–~至]\s*(\d+))?\s*章|\bCh\s*(\d+)(?:\s*[—\-–~-]\s*(\d+))?\b/giu;
   let colMap = null;
   let inAlertTable = false;
   for (const line of plotText.split(/\r?\n/u)) {
@@ -946,7 +1041,7 @@ function 提取高潮预警(plotText, minCh, maxCh) {
       inAlertTable = false;
       continue;
     }
-    const cells = trimmed.split('|').slice(1, -1).map(s => s.trim());
+    const cells = rawTableCells(trimmed);
     if (cells.length < 3) continue;
     if (cells.every(c => /^:?-{2,}:?$/u.test(c))) continue;
     if (!inAlertTable) {
@@ -967,20 +1062,11 @@ function 提取高潮预警(plotText, minCh, maxCh) {
       }
       continue;
     }
-    let chIdx = colMap && colMap.ch >= 0 ? colMap.ch : -1;
-    if (chIdx < 0 || !cells[chIdx] || ![...cells[chIdx].matchAll(chPattern)].length) {
-      chIdx = cells.findIndex(c => [...c.matchAll(chPattern)].length > 0);
-    }
+    const chIdx = colMap?.ch >= 0 ? colMap.ch :
+      cells.findIndex((c,i) => i !== colMap?.asset && i !== colMap?.question && extractChapterRanges(c).length);
     if (chIdx < 0) continue;
     const chCell = cells[chIdx] ?? '';
-    const matches = [...chCell.matchAll(chPattern)];
-    if (!matches.length) continue;
-    let hit = false;
-    for (const m of matches) {
-      const s = Number(m[1] ?? m[3]);
-      const e = Number(m[2] ?? m[4] ?? s);
-      if ((e >= minCh && s <= maxCh) || s === maxCh + 1) hit = true;
-    }
+    const hit = extractChapterRanges(chCell).some(([s,e]) => chapters.some(ch => (ch >= s && ch <= e) || ch + 1 === s));
     if (hit) {
       const idIdx = colMap ? colMap.id : 0;
       const epIdx = colMap && colMap.ep >= 0 ? colMap.ep : (chIdx > 1 ? 1 : -1);
@@ -1012,6 +1098,8 @@ function 判定高潮定调状态(问题) {
   }
   return '待定调';
 }
+
+class 未登记设定错误 extends Error {}
 
 export function 解析主源设定文件列表(ctxOrDir, settingDirAbs, assetType, fallbackPattern) {
   const isCtx = Boolean(ctxOrDir && typeof ctxOrDir === 'object' && ctxOrDir.dir);
@@ -1083,7 +1171,7 @@ export function 解析主源设定文件列表(ctxOrDir, settingDirAbs, assetTyp
 
     if (adoptedMap.size === 0) {
       if (diskCandidates.length > 0) {
-        throw Error(
+        throw new 未登记设定错误(
           `检测到磁盘存在未显式登记采用的 ${assetType} 设定文件（${diskCandidates.map(f => f.name).join('、')}）：新剧首次登记须显式通过「接入 同步设定 --请求」入库采用，已禁用磁盘回退与按文件名猜最新版！`,
         );
       }
@@ -1130,7 +1218,7 @@ export function 生成备稿包(ctx, r) {
 
   const combinedText = chEntries.map(c => c.body).join('\n');
   const indexDirAbs = 本地路径(ctx.dir, splitRootRel + '/索引卡');
-  const indexCards = 提取索引卡(indexDirAbs, minCh, maxCh);
+  const indexCards = 提取索引卡(indexDirAbs, chapters);
 
   const settingDirAbs = 本地路径(ctx.dir, '制作资料/剧情与设定');
   const worldFiles = 解析主源设定文件列表(ctx, settingDirAbs, 'WORLD', /^WORLD-.*\.md$/iu);
@@ -1145,9 +1233,7 @@ export function 生成备稿包(ctx, r) {
 
   const roleDirAbs = path.join(settingDirAbs, '角色');
   const adoptedRoleFiles = 解析主源设定文件列表(ctx, roleDirAbs, 'CHAR', /\.md$/iu);
-  const { selected: roleCards, allNames: availableRoles } = 筛选出场角色卡(adoptedRoleFiles, combinedText, r.角色, maxCh, {
-    skipWorldDuplicates: worldFiles.length > 0,
-  });
+  const { selected: roleCards, allNames: availableRoles } = 筛选出场角色卡(adoptedRoleFiles, combinedText, r.角色, maxCh);
 
   const plotFiles = 解析主源设定文件列表(ctx, settingDirAbs, 'PLOT', /^PLOT-.*\.md$/iu);
   const plotTexts = plotFiles.map(pf => pf.content ?? fs.readFileSync(pf.abs, 'utf8'));
@@ -1155,7 +1241,7 @@ export function 生成备稿包(ctx, r) {
   for (let idx = 0; idx < plotFiles.length; idx++) {
     const pf = plotFiles[idx];
     const plotDir = path.dirname(pf.abs);
-    for (const w of 提取高潮预警(plotTexts[idx], minCh, maxCh)) {
+    for (const w of 提取高潮预警(plotTexts[idx], chapters)) {
       warnings.push({
         ...w,
         已有资产: 重写嵌入相对链接(w.已有资产, plotDir, outDirAbs),
@@ -1245,7 +1331,9 @@ export function 生成备稿包(ctx, r) {
     const fullCards = roleCards.filter(rc => !rc.compact || !/^\|/mu.test(rc.content));
     const cameoCards = roleCards.filter(rc => rc.compact && /^\|/mu.test(rc.content));
     for (const rc of fullCards) {
-      parts.push(重写嵌入相对链接(清洗角色卡正文(rc.content, maxCh, { forScreenwriter: true, compact: false }), rc.abs ? path.dirname(rc.abs) : roleDirAbs, outDirAbs), '');
+      const body = 清洗角色卡正文(rc.content, maxCh, { forScreenwriter: true, compact: false });
+      if (r.角色 !== undefined && !body.trim()) throw Error('显式角色缺少当前章可用的角色卡正文');
+      parts.push(重写嵌入相对链接(body, rc.abs ? path.dirname(rc.abs) : roleDirAbs, outDirAbs), '');
     }
     if (cameoCards.length) {
       parts.push('### 本章次要登场/提及角色速查（完整保留声口、禁句与互称底线）', '');
@@ -1342,33 +1430,23 @@ export function 生成备稿包(ctx, r) {
       parts.push(`## 附：单剧专属制作补充（编剧核心与脱敏词表摘录）`, '', rewrittenGuide, '');
     }
   }
-  let adoptedForeshadows = [];
+  const foreshadowPattern = /^FORESHADOW.*\.md$/iu;
+  let foreshadowEntries;
   try {
-    adoptedForeshadows = 解析主源设定文件列表(ctx, settingDirAbs, 'PLOT', /^FORESHADOW.*\.md$/iu);
-  } catch {
-    adoptedForeshadows = [];
+    foreshadowEntries = 解析主源设定文件列表(ctx, settingDirAbs, 'PLOT', foreshadowPattern);
+  } catch (err) {
+    if (!(err instanceof 未登记设定错误)) throw err;
+    foreshadowEntries = 匹配文件前缀(settingDirAbs, foreshadowPattern).sort((a, b) => naturalCompare(a.name, b.name));
   }
-  const foreshadowEntries = adoptedForeshadows.length > 0
-    ? adoptedForeshadows.map(rf => ({
-      name: rf.name,
-      dirAbs: path.dirname(rf.abs),
-      raw: String(rf.content ?? fs.readFileSync(rf.abs, 'utf8')),
-    }))
-    : (fs.existsSync(settingDirAbs)
-      ? fs.readdirSync(settingDirAbs).filter(f => /^FORESHADOW.*\.md$/iu.test(f)).sort(naturalCompare).map(f => ({
-        name: f,
-        dirAbs: settingDirAbs,
-        raw: fs.readFileSync(path.join(settingDirAbs, f), 'utf8'),
-      }))
-      : []);
   if (foreshadowEntries.length > 0) {
     parts.push('## 附：跨集伏笔与认知差账本（到期必兑，远期未解锁章已防剧透屏蔽）', '');
     for (const fe of foreshadowEntries) {
+      const raw = (fe.content ?? fs.readFileSync(fe.abs, 'utf8')).trim();
       const filteredForeshadow = Number.isFinite(maxCh)
-        ? 提取按章过滤台账(fe.raw.trim(), maxCh, '伏笔与认知差', { forScreenwriter: true })
-        : fe.raw.trim();
+        ? 提取按章过滤台账(raw, maxCh, '伏笔与认知差', { forScreenwriter: true })
+        : raw;
       if (filteredForeshadow) {
-        parts.push(重写嵌入相对链接(filteredForeshadow, fe.dirAbs || settingDirAbs, outDirAbs), '');
+        parts.push(重写嵌入相对链接(filteredForeshadow, path.dirname(fe.abs), outDirAbs), '');
       }
     }
   }
@@ -1381,16 +1459,13 @@ export function 生成备稿包(ctx, r) {
     ['32', '克制写饥饿与亲情（藏饿让粮）', /亲人|家人|妹妹|弟弟|父母|饥饿|断粮|分食/u],
     ['43', '三拍攻防拆招（先吃亏→找破绽→借力逆转）', /巨兽|凶兽|猎杀|反杀|扑|獠牙|搏杀|刀|矛/u],
   ];
-  const recommendedCards = autoCardRules
-    .filter(([, , re]) => re.test(combinedText))
-    .slice(0, 3)
-    .map(([id, name]) => `\`--挑卡 ${id}\`（${name}）`);
-
-  if (recommendedCards.length) {
-    parts.push(`- **按需推荐编剧卡**：${recommendedCards.join(' · ')}`, '');
+  const primaryCard = autoCardRules.find(([, , re]) => re.test(combinedText));
+  if (primaryCard) {
+    const [id, name] = primaryCard;
+    parts.push(`- **按需推荐编剧卡**：\`--挑卡 ${id}\`（${name}）`, '');
   }
 
-  const pickedKb = r.挑卡 ? 提取按需知识卡(ctx.dir, r.挑卡, outDirAbs) : { picked: [], missing: [], sections: [] };
+  const pickedKb = 提取按需知识卡(ctx.dir, r.挑卡, outDirAbs);
   if (pickedKb.sections.length) {
     parts.push('## 附：按需挑卡切片', '');
     parts.push(...pickedKb.sections.flatMap(s => [s, '']));
@@ -1398,8 +1473,7 @@ export function 生成备稿包(ctx, r) {
 
   const markdown = parts.join('\n');
   if (outAbs) {
-    fs.mkdirSync(path.dirname(outAbs), { recursive: true });
-    fs.writeFileSync(outAbs, markdown, 'utf8');
+    写入派生文稿(outAbs, markdown);
   }
 
   return {
@@ -1447,6 +1521,12 @@ export function 同步设定入库(ctx, r = {}) {
     throw Error(
       '接入 同步设定 必须显式提供非空 条目 数组（指定设定文件、类型、版本号与采用依据；已移除无参扫盘自动采用与空采用表假一致）！',
     );
+  }
+  for (const [index, entry] of entries.entries()) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw Error('条目 ' + index + ' 必须为对象');
+    for (const key of ['采用', '允许回退']) {
+      if (Object.hasOwn(entry, key) && typeof entry[key] !== 'boolean') throw Error('条目 ' + index + ' 的 ' + key + ' 必须为布尔值');
+    }
   }
   const existingAdoptedRows = ctx.db.prepare(`
     SELECT c.资产编号, c.版本号
@@ -1535,7 +1615,7 @@ export function 同步设定入库(ctx, r = {}) {
     }
 
     let adoptedState = '未变更采用';
-    if (entry.采用) {
+    if (entry.采用 === true) {
       const adopted = ctx.db.prepare('SELECT 版本号 FROM 采用 WHERE 资产编号=?').get(assetId);
       const hasBase = Object.hasOwn(entry, '基于版本') || Object.hasOwn(entry, '原版本') || Object.hasOwn(entry, 'expectedVersion');
       if (adopted?.版本号 === ver && !hasBase) {
@@ -1545,7 +1625,7 @@ export function 同步设定入库(ctx, r = {}) {
           资产编号: assetId,
           版本号: ver,
           ...(hasBase ? { 基于版本: entry.基于版本 ?? entry.原版本 ?? entry.expectedVersion } : {}),
-          允许回退: Boolean(entry.允许回退),
+          允许回退: entry.允许回退 === true,
           依据: entry.依据 ?? '设定同步入库采用',
         });
         adoptedState = adopted?.版本号 === ver ? '已采用(幂等)' : '已采用';
@@ -1658,7 +1738,7 @@ function 提取集数到起始章映射(plotTexts = []) {
           if (prev === undefined || pCh < prev) epMap.set(pEp, pCh);
         }
       }
-      const cells = t.split('|').slice(1, -1).map(s => s.replace(/\*\*/gu, '').trim());
+      const cells = rawTableCells(t).map(s => s.replace(/\*\*/gu, '').trim());
       if (cells.length < 3) continue;
       let epNum = null;
       let startCh = null;
@@ -1689,6 +1769,7 @@ function 提取集数到起始章映射(plotTexts = []) {
 function 过滤状态表至最大章(stateText, maxCh, { epStartChMap = null } = {}) {
   const lines = stateText.split(/\r?\n/u);
   const out = [];
+  let foreshadow = null;
   let inTable = false;
   let headerSeen = false;
   let sepSeen = false;
@@ -1708,14 +1789,15 @@ function 过滤状态表至最大章(stateText, maxCh, { epStartChMap = null } =
   for (const line of lines) {
     const trimmed = line.trim();
     if (trimmed.startsWith('|')) {
-      const cells = trimmed.split('|').slice(1, -1).map(s => s.trim());
+      const cells = rawTableCells(trimmed);
       if (!inTable) {
         inTable = true;
         headerSeen = true;
         sepSeen = false;
         lastEpNum = null;
         lastRowCh = 0;
-        chColIdx = cells.findIndex(c => /原著覆盖|原著章节|章节|原著出现|首次出现|出现章|起始章|\bCh\b/iu.test(c));
+        foreshadow = 解析伏笔列(cells);
+        chColIdx = foreshadow?.planted ?? cells.findIndex(c => /原著覆盖|原著章节|章节|原著出现|首次出现|出现章|起始章|\bCh\b/iu.test(c));
         if (chColIdx === -1) {
           chColIdx = cells.findIndex(c => /节点|时点/iu.test(c));
         }
@@ -1728,9 +1810,11 @@ function 过滤状态表至最大章(stateText, maxCh, { epStartChMap = null } =
         continue;
       }
       const firstPrimary = String(cells[0] ?? '').replace(/\*\*/gu, '').split(/[*(（]/u)[0].trim();
-      const rowEpNum = parseEpisodeNumber(firstPrimary);
+      const rowEpNum = foreshadow ? null : parseEpisodeNumber(firstPrimary);
 
-      const probeCells = chColIdx >= 0 ? [cells[chColIdx] ?? '', cells[0] ?? ''] : [cells[0] ?? '', cells[1] ?? ''];
+      const probeCells = foreshadow
+        ? [cells[foreshadow.planted] ?? '']
+        : chColIdx >= 0 ? [cells[chColIdx] ?? '', cells[0] ?? ''] : [cells[0] ?? '', cells[1] ?? ''];
       let rowStartCh = null;
       for (const pc of probeCells) {
         const ranges = extractChapterRanges(String(pc).replace(/\*\*/gu, ''), { stripNegated: true });
@@ -1755,7 +1839,7 @@ function 过滤状态表至最大章(stateText, maxCh, { epStartChMap = null } =
         maskedRows += 1;
         continue;
       }
-      const nextCells = cells.map(c => 过滤台账单元格未来剧透(c, maxCh));
+        const nextCells = 过滤台账行(cells, maxCh, foreshadow);
       out.push(`| ${nextCells.join(' | ')} |`);
       continue;
     }
@@ -1861,11 +1945,18 @@ export function 导出设定快照(ctx, r = {}) {
   ), 'LOC');
 
   const roleDirAbs = path.join(settingDirAbs, '角色');
+  const hiddenRoles = new Set(), hiddenNames = new Set(), visibleNames = new Set();
   const adoptedRoleFiles = 解析主源设定文件列表(ctx, roleDirAbs, 'CHAR', /\.md$/iu)
-    .filter(rf => !/^00/u.test(rf.name))
     .sort((a, b) => a.name.localeCompare(b.name, 'zh-Hans-CN'));
   for (const rf of adoptedRoleFiles) {
     const raw = String(rf.content ?? fs.readFileSync(rf.abs, 'utf8')).replace(/^\uFEFF/u, '').trim();
+    if (maxCh !== null && 提取角色首现章号(raw) > maxCh) {
+      hiddenRoles.add(rf.assetId);
+      for (const name of 提取角色名称集合('', raw)) hiddenNames.add(name);
+      continue;
+    }
+    if (/^00/u.test(rf.name)) continue;
+    if (maxCh !== null) for (const name of 提取角色名称集合('', raw)) visibleNames.add(name);
     docEntries.push({
       label: '角色静态设定卡',
       rel: rf.rel || path.relative(ctx.dir, rf.abs).replace(/\\/g, '/'),
@@ -1874,9 +1965,17 @@ export function 导出设定快照(ctx, r = {}) {
     });
   }
 
-  collectLatest(voiceDirAbs, /声线.*\.md$/iu, '角色声线绑定表', raw => (
-    maxCh === null ? raw : 提取按章过滤台账(raw, maxCh, '角色声线')
-  ));
+  for (const name of visibleNames) hiddenNames.delete(name);
+  collectLatest(voiceDirAbs, /声线.*\.md$/iu, '角色声线绑定表', raw => {
+    if (maxCh === null) return raw;
+    const body = 提取按章过滤台账(raw, maxCh, '角色声线');
+    if (!hiddenNames.size) return body;
+    return body.split('\n').filter(row => {
+      if (!row.trimStart().startsWith('|')) return true;
+      const name = rawTableCells(row)[0]?.replace(/[*\x60]/gu, '').split(/[（(/｜]/u)[0].trim();
+      return !hiddenNames.has(name);
+    }).join('\n');
+  });
 
   const blockedWorldChapters = [...blockedChaptersSet];
 
@@ -1902,6 +2001,7 @@ export function 导出设定快照(ctx, r = {}) {
     lines.push('| 资产编号 | 类型 | 标题 | 当前采用版本 | 采用时间 (UTC) |');
     lines.push('| :--- | :--- | :--- | :--- | :--- |');
     for (const row of adoptedRows) {
+      if (hiddenRoles.has(row.asset_id)) continue;
       lines.push(`| \`${row.asset_id}\` | \`${row.type}\` | ${row.title} | \`${row.version}\` | ${row.adopted_at} |`);
     }
   } else {
@@ -1924,8 +2024,10 @@ export function 导出设定快照(ctx, r = {}) {
 
   const outRel = String(r.输出 ?? '').trim() || '生产过程/制作准备/网页端同步/项目只读设定快照.md';
   const outAbs = 安全输出路径(ctx.dir, outRel);
-  fs.mkdirSync(path.dirname(outAbs), { recursive: true });
-  fs.writeFileSync(outAbs, fullMarkdown, 'utf8');
+  写入派生文稿(outAbs, fullMarkdown, old => {
+    const tail = /\n---\n\n- \*\*快照内容 SHA-256\*\*：`([a-f0-9]{64})`\n$/u.exec(old);
+    return Boolean(tail && SHA(old.slice(0,tail.index)) === tail[1]);
+  });
 
   return {
     状态: 'ok',

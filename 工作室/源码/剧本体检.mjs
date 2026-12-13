@@ -1,12 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { collectUniqueMatches, 安全输出路径, 解析项目输入路径 } from './存储.mjs';
+import { collectUniqueMatches, 写入派生文稿, 安全输出路径, 解析项目输入路径, 本地路径, 读JSON } from './存储.mjs';
 import {
   arabicNumberToChineseReading,
   countPureSpokenChars,
   normalizeLF,
   parseScreenplayMarkdown,
   PUNCT_AND_SPACE_RE,
+  SCENE_CODE_RE,
+  SOURCE_MAP_H2_RE,
 } from './剧本解析.mjs';
 import {
   loadProjectSyncPolicy,
@@ -74,10 +76,281 @@ function simpsonBigramOverlap(a, b) {
   return directionalBigramCoverage(shorter, longer);
 }
 
+const plainField = s => s.normalize('NFKC').replace(/\*\*([^*]+)\*\*|`([^`]+)`/gu, '$1$2').trim();
+const unfilled = s => /^(?:待填(?:写)?|待补(?:充)?|〈[^〉]+〉|<[^>]+>)?$/u.test(s.trim().replace(/[。.]$/u, '').trimEnd());
+const tableCells = s => s.trim().replace(/^\||\|$/gu, '').split(/(?<!\\)\|/u)
+  .map(x => x.trim().replace(/^\*\*([^*]*)\*\*$/u, '$1').trim());
+
+function auditDraftHeader(parsed, warnings, explicitTarget) {
+  const ranges = [];
+  const notes = parsed.preSceneLines.map(plainField);
+  if (/〈集名〉|<集名>/u.test(parsed.title) || (parsed.title === '未命名分场剧本' && notes.length)) {
+    warnings.push('[剧本题头] 缺集名');
+  }
+  for (const note of notes) {
+    if (note.includes('原著章段起止行号、目标时长区间与版次')) warnings.push('[剧本题头] 模板未填原著行号、时长和版次');
+    for (const field of note.replace(/^>\s*/u, '').split(/[|;]|,(?=\s*(?:原著|目标时长|版次|剧本版本))/u)) {
+      const match = field.trim().match(/^(原著(?:(?:章段)?(?:起止)?行号?)?|目标时长(?:区间)?|版次|剧本版本)\s*[:=]\s*(.*)$/u);
+      if (!match) continue;
+      const [, key, raw] = match;
+      const value = raw.replace(/。$/u, '').trim();
+      if (unfilled(value)) {
+        warnings.push('[剧本题头] ' + key + '未填');
+      } else if (key.startsWith('原著')) {
+        if (key === '原著' && !/^L/iu.test(value)) continue;
+        const span = value.match(/^L?(\d+)\s*[-—–~至]\s*L?(\d+)$/iu);
+        if (!span) continue;
+        const start = Number(span[1]), end = Number(span[2]);
+        if (start < 1 || end < 1 || !Number.isSafeInteger(start) || !Number.isSafeInteger(end)) warnings.push('[剧本题头] 原著行号无效');
+        else if (start > end) warnings.push('[剧本题头] 原著行号逆序');
+        else ranges.push([start, end]);
+      } else if (key.startsWith('目标时长')) {
+        const span = value.match(/^(-?\d+(?:\.\d+)?)\s*(?:秒|s)?(?:\s*[-—–~至]\s*(-?\d+(?:\.\d+)?)\s*(?:秒|s)?)?$/iu);
+        if (!span) continue;
+        const start = Number(span[1]), end = Number(span[2] ?? span[1]);
+        if (start <= 0 || end <= 0) warnings.push('[剧本题头] 目标时长须大于零');
+        else if (start > end) warnings.push('[剧本题头] 目标时长逆序');
+        else if (explicitTarget && /(?:秒|s)$/iu.test(value) && (explicitTarget < start || explicitTarget > end)) {
+          warnings.push('[剧本题头] 目标时长 ' + explicitTarget + 's 超出标注范围 ' + value);
+        }
+      } else if (/^v?[\d.]+$/iu.test(value) && !/^v?\d+(?:\.\d+)*$/iu.test(value)) {
+        warnings.push('[剧本题头] 数字版次格式不完整');
+      }
+    }
+  }
+  return ranges.length === 1 ? ranges[0] : null;
+}
+
+const diagnosticLabels = new Set(['G夺目标','I放/套信息','I放信息','I套信息','L换筹码','W精准刺伤',
+  'C逼选择','R改写理解','A触发行动','T推拉','H泄露','Y余震']);
+function hasDiagnosticCode(text) {
+  for (const tag of text.matchAll(/【([^【】\n]{1,48})】|〔([^〔〕\n]{1,48})〕|\[([^\[\]\n]{1,48})\]/gu)) {
+    const label = plainField(tag[1] ?? tag[2] ?? tag[3]).replace(/\s+/gu,'');
+    if (diagnosticLabels.has(label) || /^(?:对白)?(?:功能码|诊断码)[:=]?[GILWCRATHY](?:[+/,、][GILWCRATHY])*$/u.test(label)) return true;
+  }
+  return false;
+}
+
+function auditSceneHeads(scenes, warnings) {
+  const seen = new Set();
+  for (const sc of scenes) {
+    if (!SCENE_CODE_RE.test(sc.heading)) continue;
+    const code = sc.sceneCode.replace(/^0+(?=\d)/u, '');
+    if (seen.has(code)) warnings.push('[场号重复] L' + sc.startLineNo + ' 场 ' + code);
+    seen.add(code);
+    const head = plainField(sc.heading.replace(SCENE_CODE_RE, '')).replace(/^[】|:\s]+/u, '');
+    const fields = new Map();
+    for (const row of [head, ...sc.metaLines.map(plainField)]) {
+      for (const part of row.replace(/^>\s*/u, '').split(/[;|·]/u)) {
+        const field = part.trim().match(/^(地点|时间)\s*:\s*(.*)$/u);
+        if (field) fields.set(field[1], field[2]);
+      }
+    }
+    const slots = head.split('·').map(x => x.replace(/[〈〉]/gu, '').trim());
+    const missing = ['地点', '时间'].filter((key, i) => {
+      if (fields.has(key)) return unfilled(fields.get(key));
+      if (head && slots.length === 1) return false; // 自由格式场名不推断缺项
+      return unfilled(slots[i] ?? '') || slots[i] === key;
+    });
+    if (missing.length) warnings.push('[场头待补] L' + sc.startLineNo + ' 场 ' + code + ' 缺' + missing.join('、'));
+  }
+}
+
+const SOURCE_ACTIONS = ['保留', 'S1删', 'S2剪', 'L1因果修补', 'L2因果修补', 'L1–L2因果修补'];
+const normalizeAction = action => action.replace(/\s/gu, '').replace(/[-—~～至]/gu, '–')
+  .toUpperCase().replace(/^L1–2/u, 'L1–L2').replace(/^S2压缩转场$/u,'S2剪').replace(/^L1逻辑微补$/u,'L1因果修补');
+const validSourceAction = action => SOURCE_ACTIONS.includes(normalizeAction(action));
+const sourceSpan = /^L([1-9]\d*)\s*(?:[-—–~～至]\s*L?([1-9]\d*))?$/iu;
+function rangeKey(m) {
+  if (!m) return null;
+  const start = Number(m[1]), end = Number(m[2] ?? m[1]);
+  return Number.isSafeInteger(start) && Number.isSafeInteger(end) && start <= end ? start + '-' + end : null;
+}
+
+// 只核已标注的改编决定，不从情节推断分级或授权。
+function auditAdaptations(entries, rows, final, errors, warnings, sourceRange) {
+  if (!Array.isArray(entries)) return errors.push('[改编清单] 需要记录数组');
+  const clean = x => plainField(x).replace(/[\s。.!！?？、，,；;]+$/gu,'');
+  const filled = x => typeof x === 'string' && /[\p{L}\p{N}]/u.test(clean(x)) && !unfilled(clean(x))
+    && !/^(?:无|待定|待复核|待确认|未确认|否|false)$/iu.test(clean(x));
+  const cited = x => filled(x) && !/^(?:有|是|已确认|已批准|true|ok|无记录|暂无|无依据|(?:主创)?(?:尚未|未|待|不)(?:获|获得|得到)?(?:主创)?(?:确认|同意|批准|拍板|通过))$/iu.test(clean(x).replace(/\s/gu,''));
+  const expected = {S1:['S1删'], S2:['S2剪'], L1:['L1因果修补','L1–L2因果修补']};
+  for (const [i, entry] of entries.entries()) {
+    const label = '[改编清单] 第 ' + (i+1) + ' 条 ';
+    if (!entry || typeof entry.分级 !== 'string' || !/^[SL][123]$/u.test(entry.分级)) {
+      errors.push(label+'分级应为 S1–S3 或 L1–L3');
+      continue;
+    }
+    const {行号,分级,改幅百分比,单段快剪秒,方案,确认记录,复核依据} = entry;
+    const span = typeof 行号 === 'string' && plainField(行号).match(sourceSpan);
+    const key = rangeKey(span);
+    if (!key) { errors.push(label+'原著行号无效'); continue; }
+    const missing = [];
+    if (sourceRange && (+span[1] < sourceRange[0] || +(span[2] ?? span[1]) > sourceRange[1])) missing.push('原著行号超出题头范围');
+    if (expected[分级]) {
+      const list = rows.get(key) || [];
+      if (!list.length) missing.push('原著对照未登记');
+      else if (list.length > 1) missing.push('对照行不唯一');
+      else {
+        const row = list[0];
+        if (!expected[分级].includes(normalizeAction(row.action))) missing.push('与对照表 L'+row.line+' 处理不符');
+        if (!filled(row.reason)) missing.push('缺理由');
+        if (!filled(row.point)) missing.push('缺原著要点');
+      }
+    }
+    if (单段快剪秒 !== undefined &&
+        (分级 !== 'S2' || !Number.isFinite(单段快剪秒) || 单段快剪秒 < 3 || 单段快剪秒 > 12)) {
+      missing.push('S2 单段快剪应为 3–12 秒');
+    }
+    if (改幅百分比 !== undefined && (!Number.isFinite(改幅百分比) || 改幅百分比 < 0 || 改幅百分比 > 100)) {
+      errors.push(label+'改幅百分比应为 0 到 100 的数字');
+    }
+    if (分级 === 'L3') {
+      const chapters = 复核依据?.后续章;
+      const valid = Array.isArray(chapters) && chapters.length >= 3 && chapters.length <= 5 &&
+        chapters.every((n,k) => Number.isSafeInteger(n) && n > 0 && (k === 0 || n === chapters[k-1]+1));
+      if (!cited(复核依据?.总纲) && !valid) missing.push('复核依据缺少总纲定位或后续 3–5 章');
+    }
+    if (分级 === 'S3' || 分级 === 'L3' || (Number.isFinite(改幅百分比) && 改幅百分比 > 20)) {
+      if (!Array.isArray(方案) || new Set(方案.filter(filled).map(clean)).size < 2) missing.push('缺两套不同方案');
+      if (!cited(确认记录)) missing.push('缺主创确认记录');
+      warnings.push(label+'人工核对复核依据、主创确认及适用版本');
+    }
+    if (missing.length) (final ? errors : warnings).push(label+行号+' '+分级+' '+missing.join('、'));
+  }
+}
+
+export function draftScreenplayHandoff(script, syncPolicy = {}) {
+  const lf = normalizeLF(script);
+  const { scenes } = parseScreenplayMarkdown(lf, { syncPolicy });
+  if (!scenes.length) throw Error('无有效场次');
+  const 戏眼 = scenes.filter(sc => sc.eyeAndIrony.split(/[；;]/u).every(unfilled))
+    .map(sc => ({ 场号: sc.sceneCode || String(sc.index), 场头行: sc.startLineNo }));
+  const 处理 = [], 警告 = [];
+  auditSourceTable(lf, 警告, null, 处理);
+  return { 草稿: { 戏眼, 处理, 可选处理: [...SOURCE_ACTIONS] }, 警告 };
+}
+
+function auditSourceTable(text, warnings, sourceRange, unresolved = null, rows = null) {
+  const lines = text.split('\n');
+  const i = lines.findIndex(line => SOURCE_MAP_H2_RE.test(line.trim()));
+  if (i < 0) {
+    warnings.push('[交接待补] 缺原著对照');
+    return;
+  }
+  let columns = null, count = 0, content = false, table = false, sawPipe = false;
+  for (let j = i + 1; j < lines.length; j++) {
+    const line = lines[j].trim();
+    if (/^##\s/u.test(line)) break;
+    if (line) content = true;
+    if (!line.includes('|')) {
+      columns = null;
+      continue;
+    }
+    const parts = tableCells(line);
+    if (parts.length >= 3 && (line.startsWith('|') || line.endsWith('|'))) sawPipe = true;
+    if (!columns || /^\|?\s*:?-+:?\s*\|/u.test(lines[j + 1]?.trim() || '')) {
+      for (const [k, cell] of parts.entries()) {
+        const value = plainField(cell);
+        parts[k] = value;
+        if (value === '原著行号') parts[k] = '行号';
+        if (value === '要点') parts[k] = '原著要点';
+      }
+      const keys = ['行号', '原著要点', '处理', '理由'];
+      const indices = keys.map(name => parts.indexOf(name));
+      if (line.includes('|') && indices.filter(n => n >= 0).length >= 2) {
+        const missing = keys.filter((_, k) => indices[k] < 0);
+        const duplicate = keys.filter((key, k) => parts.lastIndexOf(key) !== indices[k]);
+        if (missing.length) warnings.push('[原著对照] L' + (j + 1) + ' 缺列 ' + missing.join('、'));
+        if (duplicate.length) warnings.push('[原著对照] L' + (j + 1) + ' 重复列 ' + duplicate.join('、'));
+        columns = missing.length || duplicate.length ? null : indices;
+        table = true;
+      }
+      continue;
+    }
+    if (parts.every(x => /^:?-+:?$/u.test(x))) continue;
+    count++;
+    const [range, point, action, reason] = columns.map(n => parts[n] ?? '');
+    const issues = [];
+    const m = range.match(sourceSpan);
+    if (rows && rangeKey(m)) {
+      const key = rangeKey(m);
+      if (!rows.has(key)) rows.set(key, []);
+      rows.get(key).push({line:j+1, action, reason, point});
+    }
+    if (!m) issues.push('行号需核对');
+    else if (m[2] && +m[2] < +m[1]) issues.push('行号逆序');
+    else if (sourceRange && (+m[1] < sourceRange[0] || +(m[2] ?? m[1]) > sourceRange[1])) {
+      issues.push('行号超出题头 L' + sourceRange.join('–L'));
+    }
+    if (!point) issues.push('缺原著要点');
+    if (!validSourceAction(action)) {
+      issues.push('处理方式需核对');
+      unresolved?.push({ 行: j + 1, 列: columns[2] + 1, 理由列: columns[3] + 1, 原处理: action, 原理由: reason });
+    }
+    if (!reason) issues.push('缺理由');
+    if (issues.length) warnings.push('[原著对照] L' + (j + 1) + ' ' + issues.join('、'));
+  }
+  if (!content || (table && !count)) warnings.push('[原著对照] 对照表为空');
+  if (sawPipe && !table) warnings.push('[原著对照] 未识别表头');
+}
+
+function auditEndFields(lines, warnings) {
+  const key = /^(?:服装)?定妆号?$|^伤损(?:变化)?$|^(?:核心)?(?:单品)?道具(?:去向|归属)$/u;
+  const missing = new Set();
+  let columns = null;
+  for (const [i, raw] of lines.entries()) {
+    const line = plainField(raw);
+    if (/^(?:[-*]\s*)?〈[^〉]*定妆[^〉]*伤损[^〉]*道具去向[^〉]*〉$/u.test(line)) {
+      warnings.push('[集末明细] 模板未填定妆、伤损和道具去向');
+    }
+    if (line.startsWith('|')) {
+      const parts = tableCells(line);
+      if (tableCells(lines[i + 1] ?? '').every(x => /^:?-+:?$/u.test(x))) {
+        columns = parts;
+        if (columns.some(name => key.test(name)) && !lines[i + 2]?.startsWith('|')) warnings.push('[集末明细] 空表');
+      } else if (columns && !parts.every(x => /^:?-+:?$/u.test(x))) {
+        columns.forEach((name, index) => {
+          if (key.test(name) && unfilled(parts[index] ?? '')) missing.add(name);
+        });
+      }
+      continue;
+    }
+    columns = null;
+    for (const field of line.replace(/^[-*]\s*/u, '').split(/[;|]/u)) {
+      const match = field.trim().match(/^([^:]+):\s*(.*)$/u);
+      if (match && key.test(match[1].trim()) && unfilled(match[2])) missing.add(match[1].trim());
+    }
+  }
+  if (missing.size) warnings.push('[集末明细] 未填' + [...missing].join('、'));
+}
+
+function auditEndBalance(lines, warnings) {
+  // 只核对明确的积分/余额加减式。小数先放大为整数，避免浮点舍入。
+  for (const raw of lines) {
+    const line = plainField(raw).replaceAll('−', '-')
+      .replace(/(?<=\d),(?=\d{3}(?:\D|$))/gu, '').replaceAll(/\s/gu, '');
+    for (const m of line.matchAll(/(?:积分|余额):?(-?\d+(?:\.\d+)?(?:[+-]\d+(?:\.\d+)?)+)=(-?\d+(?:\.\d+)?)(?=$|[点分。;]|,(?!\d)|(?:积分|余额):?-?\d)/gu)) {
+      if (m[0].length > 512) continue;
+      const numbers = m[1].match(/[+-]?\d+(?:\.\d+)?/gu);
+      const scale = Math.max(...[...numbers, m[2]].map(s => s.split('.')[1]?.length || 0));
+      const fixed = s => {
+        const [whole, fraction = ''] = s.split('.');
+        return BigInt(whole + fraction.padEnd(scale, '0'));
+      };
+      const total = numbers.reduce((a, v) => a + fixed(v), 0n);
+      if (total === fixed(m[2])) continue;
+      const digits = (total < 0n ? -total : total).toString().padStart(scale + 1, '0');
+      const actual = scale ? digits.slice(0, -scale) + '.' + digits.slice(-scale) : digits;
+      warnings.push('[余额不符] ' + m[0] + '，加减结果为 ' + (total < 0n ? '-' : '') + actual);
+    }
+  }
+}
+
 /**
  * 基于唯一剧本解析器确定性检查纯戏剧工程隔离、合规死线与可计算的台词净窗（零磁盘写操作；不含首屏关键词考分与脱水率评分）。
  */
-export function auditScreenplayQuality(scriptText, { syncPolicy = {}, targetSec = null } = {}) {
+export function auditScreenplayQuality(scriptText, { syncPolicy = {}, targetSec = null, finalDraft = false, adaptations } = {}) {
   const lf = normalizeLF(scriptText);
   const parsed = parseScreenplayMarkdown(lf, { syncPolicy });
   const redactions = resolveBlindReviewRedactions(syncPolicy);
@@ -95,6 +368,7 @@ export function auditScreenplayQuality(scriptText, { syncPolicy = {}, targetSec 
         台词总句数: 0,
         纯汉字总数: 0,
         有声弹幕句数: 0,
+        无声弹幕句数: 0,
         有声弹幕字数: 0,
         说话最低净窗秒: 0,
         默演累计秒: 0,
@@ -113,6 +387,40 @@ export function auditScreenplayQuality(scriptText, { syncPolicy = {}, targetSec 
     errors.push(`[极简真违法底线P0] 剧本标题触碰硬底线：${titleDeadlines.join('、')}`);
   }
 
+  for (const scene of parsed.scenes) {
+    if (!scene.eyeAndIrony) warnings.push('[交接待补] 场 ' + scene.index + ' 缺戏眼');
+  }
+  const supplied = targetSec !== null && targetSec !== undefined;
+  const seconds = typeof targetSec === 'number' || typeof targetSec === 'string' ? Number(targetSec) : NaN;
+  const decimal = typeof targetSec !== 'string' || /^(?:\d+(?:\.\d+)?|\.\d+)$/u.test(targetSec.trim());
+  const explicitTarget = supplied && Number.isFinite(seconds) && seconds > 0 && (!finalDraft || decimal) ? seconds : null;
+  if (typeof finalDraft !== 'boolean') errors.push('[正式定稿P0] 需传布尔值');
+  if (finalDraft === true && !supplied) errors.push('[目标时长P0] 正式定稿必须显式传入目标时长（秒）');
+  const sourceRange = auditDraftHeader(parsed, warnings, explicitTarget);
+  auditSceneHeads(parsed.scenes, warnings);
+  if (adaptations !== undefined) {
+    const rows = new Map();
+    auditSourceTable(lf, warnings, sourceRange, null, rows);
+    auditAdaptations(adaptations, rows, finalDraft === true, errors, warnings, sourceRange);
+  } else if (syncPolicy.requireSourceMap === true) auditSourceTable(lf, warnings, sourceRange);
+  const endStateLines = parsed.endStateLines.join('\n').replace(/<!--[\s\S]*?-->/gu, '')
+    .split('\n').map(line => line.trim()).filter(Boolean);
+  auditEndFields(endStateLines, warnings);
+  auditEndBalance(endStateLines, warnings);
+  const originalLines = lf.replace(/<!--[\s\S]*?-->/gu, s => s.replace(/[^\n]/gu, '')).split('\n');
+  for (const scene of parsed.scenes) {
+    for (const e of scene.events) {
+      if (e.kind !== 'action') continue;
+      const counted = scene.silentActionMarks.filter(m => m.lineNo === e.lineNo);
+      const pending = counted.reduce((s, mark) => s.replace(mark.raw, '[]'), e.text);
+      const durations = pending.matchAll(/(?:连续无声(?:表演)?|无声表演|默演)[，,\s]*(?:约|恰好)?\s*(?:\d+(?:\.\d+)?|[零〇一二三四五六七八九十百两半]+)\s*(?:秒|s)/giu);
+      for (const m of durations) {
+        if (counted.length && !/(?:\[动作|接着|随后|然后|再|另)\s*$/u.test(pending.slice(0, m.index))) continue;
+        warnings.push('[默演未计时] L' + e.lineNo + ' 未计入净窗，核对 [动作默演 Xs]');
+        break;
+      }
+    }
+  }
   for (const nf of parsed.nonFullwidthHeadLines) {
     warnings.push(
       `[台词标签格式建议] L${nf.lineNo}（场 ${nf.sceneIndex}）建议统一使用全角六角括号 \`〔开口 / 闭口 OS / 画外〕\`：${nf.raw.slice(0, 28)}`,
@@ -126,6 +434,9 @@ export function auditScreenplayQuality(scriptText, { syncPolicy = {}, targetSec 
         ? `**${ev.dlg.speaker}〔${ev.dlg.mode}〕** ${ev.dlg.spoken}`
         : (ev.raw || ev.text || '');
       const lineNo = ev.lineNo;
+
+      const main = originalLines[lineNo-1].split(/\*\*[^*〔\n]{1,24}〔(?:有声|无声)弹幕[^〕\n]*〕\*\*/u,1)[0];
+      if (hasDiagnosticCode(main)) errors.push('[诊断标记P0] L'+lineNo+' 正文残留写后功能码');
 
       const engHits = collectUniqueMatches(rawText, SCRIPT_ENGINEERING_LEAK_RE);
       if (engHits.length > 0) {
@@ -196,20 +507,21 @@ export function auditScreenplayQuality(scriptText, { syncPolicy = {}, targetSec 
     }
   }
 
-  const explicitTarget = targetSec !== null && targetSec !== undefined && targetSec !== '' && Number.isFinite(Number(targetSec))
-    ? Number(targetSec)
-    : null;
+  if (supplied && !explicitTarget) errors.push('[目标时长P0] 目标时长必须为大于零的秒数');
   const totalAudibleChars = parsed.totals.spokenChars + (parsed.totals.voicedDanmakuChars || 0);
   const hardSpeechCps = Number(DEFAULT_PROMPT_POLICY.语速档位字每秒?.爆窗阻断) || 7.5;
   const warnSpeechCps = Number(DEFAULT_PROMPT_POLICY.语速档位字每秒?.偏快提醒) || 6.0;
   if (explicitTarget && explicitTarget > 0) {
     const breathReserveSec = Number((parsed.totals.dialogueCount * 0.35).toFixed(2));
-    const effectiveSpeechWindow = Number((explicitTarget - (parsed.totals.silentActionSec || 0) - breathReserveSec).toFixed(2));
+    const minSilent = Number(parsed.scenes.reduce((t, s) => t + s.silentActionMarks.reduce((n, m) => n + m.minSec, 0), 0).toFixed(6));
+    const effectiveSpeechWindow = Number((explicitTarget - minSilent - breathReserveSec).toFixed(6));
     const effectiveCps = effectiveSpeechWindow > 0 ? totalAudibleChars / effectiveSpeechWindow : Infinity;
-    if (totalAudibleChars >= 10 && (effectiveSpeechWindow <= 0 || effectiveCps > hardSpeechCps || totalAudibleChars / explicitTarget > hardSpeechCps)) {
+    if (minSilent > explicitTarget || (totalAudibleChars > 0 && effectiveSpeechWindow <= 0)) {
+      errors.push('[时长容量爆窗P0] 最短默演 ' + minSilent + 's，目标 ' + explicitTarget + 's，净窗不足');
+    } else if (totalAudibleChars >= 10 && (effectiveSpeechWindow <= 0 || effectiveCps > hardSpeechCps || totalAudibleChars / explicitTarget > hardSpeechCps)) {
       const rateDisplay = Number.isFinite(effectiveCps) ? `${effectiveCps.toFixed(2)} 字/秒` : '净窗≤0s';
       errors.push(
-        `[时长容量爆窗P0] 正场+有声弹幕纯有声 ${totalAudibleChars} 字 / 扣除默演(${parsed.totals.silentActionSec}s)与换气(${breathReserveSec}s)后有效说话净窗 ${effectiveSpeechWindow}s（目标总长 ${explicitTarget}s）= ${rateDisplay} > ${hardSpeechCps} 字/秒物理极限`,
+        `[时长容量爆窗P0] 正场+有声弹幕纯有声 ${totalAudibleChars} 字 / 扣除默演(${minSilent}s)与换气(${breathReserveSec}s)后有效说话净窗 ${effectiveSpeechWindow}s（目标总长 ${explicitTarget}s）= ${rateDisplay} > ${hardSpeechCps} 字/秒物理极限`,
       );
     } else if (totalAudibleChars > 0 && (effectiveCps > warnSpeechCps || totalAudibleChars / explicitTarget > warnSpeechCps)) {
       warnings.push(
@@ -241,8 +553,8 @@ export function auditScreenplayQuality(scriptText, { syncPolicy = {}, targetSec 
   const firstDlgIdx = sc1BodyEvents.findIndex(e => e.kind === 'dialogue');
   if (firstDlgIdx >= 0 && firstDlgIdx <= 2) {
     const preDlgText = sc1BodyEvents.slice(0, firstDlgIdx).map(e => e.text || '').join('\n');
-    const preSilentMatches = [...preDlgText.matchAll(/\[动作默演(?:约)?\s*(\d+(?:\.\d+)?)/giu)];
-    const preSilentSec = preSilentMatches.reduce((s, m) => s + Number(m[1]), 0);
+    const preSilentSec = sc1.silentActionMarks.filter(m => m.lineNo < sc1BodyEvents[firstDlgIdx].lineNo)
+      .reduce((sum, mark) => sum + mark.sec, 0);
     const d0 = sc1BodyEvents[firstDlgIdx].dlg;
     if (
       preSilentSec < 8
@@ -391,7 +703,7 @@ export function auditScreenplayQuality(scriptText, { syncPolicy = {}, targetSec 
     }
   }
 
-  if (parsed.endStateLines.length === 0) {
+  if (!endStateLines.some(line => !/^-{3,}$/u.test(line))) {
     warnings.push('[缺集末状态结余] 文末缺少 `## 集末状态` 区块（需登记定妆号、C3 单品道具、账本余额与下集悬念钩子）');
   }
   const lastSc = parsed.scenes.at(-1);
@@ -444,10 +756,12 @@ export function auditScreenplayQuality(scriptText, { syncPolicy = {}, targetSec 
     剧本标题: parsed.title,
     底稿哈希: parsed.baseSha256,
     指标: {
+      ...(finalDraft === true && explicitTarget ? {定稿目标秒:explicitTarget} : {}),
       场次数: parsed.totals.sceneCount,
       台词总句数: parsed.totals.dialogueCount,
       纯汉字总数: parsed.totals.spokenChars,
       有声弹幕句数: parsed.totals.voicedDanmakuCount,
+      无声弹幕句数: parsed.totals.silentDanmakuCount,
       有声弹幕字数: parsed.totals.voicedDanmakuChars,
       说话最低净窗秒: parsed.totals.minSpeechSec,
       默演累计秒: parsed.totals.silentActionSec,
@@ -472,6 +786,7 @@ function formatScreenplayAuditMarkdown(report, scriptRel) {
     '- **前 3 秒人工审视锚点**：只审观众能不能一眼看懂「**什么变了、谁马上要付代价**」（已取消关键词考分与脱水率评分）',
     '',
   ];
+  if (m.定稿目标秒) lines.push('- 正式定稿目标 '+m.定稿目标秒+' 秒','');
   if (report.错误.length > 0) {
     lines.push('## P0 硬阻断（必改，否则禁止移交导演备镜）', '');
     for (const e of report.错误) lines.push(`- ❌ ${e}`);
@@ -501,13 +816,14 @@ export function 检查剧本工程(ctx, r = {}) {
   const report = auditScreenplayQuality(scriptText, {
     syncPolicy,
     targetSec: r.目标时长 ?? null,
+    finalDraft: r.正式定稿,
+    adaptations: r.改编清单 === undefined ? undefined : 读JSON(本地路径(ctx.dir,r.改编清单)),
   });
 
   let outRel = null;
   if (r.输出) {
     const outAbs = 安全输出路径(ctx.dir, r.输出);
-    fs.mkdirSync(path.dirname(outAbs), { recursive: true });
-    fs.writeFileSync(outAbs, formatScreenplayAuditMarkdown(report, scriptRel), 'utf8');
+    写入派生文稿(outAbs, formatScreenplayAuditMarkdown(report, scriptRel));
     outRel = path.relative(ctx.dir, outAbs).replace(/\\/g, '/');
   }
 

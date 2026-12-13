@@ -131,6 +131,84 @@ export function 安全输出路径(projectDir, outSpec, { studioRoot = null } = 
   return abs;
 }
 
+// 旁边的校验文件只存文件名、标题和全文摘要，报告字节不变。
+export function 写入派生文稿(file, markdown, 校验旧稿) {
+  if (!/\.(?:md|txt|markdown)$/iu.test(file)) throw Error('派生文稿输出只接受 .md、.txt 或 .markdown，禁止覆盖其他类型');
+  const fail = () => { throw Error('禁止覆盖原稿、链接或已改动的报告，请另选输出文件：' + file); };
+  const dir = path.dirname(file), name = path.basename(file);
+  const key = SHA(process.platform === 'win32' ? name.toLowerCase() : name);
+  const stamp = path.join(dir, '.studio-' + key + '.sha256');
+  const stage = stamp + '.tmp', doc = path.join(stage, 'doc'), proof = path.join(stage, 'hash');
+  const title = markdown.split('\n', 1)[0].trimEnd();
+  if (!title) fail();
+  const data = Buffer.from(markdown), digest = SHA(data);
+  function read(p, limit = Infinity) {
+    const st = fs.lstatSync(p, { bigint: true, throwIfNoEntry: false });
+    if (!st) return null;
+    if (!st.isFile() || st.nlink !== 1n || st.size > limit) fail();
+    const fd = fs.openSync(p, 'r');
+    try {
+      const opened = fs.fstatSync(fd, { bigint: true });
+      if (st.ino !== opened.ino || st.dev !== opened.dev || opened.nlink !== 1n || opened.size !== st.size) fail();
+      return fs.readFileSync(fd);
+    } finally { fs.closeSync(fd); }
+  }
+  const held = [];
+  function hold(p, slot, expected) {
+    const backup = path.join(stage, slot);
+    fs.renameSync(p, backup);
+    held.push({ p, backup, expected });
+    if (!read(backup)?.equals(expected)) fail();
+  }
+  fs.mkdirSync(dir, { recursive: true });
+  fs.mkdirSync(stage);
+  let published = false;
+  try {
+    const prior = read(stamp, 240), old = read(file);
+    const oldHash = old && SHA(old);
+    let adopt = false;
+    if (prior) {
+      const [version, target, heading, content, extra] = prior.toString().split('\n');
+      if (version !== 'studio-v1' || target !== key || extra !== undefined ||
+          ![heading, content].every(h => /^[a-f0-9]{64}$/u.test(h)) ||
+          (old && (heading !== SHA(title) || content !== oldHash))) fail();
+      if (oldHash === digest) return;
+    } else if (old) {
+      // 仅接管能复现的旧稿，或由导出方核实原有的完整摘要。
+      const norm = b => b.toString('utf8').replace(/^\uFEFF/u, '').replaceAll('\r\n', '\n');
+      if (!Buffer.from(old.toString('utf8')).equals(old)) fail();
+      const legacy = norm(old);
+      adopt = legacy === norm(data);
+      if (!adopt && (!legacy.startsWith(title + '\n') || 校验旧稿?.(legacy) !== true)) fail();
+    }
+    const options = { flag: 'wx', flush: true };
+    if (!adopt) fs.writeFileSync(doc, data, options);
+    fs.writeFileSync(proof, ['studio-v1', key, SHA(title), adopt ? oldHash : digest].join('\n'), options);
+    // 移出旧稿再验一次，发布和恢复都用独占链接。绝不向用户刚保存的新文件换名覆盖。
+    if (old && !adopt) hold(file, 'old', old);
+    if (prior) hold(stamp, 'previous', prior);
+    if (adopt) {
+      if (!read(file)?.equals(old)) fail();
+    } else fs.linkSync(doc, file);
+    fs.linkSync(proof, stamp);
+    published = true;
+  } finally {
+    const saved = [];
+    for (const { p, backup, expected } of held) {
+      try {
+        if (!published) fs.linkSync(backup, p);
+        else if (!read(backup)?.equals(expected)) fail();
+        fs.unlinkSync(backup);
+      } catch { saved.push(backup); }
+    }
+    for (const temp of [doc, proof]) {
+      try { fs.unlinkSync(temp); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+    }
+    if (saved.length) throw Error('出现并发写入或恢复失败，禁止覆盖。保留原件：' + saved.join('、'));
+    fs.rmdirSync(stage);
+  }
+}
+
 export function 读JSON(file) {
   return JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/u, ''));
 }

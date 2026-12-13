@@ -696,7 +696,7 @@ export function nativeClipBaseline(html, hashFile) {
   })));
 }
 
-function ownClipSettings(clip, errors) {
+export function ownClipSettings(clip, errors) {
   if (!has(clip, 'overrides')) return {};
   try {
     const entries = JSON.parse(clip.attrs.overrides);

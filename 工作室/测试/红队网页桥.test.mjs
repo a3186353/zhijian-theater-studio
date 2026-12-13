@@ -27,6 +27,79 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const BRIDGE_DIR = path.resolve(HERE, '../源码/红队网页桥');
 const CLI_SCRIPT = path.join(BRIDGE_DIR, '控制与调用.mjs');
 
+test('盲审档位：显式弱档、已淘汰型号或无法择强时不发送正文', async () => {
+  for (const option of [{modelMode:'hydrogen'}, {modelMode:'flash'}, {modelMode:'flash-lite'}, {modelMode:'auto'},
+    {modelMode:'argon'}, {thinkingLevel:'low'}, {thinkingLevel:'medium'}, {modelMode:'neoon'}]) {
+    const calls = [];
+    const client = {callTool(name){calls.push(name);return {response:'已复核'}}};
+    await assert.rejects(() => requestReviewViaMcp(client,{prompt:'纸面例题',...option}), /档位|模型|思考深度/);
+    assert.deepEqual(calls,[]);
+  }
+  for (const status of [null,{active_model:'4 Hydrogen',models_available:['4 Hydrogen','3.8 Flash']},
+    {active_model:'4 Argon',models_available:['4 Argon','3.1 Pro']}, {active_model:'4 Carbon',logged_in:false}]) {
+    const calls = [];
+    const client = {callTool(name){calls.push(name);if(!status)throw Error('离线');return status}};
+    await assert.rejects(() => requestReviewViaMcp(client,{prompt:'纸面例题',modelMode:'择强'}), /模型|登录|探测/);
+    assert.deepEqual(calls,['gemini_status']);
+  }
+});
+
+test('盲审档位：畸形探测不送审，出站与回执逐次核实', async () => {
+  for(const status of [{models_available:['Neon Flash']},{models_available:[['4 Neon']]},
+    {logged_in:'false',models_available:['4 Neon']},{active_model:'4 Carbon',logged_in:null}]){
+    const calls = [];
+    const client = {callTool(name){calls.push(name);return name === 'gemini_status' ? status : '不该发送'}};
+    await assert.rejects(() => requestReviewViaMcp(client,{prompt:'纸面例题',modelMode:'择强'}, {stepIntervalMs:0}),/模型|登录/);
+    assert.deepEqual(calls,['gemini_status']);
+  }
+  for (const response of [{}, ['不是字符串'], 99]) {
+    const client = {callTool:()=>({response,model:'4 Carbon',thinking_level:'high'})};
+    await assert.rejects(() => requestReviewViaMcp(client,{prompt:'纸面例题',retryContinueOnRefusal:false}),/空|正文/);
+  }
+  let calls=0;
+  const client = {callTool:()=>++calls===1 ? {response:'',model:'4 Hydrogen'} : {response:'纸面评价',model:'4 Neon'}};
+  await assert.rejects(() => requestReviewViaMcp(client,{prompt:'纸面例题'},{stepIntervalMs:0,onWarn:()=>{}}), /模型|档位/);
+  assert.equal(calls,1);
+});
+
+test('盲审档位：新增的附加说明也要核对出站内容', async () => {
+  let calls=0;
+  const client = {callTool:()=>++calls===1 ? {response:''} : {response:'纸面评价'}};
+  const neutralContext='Authorization: Bearer ' + 'x'.repeat(36);
+  await assert.rejects(() => requestReviewViaMcp(client,{prompt:'纸面例题',neutralContext},{stepIntervalMs:0,onWarn:()=>{}}));
+  assert.ok(calls<=1);
+});
+
+test('盲审档位：区分实际回执与请求，禁止把静默降档当作成功盲审', async () => {
+  const send = (data, sent={}) => requestReviewViaMcp({callTool: () => data}, {prompt:'纸面例题',...sent});
+  const {data} = await send('纸面评价',{modelMode:'neon'});
+  assert.equal(data.modelMode,null);
+  assert.equal(data.thinkingLevel,null);
+  assert.equal(data.requestedModel,'4 Neon');
+  assert.equal(data.requestedThinkingLevel,'high');
+  assert.equal(data.modelVerified,false);
+  for(const extra of [{model:'4 Hydrogen'}, {model:'3.8 Flash'}, {model:'4 Argon'}, {model:'Auto'},
+    {model:'4 Neon',thinking_level:'low'}, {model:'4 Carbon',thinking_level:'medium'}]){
+    await assert.rejects(() => send({response:'纸面评价',...extra}), /模型|思考深度|档位/);
+  }
+  const good = (await send({model:'4 Carbon',thinking_level:'High',response:'纸面评价'},{modelMode:'neon'})).data;
+  assert.equal(good.modelMode,'4 Carbon');
+  assert.equal(good.requestedModel,'4 Neon');
+  assert.equal(good.modelVerified,true);
+  assert.equal((await send({model:' 4 Neon ',thinking_level:' High ',response:'评价'})).data.modelVerified,true);
+  await assert.rejects(() => send({model:' Auto ',thinking_level:'High',response:'评价'}),/档位/);
+});
+
+test('盲审档位：降档时仍遵守显式清理请求且不再次送稿', async () => {
+  const calls=[];
+  const client={callTool(name,args){
+    calls.push([name,args.chat_id]);
+    return name === 'gemini_chat' ? {response:'',model:'4 Hydrogen',chat_id:'sample-01'} : {deleted:true};
+  }};
+  await assert.rejects(()=>requestReviewViaMcp(client,{prompt:'纸面例题',deleteAfterChat:true},{stepIntervalMs:0}),/档位/);
+  assert.deepEqual(calls,[['gemini_chat',undefined],['gemini_delete_chat','sample-01']]);
+});
+
 function createMockMcpServerScript(tmpDir) {
   const scriptPath = path.join(tmpDir, 'mock-gemini-mcp.mjs');
   const code = `

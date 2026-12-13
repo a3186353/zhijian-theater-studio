@@ -208,7 +208,17 @@ const DIR_MALE_CROWD_RE = /官兵|男兵|士兵|男性(?:群众|人群|队员|�
 const DIR_TIME_BLOCK_RE = /(?:^|\n)\s*\d+(?:\.\d+)?\s*[—\-–~～至]\s*\d+(?:\.\d+)?\s*(?:s|秒)/gu;
 const DIR_INTERNAL_LABEL_RE = /【\s*(?:空当|强调)\s*】|(?:^|\n)\s*(?:空当|强调)\s*[：:]/gu;
 const DIR_VFX_FACE_OCCLUDE_RE = /(?:强光|电弧|粒子|光柱|激光|烈焰|爆炸火光|能量流)[^，。；\n]{0,10}(?:糊满|遮住|覆盖|吞没|淹没)[^，。；\n]{0,6}(?:五官|整张脸|脸庞|面部)/gu;
-const DIR_PROFILE_OR_BACK_RE = /(?:[4-9]\d|1\d\d)\s*[°度]\s*(?:正|大)?侧(?:脸|面|影)|(?<!微|半|轻)正侧(?:脸|面)|大侧脸(?:特写|近景)?|背对(?:镜头|画面|机位)|纯背影/u;
+const DIR_PROFILE_OR_BACK_RE = /(?<![\d.])\d{1,3}(?:\.\d+)?\s*[°度]\s*(?:微侧|[正大]?侧[脸面影])|(?:微侧|侧脸|侧面|[脸面]部偏转)\s*\d{1,3}(?:\.\d+)?\s*[°度]|(?<!微|半|轻)正侧[脸面]|大侧脸|背对(?:镜头|画面|机位)|纯背影/u;
+
+function hasRiskyLipPose(body) {
+  return body.normalize('NFKC').replace(/‘[^’]*’/gu, '').split(/[。;!\n]/u).some(sentence => {
+    if (/(?<![\d.])90\s*[°度]\s*(?:正?侧[脸面影]?)?\s*剪影/u.test(sentence)) return false;
+    return collectNonNegatedMatches(sentence, DIR_PROFILE_OR_BACK_RE).some(hit => {
+      const angle = hit.match(/\d+(?:\.\d+)?/u);
+      return !angle || (Number(angle[0]) > 30 && Number(angle[0]) <= 180);
+    });
+  });
+}
 const DIR_STATIC_APPEARANCE_RE = /身穿|身着|穿着|衣着|留着[^，。；\n]{1,8}发|一头[^，。；\n]{1,8}发|乌黑[^，。；\n]{1,6}发|短黑碎发|长发披肩|五官(?:立体|精致|俊朗|清秀|冷峻|深邃)|面容(?:冷峻|清秀|精致|俊朗|沧桑)|内搭[^，。；\n]{1,8}(?:衫|衣)|浓眉大眼|剑眉星目|脚踏[^，。；\n]{1,8}靴|腰系[^，。；\n]{1,8}带/gu;
 const DIR_GROSS_MOTOR_GROUPS = [
   ['起立跃起', /猛地起身|骤然起身|站起身|纵身跃起|腾空跃起/u],
@@ -218,6 +228,18 @@ const DIR_GROSS_MOTOR_GROUPS = [
   ['急转折返', /猛然转身|急转身|回身折返|调头狂奔/u],
   ['重击劈刺', /挥刀劈|抡起[^，。]{0,8}(?:砸|劈|砍)|狠狠突刺|飞踹/u],
 ];
+
+// 分镜核查和正文剥离共用职责标题，防止样音台词计入实际表演。
+const DIR_REF_SECTION_RE = /【参考(?:资产|素材|绑定|角色|图音|职责)[^】\n]*】/u;
+const DIR_REF_LABEL_RE = /参考(?:素材)?(?:职责|分配|绑定)[：:]/u;
+
+function startsShotAfterReference(line) {
+  const text = line.normalize('NFKC');
+  if (/^【[^】\n]+】\s*仅供参考[。.]?$/u.test(text)) return false;
+  if (/^(?:【|(?:动作|画面|镜头|表演|时间线)\s*:|第?\s*[\d一二三四五六七八九十百零两]+\s*拍|\d+(?:\.\d+)?\s*(?:s|秒钟?)?\s*[—\-–~至])/iu.test(text)) return true;
+  const mode = text.search(/[\[〔](?:画内开口|开口|闭口|画外|OS|心声)/iu);
+  return mode >= 0 && !/(?:样音|音色示例|参考台词|样例|试音)/u.test(text.slice(0, mode));
+}
 
 function 剥离行内参考职责句(afterHeader) {
   // 按句号「。」拆分同一自然段，仅剥离声明参考图音职责的句子，保留后续同行画面与运镜正文
@@ -242,24 +264,23 @@ function 剥离行内参考职责句(afterHeader) {
 }
 
 export function 剥离参考职责头(prompt) {
-  // 先剥离整段【参考资产/参考素材】块
-  const withoutRefSection = String(prompt ?? '')
-    .replace(/\r\n?/g, '\n')
-    .replace(/【参考(?:资产|素材|绑定|角色|图音)[^】]*】[\s\S]*?(?=\n【|\n\s*\d+(?:\.\d+)?\s*[—\-–~～至]|$)/gu, '');
-  const lines = withoutRefSection.split('\n');
+  const lines = String(prompt ?? '').replace(/\r\n?/g, '\n').split('\n');
   const kept = [];
+  let inSection = false;
   let inRefBlock = false;
   for (const line of lines) {
     const t = line.trim();
-    if (/^(?:参考素材职责|参考分配|参考绑定)[：:]/u.test(t)) {
-      const rest = t.replace(/^(?:参考素材职责|参考分配|参考绑定)[：:]\s*/u, '');
-      if (!rest) {
-        inRefBlock = true;
-      } else {
-        const tailShotBody = 剥离行内参考职责句(rest);
-        if (tailShotBody) kept.push(tailShotBody);
-      }
+    const heading = line.match(DIR_REF_SECTION_RE);
+    if (heading) {
+      const before = line.slice(0, heading.index).trimEnd();
+      if (before) kept.push(before);
+      inSection = true;
+      inRefBlock = false;
       continue;
+    }
+    if (inSection) {
+      if (!startsShotAfterReference(t)) continue;
+      inSection = false;
     }
     if (inRefBlock) {
       if (!t || /^(?:\d|主体|场景|攻防|【)/u.test(t)) {
@@ -271,7 +292,7 @@ export function 剥离参考职责头(prompt) {
       }
     }
     // 兼容首行单段式自然导演段写法：如「6 秒，16:9，1080p。参考素材职责：@图片1 定林默，剥离白底。固定近景...」
-    const inlineMatch = line.match(/(?:参考素材职责|参考分配|参考绑定)[：:]/u);
+    const inlineMatch = line.match(DIR_REF_LABEL_RE);
     if (inlineMatch && inlineMatch.index !== undefined) {
       const before = line.slice(0, inlineMatch.index).trimEnd();
       const after = line.slice(inlineMatch.index + inlineMatch[0].length).trimStart();
@@ -458,8 +479,8 @@ export function 扫描镜头导演信号({
   const onCamSpokenChars = 估算画内开口净字数(raw, spokenChars);
   const leadSlice = bodyNoDlg.slice(0, 140);
   const isTightCloseUp = /(?:大特写|特写|(?<!中)近景)/u.test(leadSlice) && !/全景|远景|中景|过肩|肩后/u.test(bodyNoDlg.slice(0, 60));
-  if (isTightCloseUp && onCamSpokenChars >= 8 && (onCamTurns > 0 || /张嘴(?:开口)?说|开口说|开口道/u.test(raw)) && DIR_PROFILE_OR_BACK_RE.test(bodyNoDlg)) {
-    warnings.push(`[吃重口型角度防崩] ${seg} 为近景/特写画内长句开口（${onCamSpokenChars}字）却配正侧/大侧脸或背身 → 极易颊部撕裂或口型脱节，近景/特写吃重口型须锁正面或 ≤30° 微侧（或改闭口 OS / 中远景）`);
+  if (isTightCloseUp && onCamSpokenChars >= 8 && (onCamTurns > 0 || /张嘴(?:开口)?说|开口说|开口道/u.test(raw)) && hasRiskyLipPose(bodyNoDlg)) {
+    warnings.push(`[吃重口型角度防崩] ${seg} 近景/特写画内开口 ${onCamSpokenChars} 字，侧脸角度可能过大或背身，请核对说话时是否正面或 ≤30° 微侧`);
     tags.push('[⚠️大侧脸吃重口型]');
   }
 
@@ -515,9 +536,37 @@ export function 扫描镜头导演信号({
 
   const isMagi = /magi/iu.test(channel) || /magi/iu.test(modelLabel);
   const isHappyWan = /happywan|\bwan\b/iu.test(channel) || /happywan/iu.test(modelLabel);
+  if (channel === 'toonflow_seedance25') {
+    const hasDuties = DIR_REF_SECTION_RE.test(raw) || DIR_REF_LABEL_RE.test(raw)
+      || /\{\{\s*ref\s+\d+\s*\}\}[^。；\n]{0,16}(?:用于|用作|锚定|提供|为准)/u.test(raw);
+    if (refList.length && !hasDuties) {
+      warnings.push('[Seedance 参考职责] ' + seg + ' 已绑参考，请在开头写清各槽提供的角色外形、场景或音色');
+      tags.push('[缺参考职责]');
+    }
+    if (dur !== null && dur >= 6) {
+      // 仅比较独立成行的动作段，剔除声音总窗；短促的动作细分不按完整子拍处理。
+      const action = bodyNoDlg.normalize('NFKC').replace(/【(?:声音|配音|音效|摄影机|光线与风格)】[\s\S]*?(?=\n\s*【|$)/gu, '');
+      const spans = [...action.matchAll(/^[ \t]*(?:第?[ \t]*[\d一二三四五六七八九十百零两]+[ \t]*拍[：: \t]*)?(\d+(?:\.\d+)?)\s*(?:s|秒)?\s*[—\-–~至]\s*(\d+(?:\.\d+)?)\s*(?:s|秒)[：:\s]/gimu)];
+      const long = spans.filter(m => Number(m[2]) - Number(m[1]) > 10.05);
+      if (long.length) {
+        warnings.push('[Seedance 子拍偏长] ' + seg + ' 动作段 ' + long.map(m => m[1] + '–' + m[2] + 's').join('、') + '，建议按自然动作拆成 6–10s 子拍');
+        tags.push('[子拍偏长]');
+      }
+    }
+  }
   if (isMagi || isHappyWan) {
     const labelName = isHappyWan ? 'HappyWan' : 'Magi-2';
-    const firstLine = raw.split('\n')[0] || '';
+    const firstLine = (raw.split('\n')[0] || '').normalize('NFKC');
+    if (isHappyWan) {
+      const missing = [];
+      if (!/^\d+(?:\.\d+)?\s*(?:s|秒钟?)(?!\s*(?:至|[-–—~]))/iu.test(firstLine)) missing.push('秒数');
+      if (!/\b(?:16\s*:\s*9|9\s*:\s*16)\b/u.test(firstLine)) missing.push('画幅');
+      if (!/\b1080\s*p\b/iu.test(firstLine)) missing.push('1080p');
+      if (missing.length) {
+        warnings.push('[HappyWan 首行缺项] ' + seg + ' 首行缺少' + missing.join('、') + '，请按本剧画幅核对');
+        tags.push('[首行缺项]');
+      }
+    }
     if (/\b24\s*fps\b/iu.test(firstLine)) {
       warnings.push(
         isHappyWan

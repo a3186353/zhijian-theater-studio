@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { registerHooks } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -118,6 +119,133 @@ test('可用带拒绝无效帧率，并用切镜原片坐标复核最终裁点',
   assert.deepEqual(auditUsableBands({ projDir: project, timeline, plan, formal: true }).errors, []);
   active.clipOut = 1.5;
   assert.match(auditUsableBands({ projDir: project, timeline, plan, formal: true }).errors.join('\n'), /裁点进入废帧带（reaction）/u);
+});
+
+test('正式交付按最终原片裁点查可用带，获批只放宽废帧带，不豁免片长和必保窗', t => {
+  const projDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openfilm-band-review-'));
+  t.after(() => fs.rmSync(projDir, { recursive: true, force: true }));
+  const src = 'take.mp4';
+  fs.writeFileSync(path.join(projDir, src), 'take');
+  const srcSha256 = 文件摘要(path.join(projDir, src)).sha256;
+  const video = { src, in: 1, out: 4, muted: false, protectedAudioWindows: [[2, 3]] };
+  const timeline = { shots: [{ id: 'S1', video }] };
+  const active = { id: 'S1', clipIn: 0.25, clipOut: 1.75, sourceOffset: 0.5, timeScale: 0.5 };
+  const plan = { solvedShots: [active] };
+  const audit = (formal = true) => auditUsableBands({ projDir, timeline, plan, formal });
+  assert.deepEqual(audit(false), { errors: [], warnings: [] });
+  assert.match(audit().errors.join(), /可用带待核（S1）/u);
+
+  const cache = path.join(projDir, '.pipeline-cache');
+  fs.mkdirSync(cache);
+  const band = { status: 'verified', srcSha256, safeIn: 1, safeOut: 4, durationSec: 5, fps: 24,
+    verifiedBy: 'fixture', verifiedAt: '2026-12-11T00:00:00Z' };
+  const save = changes => fs.writeFileSync(path.join(cache, 'usable_bands.json'), JSON.stringify({
+    schemaVersion: '1.0', clips: { [src]: { ...band, ...changes } },
+  }));
+  for (const change of [{ status: 'pending' }, { verifiedBy: ' ' }, { verifiedAt: 'bad' }, { safeOut: 5.1 }]) {
+    save(change);
+    assert.match(audit().errors.join(), /可用带待核（S1）/u);
+  }
+  save({});
+  assert.deepEqual(audit().errors, []); // 有效原片区间 [1, 4]，恰好卡在可用带两端。
+  active.clipIn = 0; // 实际从 0.5 秒起，不能沿用时间线声明的 1 秒。
+  const approval = { srcSha256, approvedBy: 'fixture', reason: '保留入画动作' };
+  for (const change of [{ approvedBy: ' ' }, { reason: '' }, { srcSha256: '0'.repeat(64) }]) {
+    video.usableBandOverride = { ...approval, ...change };
+    assert.match(audit().errors.join(), /裁点进入废帧带（S1）/u);
+  }
+  assert.match(audit(false).warnings.join(), /裁点进入废帧带（S1）/u);
+  video.usableBandOverride = approval;
+  assert.deepEqual(audit().errors, []);
+  active.clipOut = 1;
+  assert.match(audit().errors.join(), /裁点跨过必保窗口（S1）/u);
+  active.clipOut = 2.25;
+  assert.deepEqual(audit().errors, []); // 原片 5 秒片尾。
+  active.clipOut += 1 / 24;
+  assert.match(audit().errors.join(), /可用带越过源片可解码区（S1）/u);
+});
+
+test('首尾接触表复用缓存，分别改首窗、尾窗和同路径换源各重抽一次，换源撤销旧确认', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'openfilm-sheet-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const projDir = path.join(dir, 'edit');
+  fs.mkdirSync(projDir);
+  const source = path.join(projDir, 'take.mp4');
+  fs.writeFileSync(source, 'take-A');
+  fs.writeFileSync(path.join(projDir, 'timeline.json'), JSON.stringify({
+    shots: ['S1', 'S2'].map(id => ({ id, video: { src: 'take.mp4' } })),
+  }));
+
+  // 仅替换本次导入的探测值与锁路径。仍走实际排雷、文件锁和原生 CLI 参数组装。
+  const target = new URL('../源码/后期/可用带.mjs?sheet-test', import.meta.url);
+  const environment = new URL('./环境与锁.mjs', target);
+  const stub = `
+    export * from ${JSON.stringify(environment.href)};
+    export const getDefaultGpuLockPath = () => ${JSON.stringify(path.join(dir, '.gpu-render.lock'))};
+    export const probeMedia = () => ({ hasVideo: true, videoDuration: 5, duration: 7, fps: 24 });
+  `;
+  let isolated = false;
+  const hook = registerHooks({ resolve(specifier, context, next) {
+    if (context.parentURL === target.href && specifier === './环境与锁.mjs') {
+      isolated = true;
+      return { url: 'data:text/javascript,' + encodeURIComponent(stub), shortCircuit: true };
+    }
+    return next(specifier, context);
+  } });
+  let 排查可用带;
+  try { ({ 排查可用带 } = await import(target)); } finally { hook.deregister(); }
+  assert.ok(isolated, '排雷入口未隔离，禁止使用工作区的 GPU 锁');
+
+  const cli = path.join(dir, 'look.mjs');
+  fs.writeFileSync(cli, `
+    import fs from 'node:fs';
+    const [cmd, sub, media, ...args] = process.argv.slice(2);
+    if (cmd === '--version') console.log('0.5.5');
+    else if (cmd === 'film' && sub === 'look') {
+      const record = [fs.readFileSync(media, 'utf8'), ...args].join(' ');
+      fs.appendFileSync(new URL('./calls', import.meta.url), record + '\\n');
+      fs.writeFileSync('sheet.png', record);
+      console.log('→ sheet.png');
+    } else process.exit(1);
+  `);
+  const _bins = { openfilmCmd: process.execPath, openfilmArgsPrefix: [cli], ffprobe: 'unused' };
+  const ledger = path.join(projDir, '.pipeline-cache', 'usable_bands.json');
+  const calls = () => fs.readFileSync(path.join(dir, 'calls'), 'utf8').trim().split('\n');
+  const scan = async (首窗, 尾窗, 仅待排 = true) => {
+    const result = await 排查可用带({ dir }, { 工程: 'edit', 首窗, 尾窗, 仅待排, _bins });
+    assert.equal(result.状态, 'passed');
+    const band = JSON.parse(fs.readFileSync(ledger, 'utf8')).clips['take.mp4'];
+    assert.equal(band.srcSha256, 文件摘要(source).sha256);
+    assert.equal(fs.readFileSync(path.join(projDir, band.sheetRel), 'utf8'), calls().at(-1));
+    return { band, rows: result.明细.length };
+  };
+  const initial = await scan(0.8, 0.8);
+  assert.equal(initial.band.status, 'pending');
+  assert.equal((await scan(0.8, 0.8)).rows, 1);
+  assert.equal(calls().length, 1);
+  const data = JSON.parse(fs.readFileSync(ledger, 'utf8'));
+  const confirmed = { status: 'verified', safeIn: 0.25, safeOut: 4.75,
+    verifiedBy: 'fixture', verifiedAt: '2026-12-11T00:00:00Z' };
+  Object.assign(data.clips['take.mp4'], confirmed);
+  fs.writeFileSync(ledger, JSON.stringify(data));
+  assert.equal((await scan(0.8, 0.8)).rows, 0);
+  assert.equal((await scan(0.8, 0.8, false)).rows, 1);
+  assert.equal(calls().length, 1);
+  const head = await scan(1, 0.8);
+  const tail = await scan(1, 1.5);
+  for (const { band } of [head, tail]) assert.partialDeepStrictEqual(band, confirmed);
+  fs.writeFileSync(source, 'take-B');
+  const changed = await scan(1, 1.5);
+  assert.partialDeepStrictEqual(changed.band, { status: 'pending', safeIn: null, safeOut: null });
+  assert.equal(changed.band.verifiedBy, undefined);
+  assert.equal(changed.band.verifiedAt, undefined);
+  assert.equal(new Set([initial, head, tail, changed].map(r => r.band.sheetRel)).size, 4);
+  assert.deepEqual(calls(), [
+    'take-A 0-0.800 4.200-5.000 --count=3',
+    'take-A 0-1.000 4.200-5.000 --count=3',
+    'take-A 0-1.000 3.500-5.000 --count=3',
+    'take-B 0-1.000 3.500-5.000 --count=3',
+  ]);
 });
 
 test('发布中途失败时恢复上一组双母版与提交凭证', t => {

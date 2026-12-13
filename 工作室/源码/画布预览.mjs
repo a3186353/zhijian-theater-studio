@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { 安全输出路径, 解析项目输入路径 } from './存储.mjs';
+import { SHA, 本地路径, 安全输出路径, 解析项目输入路径 } from './存储.mjs';
 import { discoverToonflowWorkspace } from './同步检查.mjs';
-import { commitFileBatchAtomically } from './分集派生与核验.mjs';
+import { commitFileBatchAtomically, verifyCanvasSnapshot } from './分集派生与核验.mjs';
 import { extractCanonicalShotKey, naturalCompare, parseEpisodeNumber } from './连戏与批处理门禁.mjs';
 import { probeMedia, resolveMediaBinaries } from './后期/环境与锁.mjs';
 import { detectFake1080p } from './后期/标准化.mjs';
@@ -103,6 +103,7 @@ export function 刷新画布预览(ctx, req = {}) {
     : walkDirs(tfDir);
 
   const details = [];
+  const writes = [];
   let updatedCount = 0;
   let createdCount = 0;
   let addedNodesCount = 0;
@@ -126,10 +127,15 @@ export function 刷新画布预览(ctx, req = {}) {
     const mounted = new Set();
     let primaryPath = previewJsons[0] || path.join(mediaDir, '00 预览.json');
     let primaryCanvas = null;
+    let expectedSha256 = null;
 
     for (const pj of previewJsons) {
-      const parsed = JSON.parse(fs.readFileSync(pj, 'utf8'));
-      if (pj === primaryPath) primaryCanvas = parsed;
+      const bytes = fs.readFileSync(pj);
+      const parsed = JSON.parse(bytes.toString('utf8'));
+      if (pj === primaryPath) {
+        primaryCanvas = parsed;
+        expectedSha256 = SHA(bytes);
+      }
       for (const node of parsed?.nodes || []) {
         for (const outItem of Object.values(node?.data?.outputs || {})) {
           const vals = Array.isArray(outItem?.value) ? outItem.value : [outItem?.value];
@@ -150,10 +156,11 @@ export function 刷新画布预览(ctx, req = {}) {
     }
 
     const isNewFile = previewJsons.length === 0;
+    if (!isNewFile && (!Array.isArray(primaryCanvas?.nodes) || !Array.isArray(primaryCanvas?.edges))) {
+      throw Error('不能把已有的非画布文件改为预览画布：' + primaryPath);
+    }
     const canvas = primaryCanvas || { toonflowCanvas: true, nodes: [], edges: [] };
     canvas.toonflowCanvas = true;
-    if (!Array.isArray(canvas.nodes)) canvas.nodes = [];
-    if (!Array.isArray(canvas.edges)) canvas.edges = [];
 
     const startIdx = canvas.nodes.length;
     for (let i = 0; i < missing.length; i++) {
@@ -162,7 +169,12 @@ export function 刷新画布预览(ctx, req = {}) {
     }
 
     if (!dryRun) {
-      fs.writeFileSync(primaryPath, JSON.stringify(canvas, null, 2) + '\n', 'utf8');
+      if (!isNewFile) {
+        const relative = path.relative(tfDir, primaryPath).replace(/\\/g, '/');
+        verifyCanvasSnapshot(primaryPath, relative, expectedSha256,
+          typeof req.内存画布 === 'string' ? 本地路径(ctx.dir, req.内存画布) : req.内存画布);
+      }
+      writes.push({targetPath: primaryPath, expectedSha256, content: JSON.stringify(canvas, null, 2) + '\n'});
     }
     if (isNewFile) createdCount++;
     else updatedCount++;
@@ -177,6 +189,7 @@ export function 刷新画布预览(ctx, req = {}) {
     });
   }
 
+  if (writes.length) commitFileBatchAtomically(writes);
   return {
     状态: 'passed',
     项目编号: ctx.id,

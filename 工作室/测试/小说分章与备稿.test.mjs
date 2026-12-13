@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { 分章原文 } from '../源码/小说分章.mjs';
 import { 初始化, 运行项目 } from '../源码/项目.mjs';
 import { 登记, 保存, 精确版本, 采用版本 } from '../源码/资产.mjs';
-import { 同步设定入库, 生成备稿包, 解析主源设定文件列表 } from '../源码/编剧备稿.mjs';
+import { 同步设定入库, 生成备稿包, 导出设定快照, 解析主源设定文件列表 } from '../源码/编剧备稿.mjs';
 import { 导出剧本盲审包 } from '../源码/盲审打包与回填.mjs';
 import { loadAdoptedStateLedger, validateStateLedgerSchema } from '../源码/连戏与批处理门禁.mjs';
 import { 同步检查 } from '../源码/同步检查.mjs';
@@ -769,6 +769,150 @@ test('SSOT 主源与采用门禁：同事务基线锁防回拨、设定级联保
   });
 });
 
+const 伏笔表 = [
+  '| 伏笔编号 | 埋设章/集 | 伏笔载体（道具/台词/伤口/认知差） | 谁知情 / 谁蒙在鼓里 | 计划回收章/集 | 状态（已埋/待兑/已兑/废弃） | 回收代价或反转设计 |',
+  '| :--- | :---: | :--- | :--- | :---: | :---: | :--- |',
+  '| FS-01 | Ch01 / EP01 | 旧怀表 | 阿乔 | 第三章 / EP04 | 已兑 | 失踪者竟是钟表匠 |',
+  '| FS-02 | 第四章 / EP02 | 密封信 | 小许 | Ch05 | 待兑 | 车站地址 |',
+  '| 93 | EP09 | 仅有集号 | 小许 | EP10 | 待兑 | 待定 |',
+  '| FS-04 | 09 | 未指定单位 | 小许 | 10 | 待兑 | 暂定 |',
+].join('\n');
+
+async function 运行伏笔项目(t, check) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-plot-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const id = 'PJFS01';
+  初始化(root, { 项目: id, 名称: '伏笔测试' });
+  const chDir = path.join(root, '项目', id, '制作资料', '原著分章', '正文');
+  fs.mkdirSync(chDir, { recursive: true });
+  for (const c of [1, 2, 3, 4]) {
+    fs.writeFileSync(path.join(chDir, 'Ch00' + c + '.md'),
+      '---\nchapter_no: ' + c + '\ntitle: "正文"\nstart_line: 1\nend_line: 1\n---\n<!-- ORIGINAL_BODY_START -->\n阿乔回家。\n');
+  }
+  await 运行项目(root, id, true, ctx => check(ctx, (类型, 文件, content, 标题 = '伏笔') => {
+    fs.writeFileSync(path.join(ctx.dir, 文件), content);
+    同步设定入库(ctx, { 条目: [{ 类型, 标题, 文件, 版本号: '1.0.0', 采用: true }] });
+  }));
+}
+
+const 伏笔路径 = '制作资料/剧情与设定/FORESHADOW_伏笔.md';
+
+test('备稿跨章只保留目标及各自衔接摘要，间隔索引和高潮预警不应串入', t => 运行伏笔项目(t, (ctx, adopt) => {
+  const dir = path.join(ctx.dir, '制作资料/原著分章');
+  fs.mkdirSync(path.join(dir,'索引卡'), {recursive:true});
+  fs.writeFileSync(path.join(dir,'正文/Ch009.md'), '<!-- ORIGINAL_BODY_START -->\n第九章正文锚点。\n');
+  const index = Array.from({length:12},(_,i) => '### 第'+(i+1)+'章\n- 状态：FACT_'+(i+1)+'_\n- 伏笔：细节\n- 禁区：HIDDEN_'+(i+1)+'_').join('\n');
+  fs.writeFileSync(path.join(dir,'索引卡/卷1.md'),index);
+  adopt('PLOT','制作资料/剧情与设定/PLOT-001_高潮.md',[
+    '| 编号 | 对应集数锚点 | 原著章节与高潮 | 已有资产基础 | 问题 |',
+    '| --- | --- | --- | --- | --- |',
+    '| A | EP02 | 第 2 章 雨棚接点 | 无 | 待定 |',
+    '| B | EP05 | 第 5 章 无关身份揭晓 | 无 | 待定 |',
+    '| C | EP09 | 第 9 章 车站交接 | 无 | 待定 |',
+  ].join('\n'));
+  const pack = 生成备稿包(ctx,{章:'9,1'});
+  const text = pack.备稿正文;
+  assert.deepEqual(pack.目标章节,[1,9]);
+  assert.deepEqual([...text.matchAll(/FACT_(\d+)_/gu)].map(m=>Number(m[1])),[1,2,3,8,9,10,11]);
+  assert.deepEqual([...text.matchAll(/HIDDEN_(\d+)_/gu)].map(m=>Number(m[1])),[1,9]);
+  assert.match(text,/第九章正文锚点/);
+  assert.match(pack.命中高潮预警.join(' '),/雨棚接点/);
+  assert.match(pack.命中高潮预警.join(' '),/车站交接/);
+  assert.doesNotMatch(text+pack.命中高潮预警.join(' '),/无关身份揭晓/);
+}));
+
+test('备稿跨章按原著章列判断中文与跨章预警，禁止借资产列命中', t => 运行伏笔项目(t,(ctx,adopt) => {
+  const rows = ['第三章','第2章至第4章','Ch02–Ch04','第2–4章'].map((ch,i) =>
+    '| Q' + i + ' | EP03 | ' + ch + ' 正确场面' + i + ' | 无 | 待定 |');
+  adopt('PLOT','制作资料/剧情与设定/PLOT-001_高潮.md',[
+    '| 编号 | 集数 | 原著章节与高潮 | 已有资产 | 问题 |',
+    '| --- | --- | --- | --- | --- |', ...rows,
+    '| Q5 | EP05 | 第五章 | 参照 Ch03 | 暴露第5章 |',
+    '| Q6 | EP06 | 待定 | 参照 Ch03 | 暴露第6章 |',
+  ].join('\n'));
+  const pack = 生成备稿包(ctx,{章:'1,3'});
+  assert.doesNotMatch(pack.备稿正文,/暴露第[56]章/);
+  assert.equal(pack.命中高潮预警.filter(x=>x.includes('正确场面')).length,4);
+}));
+
+test('备稿跨章遇缩进标题不把后章塞入目标，近邻重叠优先给目标原文', t => 运行伏笔项目(t, ctx => {
+  const dir = path.join(ctx.dir,'制作资料/原著分章/索引卡');
+  fs.mkdirSync(dir,{recursive:true});
+  fs.writeFileSync(path.join(dir,'卷1.md'), '### 第一章\n- 状态：开门\n  ### 第三章\n- 状态：提箱\n- 伏笔：猫\n- 禁区：目标原文\n  ### 第八章\n- 道具：第八章泄漏\n');
+  const text = 生成备稿包(ctx,{章:'1,3'}).备稿正文;
+  assert.match(text,/^### 第三章/gmu);
+  assert.match(text,/目标原文/);
+  assert.doesNotMatch(text,/第八章泄漏/);
+  assert.equal(text.match(/状态：提箱/gu)?.length,1);
+}));
+
+function 验证伏笔章窗(early, due) {
+  assert.match(early, /旧怀表/);
+  assert.match(early, /93 \| EP09 \| 仅有集号 \| 小许 \| EP10 \| 待兑 \| 待定/);
+  assert.match(early, /09 \| 未指定单位 \| 小许 \| 10 \| 待兑 \| 暂定/);
+  assert.doesNotMatch(early, /钟表匠|密封信|车站地址|第三章 \/ EP04|\| 已兑 \|/);
+  assert.match(due, /第三章 \/ EP04 \| 已兑 \| 失踪者竟是钟表匠/);
+  assert.doesNotMatch(due, /密封信|车站地址/);
+}
+
+test('伏笔章窗按埋设章与回收章分别解锁，保留未登记旧表的首现过滤', t => 运行伏笔项目(t, (ctx, adopt) => {
+  const pack = 章 => 生成备稿包(ctx, { 章 }).备稿正文;
+  fs.writeFileSync(path.join(ctx.dir, 伏笔路径), [
+    '| 编号 | 首次出现章 | 伏笔说明 |', '| --- | --- | --- |', '| F1 | 第2章 | 老照片 |', '| F2 | 第3章 | 旧印章 |',
+  ].join('\n'));
+  const legacy = pack('1-2');
+  assert.match(legacy, /老照片/);
+  assert.doesNotMatch(legacy, /旧印章/);
+  adopt('PLOT', 伏笔路径, 伏笔表);
+  验证伏笔章窗(pack('1-2'), pack('1-3'));
+}));
+
+function 含伏笔的状态表(table) {
+  return [
+    '| 集 | 剧本版本 | 入场状态 | 离场状态 | 知情边界 | 数值余额 | 集末外观与道具结余 |',
+    '| --- | --- | --- | --- | --- | --- | --- |',
+    '| EP01 | 1.0.0 | 出门 | 到家 | 主角知情 | 余额 1 | 留存包裹 |', '', table,
+  ].join('\n');
+}
+
+test('伏笔章窗在 STATE 限章快照中生效且不污染全量快照', t => 运行伏笔项目(t, (ctx, adopt) => {
+  adopt('STATE', '制作资料/剧情与设定/STATE-001_状态.md', 含伏笔的状态表(伏笔表));
+  const snapshot = 最大章 => fs.readFileSync(path.join(ctx.dir, 导出设定快照(ctx, { 最大章 }).输出文件), 'utf8');
+  验证伏笔章窗(snapshot(2), snapshot(3));
+  assert.ok(snapshot().includes(伏笔表));
+}));
+
+for (const source of ['PLOT', 'STATE']) {
+  test(source + ' 反引号表头的伏笔章窗与严格校验一致', t => 运行伏笔项目(t, (ctx, adopt) => {
+    const table = [
+      '| 伏笔编号 | `埋设章/集` | 伏笔载体 | `计划回收章/集` | *状态* | `回收代价或反转设计` |',
+      '| --- | --- | --- | --- | --- | --- |',
+      '| FS-01 | Ch01 | 旧怀表 | Ch04 | 已兑 | 凶手是哥哥 |',
+      '| FS-02 | Ch04 | 密封信 | Ch05 | 待兑 | 车站地址 |',
+    ].join('\n');
+    const ledger = 含伏笔的状态表(table);
+    assert.ok(validateStateLedgerSchema(ledger, { requireStandardColumns: true }).ok);
+    if (source === 'PLOT') adopt(source, 伏笔路径, table);
+    else adopt(source, '制作资料/剧情与设定/STATE-001_状态.md', ledger);
+    const read = 最大章 => source === 'PLOT'
+      ? 生成备稿包(ctx, { 章: '1-' + 最大章 }).备稿正文
+      : fs.readFileSync(path.join(ctx.dir, 导出设定快照(ctx, { 最大章 }).输出文件), 'utf8');
+    const early = read(2);
+    assert.match(early, /旧怀表/);
+    assert.doesNotMatch(early, /凶手是哥哥|已兑|密封信|车站地址/);
+    assert.match(read(4), /旧怀表 \| Ch04 \| 已兑 \| 凶手是哥哥/);
+  }));
+}
+
+test('已采用伏笔文件漂移必须报错，原文件缺失时仍能使用冻结正文', t => 运行伏笔项目(t, (ctx, adopt) => {
+  adopt('PLOT', 伏笔路径, 伏笔表);
+  const abs = path.join(ctx.dir, 伏笔路径);
+  fs.writeFileSync(abs, '# 未采用的修改');
+  assert.throws(() => 生成备稿包(ctx, { 章: '1' }), /PLOT.*漂移/);
+  fs.unlinkSync(abs);
+  assert.match(生成备稿包(ctx, { 章: '1' }).备稿正文, /旧怀表/);
+}));
+
 test('STATE 防污染：EP1 不串 EP10-19、中文章号防剧透、未开拍预填态拦截、Schema 校验与影子设定劫持拦截', async (t) => {
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-state-guard-'));
   t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
@@ -876,4 +1020,239 @@ test('编剧 导出设定快照 CLI：支持全量与 --最大章 5 区间防剧
   assert.match(ch5Text, /初始极寒/);
   assert.match(ch5Text, /取得火种/);
   assert.doesNotMatch(ch5Text, /终极火山隐藏关卡|未来进展剧透|终极熔岩核心/);
+});
+
+test('备稿跨章在道具名含转义竖线时仍按原章过滤并保留当前列', t => 运行伏笔项目(t, (ctx, adopt) => {
+  adopt('PROP','制作资料/剧情与设定/PROP_台账.md',[
+    '| 编号 | 名称 | 首次出现章 | 视觉参考与资产号 | 材质 |',
+    '| --- | --- | --- | --- | --- |',
+    '| P1 | 白\\|蓝票 | 第1章 | MEDIA-001 | 纸 |',
+    '| P2 | 未来岸线\\|银票 | 第3章 | MEDIA-002 | 绢 |',
+  ].join('\n'));
+  const pack = 章 => 生成备稿包(ctx, { 章 }).备稿正文;
+  const early = pack('1-2');
+  assert.doesNotMatch(early, /未来岸线|银票|MEDIA-00/u);
+  assert.ok(early.includes('白\\|蓝票 | 第1章 | 纸'));
+  assert.match(pack('1-3'), /未来岸线/u);
+  const snap = 最大章 => fs.readFileSync(path.join(ctx.dir, 导出设定快照(ctx, { 最大章 }).输出文件),'utf8');
+  assert.doesNotMatch(snap(2), /未来岸线|银票|MEDIA-002/u);
+  assert.match(snap(3), /未来岸线/u);
+}));
+
+test('备稿跨章按世界观表中实际起始章过滤，数值、代价和冷却的解锁时间互不替代', t => 运行伏笔项目(t, (ctx, adopt) => {
+  const q=String.fromCharCode(96);
+  adopt('WORLD','制作资料/剧情与设定/WORLD-001_阶段.md',[
+    '| 规则 | **起始章** | 代价 | 冷却 |', '| --- | --- | --- | --- |',
+    '| 水位 +5 | 第1章 | 一枚票。Ch4 免票。 | 2秒 |',
+    '| 深海听觉 +20 | '+q+'第三章'+q+' | 双倍票 | 17秒 |',
+    '', '| 起始章 | 生效规则与限制 |', '| --- | --- |',
+    '| '+q+'Ch004'+q+' | 灯塔消失 |',
+  ].join('\n'));
+  const pack = 章 => 生成备稿包(ctx, { 章 }).备稿正文;
+  const snap = 最大章 => fs.readFileSync(path.join(ctx.dir, 导出设定快照(ctx, { 最大章 }).输出文件),'utf8');
+  for (const read of [n => pack('1-'+n),snap]) {
+    const early = read(2);
+    assert.match(early,/水位 \+5/u);
+    assert.match(early,/一枚票/u);
+    assert.doesNotMatch(early,/深海听觉|双倍票|17秒|灯塔消失|免票/u);
+    assert.match(read(3),/深海听觉/u);
+    assert.doesNotMatch(read(3),/免票|灯塔消失/u);
+    assert.match(read(4),/免票/u);
+    assert.match(read(4),/灯塔消失/u);
+  }
+}));
+
+test('备稿跨章限章快照保护角色卡、标题和相对路径，足章及全量快照仍完整', t => 运行伏笔项目(t, (ctx, adopt) => {
+  const rel = '制作资料/剧情与设定/角色/07_深海信使.md';
+  fs.mkdirSync(path.dirname(path.join(ctx.dir,rel)),{recursive:true});
+  fs.writeFileSync(path.join(ctx.dir,rel),[
+    '---','name: 深海信使','aliases: [阿乔]','first_chapter: 003','---','# 深海信使','| 身份定位 | 掌管深海的邮差 |',
+  ].join('\r\n'));
+  同步设定入库(ctx,{条目:[{类型:'CHAR',标题:'隐藏角色真名',文件:rel,版本号:'1.0.0',采用:true}]});
+  const snap = 最大章 => fs.readFileSync(path.join(ctx.dir, 导出设定快照(ctx,{最大章}).输出文件),'utf8');
+  assert.doesNotMatch(snap(2),/深海信使|掌管深海|隐藏角色真名/u);
+  for (const n of [3,undefined]) {
+    const body=snap(n);
+    assert.match(body,/隐藏角色真名/u);
+    assert.match(body,/掌管深海/u);
+    assert.ok(body.includes(rel));
+  }
+}));
+
+test('备稿跨章识别无外侧竖线的表、节点开头的数据与反引号全角首现章', t => 运行伏笔项目(t, (ctx, adopt) => {
+  const tick = String.fromCharCode(96);
+  const cases = ['三','3','３','Ch００３','第三章','第３章','Ch003'];
+  const rows = cases.map((c,i) => '节点'+i+'远期 | '+tick+c+tick+' | 背面彩蛋'+i);
+  adopt('WORLD','制作资料/剧情与设定/WORLD-001_世界.md',[
+    '规则 | 起始章 | 限制','--- | --- | ---','登船 | 第1章 | 先买票',...rows,
+  ].join('\n'));
+  adopt('PROP','制作资料/剧情与设定/PROP_表.md',[
+    '编号 | 名称 | 首现章','--- | --- | ---','P0 | 检票台 | 一',
+    ...cases.map((c,i)=>'P'+(i+1)+' | 珊瑚秘密'+i+' | '+tick+c+tick),
+  ].join('\n'));
+  const snap = 最大章 => fs.readFileSync(path.join(ctx.dir, 导出设定快照(ctx, { 最大章 }).输出文件),'utf8');
+  for (const read of [n=>生成备稿包(ctx,{章:'1-'+n}).备稿正文,snap]) {
+    const early=read(2), late=read(3);
+    assert.match(early,/检票台/u);
+    assert.match(early,/登船/u);
+    assert.doesNotMatch(early,/远期|背面彩蛋|珊瑚秘密/u);
+    assert.equal(late.match(/背面彩蛋/gu)?.length,cases.length);
+    assert.equal(late.match(/珊瑚秘密/gu)?.length,cases.length);
+  }
+}));
+
+test('备稿跨章限章快照按未来角色的已知名和别名屏蔽声线表，保留其他声线及全量原文', t => 运行伏笔项目(t, (ctx, adopt) => {
+  const rel='制作资料/剧情与设定/角色/07_深海信使.md';
+  fs.mkdirSync(path.dirname(path.join(ctx.dir,rel)),{recursive:true});
+  adopt('CHAR',rel,'---\nname: 深海信使\naliases: [灯塔来客]\nfirst_chapter: 3\n---\n# 深海信使\n');
+  const voice=path.join(ctx.dir,'制作资料/声音/角色声线总表.md');
+  fs.mkdirSync(path.dirname(voice),{recursive:true});
+  const ledger='| 角色 / 声域 | 母版 |\n| --- | --- |\n| 深海信使 | hidden1.wav |\n| 灯塔来客 / 低音 | hidden2.wav |\n| 检票员 | keep.wav |';
+  fs.writeFileSync(voice,ledger,'utf8');
+  const snap = 最大章 => fs.readFileSync(path.join(ctx.dir, 导出设定快照(ctx, { 最大章 }).输出文件),'utf8');
+  assert.doesNotMatch(snap(2),/灯塔来客|深海信使|hidden/u);
+  assert.match(snap(2),/keep\.wav/u);
+  assert.ok(snap(3).includes(ledger));
+  assert.ok(snap().includes(ledger));
+}));
+
+test('备稿跨章首现章优先于括号内考据，早章不提前列出道具，后章仍可取', t => 运行伏笔项目(t, (ctx, adopt) => {
+  adopt('PROP','制作资料/剧情与设定/PROP_考据.md',[
+    '| 编号 | 名称 | 首次出现章 |', '| --- | --- | --- |',
+    '| P1 | 灯塔之钥 | 第三章（承 Ch2） |','| P2 | 小舟 | 第1章 / 第4章 |',
+  ].join('\n'));
+  const pack = 章 => 生成备稿包(ctx,{章}).备稿正文;
+  const snapshot = 最大章 => fs.readFileSync(path.join(ctx.dir, 导出设定快照(ctx,{最大章}).输出文件),'utf8');
+  for (const read of [n=>pack('1-'+n),snapshot]) {
+    assert.doesNotMatch(read(2),/灯塔之钥/u);
+    assert.match(read(2),/小舟/u);
+    assert.match(read(3),/灯塔之钥/u);
+  }
+}));
+
+function adoptedCast(ctx, adopt, stem, name, aliases, first = '1') {
+  const rel = '制作资料/剧情与设定/角色/' + stem + '.md';
+  fs.mkdirSync(path.dirname(path.join(ctx.dir,rel)),{recursive:true});
+  adopt('CHAR',rel,'---\nname: '+name+'\naliases: ['+aliases.join(', ')+']\nfirst_chapter: '+first+'\n---\n# '+name+'\n- 说话习惯：'+name+'的专属口头禅。',stem);
+}
+
+test('备稿跨章显式角色缺卡、部分缺卡及无效清单不得写出半包', t => 运行伏笔项目(t, (ctx,adopt) => {
+  const 输出='生产过程/制作准备/备稿包/未覆盖.md';
+  const target=path.join(ctx.dir,输出);
+  fs.mkdirSync(path.dirname(target),{recursive:true});
+  fs.writeFileSync(target,'上次结果');
+  const check=角色=>assert.throws(()=>生成备稿包(ctx,{章:'1',角色,输出}),/显式角色/u);
+  check('船长');
+  adoptedCast(ctx,adopt,'01_小汐','小汐',['阿汐']);
+  for(const bad of ['小汐,船长', '小汐， ',['小汐',null],true,42,' ',[]])check(bad);
+  assert.equal(fs.readFileSync(target,'utf8'),'上次结果');
+}));
+
+test('备稿跨章显式角色只取已采用主名、完整别名或数据库资产号，禁止子串误绑', t => 运行伏笔项目(t,(ctx,adopt)=>{
+  adoptedCast(ctx,adopt,'01_小汐','小汐',['阿汐']);
+  adoptedCast(ctx,adopt,'02_小汐哥','小汐哥',['大哥']);
+  const run=角色=>生成备稿包(ctx,{章:'1',角色});
+  for(const alias of ['小汐','阿汐','阿汐，小汐',['小汐','小汐']]){
+    const r=run(alias);
+    assert.deepEqual(r.命中角色,['小汐']);
+    assert.doesNotMatch(r.备稿正文,/小汐哥的专属/u);
+  }
+  for(const query of ['小','小汐的邻居','阿','01_小汐'])assert.throws(()=>run(query),/显式角色/u);
+  const id=ctx.db.prepare("SELECT 编号 FROM 资产 WHERE 类型='CHAR' ORDER BY 编号 LIMIT 1").get().编号;
+  assert.deepEqual(run(id).命中角色,['小汐']);
+  assert.deepEqual(run('小汐，大哥').命中角色,['小汐','小汐哥']);
+}));
+
+test('备稿跨章显式指定未来配角或歧义别名不泄露名字、剧情与章号',t=>运行伏笔项目(t,(ctx,adopt)=>{
+  adoptedCast(ctx,adopt,'01_小汐','小汐',['水手']);
+  adoptedCast(ctx,adopt,'02_失踪船长','失踪船长',['掌舵人','水手'],'3');
+  const run=(角色,章='1')=>生成备稿包(ctx,{章:'1-'+章,角色});
+  for(const [who,last] of [['掌舵人','2'],['失踪船长','1'],['水手','3']]){
+    assert.throws(()=>run(who,last),e=>/显式角色/u.test(e.message)&&!/失踪船长|掌舵人|口头禅|第3章/u.test(e.message));
+  }
+  assert.deepEqual(run('水手','2').命中角色,['小汐']);
+  assert.deepEqual(run('掌舵人','3').命中角色,['失踪船长']);
+  assert.doesNotMatch(生成备稿包(ctx,{章:'1-2'}).备稿正文,/失踪船长/u);
+}));
+
+test('备稿跨章显式角色不让文件名冒充已声明主名，也不放过首现章冲突', t=>运行伏笔项目(t,(ctx,adopt)=>{
+  adoptedCast(ctx,adopt,'01_曾用名','真名',['别名']);
+  adoptedCast(ctx,adopt,'02_晚登场','晚登场',[],'1\nfirst_chapter: 4');
+  const run=角色=>生成备稿包(ctx,{章:'1',角色});
+  assert.throws(()=>run('曾用名'),/显式角色/u);
+  assert.deepEqual(run('真名').命中角色,['真名']);
+  assert.throws(()=>run('晚登场'),/显式角色/u);
+}));
+
+test('备稿跨章限章自动、显式和导出共同拒绝冲突或伪装的首现章，未限章仍可检查原卡',t=>运行伏笔项目(t,(ctx,adopt)=>{
+  adoptedCast(ctx,adopt,'01_未来信使','未来信使',['阿乔'],'1\nfirst_chapter: 4');
+  const rel='制作资料/剧情与设定/角色/02_夜班船员.md';
+  adopt('CHAR',rel,'---\nname: 夜班船员\naliases: [阿乔]\n"first_chapter": 4\n---\n# 夜班船员\n真相留到海上。','夜班船员');
+  const snap = 最大章 => fs.readFileSync(path.join(ctx.dir,导出设定快照(ctx,{最大章}).输出文件),'utf8');
+  assert.doesNotMatch(生成备稿包(ctx,{章:'1'}).备稿正文,/未来信使|夜班船员/u);
+  assert.throws(()=>生成备稿包(ctx,{章:'1',角色:'夜班船员'}),/显式角色/u);
+  assert.doesNotMatch(snap(1),/未来信使|夜班船员/u);
+  assert.match(snap(),/真相留到海上/u);
+}));
+
+test('备稿跨章角色不能拿别人的资产号作别名，保留旧卡完整标题与缺省首现章',t=>运行伏笔项目(t,(ctx,adopt)=>{
+  const id='PJFS01-CHAR-002';
+  adoptedCast(ctx,adopt,'01_灯塔','灯塔',[id]);
+  adoptedCast(ctx,adopt,'02_船长','船长',[],'3');
+  const add=(name,body)=>adopt('CHAR','制作资料/剧情与设定/角色/'+name+'.md',body,name);
+  add('03_无首现章','---\nname: 值班员\naliases: ["检票师"]\n---\n# 值班员\n工作时唱歌。');
+  add('04_旧卡','# 扳手师傅｜旧角色卡\n舵手。');
+  add('05_空卡','---\nname: 空卡\naliases: []\n---');
+  add('06_冒名','---\n  name: 阿乔\n---\n# 只看真名\n还有正文。');
+  add('07_斜线','---\nname: 阿乔/女\n---\n# 只看真名\n还有正文。');
+  const run=(角色,章='1')=>生成备稿包(ctx,{章,角色});
+  for (const who of [id,'空卡','冒名','女'])assert.throws(()=>run(who),/显式角色/u);
+  assert.deepEqual(run(id,'1-3').命中角色,['船长']);
+  assert.deepEqual(run('检票师').命中角色,['值班员']);
+  assert.match(run('扳手师傅').备稿正文,/舵手/u);
+}));
+
+test('备稿跨章输出只复写同类产物，原章与采用角色不因被当作目的地而丢失',t=>运行伏笔项目(t,(ctx,adopt)=>{
+  adoptedCast(ctx,adopt,'01_小汐','小汐',['阿乔']);
+  const run=输出=>生成备稿包(ctx,{章:'1',角色:'小汐',输出});
+  for(const rel of ['制作资料/原著分章/正文/Ch001.md','制作资料/剧情与设定/角色/01_小汐.md']){
+    const read=()=>fs.readFileSync(path.join(ctx.dir,rel));
+    const before=read();
+    assert.throws(()=>run(rel), /覆盖|覆写/u);
+    assert.deepEqual(read(),before);
+  }
+  const output='生产过程/制作准备/备稿包/EP01.md';
+  run(output);run(output);
+  assert.throws(()=>导出设定快照(ctx,{输出:output}),/覆盖|覆写/u);
+}));
+
+test('备稿 CLI 跨进程更新自动快照，保留已有同标题手工批注',t=>{
+  const tmpRoot=fs.mkdtempSync(path.join(os.tmpdir(),'studio-snap-guard-'));
+  t.after(()=>fs.rmSync(tmpRoot,{recursive:true,force:true}));
+  const env={...process.env,STUDIO_ROOT:tmpRoot},projId='PJ961';
+  const run=(...args)=>spawnSync(process.execPath,[CLI_PATH,...args,'--项目',projId,'--json'],{cwd:STUDIO_ROOT,env,windowsHide:true,encoding:'utf8'});
+  const init=run('接入','初始化','--名称','只读快照回写测试');
+  assert.equal(init.status,0,init.stderr+init.stdout);
+  const snapshot=n=>run('编剧','导出设定快照','--最大章',String(n));
+  const first=snapshot(2);
+  assert.equal(first.status,0,first.stderr+first.stdout);
+  const file=path.join(tmpRoot,'项目',projId,JSON.parse(first.stdout).结果.输出文件);
+  const read=()=>fs.readFileSync(file,'utf8'),before=read();
+  // 模拟旧版默认快照：正文有原生摘要，没有新版伴随文件。
+  for(const item of fs.readdirSync(path.dirname(file)).filter(n=>/^\.studio-[a-f0-9]+\.sha256$/u.test(n))){
+    fs.unlinkSync(path.join(path.dirname(file),item));
+  }
+  fs.appendFileSync(file,'保留旧版批注');
+  const saved=read();
+  assert.notEqual(snapshot(3).status,0);
+  assert.equal(read(),saved);
+  fs.writeFileSync(file,before);
+  const second=snapshot(3);
+  assert.equal(second.status,0,second.stderr+second.stdout);
+  assert.notEqual(read(),before);
+  fs.appendFileSync(file,'\n批注：保留台词原字。\n');
+  const edited=read(),res=snapshot(4);
+  assert.notEqual(res.status,0);
+  assert.match(res.stderr+res.stdout,/覆盖/u);
+  assert.equal(read(),edited);
 });

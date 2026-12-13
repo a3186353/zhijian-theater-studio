@@ -1,13 +1,264 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
+import { isHeadlessMannequinAsset } from './连戏与批处理门禁.mjs';
+import { checkRequiredRefs } from './声明参考核验.mjs';
 import path from 'node:path';
 import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
+import { inflateSync } from 'node:zlib';
 
-const DEFAULT_MAX_BYTES = 10 * 1024 * 1024;
+export const imageTooLarge = bytes => bytes >= 10 * 1024 * 1024;
 const BG_DIST_THRESHOLD = 45;
+
+export function imageReadiness(width, height, bytes) {
+  const minEdgePx = Math.min(width, height);
+  return {
+    minEdgePx,
+    belowMinDim300: minEdgePx < 300,
+    belowPreferred768: minEdgePx < 768,
+    sendable: minEdgePx >= 300 && !imageTooLarge(bytes),
+  };
+}
+
+function artAsset(value) {
+  const m = typeof value === 'string' && /^([A-Z][A-Z0-9_-]{1,39})-(CHAR|GRP|MEDIA|LOC|PROP)-\d+(?:@\d+(?:\.\d+){0,2})?$/u.exec(value);
+  if (m) return { project:m[1], kind:m[2], id:value.split('@')[0] };
+}
+
+function imageAsset(ref, label, errors) {
+  const a = artAsset(ref?.asset_id), b = artAsset(ref?.assetId);
+  if (a && b && a.id !== b.id) errors.push(label + '编号冲突');
+  return a ?? b;
+}
+
+function checkWardrobe({ mainColors, collar, fourView, prompt = '' }, errors, warnings) {
+  if (mainColors !== undefined) {
+    const palette = Array.isArray(mainColors) ? mainColors : [];
+    const colors = palette.map(c => typeof c === 'string' ? c.normalize('NFKC').trim().toLowerCase() : '');
+    if (!colors.length || colors.includes('')) warnings.push('服装主色表有空项或格式无效，待核');
+    const count = new Set(colors.filter(Boolean)).size;
+    if (count > 3) errors.push('服装主色去重后有 ' + count + ' 种，上限 3 种');
+  }
+  // 只取独立的正向祈使句，跳过否定、引语和“勿写露锁骨”等模板说明。
+  const clauses = prompt.normalize('NFKC').replace(/“[^”]*”|"[^"]*"|「[^」]*」/gu, '')
+    .split(/[。.!?;\n]/u).filter(s => !/^\s*(?:负面(?:词|提示词|清单|约束)?|禁止项?|严禁|不允许|禁用|不要|避免|反向提示词)\s*:/u.test(s))
+    .flatMap(s => s.split(',')).map(s => s.trim());
+  const expose = clauses.some(s => /^(?:正面(?:栏|全身)?[: ]*)?(?:要求|必须|需|清晰|自然|微微)?露(?:出)?锁骨(?:线条)?$/u.test(s));
+  if (expose && collar === '高领') errors.push('高领服装与露锁骨指令冲突，请改用不遮挡肩部与前胸结构');
+  else if (expose && collar == null && clauses.some(s => /^(?:服装:|领型:|身穿|穿着)?高领/u.test(s))) {
+    warnings.push('疑似高领与露锁骨冲突，请核实是否为同一套服装');
+  }
+  if (fourView === undefined) return;
+  const order = [/^(?:胸上正脸特写|脸部特写)$/u, /^正面全身$/u, /^(?:右侧|侧面|正侧面)全身$/u, /^(?:正背|背面|正背面)全身$/u];
+  const { columns, sideDeg, sideFacing, armDeg, pose, emptyHands } = fourView ?? {};
+  if (!Array.isArray(columns) || columns.length !== 4 || columns.some((v, i) => typeof v !== 'string' || !order[i].test(v.trim()))) {
+    warnings.push('四视图栏序待核，左起应为胸上正脸特写、正面全身、右侧全身、正背全身');
+  }
+  if (sideDeg !== 90 || !['right', '朝右', '右'].includes(sideFacing)) warnings.push('四视图正侧角待核，应为朝右 90°');
+  if (armDeg !== 25 || !['A-Pose', 'A姿'].includes(pose) || emptyHands !== true) warnings.push('四视图站姿待核，建议空手 A-Pose、双臂离体约 25°');
+}
+
+// 只匹配模板原样槽位，不把填好的〔文字〕、版式标题或动作标记一并拦下。
+let artSlots;
+export function checkArtPrompt(request, errors, warnings) {
+  const { prompt, images, ownerTag, role, requiredMasters } = request;
+  if (prompt?.includes('〔')) {
+    artSlots ??= new Set(fs.readFileSync(new URL('../资料来源/角色与场景生图实战模板.md', import.meta.url), 'utf8')
+      .match(/〔[^〔〕\r\n]+〕/gu));
+    for (const slot of artSlots) if (prompt.includes(slot)) errors.push('生图模板未替换 ' + slot);
+  }
+  const target = artAsset(ownerTag);
+  const owner = target?.project;
+  const anchors = images.filter(i => typeof i?.role === 'string' && /^画风锚点(?:纯图)?$/u.test(i.role.trim()));
+  checkWardrobe(request, errors, warnings);
+  const refine = /^(?:关键帧)?二(?:轮|次)(?:精修|重绘)$/u.test(role);
+  if (refine && requiredMasters === undefined) {
+    if (['CHAR', 'PROP'].includes(target?.kind)) {
+      // ownerTag 指向本次产物，不能拿它的版本号代替原母版版号。
+      checkRequiredRefs([{ assetId:target.id }], images, '精修母版', errors, warnings, { masters:true });
+      warnings.push('精修母版未指定原版号，版本待核');
+    } else warnings.push('精修未列明主体固定母版，待核');
+  } else checkRequiredRefs(requiredMasters, images, '精修母版', errors, warnings, { masters:true });
+  const comedy = ['夸张喜剧', '夸张颜艺', '超现实喜剧'].includes(role);
+  if (!prompt && !comedy && !refine) return;
+  if (comedy && !images.some(i => /^(?:夸张)?(?:表情|动作|表情\/动作)(?:垫图|参考图?)$/u.test(i?.role))) {
+    errors.push('夸张喜剧缺表情或动作垫图');
+  }
+  if (role === '双参考换装') {
+    if (images[0]?.role !== '清晰四视图' || images[1]?.role !== '服装正背图') errors.push('双参考换装需图 1 清晰四视图、图 2 服装正背图');
+    const original = imageAsset(images[0], '图 1 角色', errors);
+    if (target?.kind !== 'CHAR' || original?.kind !== 'CHAR') warnings.push('图 1 与换装对象缺少可核对的角色编号');
+    else if (original.id !== target.id) errors.push('图 1 的角色编号与换装对象不符');
+  }
+  if ((comedy || ['CHAR', 'GRP'].includes(target?.kind)) && !anchors.length) {
+    if (role === '立项首图') warnings.push('请核实立项首图豁免，未核拍板记录。');
+    else errors.push('人物生图或返修缺本剧画风锚点纯图');
+  }
+  if (!anchors.length) return;
+  const first = prompt?.trim().split(/[。！？!?\n]/u, 1)[0];
+  if (prompt && (!/(?:只|仅)(?:参考|继承|沿用|借鉴).*(?:画风|风格|笔触|材质)/u.test(first)
+    || !/(?:不|禁止|严禁)(?:拷贝|复制|照搬|继承|沿用).*(?:身份|人物|角色)/u.test(first))) {
+    warnings.push('已附画风锚点，请核首句是否声明仅继承画风材质、不拷贝角色身份。');
+  }
+  for (const ref of anchors) {
+    const source = imageAsset(ref, ref.name + ' 锚点', errors)?.project;
+    if (source && owner && source !== owner) errors.push(ref.name + ' 画风锚点归属 ' + source + ' 与 ' + owner + ' 不符');
+    else if (!source || !owner) warnings.push(ref.name + ' 画风锚点缺少可核对的归属编号');
+  }
+}
+
+// 已过 imageHeader 的非交错 8 位 RGB/RGBA PNG。按行还原 PNG 滤波，只统计高亮白色横纵线。
+// 不可解码、非支持编码、白墙和较粗亮带均留给人工，不凭像素推断实景机位。
+function centeredWhiteCross(bytes, { type, width: w, height: h }) {
+  if (type !== 'image/png' || bytes[24] !== 8 || ![2, 6].includes(bytes[25]) || bytes[28] !== 0
+    || w * h > 16 * 1024 * 1024) return null;
+  const channels = bytes[25] === 2 ? 3 : 4;
+  const stride = 1 + w * channels;
+  const chunks = [];
+  for (let at = 8; at + 12 <= bytes.length;) {
+    const n = bytes.readUInt32BE(at);
+    const tag = bytes.toString('latin1', at + 4, at + 8);
+    if (tag === 'IEND') break;
+    if (tag === 'IDAT') chunks.push(bytes.subarray(at + 8, at + 8 + n));
+    at += n + 12;
+  }
+  let pixels;
+  try { pixels = inflateSync(Buffer.concat(chunks), { maxOutputLength: stride * h }); }
+  catch { return null; }
+  if (pixels.length !== stride * h) return null;
+  const rows = new Uint32Array(h), cols = new Uint32Array(w);
+  for (let y = 0; y < h; y++) {
+    const start = y * stride + 1, filter = pixels[start - 1];
+    if (filter > 4) return null;
+    for (let i = start; filter && i < start + w * channels; i++) {
+      const a = i >= start + channels ? pixels[i - channels] : 0;
+      const b = y ? pixels[i - stride] : 0;
+      const c = y && i >= start + channels ? pixels[i - stride - channels] : 0;
+      if (filter === 4) {
+        const da = Math.abs(b - c), db = Math.abs(a - c), dc = Math.abs(a + b - 2 * c);
+        pixels[i] += da <= db && da <= dc ? a : db <= dc ? b : c;
+      } else pixels[i] += filter === 1 ? a : filter === 2 ? b : (a + b) >> 1;
+    }
+    for (let x = 0, i = start; x < w; x++, i += channels) {
+      if (pixels[i] >= 245 && pixels[i + 1] >= 245 && pixels[i + 2] >= 245 && (channels === 3 || pixels[i + 3] >= 245)) {
+        rows[y]++;
+        cols[x]++;
+      }
+    }
+  }
+  const thinCenter = (counts, span) => {
+    const half = counts.length / 2;
+    const radius = Math.max(2, Math.ceil(counts.length * 0.01));
+    const line = i => counts[i] >= span * 0.98;
+    return (line(Math.floor(half)) || line(Math.ceil(half) - 1))
+      && !line(Math.floor(half) - radius) && !line(Math.floor(half) + radius);
+  };
+  return thinCenter(rows, w) && thinCenter(cols, h);
+}
+
+export function checkArtBoard({ name, role }, bytes, header, warnings) {
+  const scene = role === '常驻空景' || /(?:^|_)常驻空景\.(?:png|jpe?g)$/iu.test(name);
+  if (!scene && role !== '清晰四视图' && !/(?:^|_)清晰四视图\.(?:png|jpe?g)$/iu.test(name)) return;
+  if (Math.abs(header.width * 9 / (header.height * 16) - 1) > 0.01) warnings.push(name + ' 母版偏离横向 16:9');
+  if (scene && !imageTooLarge(bytes.length)) {
+    const cross = centeredWhiteCross(bytes, header);
+    if (cross === false) warnings.push(name + ' 未识别居中细白十字线，请复核 2×2 等分空景');
+    if (cross === null) warnings.push(name + ' 未核分隔线，请人工确认 2×2 等分空景');
+  }
+}
+
+function imageNames(ref) {
+  return [ref.rel, ref.file, ref.path].filter(p => typeof p === 'string').map(p => path.win32.basename(p));
+}
+
+// onScreenCast 只收明确的同框人物。未登记的图槽只能列待核，不能拿其他角色或其他镜头的图补位。
+function checkCastImages(seg, cast, refs, errors, warnings) {
+  const charId = value => typeof value === 'string' && /^[A-Z][A-Z0-9_-]{1,39}-CHAR-\d+$/u.test(value) ? value : null;
+  function resolveId(value) {
+    const ids = new Set([value?.asset_id, value?.assetId, value?.characterId].map(charId).filter(Boolean));
+    if (ids.size > 1) {
+      errors.push(seg + ' 角色编号冲突 ' + [...ids].join(' / '));
+      return false;
+    }
+    return ids.values().next().value ?? null;
+  }
+  const ids = cast == null ? [] : Array.isArray(cast) ? cast.map(resolveId) : [null];
+  if (ids.some(id => !id) || new Set(ids).size !== ids.length) {
+    warnings.push(seg + ' 同框角色资产号缺失或重复，分人绑图待核');
+    return;
+  }
+  const slots = [];
+  const view = /_(脸部特写|送模四视图|清晰四视图|[正侧背]面全身)(?:_面部模糊)?(?:_中性灰送模)?\.(?:png|jpe?g)$/iu;
+  for (const ref of refs ?? []) {
+    if (!ref || ref.isKeyFrame || ref.mediaType === 'audio' || ref.mediaType === 'video') continue;
+    const id = resolveId(ref);
+    if (id === false) continue;
+    const views = new Set(imageNames(ref).map(name => view.exec(name)?.[1]).filter(Boolean));
+    if (views.size > 1) {
+      errors.push(seg + ' 图槽视角冲突 ' + [...views].join(' / '));
+      continue;
+    }
+    const split = views.values().next().value;
+    const label = typeof ref.role === 'string' ? ref.role.trim() : '';
+    const role = /^(?:角色|人物)(?:图|参考图?|定妆)?$/u.test(label) ? '' : label;
+    if (split && role && split !== role) continue;
+    slots.push({ id, role:split || role, image:ref.mediaType === 'image' });
+  }
+  for (const [i, id] of ids.entries()) {
+    const { closeUpFace, colorTag } = cast[i];
+    if (closeUpFace != null && typeof closeUpFace !== 'boolean') warnings.push(seg + ' ' + id + ' 近景露脸标记无效，脸图待核');
+    if (ids.length === 2) {
+      if (colorTag == null) warnings.push(seg + ' ' + id + ' 双人服装主色待核');
+      else if (typeof colorTag !== 'string' || ![3,4,5].includes([...colorTag.replace(/\s/gu,'')].length)) {
+        errors.push(seg + ' ' + id + ' 服装主色须为 3–5 字');
+      }
+    }
+    const need = ids.length >= 3 ? '送模四视图' : closeUpFace === true ? '脸部特写' : null;
+    if (!need || slots.some(s => s.image && s.role === need && s.id === id)) continue;
+    const uncertain = !Array.isArray(refs) || slots.some(s => (!s.id || s.id === id) && (!s.role || s.role === need));
+    const label = seg + ' ' + id + ' ' + need;
+    if (uncertain) warnings.push(label + ' 待核，图槽未标全角色编号、类型或用途');
+    else errors.push(label + ' 缺失，请核对同镜实绑');
+  }
+}
+
+export function auditBoundImageRefs(items) {
+  const errors = [];
+  const warnings = [];
+  const bindings = new Map();
+  for (const { seg, ownerTag, refs, onScreenCast } of items) {
+    checkCastImages(seg, onScreenCast, refs, errors, warnings);
+    const owner = typeof ownerTag === 'string'
+      && /^([A-Z][A-Z0-9_-]{1,39}?)-(?:EP|SHOT)-\d+(?:@\d+(?:\.\d+){0,2})?$/u.exec(ownerTag)?.[1];
+    for (const ref of refs ?? []) {
+      if (ref?.mediaType !== 'image') continue;
+      if (imageNames(ref).some(isHeadlessMannequinAsset)
+        || (typeof ref.role === 'string' && /^(?:无头(?:空气|服装)?|空气|服装)人台$/u.test(ref.role.trim()))) {
+        errors.push(seg + ' 无头服装人台仅供静态换装，禁止传入视频参考');
+      }
+      const asset = ref.asset_id || ref.assetId;
+      const source = typeof asset === 'string'
+        && /^([A-Z][A-Z0-9_-]{1,39}?)-(?:MEDIA|CHAR|LOC|PROP)-\d+$/u.exec(asset)?.[1];
+      if (owner && source && owner !== source && typeof ref.role === 'string' && /^画风锚点(?:纯图)?$/u.test(ref.role.trim())) {
+        warnings.push(`${seg} 画风锚图来自 ${source}，请核对与本剧 ${owner} 的归属。`);
+      }
+      const rel = ref.rel ?? ref.file ?? ref.path;
+      const { version, sha256 } = ref;
+      if (![asset, version, rel, sha256].every(v => typeof v === 'string' && v.trim())
+        || !/^[a-f0-9]{64}$/i.test(sha256.trim())) continue;
+      const key = JSON.stringify([asset, version, path.posix.normalize(rel.replaceAll('\\', '/'))]);
+      const sha = sha256.trim().toLowerCase();
+      const first = bindings.get(key);
+      if (!first) bindings.set(key, { seg, sha });
+      else if (first.sha !== sha) {
+        errors.push(`${first.seg} 与 ${seg} 的 ${asset}@${version} 同图 ${rel} 声明了不同 SHA-256。`);
+      }
+    }
+  }
+  return { errors, warnings };
+}
 
 /** Locate working ffmpeg and ffprobe executables on this machine. */
 export function resolveMediaTools() {
@@ -441,29 +692,59 @@ export function computeSplitCrops(cols, W, H) {
   return crops;
 }
 
-function splitFourViewOutputs({ origPath, blurPath, outDir, prefix, cols, W, H, ffmpeg, ffprobe, blurSplitFaces = false, neutralBg = false }) {
+function planSplitFiles(input, output, { splitDir, splitPrefix, blurSplitFaces, neutralBg }) {
+  const prefix = stripFourViewTokens(splitPrefix) || cleanSplitPrefix(input);
+  if (/[/\\]/u.test(prefix)) throw new Error('拆图前缀禁止包含目录分隔符');
+  const outDir = path.resolve(splitDir || path.join(path.dirname(output), `${prefix}_单图送模`));
+  const names = { face: '脸部特写', front: '正面全身', side: '侧面全身', back: '背面全身' };
+  const specs = Object.entries(names).map(([key, name]) => {
+    const blur = blurSplitFaces && (key === 'front' || key === 'side');
+    const stem = path.join(outDir, `${prefix}_${name}${blur ? '_面部模糊' : ''}`);
+    return { key, src: blur ? output : input, file: stem + '.png', neutralFile: neutralBg ? stem + '_中性灰送模.png' : null };
+  });
+  return { outDir, prefix, specs };
+}
+
+function checkOutputPaths(input, outputs) {
+  const paths = new Set();
+  const ids = new Set();
+  for (const file of [input, ...outputs.filter(Boolean)]) {
+    const stat = file === input ? fs.statSync(file, { bigint: true })
+      : fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+    if (file !== input && stat && (stat.isSymbolicLink() || stat.nlink > 1n)) {
+      throw new Error(`禁止写入符号链接或多重硬链接输出：${file}`);
+    }
+    const id = stat?.ino ? stat.dev + ':' + stat.ino : null;
+    let ancestor = file;
+    while (!fs.existsSync(ancestor) && path.dirname(ancestor) !== ancestor) ancestor = path.dirname(ancestor);
+    const actual = path.join(fs.realpathSync(ancestor), path.relative(ancestor, file));
+    const canonical = process.platform === 'win32' ? actual.toLowerCase() : actual;
+    if (paths.has(canonical) || (id && ids.has(id))) {
+      throw new Error(`输出路径禁止与输入原图相同或与其他输出重合：${file}`);
+    }
+    paths.add(canonical);
+    if (id) ids.add(id);
+  }
+}
+
+function measuredSplitSize(file, key, w, h, ffprobe) {
+  const { width, height } = probeImageSize(file, ffprobe);
+  if (width !== w || height !== h) {
+    throw new Error(`单图裁切尺寸异常 (${key}): ${width}x${height} != ${w}x${h}`);
+  }
+  const bytes = fs.statSync(file).size;
+  return { width, height, ...imageReadiness(width, height, bytes), bytes, sizeMiB: Number((bytes / (1024 * 1024)).toFixed(2)) };
+}
+
+function splitFourViewOutputs({ outDir, prefix, specs }, cols, W, H, ffmpeg, ffprobe) {
   const crops = computeSplitCrops(cols, W, H);
   fs.mkdirSync(outDir, { recursive: true });
-  const specs = [
-    { key: 'face', src: origPath, file: path.join(outDir, `${prefix}_脸部特写.png`), crop: crops.face },
-    {
-      key: 'front',
-      src: blurSplitFaces ? blurPath : origPath,
-      file: path.join(outDir, blurSplitFaces ? `${prefix}_正面全身_面部模糊.png` : `${prefix}_正面全身.png`),
-      crop: crops.front,
-    },
-    {
-      key: 'side',
-      src: blurSplitFaces ? blurPath : origPath,
-      file: path.join(outDir, blurSplitFaces ? `${prefix}_侧面全身_面部模糊.png` : `${prefix}_侧面全身.png`),
-      crop: crops.side,
-    },
-    { key: 'back', src: origPath, file: path.join(outDir, `${prefix}_背面全身.png`), crop: crops.back },
-  ];
   const files = {};
   const sizes = {};
   const neutralFiles = {};
-  for (const s of specs) {
+  const neutralSizes = {};
+  for (const spec of specs) {
+    const s = { ...spec, crop: crops[spec.key] };
     execFileSync(ffmpeg, [
       '-y', '-v', 'error',
       '-i', s.src,
@@ -471,30 +752,17 @@ function splitFourViewOutputs({ origPath, blurPath, outDir, prefix, cols, W, H, 
       '-frames:v', '1',
       s.file,
     ]);
-    const sz = probeImageSize(s.file, ffprobe);
-    if (sz.width !== s.crop.w || sz.height !== s.crop.h) {
-      throw new Error(`单图裁切尺寸异常 (${s.key}): ${sz.width}x${sz.height} != ${s.crop.w}x${s.crop.h}`);
-    }
-    const bytes = fs.statSync(s.file).size;
-    const minEdgePx = Math.min(sz.width, sz.height);
     files[s.key] = s.file;
-    sizes[s.key] = {
-      width: sz.width,
-      height: sz.height,
-      minEdgePx,
-      belowMinDim300: minEdgePx < 300,
-      bytes,
-      sizeMiB: Number((bytes / (1024 * 1024)).toFixed(2)),
-    };
+    sizes[s.key] = measuredSplitSize(s.file, s.key, s.crop.w, s.crop.h, ffprobe);
 
-    if (neutralBg) {
+    if (s.neutralFile) {
       // 导出真 18% 中性灰底（#7F7F7F）、偶数分辨率且消除抗锯齿发丝白边的送模副本：
       // 自适应识别单图实测亮底色，对连通背景及抗锯齿半透明白混色边缘做连续 alpha 去白边合成（不误伤人物眼白与面部内区）
       const padW = Math.ceil(Math.max(s.crop.w, s.crop.h * 0.65) / 2) * 2;
       const padH = Math.ceil(s.crop.h / 2) * 2;
       const ox = Math.floor((padW - s.crop.w) / 2);
       const oy = Math.floor((padH - s.crop.h) / 2);
-      const nFile = s.file.replace(/\.png$/iu, '_中性灰送模.png');
+      const nFile = s.neutralFile;
       const w = s.crop.w;
       const h = s.crop.h;
       const rawRgb = execFileSync(ffmpeg, [
@@ -603,9 +871,10 @@ function splitFourViewOutputs({ origPath, blurPath, outDir, prefix, cols, W, H, 
         nFile,
       ], { input: outRgb });
       neutralFiles[s.key] = nFile;
+      neutralSizes[s.key] = measuredSplitSize(nFile, s.key, padW, padH, ffprobe);
     }
   }
-  return { dir: outDir, prefix, crops, files, sizes, ...(neutralBg ? { neutralFiles } : {}) };
+  return { dir: outDir, prefix, crops, files, sizes, ...(Object.keys(neutralFiles).length ? { neutralFiles, neutralSizes } : {}) };
 }
 
 function buildCropPreview(origPath, outPath, previewPath, W, H, plan, ffmpeg) {
@@ -660,17 +929,12 @@ export function makeVideoSafeFourView({
   }
   const absIn = path.resolve(inputPath);
   const absOut = path.resolve(outputPath || defaultOutputPath(absIn));
-  const normCmp = p => (process.platform === 'win32' ? p.toLowerCase() : p);
-  let realIn = absIn;
-  let realOut = absOut;
-  try { realIn = fs.realpathSync(absIn); } catch {}
-  if (fs.existsSync(absOut)) {
-    try { realOut = fs.realpathSync(absOut); } catch {}
-  }
-  const isSameFile = normCmp(absIn) === normCmp(absOut) || normCmp(realIn) === normCmp(realOut);
-  if (isSameFile) {
-    throw new Error(`输出路径禁止与输入原图相同（防止覆盖或异常回滚误删清晰四视图母版）: ${absOut}`);
-  }
+  const splitPlan = (split || splitDir)
+    ? planSplitFiles(absIn, absOut, { splitDir, splitPrefix, blurSplitFaces, neutralBg }) : null;
+  checkOutputPaths(absIn, [
+    absOut, previewPath && path.resolve(previewPath),
+    ...(splitPlan?.specs.flatMap(s => [s.file, s.neutralFile]) || []),
+  ]);
   const { ffmpeg, ffprobe } = resolveMediaTools();
   const { width: W, height: H } = probeImageSize(absIn, ffprobe);
   const origRgb = decodeRgb24(absIn, ffmpeg);
@@ -719,26 +983,35 @@ export function makeVideoSafeFourView({
     buildCropPreview(absIn, absOut, path.resolve(previewPath), W, H, plan, ffmpeg);
   }
 
-  let splitInfo = null;
-  if (split || splitDir) {
-    const cleanedCustom = splitPrefix != null ? stripFourViewTokens(splitPrefix) : '';
-    const prefix = cleanedCustom || cleanSplitPrefix(absIn);
-    const outDir = path.resolve(splitDir || path.join(path.dirname(absOut), `${prefix}_单图送模`));
-    splitInfo = splitFourViewOutputs({
-      origPath: absIn,
-      blurPath: absOut,
-      outDir,
-      prefix,
-      cols: plan.cols,
-      W,
-      H,
-      ffmpeg,
-      ffprobe,
-      blurSplitFaces: Boolean(blurSplitFaces),
-      neutralBg: Boolean(neutralBg),
-    });
+  const splitInfo = splitPlan ? splitFourViewOutputs(splitPlan, plan.cols, W, H, ffmpeg, ffprobe) : null;
+  const warnings = [];
+  if (Math.abs(W * 9 / (H * 16) - 1) > 0.01) warnings.push(`母版 ${W}×${H} 偏离 16:9，请核对版式。`);
+  if (Math.min(...plan.bg) < 245) warnings.push(`边角采样 RGB(${plan.bg.join(',')})，请核对母版白底。`);
+  if (plan.usedColumnFallback) {
+    warnings.push('四栏投影存在粘连，已回退默认比例切分（请肉眼检查裁切边是否擦到手肘/发梢）');
+  } else {
+    const back = plan.cols[3];
+    let bottom = H - 3;
+    for (; bottom >= 2; bottom--) {
+      let found = false;
+      for (let x = back.x1; x <= back.x2; x++) {
+        if (isFg(origRgb, (bottom * W + x) * 3, plan.bg)) { found = true; break; }
+      }
+      if (found) break;
+    }
+    const feet = [plan.frontInfo.figBottom, plan.sideInfo.figBottom, bottom];
+    if (Math.max(...feet) - Math.min(...feet) > H * 0.03) {
+      warnings.push(`正、侧、背三栏下沿为 ${feet.join('/')}px，请核对脚底基线。`);
+    }
   }
-
+  function checkSize(file, size) {
+    const name = path.basename(file);
+    if (size.belowMinDim300) warnings.push(name + ' 短边 ' + size.minEdgePx + 'px < 300px，不可送模，须补 ≥768px 纯白底独立单视角图。');
+    else if (size.belowPreferred768) warnings.push(`${name} 短边 ${size.minEdgePx}px，优先使用 ≥768px 独立图。`);
+    if (imageTooLarge(size.bytes)) warnings.push(`${name} 达到 10 MiB，不可送模。`);
+  }
+  for (const [key, size] of Object.entries(splitInfo?.sizes || {})) checkSize(splitInfo.files[key], size);
+  for (const [key, size] of Object.entries(splitInfo?.neutralSizes || {})) checkSize(splitInfo.neutralFiles[key], size);
   const bytes = fs.statSync(absOut).size;
   return {
     ok: true,
@@ -748,12 +1021,10 @@ export function makeVideoSafeFourView({
     height: H,
     bytes,
     sizeMiB: Number((bytes / (1024 * 1024)).toFixed(2)),
-    sizeOver10MiB: bytes >= DEFAULT_MAX_BYTES,
+    sizeOver10MiB: imageTooLarge(bytes),
     sigma: usedSigma,
     sideDir: plan.sideDir,
-    warnings: plan.usedColumnFallback
-      ? ['四栏投影存在粘连，已回退默认比例切分（请肉眼检查裁切边是否擦到手肘/发梢）']
-      : [],
+    warnings,
     frontEllipse: plan.front,
     sideEllipse: plan.side,
     protectedBounds: { leftMaxX: plan.protectLeftEndX, backMinX: plan.protectRightStartX },
@@ -810,6 +1081,7 @@ function runCli() {
     console.log(`   分辨率: ${res.width}x${res.height} | 体积: ${res.sizeMiB} MiB | sigma=${res.sigma} | 侧面朝向=${res.sideDir}`);
     console.log(`   椭圆坐标: 正面(${res.frontEllipse.cx},${res.frontEllipse.cy},${res.frontEllipse.rx},${res.frontEllipse.ry}) / 侧面(${res.sideEllipse.cx},${res.sideEllipse.cy},${res.sideEllipse.rx},${res.sideEllipse.ry})`);
     console.log(`   差分门禁: leftMaxDiff=${res.diff.leftMaxDiff}, backMaxDiff=${res.diff.backMaxDiff}, frontChanged=${res.diff.frontChanged}, sideChanged=${res.diff.sideChanged}`);
+    for (const message of res.warnings) console.warn(message);
     if (res.split) {
       console.log(`   路径 A 单图拆出: ${res.split.dir} (face/front/side/back 共 4 张)`);
     }

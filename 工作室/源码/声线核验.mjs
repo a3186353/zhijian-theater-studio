@@ -1,0 +1,103 @@
+import { posix } from 'node:path';
+import policy from '../../配置/提示词策略.json' with { type: 'json' };
+import { markdownTables } from './卡片表格.mjs';
+
+const maxSeconds = policy.参考音频总长上限秒;
+const unbound = /^(?:强情绪|单人|弹幕|走|采用|无锚点(?:设计)?|voice\s*design|\s)+$/iu;
+const singleUse = /^(?:(?:BreezeBlue|用于|强情绪|纯|2D)\s*)*(?:单人弹幕|固定克隆|固定音色复刻|固化\s*\.breeze)$/iu;
+const key = file => posix.normalize(file.trim().replaceAll('\\', '/')).toLowerCase();
+const missing = text => /^(?:|[-—–]+|无|未填|待定|空|n\/a|null|<[^>]+>)$/iu.test(text);
+
+function indexSamples(samples, errors) {
+  const index = new Map();
+  if (!Array.isArray(samples)) {
+    errors.push('samples 应为数组');
+    return index;
+  }
+  for (const [i, s] of samples.entries()) {
+    const label = '样音 #' + (i + 1);
+    if (typeof s?.file !== 'string' || !s.file.trim() ||
+        !Number.isFinite(s.durationSec) || s.durationSec <= 0 ||
+        (s.group !== undefined && typeof s.group !== 'boolean') ||
+        (s.integratedLufs !== undefined && !Number.isFinite(s.integratedLufs)) ||
+        (s.source !== undefined && !['frozen', 'episode', 'guide'].includes(s.source))) {
+      errors.push(label + ' 元数据无效，请核对 file、durationSec、group、integratedLufs 及 source');
+      continue;
+    }
+    const path = key(s.file);
+    if (index.has(path)) {
+      errors.push(label + ' 路径重复，无法唯一匹配');
+      index.set(path, null);
+    } else index.set(path, s);
+  }
+  return index;
+}
+
+function checkSettings(text, mode, warn) {
+  if (missing(text)) return;
+  const pair = /^(?:cfg\s*[:=：]?\s*)?(\d+(?:\.\d+)?)\s*\/\s*(?:temp\s*[:=：]?\s*)?\d+(?:\.\d+)?$/iu.exec(text);
+  if (!pair) return warn('参数格式未识别，请复核 cfg / temp');
+  const cfg = Number(pair[1]);
+  if (/固定克隆|固定音色复刻/u.test(mode)) {
+    if (cfg !== 1) warn('固定复刻建议 cfg 1.0');
+  } else if (/强情绪/u.test(mode) && /无锚点|voice\s*design/iu.test(mode)) {
+    if (cfg < 1.35 || cfg > 1.75) warn('强情绪设计建议 cfg 1.35–1.75');
+  } else if (/平叙/u.test(mode) && (cfg < 1.15 || cfg > 1.4)) warn('平叙建议 cfg 1.15–1.40');
+}
+
+export function auditVoiceTable({ markdown, samples = [] } = {}) {
+  const errors = [], warnings = [], metrics = { rows: 0, matched: 0, ids: 0 };
+  const index = indexSamples(samples, errors);
+  for (const {headers, rows} of markdownTables(typeof markdown === 'string' ? markdown : '')) {
+    const isBinding = h => /^(?:锁定母版(?:\s*[/／]\s*voice_id(?:\s*[/／]\s*实采样本)?)?|voice_id)(?:\s*[（(][^()（）]*[）)])?$/iu.test(h);
+    const binding = headers.findIndex(isBinding);
+    if (binding < 0) continue;
+    if (headers.filter(isBinding).length !== 1) {
+      warnings.push('声线绑定列不唯一，该表未核');
+      continue;
+    }
+    const strategy = headers.findIndex(h => /^(?:默认)?出声策略$/u.test(h));
+    const settings = headers.findIndex(h => /cfg\s*\/\s*temp/iu.test(h));
+    for (const {line, cells} of rows) {
+      if (cells.every(missing)) continue;
+      if (cells.length !== headers.length) { errors.push('第 ' + line + ' 行 声线表列数不匹配'); continue; }
+      metrics.rows++;
+      const warn = msg => warnings.push('第 ' + line + ' 行 ' + msg);
+      const fail = msg => errors.push('第 ' + line + ' 行 ' + msg);
+      const raw = (cells[strategy] ?? '').replace(/^\*\*(.+)\*\*$/u,'$1').trim();
+      const mode = missing(raw) ? '' : raw.split(/[，,。；;]/u)
+        .filter(s => !/禁|不|非|避免|若|如果|候选|或|待选|[\/／?？]/u.test(s)).join(' ');
+      const design = /无锚点|voice\s*design/iu.test(mode);
+      const ref = cells[binding] ?? '';
+      const id = /^voice_id\s*[:=：]\s*(.*)$/iu.exec(ref)?.[1];
+      checkSettings(cells[settings] ?? '', mode, warn);
+      if (missing(id ?? ref)) {
+        if (!design) warn('未明确母版或 voice_id');
+        continue;
+      }
+      const file = /^\[[^\]]*\]\((.+)\)$/u.exec(ref)?.[1] ?? ref;
+      const sample = id === undefined && index.get(key(file));
+      if (!sample) {
+        if (id || /^[\w-]+(?:\.breeze)?$/iu.test(ref)) {
+          metrics.ids++;
+          if ((id || /^voice_id$/iu.test(headers[binding])) && design && unbound.test(raw) && /强情绪/u.test(mode) && /单人/u.test(mode)) fail('强情绪单人无锚点设计需留空 voice_id');
+          else warn('仅有 voice_id，无法复核音频属性');
+        } else warn('未匹配母版样音，无法复核音频属性');
+        continue;
+      }
+      metrics.matched++;
+      if (sample.durationSec > maxSeconds) fail('参考音频超过 ' + maxSeconds + ' 秒');
+      if (singleUse.test(raw.replace(/\s*[（(]常驻[)）]$/u,''))) {
+        if (sample.group === true) fail('群声母版不得用于单人弹幕或固定克隆');
+        if (sample.group === undefined) warn('请确认母版为单人声源');
+      }
+      else if (sample.group && /单人弹幕|固定克隆|固定音色复刻|\.breeze/iu.test(raw)) warn('策略表述含多个条件，请复核群声用途');
+      if (sample.source === 'episode' && (sample.durationSec < 3 || sample.durationSec > 6)) warn('同集对白建议截取 3–6 秒');
+      if (sample.source === 'guide') warn('预演导轨优先级最低，请复核冻结母版与同集已验收对白');
+      if (sample.source === 'frozen' && sample.integratedLufs !== undefined &&
+          sample.integratedLufs.toFixed(1) !== '-16.0') warn('请复核单条干声目标 -16.0 LUFS');
+    }
+  }
+  if (!metrics.rows) errors.push('未找到可核验的声线绑定行');
+  return {errors, warnings, metrics};
+}

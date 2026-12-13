@@ -1,3 +1,4 @@
+import { auditModelRoute } from '../模型路由核验.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { extractCanonicalShotKey, parseEpisodeNumber } from '../连戏与批处理门禁.mjs';
@@ -5,6 +6,12 @@ import { SHA, 文件摘要 } from '../存储.mjs';
 import { iterTimelineAudioTracks, timelineCutaway } from './剪辑精修.mjs';
 import { openFilmClipSpan, parseOpenFilmDocument } from './原生工程.mjs';
 import { editorialSourceWindow, editorialText, isEditorialSha, readAdoptedEditorialHandoff } from './采用版剪辑交接.mjs';
+
+export const REVIEW_PASSES = Object.freeze({
+  silentStory: '静音看因果与动作衔接',
+  isolatedAudio: '独立 WAV 复听尾字和气口',
+  continuousPlayback: '高清连片 1× 带声核对声画',
+});
 
 const validFrames = value => editorialSourceWindow(value) && value.every(Number.isInteger);
 const contains = (outer, inner, epsilon = 0) => outer[0] <= inner[0] + epsilon && outer[1] + epsilon >= inner[1];
@@ -445,10 +452,15 @@ export function auditOpenFilmReleaseEvidence({ projDir, handoff, outputs, receip
       return { errors: [`缺少可读的独立终审回执 ${receiptFile}`], status: error.code === 'ENOENT' ? 'pending' : 'blocked', review: null };
     }
   }
+  if (receipt && Object.hasOwn(receipt, 'modelRoute')) errors.push(...auditModelRoute(receipt.modelRoute, '成片终审').errors);
   if (handoff?.status !== 'passed' || receipt?.handoffSha256 !== handoff?.digest) errors.push('终审回执未绑定当前通过的节拍、剪辑窗和采用版本');
-  if (!editorialText(receipt?.reviewedBy) || receipt.reviewedBy === signedBy || !Number.isFinite(Date.parse(receipt?.reviewedAt))
-    || receipt?.verdict !== 'PASS' || !['silentStory', 'isolatedAudio', 'continuousPlayback'].every(pass => receipt?.passes?.[pass] === true)) {
-    errors.push('独立终审须记录评审者、时间、静音因果、独立 WAV 和 1× 连续看片结论');
+  if (!editorialText(receipt?.reviewedBy) || (signedBy !== undefined && (!editorialText(signedBy) || receipt.reviewedBy.trim() === signedBy.trim()))
+    || !Number.isFinite(Date.parse(receipt?.reviewedAt))
+    || receipt?.verdict !== 'PASS') {
+    errors.push('独立终审须记录评审者、时间和通过结论');
+  }
+  for (const [key, check] of Object.entries(REVIEW_PASSES)) {
+    if (receipt?.passes?.[key] !== true) errors.push('独立终审未通过 ' + key + '，需' + check);
   }
   for (const role of ['cleanMaster', 'subMaster']) {
     if (!isEditorialSha(outputs?.[role]?.sha256) || outputs[role].sha256 !== receipt?.masters?.[role]?.sha256) {

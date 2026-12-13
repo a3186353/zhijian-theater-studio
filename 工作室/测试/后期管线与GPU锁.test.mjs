@@ -7,7 +7,6 @@ import { decompileFromFilmHtml } from '../源码/后期/起稿.mjs';
 import { buildColorConversionFilter, buildVideoScaleFilter, detectFake1080p } from '../源码/后期/标准化.mjs';
 import { wrapAssSubtitleText } from '../源码/后期/编译与分流.mjs';
 import { buildReframeFilters, buildSmoothNotchFilter, computeAutoColorMatchGrade } from '../源码/后期/剪辑精修.mjs';
-import { acquireBreezeGpuLock, releaseBreezeGpuLock } from '../本地模型/Breeze-TTS-2_研究试用/控制研究服务.mjs';
 import { 初始化 } from '../源码/项目.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -1624,6 +1623,74 @@ test('专业剪辑视频引擎：追色/微颗粒/动态微推、打击顿帧剪
   }
 });
 
+test('剪辑取用表：J 切对白随锚点提前，按源窗护尾并在画面切入前触发音乐闪避', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'openfilm-jcut-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const proj = path.join(dir, 'cut');
+  makeTestVideo(path.join(proj, 'raw/base.mp4'), { width: 320, height: 180, dur: 3, audioSr: 0 });
+  makeToneWav(path.join(proj, 'raw/music.wav'), 6, 200);
+  // 取用表示例：源声到 2.32s 结束，裁到 2.46s 留 140ms 静音。另测不同的源窗与锚点。
+  const ff = args => execFileSync(BINS.ffmpeg, ['-nostdin', '-v', 'error', ...args],
+    { env: BINS.env, windowsHide: true, maxBuffer: 2 * 1024 * 1024 });
+  ff(['-f', 'lavfi', '-i', 'sine=frequency=700:sample_rate=48000:duration=2.32',
+    '-af', 'apad=whole_dur=2.7', '-c:a', 'pcm_s16le', path.join(proj, 'raw/aud_s03.wav')]);
+  const shot = (id, duration) => ({ id, duration, mode: 'direct', silentOk: true,
+    video: { src: 'raw/base.mp4', in: 0, out: duration, muted: true } });
+  async function check(first, offsetSec, start, end, duckTrigger) {
+    const timeline = {
+      schemaVersion: '1.0', episodeId: 'EP_JCUT', fps: 24, width: 320, height: 180,
+      shots: [shot('S01', first), shot('S02', 1), shot('S03', 3)],
+      audioMix: { duckBgm: { threshold: 0.01, ratio: 8, attackMs: 10, releaseMs: 100, bgmMidCutDb: 0 } },
+      audioTracks: {
+        vo_main: [{ id: 'vo_s03', src: 'raw/aud_s03.wav', anchorShotId: 'S03', offsetSec, in: start, out: end, duckTrigger }],
+        bgm: [{ id: 'music', src: 'raw/music.wav', at: 0 }],
+      },
+    };
+    fs.writeFileSync(path.join(proj, 'timeline.json'), JSON.stringify(timeline));
+    await 编译时间线({ id: 'TEST_JCUT', dir }, { 工程: proj });
+    const plan = 读JSON(path.join(proj, '.pipeline-cache/compiled_plan.json'));
+    const cut = first + 1;
+    assert.equal(plan.solvedShots[2].at, cut);
+    const voice = plan.audioEvents.find(e => e.id === 'vo_s03');
+    assert.deepEqual([voice.section, voice.anchorShotId, voice.offsetSec, voice.in, voice.out, voice.duckTrigger],
+      ['track_vo_main', 'S03', offsetSec, start, end, duckTrigger]);
+    assert.ok(Math.abs(voice.at - cut - offsetSec) < 1e-6);
+    assert.ok(Math.abs(voice.duration - (end - start)) < 1e-6);
+    const html = fs.readFileSync(path.join(proj, 'film.html'), 'utf8');
+    const audio = html.match(/<audio id="vo_s03"[^>]*>/u)?.[0];
+    assert.ok(audio?.includes('#t=' + start.toFixed(3) + ',' + end.toFixed(3)));
+    assert.ok(audio.includes('at="' + (cut + offsetSec).toFixed(3) + '"'));
+    const audit = auditOpenFilmProjectDir(proj, { bins: BINS });
+    assert.equal(audit.状态, 'passed', audit.错误.join('\n'));
+    const tail = audit.警告.filter(w => w.includes('人声切吞尾字预警') && w.includes('vo_s03'));
+
+    // 取真实音乐分轨，避免把对白自身响度误算成音乐响度。
+    const graph = buildMasterAudioFilterGraph(plan.audioEvents, { totalDuration: plan.totalDuration,
+      audioMix: plan.audioMix, outputTarget: 'bgm_only' });
+    const pcm = ff(['-f', 'lavfi', '-t', String(plan.totalDuration), '-i', 'anullsrc=r=48000:cl=stereo',
+      ...plan.audioEvents.flatMap(e => ['-ss', String(e.in), '-to', String(e.out), '-i', path.join(proj, e.srcRel)]),
+      '-filter_complex', graph, '-map', '[aout]', '-ac', '1', '-ar', '48000', '-f', 'f32le', 'pipe:1']);
+    const rmsDb = at => {
+      const firstSample = Math.round(at * 48000);
+      let sum = 0;
+      for (let i = firstSample; i < firstSample + 3840; i++) sum += pcm.readFloatLE(4 * i) ** 2;
+      assert.ok(Number.isFinite(sum) && sum > 0, `音乐分轨 ${at}s 起的 80ms 应有有效信号`);
+      return 10 * Math.log10(sum / 3840);
+    };
+    const idle = rmsDb(cut - 0.5);
+    return { tail, before: idle - rmsDb(cut - 0.1), after: idle - rmsDb(cut + 0.2) };
+  }
+  const early = await check(1, -0.18, 0.08, 2.46, true);
+  assert.deepEqual(early.tail, []);
+  assert.ok(early.before > 4 && early.after > 4, '画面切入前音乐就应为提前对白让位');
+  const off = await check(1, -0.18, 0.08, 2.46, false);
+  assert.ok(Math.abs(off.before) < 0.1 && Math.abs(off.after) < 0.1, '显式关闭时对白轨不触发闪避');
+  const clipped = await check(1, -0.18, 0.08, 2.22, true);
+  assert.match(clipped.tail.join(), /vo_s03.*out=2\.220s.*护尾/u);
+  const onCut = await check(1.25, 0, 0.16, 2.46, true);
+  assert.ok(Math.abs(onCut.before) < 0.1 && onCut.after > 4, '改剪后零偏移应在新切点才触发闪避');
+});
+
 test('专业混音引擎：原生视频 J/L-Cut 扩音、防爆音微淡入淡出、BGM 自动侧链闪避与字幕切点吸附', async () => {
   const temp = fs.mkdtempSync(path.join(TEST_BASE, '.pro-audio-edit-'));
   try {
@@ -1948,7 +2015,13 @@ test('BreezeBlue 驻留服务持有 .gpu-render.lock 快速防撞卡与 OPENFILM
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
   const lockFile = path.join(tmp, '.gpu-render.lock');
-  acquireBreezeGpuLock(lockFile, process.pid);
+  const service = new URL('../本地模型/Breeze-TTS-2_研究试用/控制研究服务.mjs', import.meta.url);
+  const local = fs.existsSync(service) ? await import(service) : null;
+  if (local) local.acquireBreezeGpuLock(lockFile, process.pid);
+  else {
+    t.diagnostic('无本地 BreezeBlue 服务，使用驻留锁协议夹具，仅验证消费者');
+    fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, holder: 'breeze-tts-2', daemon: true, startedAt: new Date().toISOString() }));
+  }
   assert.equal(fs.existsSync(lockFile), true);
   const lockJson = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
   assert.equal(lockJson.holder, 'breeze-tts-2');
@@ -1959,7 +2032,8 @@ test('BreezeBlue 驻留服务持有 .gpu-render.lock 快速防撞卡与 OPENFILM
     /BreezeBlue.*守护进程|停服释放显存/u,
   );
 
-  releaseBreezeGpuLock(lockFile, process.pid);
+  if (local) local.releaseBreezeGpuLock(lockFile, process.pid);
+  else fs.unlinkSync(lockFile);
   assert.equal(fs.existsSync(lockFile), false);
   const ran = await withGpuSerialLock(lockFile, 'Topaz-Upscale-Test', async () => 'acquired_after_stop');
   assert.equal(ran, 'acquired_after_stop');

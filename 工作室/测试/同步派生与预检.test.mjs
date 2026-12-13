@@ -51,8 +51,8 @@ import { 登记, 保存, 精确版本, 采用版本 } from '../源码/资产.mjs
 import { 文件摘要 } from '../源码/存储.mjs';
 const OIIOII_CLI_PATH = path.join(ROOT, '工作室', '源码', '分集派生与核验.mjs');
 const STUDIO_CLI_PATH = path.join(ROOT, '工作室', '入口', '工作室.mjs');
-const PNG_1X1 = Buffer.from(
-  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGPY8h8AAmoBtHh2bkwAAAAASUVORK5CYII=',
+const PNG_300X300 = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAASwAAAEsAQAAAABRBrPYAAAAIklEQVR42u3BMQEAAADCoPVPbQo/oAAAAAAAAAAAAAAAeBkttAABAZVTBAAAAABJRU5ErkJggg==',
   'base64',
 );
 
@@ -97,7 +97,7 @@ function buildTempFixtureProject(prefix = '.同步测试-') {
   fs.mkdirSync(path.join(toonsDir, 'refs'), { recursive: true });
   fs.mkdirSync(entryDir, { recursive: true });
 
-  fs.writeFileSync(path.join(toonsDir, 'refs', 'scene.png'), PNG_1X1);
+  fs.writeFileSync(path.join(toonsDir, 'refs', 'scene.png'), PNG_300X300);
   fs.writeFileSync(path.join(toonsDir, 'refs', 'voice.wav'), makeWav(2.5));
 
   const shortPromptRaw = '雪夜独行 {{ref 1}}，低语 {{ref 2}}。';
@@ -901,7 +901,7 @@ test('双端互斥去重与分端时长/分辨率门禁（OiiOii 仅限 <20s、T
       toonsDir,
       files: [{ ep: 'ep2', title: 'EP2', file: 'short_update.json' }],
       updateExisting: true,
-      workspaceId: 'ws-test',
+      workspaceId: dr.workspaceId,
       oiioii: mockUpdOiioii,
     });
     assert.equal(defaultNoStripOut.strippedFromToonflow.strippedCount, 0);
@@ -914,7 +914,7 @@ test('双端互斥去重与分端时长/分辨率门禁（OiiOii 仅限 <20s、T
       updateExisting: true,
       stripToonflowVg: true,
       memoryCanvases: { 'short_update.json': JSON.parse(fs.readFileSync(path.join(toonsDir, 'short_update.json'), 'utf8')) },
-      workspaceId: 'ws-test',
+      workspaceId: dr.workspaceId,
       oiioii: mockUpdOiioii,
     });
     assert.equal(updOut.strippedFromToonflow.strippedCount, 1);
@@ -1225,7 +1225,7 @@ test('多项目同步规则隔离：通用清晰四视图自动拦截，剧目�
     fs.mkdirSync(refsDir, { recursive: true });
 
     const clearImgRel = 'refs/主角甲_清晰四视图.png';
-    fs.writeFileSync(path.join(toonsDir, clearImgRel), PNG_1X1);
+    fs.writeFileSync(path.join(toonsDir, clearImgRel), PNG_300X300);
     fs.writeFileSync(path.join(projDir, '配置', '同步规则.json'), JSON.stringify({
       extraLeakedMetaPatterns: ['剧目专属违禁元词'],
     }, null, 2));
@@ -1368,7 +1368,7 @@ function makeOiioiiArgWorkspace({ withPolicy = false, policyOverrides = null } =
   const toonsDir = path.join(projDir, '生产过程', '制作准备', 'Toonflow工作区');
   fs.mkdirSync(path.join(toonsDir, 'refs'), { recursive: true });
   fs.mkdirSync(path.join(toonsDir, 'OiiOii短段手点入口'), { recursive: true });
-  fs.writeFileSync(path.join(toonsDir, 'refs', 'scene.png'), PNG_1X1);
+  fs.writeFileSync(path.join(toonsDir, 'refs', 'scene.png'), PNG_300X300);
 
   const canvasObj = {
     toonflowCanvas: true,
@@ -1443,12 +1443,21 @@ test('build_oiioii_workspace 导出兼容与零 IP004 硬编码默认值验证',
   assert.equal(typeof syncMod.runNewApiVideoPreflight, 'function');
     assert.equal(typeof blindMod.导出分镜盲审包, 'function');
 
-  // IP004 的历史默认值已迁入其 配置/同步规则.json
-  const ip004Toons = path.join(ROOT, '项目', 'IP004', '生产过程', '制作准备', 'Toonflow工作区');
-  const ip004Defaults = loadProjectOiioiiDefaults(ip004Toons);
-  assert.equal(ip004Defaults.search, '前五集');
-  assert.equal(ip004Defaults.idempotencyKey, 'ip004-ep1-5-short-drafts-v2-audio');
-  assert.equal(ip004Defaults.episodeFiles.length, 5);
+  const { temp, toonsDir } = makeOiioiiArgWorkspace({ withPolicy: true });
+  try {
+    const defaults = loadProjectOiioiiDefaults(toonsDir);
+    assert.equal(defaults.search, 'NEWSHOW');
+    assert.equal(defaults.idempotencyKey, 'newshow-ep1-2-v1');
+    assert.equal(defaults.episodeFiles.length, 2);
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+  if (fs.existsSync(path.join(ROOT, '项目', 'IP004', '配置', '同步规则.json'))) {
+    const local = loadProjectOiioiiDefaults(path.join(ROOT, '项目', 'IP004', '生产过程', '制作准备', 'Toonflow工作区'));
+    assert.equal(local.search, '前五集');
+    assert.equal(local.idempotencyKey, 'ip004-ep1-5-short-drafts-v2-audio');
+    assert.equal(local.episodeFiles.length, 5);
+  }
 });
 
 test('build_oiioii_workspace 缺失参数时给出清晰中文报错（不回退 IP004 硬编码）', () => {
@@ -1664,7 +1673,8 @@ test('sync --check 联动导演体检阻断，离线验证与付费手点结论�
     });
     采用版本(ctx, { 资产编号: epAssetId, 版本号: '1.1.0', 基于版本: '1.0.0', 依据: '补齐台词并修正闭口心声' });
     const memRel = path.isAbsolute(derivedCanvasRel) ? path.relative(projDir, derivedCanvasRel).replace(/\\/g, '/') : derivedCanvasRel;
-    派生采用分集产物(ctx, { 资产: epAssetId, 纯Toonflow: true, 内存画布: memRel });
+    fs.copyFileSync(path.join(projDir, memRel), path.join(projDir, '独立回读.json'));
+    派生采用分集产物(ctx, { 资产: epAssetId, 纯Toonflow: true, 内存画布: '独立回读.json' });
   });
 
   const offlineOk = await 运行项目(tmpRoot, 'PJSYNC46', false, ctx => 同步检查(ctx, { offline: true }));
@@ -1764,7 +1774,7 @@ test('阶段资产版本锁 stageAssetRules、无头人台拦截、OiiOii 漂移
   const wsDir = path.join(projDir, '生产过程', '制作准备', 'Toonflow工作区');
   const refPng = path.join(wsDir, '03_资产', 'hero_ref.png');
   fs.mkdirSync(path.dirname(refPng), { recursive: true });
-  fs.writeFileSync(refPng, PNG_1X1);
+  fs.writeFileSync(refPng, PNG_300X300);
   const ep1ScriptRel = '制作资料/剧本/第1集/EP01_剧本.md';
   fs.mkdirSync(path.join(projDir, '制作资料', '剧本', '第1集'), { recursive: true });
   fs.writeFileSync(path.join(projDir, ep1ScriptRel), '# 第 1 集《冰缝突变》\n## 场 1｜雪原 · 日\n主角跃过冰缝裂口。\n', 'utf8');
@@ -1803,7 +1813,7 @@ test('阶段资产版本锁 stageAssetRules、无头人台拦截、OiiOii 漂移
 
   // 恢复后偷换同名参考图字节 -> 字节漂移阻断
   fs.writeFileSync(compPath, origComp, 'utf8');
-  fs.writeFileSync(refPng, Buffer.concat([PNG_1X1, Buffer.from('SWAP')]));
+  fs.writeFileSync(refPng, Buffer.concat([PNG_300X300, Buffer.from('SWAP')]));
   const swapRes = runSync(['sync', '--check', '--项目', 'PJ89', '--offline', '--集', 'EP01', '--json']);
   assert.notEqual(swapRes.status, 0);
   assert.ok(swapRes.stdout.includes('字节漂移'));
@@ -1876,4 +1886,161 @@ test('提示词策略.json 唯一参数真源、时长越界路由、交接单 1
   checkHandoffSheets({ dir }, errs, warns, passes, {});
   assert.equal(errs.length, 1);
   assert.match(errs[0], /参考音频超长.*16\.000s > 15s/u);
+});
+
+function makeGuardFixture(t) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tf-write-guard-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const diskPath = path.join(tmp, 'canvas.json');
+  const canvas = { nodes: [{ id: 'v', type: 'remote-videoGenerationNode', data: { prompt: 'AB' } }], edges: [] };
+  fs.writeFileSync(diskPath, JSON.stringify(canvas));
+  const run = (overrides = {}, expectedDiskSha256) => guardToonflowMcpWrite({
+    diskPath, expectedDiskSha256, target: { file: 'canvas.json' },
+    mcpCall: async (_method, { name, arguments: { args } }) => {
+      const fallback = name === 'getCanvasEdges' ? { edges: canvas.edges } : { nodes: canvas.nodes };
+      return overrides[name] ? overrides[name](args, fallback) : fallback;
+    },
+  });
+  return { diskPath, canvas, run };
+}
+
+test('Toonflow 写前协议拒绝任一阶段残页、缺字段和未处理的截断', async t => {
+  const { run } = makeGuardFixture(t);
+  for (const name of ['findCanvasNodes', 'getCanvasNodes', 'getCanvasEdges']) {
+    for (const badPage of [{ hasMore: true }, { hasMore: true, nextCursor: ' ' }, { truncated: true }]) {
+      const res = await run({ [name]: (_, data) => ({ ...data, ...badPage }) });
+      assert.equal(res.允许写入, false, name + JSON.stringify(badPage));
+      assert.match(res.提示, new RegExp(name));
+    }
+  }
+  assert.equal((await run({ getCanvasEdges: () => ({}) })).允许写入, false);
+  const twoPages = (args, data) => args.cursor === 'last' ? data
+    : { [Object.keys(data)[0]]: [], hasMore: true, nextCursor: 'last' };
+  assert.equal((await run({ findCanvasNodes: twoPages, getCanvasNodes: twoPages, getCanvasEdges: twoPages })).允许写入, true);
+});
+
+test('Toonflow 写前协议核对发现集与每批回读的节点 ID', async t => {
+  const { run } = makeGuardFixture(t);
+  for (const ids of [['v', 'lost'], ['v', 'v'], ['v', ''], ['wrong']]) {
+    const res = await run({ findCanvasNodes: () => ({ nodes: ids.map(id => ({ id })) }) });
+    assert.equal(res.允许写入, false, JSON.stringify(ids));
+  }
+  const { diskPath, canvas, run: runBatch } = makeGuardFixture(t);
+  canvas.nodes = Array.from({ length: 21 }, (_, i) => ({ id: String(i) }));
+  fs.writeFileSync(diskPath, JSON.stringify(canvas));
+  // 跨批互换节点后整图仍然相同，分批应单独拒绝。
+  const res = await runBatch({ getCanvasNodes: ({ nodeIds }) => ({
+    nodes: nodeIds.map(id => canvas.nodes[id === '0' ? 20 : id === '20' ? 0 : id]),
+  }) });
+  assert.equal(res.允许写入, false);
+});
+
+test('Toonflow 写前协议禁止截断字段续读挪用别的节点或路径', async t => {
+  const { canvas, run } = makeGuardFixture(t);
+  const read = tail => run({ getCanvasNodes: ({ path }) => ({ nodes: path ? [tail] : [{
+    ...canvas.nodes[0], data: { prompt: 'A' }, truncated: [{ path: ['data', 'prompt'], nextOffset: 1, total: 2 }],
+  }] }) });
+  const ok = { id: 'v', path: ['data', 'prompt'], value: 'B' };
+  assert.equal((await read(ok)).允许写入, true);
+  assert.equal((await read({ ...ok, id: 'other' })).允许写入, false);
+  assert.equal((await read({ ...ok, path: ['data', 'other'] })).允许写入, false);
+});
+
+test('Toonflow 写前协议在首次 MCP 调用前固定原始字节基线', async t => {
+  const { diskPath, canvas, run } = makeGuardFixture(t);
+  const initial = 文件摘要(diskPath).sha256;
+  const drift = await run({ findCanvasNodes: (_, data) => {
+    fs.writeFileSync(diskPath, JSON.stringify(canvas, null, 2));
+    return data;
+  } });
+  assert.equal(drift.允许写入, false);
+  assert.equal(drift.expectedDiskSha256, initial);
+  assert.notEqual(drift.diskFileSha256, initial);
+  const stale = await run({ findCanvasNodes: () => assert.fail('基线过期仍访问 MCP') }, initial);
+  assert.equal(stale.允许写入, false);
+  assert.equal((await run()).允许写入, true);
+});
+
+test('Toonflow 写前协议禁止用 A 的摘要给读取期间短暂出现的 B 放行', t => {
+  const { diskPath, canvas } = makeGuardFixture(t);
+  const initial = 文件摘要(diskPath).sha256;
+  const transient = { ...canvas, nodes: [{ id: 'transient' }] };
+  const read = fs.readFileSync;
+  t.mock.method(fs, 'readFileSync', (file, encoding) => {
+    if (file !== diskPath) return read(file, encoding);
+    const bytes = Buffer.from(JSON.stringify(transient));
+    return encoding ? bytes.toString(encoding) : bytes;
+  });
+  const res = checkToonflowWriteGuard({ diskPath, memoryCanvas: transient, expectedDiskSha256: initial });
+  assert.equal(res.允许写入, false);
+});
+
+test('Toonflow 写前协议保留隐式及部分显式的引用槽序，兼容有效的完整显式顺序', t => {
+  const { diskPath, canvas } = makeGuardFixture(t);
+  const vg = canvas.nodes[0];
+  for (const id of ['a', 'b', 'c']) {
+    canvas.nodes.push({ id });
+    canvas.edges.push({ id: 'e-' + id, source: id, sourceHandle: 'image', target: 'v', targetHandle: 'in' });
+  }
+  const reversed = canvas.edges.toReversed();
+  for (const order of [[], ['a'], [{ source: 'b' }, encodeURIComponent('["c","image"]'), 'a']]) {
+    vg.data.referenceOrder = { in: order };
+    fs.writeFileSync(diskPath, JSON.stringify(canvas));
+    const memoryCanvas = { nodes: canvas.nodes.toReversed(), edges: reversed };
+    const same = order.length === 3;
+    const slots = edges => orderIncomingEdges(vg, edges).map(e => e.source);
+    assert.equal(slots(canvas.edges).join(), same ? 'b,c,a' : 'a,b,c');
+    assert.equal(slots(reversed).join(), same ? 'b,c,a' : order.length ? 'a,c,b' : 'c,b,a');
+    assert.equal(canonicalCanvasHash(canvas).sha256 === canonicalCanvasHash(memoryCanvas).sha256, same);
+    assert.equal(checkToonflowWriteGuard({ diskPath, memoryCanvas }).允许写入, same);
+  }
+});
+
+test('Toonflow 写前协议 CLI 拒绝磁盘画布自身和硬链接，允许独立副本', t => {
+  const { diskPath } = makeGuardFixture(t);
+  const cli = path.join(ROOT, '工作室', '源码', 'Toonflow写前校验.mjs');
+  const invoke = (memoryPath, ...options) => spawnSync(process.execPath, [cli, '--磁盘', diskPath, '--内存', memoryPath, ...options], {
+    encoding: 'utf8', windowsHide: true,
+  });
+  const alias = diskPath + '.link';
+  fs.linkSync(diskPath, alias);
+  for (const file of [diskPath, alias]) {
+    const outcome = invoke(file);
+    assert.equal(outcome.status, 1);
+    assert.match(outcome.stdout + outcome.stderr, /独立/);
+  }
+  const copy = diskPath + '.copy';
+  fs.copyFileSync(diskPath, copy);
+  assert.equal(invoke(copy).status, 0);
+  assert.equal(invoke(copy, '--基线', 文件摘要(diskPath).sha256).status, 0);
+  assert.equal(invoke(copy, '--基线', '0'.repeat(64)).status, 1);
+  assert.equal(invoke(copy, '--基线').status, 2);
+});
+
+test('Toonflow 写前协议拒绝静态读回数量矛盾、无效分页标记和缺页', t => {
+  const { diskPath, canvas } = makeGuardFixture(t);
+  const check = extra => checkToonflowWriteGuard({diskPath, memoryCanvas:{...canvas,...extra}}).允许写入;
+  assert.equal(check({totalNodes:1,totalEdges:0,hasMore:false}),true);
+  assert.equal(check({}),true);
+  for (const data of [{totalNodes:2},{totalEdges:1},{totalNodes:'1'},{totalEdges:-1},
+    {hasMore:0},{hasMore:true},{nextCursor:'more'}]) {
+    assert.equal(check(data),false,JSON.stringify(data));
+  }
+});
+
+test('Toonflow 写前协议核对声明总数、画布身份与跨页修订号', async t => {
+  const { run } = makeGuardFixture(t);
+  const page = extra => (_, data) => ({ ...data, canvasId: 'canvas.json', revision: 1, ...extra });
+  const valid = {
+    findCanvasNodes: page({ totalNodes: 1 }), getCanvasNodes: page({}), getCanvasEdges: page({ totalEdges: 0 }),
+  };
+  assert.equal((await run(valid)).允许写入, true);
+  for (const change of [
+    { findCanvasNodes: page({ totalNodes: 2 }) }, { getCanvasEdges: page({ totalEdges: 1 }) },
+    { getCanvasNodes: page({ revision: 2 }) }, { getCanvasEdges: page({ canvasId: 'other.json' }) },
+    { findCanvasNodes: (args, data) => args.cursor ? page({ revision: 2 })(args, data)
+      : { nodes: [], revision: 1, hasMore: true, nextCursor: 'second' } },
+  ]) {
+    assert.equal((await run({ ...valid, ...change })).允许写入, false);
+  }
 });

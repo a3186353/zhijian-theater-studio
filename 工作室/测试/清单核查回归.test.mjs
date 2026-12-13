@@ -176,7 +176,8 @@ test('清单02：缺定稿剧本时，分镜质检、离线同步与在线同步
       },
     });
     采用版本(ctx, { 资产编号: epId, 版本号: '1.1.0', 基于版本: '1.0.0', 依据: '补绑剧本' });
-    派生采用分集产物(ctx, { 资产: epId, 纯Toonflow: true, 内存画布: canvasRel });
+    fs.copyFileSync(path.join(ctx.dir, canvasRel), path.join(ctx.dir, '独立回读.json'));
+    派生采用分集产物(ctx, { 资产: epId, 纯Toonflow: true, 内存画布: '独立回读.json' });
   });
 
   assert.equal(runCli(tmpRoot, ['质检', '分镜工程', '--项目', 'CHK02', '--资产', epId, '--json']).status, 0);
@@ -278,7 +279,8 @@ test('清单03：20 句定稿漏拍 1 句（95%）必须逐句硬阻断并在同
       },
     });
     采用版本(ctx, { 资产编号: epId, 版本号: '1.1.0', 基于版本: '1.0.0', 依据: '补全20句' });
-    派生采用分集产物(ctx, { 资产: epId, 纯Toonflow: true, 内存画布: canvasRel });
+    fs.copyFileSync(path.join(ctx.dir, canvasRel), path.join(ctx.dir, '独立回读.json'));
+    派生采用分集产物(ctx, { 资产: epId, 纯Toonflow: true, 内存画布: '独立回读.json' });
   });
   assert.equal(runCli(tmpRoot, ['sync', '--check', '--offline', '--项目', 'CHK03', '--json']).status, 0);
 });
@@ -475,12 +477,28 @@ test('清单16与17：看片回执强制卡静态能力与全量源片哈希，�
   const manifestPath = path.join(projDir, packStatic.附件清单);
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
 
+  const draft = JSON.parse(execFileSync(process.execPath, [
+    fileURLToPath(new URL('../入口/专项预检.mjs', import.meta.url)), '--起草',
+  ], { input: JSON.stringify({ id:'static', 专项:'审片', manifest }), encoding:'utf8', windowsHide:true }));
+  assert.equal(draft.状态, 'draft');
+  assert.equal(draft.草稿.base_sha256, manifest.baseSha256);
+  assert.deepEqual(draft.草稿.items.map(v => v.clip_id), manifest.batches[0].clips);
+  assert.equal(draft.草稿.items[0].tier, null);
+  assert.ok(!JSON.stringify(draft).includes(projDir));
+  assert.deepEqual(Object.keys(draft.草稿.items[0].checks), manifest.requiredChecks);
+
   const writeReceipt = (name, payload) => {
     const p = path.join(projDir, '生产过程', '制作准备', '盲审包', 'static_pack', name);
     fs.writeFileSync(p, `<<<MEDIA_AUDIT_JSON>>>\n${JSON.stringify({ base_sha256: manifest.baseSha256, ...payload }, null, 2)}\n<<<END_MEDIA_AUDIT_JSON>>>\n`, 'utf8');
     return p;
   };
 
+  const contract = fs.readFileSync(manifest.promptFile, 'utf8').split('\n').find(line => line.startsWith('{"verdict":'));
+  assert.deepEqual(JSON.parse(contract).requiredChecks, manifest.requiredChecks);
+  assert.match(JSON.parse(contract).optionalEvidence.review_handoff.audio_guard,/气口/u);
+  assert.match(JSON.parse(contract).optionalEvidence.review_handoff.repair_area,/局修区域/u);
+  assert.ok(JSON.parse(contract).optionalRepair.reroll_scope.includes('local'));
+  assert.equal(JSON.parse(contract).verdict.includes('PASS'), false);
   // 静帧包硬签 PASS -> 拦截
   const passStatic = writeReceipt('r_pass.md', {
     verdict: 'PASS',
@@ -505,10 +523,15 @@ test('清单16与17：看片回执强制卡静态能力与全量源片哈希，�
   });
   assert.throws(() => 解析看片回执({ id: 'CHK16', dir: projDir }, { 回执: lipObjClaim }), /能力越权拦截/);
 
+  const incomplete = writeReceipt('r_incomplete.md', {
+    verdict: 'PROVISIONAL',
+    items: [{ clip_id: 'S01.mp4', tier: '1_keep', checks: { lip_sync_os: 'warn' } }],
+  });
+  assert.throws(() => 解析看片回执({ id: 'CHK16', dir: projDir }, { 回执: incomplete }), /检查项缺失/);
   // 合法静帧初筛 PROVISIONAL（lip_sync_os=warn）-> 正常收单
   const okStatic = writeReceipt('r_ok.md', {
     verdict: 'PROVISIONAL',
-    items: [{ clip_id: 'S01.mp4', tier: '1_keep', summary: '静帧造型清晰，待核听音频', checks: { face_outfit_prop: 'pass', lip_sync_os: 'warn' } }],
+    items: [{ clip_id: 'S01.mp4', tier: '1_keep', summary: '静帧造型清晰，待核听音频', checks: { ...Object.fromEntries(manifest.requiredChecks.map(key => [key, 'unverified'])), face_outfit_prop: 'pass', lip_sync_os: 'warn' } }],
   });
   assert.equal(解析看片回执({ id: 'CHK16', dir: projDir }, { 回执: okStatic }).状态, 'ok');
 

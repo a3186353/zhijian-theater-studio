@@ -1,0 +1,383 @@
+#!/usr/bin/env node
+import { createInterface } from 'node:readline';
+import { once } from 'node:events';
+import { basename, dirname, join, resolve } from 'node:path';
+import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { buildSlotMappings } from '../源码/分集派生与核验.mjs';
+import { parseScreenplayMarkdown } from '../源码/剧本解析.mjs';
+import { auditScreenplayQuality, draftScreenplayHandoff } from '../源码/剧本体检.mjs';
+import { auditBoundImageRefs, checkArtPrompt, checkArtBoard, imageReadiness, imageTooLarge } from '../源码/制作送模四视图.mjs';
+import { imageHeader, mimeFromPath } from '../源码/同步检查.mjs';
+import { analyzeShotDirectingRisks, auditSequenceDirecting, reconcileScriptWithStoryboard } from '../源码/导演体检.mjs';
+import { REVIEW_PASSES } from '../源码/后期/剪辑交接.mjs';
+import { mediaReviewContract, parseMediaAuditReply } from '../源码/盲审打包与回填.mjs';
+import { handoffFields, handoffNotes } from '../源码/审片交接核验.mjs';
+import { auditTimelineFilterAndSpeedHazards, collectSubtitleWarnings } from '../源码/OpenFilm体检.mjs';
+import { auditDirectorSheet } from '../源码/导演表核验.mjs';
+import { auditVoiceTable } from '../源码/声线核验.mjs';
+import { auditProductionCost } from '../源码/制片成本核验.mjs';
+import { auditCharacterCard } from '../源码/角色卡核验.mjs';
+import { auditChapterIndex } from '../源码/索引卡核验.mjs';
+import { auditWorldStages, auditPropLedger } from '../源码/台账核验.mjs';
+import { auditReuseIndex } from '../源码/原片索引核验.mjs';
+
+const cardChecks = { 角色卡:auditCharacterCard, 逐章索引:auditChapterIndex, 世界观:auditWorldStages, 道具台账:auditPropLedger, 原片索引:auditReuseIndex,
+  导演表:auditDirectorSheet, 声线表:auditVoiceTable, 制片成本:auditProductionCost };
+const requireInput = (ok, message) => { if (!ok) throw Error(message); };
+const hasText = x => typeof x === 'string' && x.trim();
+const nonempty = x => Array.isArray(x) && x.length;
+const finiteTime = x => Number.isFinite(x) && x >= 0;
+
+function checkHappyWanRefTags({ channel, seg, refs }, errors) {
+  if (channel !== 'oiioii_happywan' || !refs?.length) return;
+  const slots = buildSlotMappings(refs.map(({mediaType}) => ({
+    mediaType: ['image','audio','video'].includes(mediaType) ? mediaType : 'text',
+  })));
+  const seen = new Map();
+  for (const [i, { mediaType, tag }] of refs.entries()) {
+    if (slots[i].perTypeIndex == null) continue;
+    const expected = slots[i].oiioiiTag;
+    const match = typeof tag === 'string' && tag.normalize('NFKC').trim().match(/^@(图片|音频|视频)\s*(\d+)$/u);
+    if (!match) continue;
+    const slot = '@' + match[1] + Number(match[2]);
+    const where = '[参考实绑] ' + seg + ' 附件' + (i + 1);
+    if (seen.has(slot)) errors.push(where + ' 重复声明 ' + slot + '（附件' + seen.get(slot) + ' 已声明）');
+    else seen.set(slot, i + 1);
+    if (slot !== expected) errors.push(where + ' 标签 ' + tag.trim() + ' 与 ' + mediaType + ' 实绑顺序不符，应为 ' + expected);
+  }
+}
+
+function screenplayContract() {
+  const line = mode => '**〈人物〉〔' + mode + '〕**　〈原话〉';
+  const block = [
+    '# 〈集名〉', '## 场 1｜〈地点 · 时间〉', '> **戏眼**：〈这一场的转折〉',
+    '〈开场动作〉', line('开口'), line('闭口 OS'), '[动作默演 2 秒] 〈动作〉',
+    '> **后期公播弹幕层**：', '> - 有声：〈网友〉「〈原话〉」', '> - 无声滚动：〈网友〉「〈原文〉」',
+    '## 集末状态', '- 〈道具与去向〉', '## 原著逐段对照',
+    '| 行号 | 原著要点 | 处理 | 理由 |', '| --- | --- | --- | --- |', '| L1 | 〈情节〉 | 保留 | 〈理由〉 |',
+  ];
+  return { 分场格式: block.join('\n') };
+}
+
+// 逐条只读预检，不载入真实项目、发送附件、签发通过或替代付费门禁。
+export function inspectDraft(r, imageDir = null) {
+  const errors = [], warnings = [];
+  let metrics;
+  switch (r.专项) {
+    case '编剧': {
+      requireInput(hasText(r.script), '缺少 script 分场正文');
+      const report = auditScreenplayQuality(r.script, {
+        targetSec:r.targetSec, syncPolicy:r.syncPolicy, finalDraft:r.finalDraft, adaptations:r.adaptations,
+      });
+      errors.push(...report.错误);
+      warnings.push(...report.警告);
+      if (r.targetSec == null && !r.finalDraft) warnings.push('未指定 targetSec，未核目标时长');
+      metrics = report.指标;
+      break;
+    }
+    case '美术': {
+      let images = r.images;
+      if (images === undefined && imageDir && basename(imageDir) === '画风基准') {
+        requireInput(!fs.lstatSync(imageDir).isSymbolicLink() && fs.realpathSync(imageDir) === resolve(imageDir), '画风基准目录不可经链接遍历');
+        // 显式传入画风基准目录且未指定单图时才查全目录，不递归、不读取链接。
+        const entries = fs.readdirSync(imageDir, { withFileTypes:true });
+        if (entries.some(e => e.isFile() && /\.(?:webp|avif|gif|bmp|tiff?|heic)$/iu.test(e.name))) {
+          warnings.push('画风基准另有未核格式，数量和尺寸只统计 PNG/JPEG。');
+        }
+        images = entries
+          .filter(entry => entry.isFile() && /\.(?:png|jpe?g)$/iu.test(entry.name))
+          .map(({ name }) => ({ name }));
+        requireInput(images.length >= 1 && images.length <= 3, '画风基准目录需 1–3 张 PNG/JPEG，实有 ' + images.length + ' 张');
+        warnings.push('画风基准请目检无字、无黑框及本剧画风。');
+      }
+      if (imageDir) imageDir = fs.realpathSync(imageDir);
+      requireInput(nonempty(images) || (Array.isArray(images) && r.role === '立项首图' && hasText(r.prompt)
+        && typeof r.ownerTag === 'string' && /^[A-Z][A-Z0-9_-]{1,39}-(?:CHAR|GRP)-\d+(?:@\d+(?:\.\d+){0,2})?$/u.test(r.ownerTag)), '缺少 images 送模图片');
+      if (r.prompt !== undefined) requireInput(hasText(r.prompt), '生图 prompt 需非空文本');
+      checkArtPrompt({ ...r, images }, errors, warnings);
+      metrics = images.map(image => {
+        const { name, base64, mime } = image;
+        requireInput(hasText(name), '图片缺少 name');
+        let bytes;
+        if (imageDir && base64 === undefined) {
+          requireInput(name === basename(name) && !/[\\/:]/u.test(name) && /\.(?:png|jpe?g)$/iu.test(name), '需图片目录内的单一文件名');
+          const abs = fs.realpathSync(join(imageDir, name));
+          requireInput(dirname(abs) === imageDir, '图片不在指定目录内');
+          const stat = fs.statSync(abs);
+          requireInput(stat.isFile() && !imageTooLarge(stat.size), '需要小于 10 MiB 的图片文件');
+          bytes = fs.readFileSync(abs);
+        } else {
+          requireInput(hasText(base64), '图片需 base64 原始字节或显式 --图片目录');
+          bytes = Buffer.from(base64, 'base64');
+          requireInput(bytes.toString('base64') === base64, name + ' 图片编码无效');
+        }
+        const header = imageHeader(bytes);
+        if (!header || mimeFromPath(name) !== header.type || (mime && mime !== header.type)) {
+          errors.push(name + ' 仅支持扩展名和内容一致的 PNG/JPEG');
+          return { name, bytes: bytes.length };
+        }
+        const status = imageReadiness(header.width, header.height, bytes.length);
+        if (imageTooLarge(bytes.length)) errors.push(name + ' 须小于 10 MiB');
+        if (status.belowMinDim300) errors.push(name + ' 短边不足 300px');
+        else if (status.belowPreferred768) warnings.push(name + ' 短边小于推荐的 768px');
+        if (!status.belowMinDim300) checkArtBoard(image, bytes, header, warnings);
+        return { name, bytes: bytes.length, ...header, ...status };
+      });
+      break;
+    }
+    case '导演': {
+      requireInput(nonempty(r.items), '缺少 items 分镜');
+      for (const item of r.items) {
+        requireInput(hasText(item.seg) && hasText(item.prompt) && Number.isFinite(item.duration) && item.duration > 0, '分镜需 seg、prompt、duration');
+        requireInput(item.refs == null || (Array.isArray(item.refs) && item.refs.every(ref => ref && typeof ref === 'object' && !('absPath' in ref))), 'refs 只接收引用元数据，文件请用正式分镜工程核验');
+        checkHappyWanRefTags(item, errors);
+      }
+      const shots = r.items.map(item => analyzeShotDirectingRisks(item, {
+        syncPolicy: r.syncPolicy, explicitEmptyRefs: Array.isArray(item.refs) && item.refs.length === 0,
+      }));
+      const seq = auditSequenceDirecting(shots, r.items);
+      for (const result of [...shots, seq, auditBoundImageRefs(r.items)]) {
+        errors.push(...result.errors);
+        warnings.push(...result.warnings);
+      }
+      metrics = { shots: shots.length, ...seq.metrics };
+      if (hasText(r.script)) {
+        const parsed = parseScreenplayMarkdown(r.script, { syncPolicy: r.syncPolicy });
+        if (!parsed.scenes.length) errors.push('无有效场次，无法核验台词');
+        for (const d of parsed.danmakuIntrusionLines) errors.push('L' + d.lineNo + ' 弹幕混入正场');
+        if (!parsed.scenes.length || parsed.danmakuIntrusionLines.length) break;
+        const match = reconcileScriptWithStoryboard(r.script, r.items, r.syncPolicy, parsed);
+        metrics.coveragePct = match.coveragePct;
+        metrics.missingLines = match.missingDialogues.map(d => d.lineNo);
+        errors.push(...match.secrecyErrors, ...match.voiceBindingErrors);
+        warnings.push(...match.voiceBindingWarnings, ...match.modeSwitchWarnings);
+        for (const v of match.speakerMismatchHints) errors.push('L' + v.lineNo + ' ' + v.seg + ' 说话人应为 ' + v.expectedSpeaker);
+        if (match.missingCount) warnings.push('待核销台词 ' + match.missingCount + ' 句，行号 ' + metrics.missingLines.join('、'));
+      } else warnings.push('未提供 script，未核台词覆盖');
+      break;
+    }
+    case '剪辑': {
+      const tl = r.timeline;
+      requireInput(nonempty(tl?.shots) && tl.shots.every(sh => hasText(sh?.id) && hasText(sh.video?.src)), '缺少 timeline.shots 的镜号或视频来源');
+      const cuts = r.videoTimeline ?? [];
+      const validCuts = Array.isArray(cuts) && cuts.every(s => hasText(s?.id) && finiteTime(s.start));
+      const cueById = validCuts ? new Map(cuts.map(c => [c.id, c])) : null;
+      const uniqueCuts = validCuts && cueById.size === cuts.length;
+      if (!uniqueCuts) warnings.push('切点无效或重复，未核成片锚点秒数');
+      warnings.push(...auditTimelineFilterAndSpeedHazards(tl, { cueById: uniqueCuts ? cueById : undefined }));
+      const subs = tl.subtitles ?? [];
+      requireInput(Array.isArray(subs), 'subtitles 须为数组');
+      if (subs.length) {
+        requireInput(Number.isFinite(tl.fps) && tl.fps > 0, '字幕检查需要有效 fps');
+        requireInput(subs.every((s, i) => finiteTime(s.start) && Number.isFinite(s.end) && s.end > s.start
+          && hasText(s.text) && (!i || s.start >= subs[i - 1].start)), '字幕起止时间、顺序或内容无效');
+        requireInput(validCuts, 'videoTimeline 切点无效');
+        warnings.push(...collectSubtitleWarnings(subs, { videoTimeline: cuts, transitionShotIds: new Set(r.transitionShotIds), fps: tl.fps }));
+        if (!cuts.length && tl.shots.length > 1) warnings.push('未提供 videoTimeline，未核跨镜字幕');
+      }
+      metrics = { shots: tl.shots.length, subtitles: subs.length };
+      break;
+    }
+    case '审片': {
+      requireInput(hasText(r.reply) && nonempty(r.clips) && typeof r.sha256 === 'string' && /^[a-f0-9]{64}$/iu.test(r.sha256), '需要 reply、clips 和完整 sha256');
+      const ids = r.clips.map(c => c.clipId);
+      requireInput(new Set(ids).size === ids.length && r.clips.every(c => hasText(c.clipId)
+        && Number.isFinite(c.videoDurationSec) && c.videoDurationSec > 0), '片段标识重复或画面时长无效');
+      const parsed = parseMediaAuditReply(r.reply, {
+        requireChecks: true, expectedClipIds: ids, expectedBaseSha256: r.sha256, expectedBaseVersion: r.baseVersion,
+        inspectedCapabilities: r.inspectedCapabilities,
+        clipDurationSecMap: Object.fromEntries(r.clips.map(c => [c.clipId, c.videoDurationSec])),
+      });
+      if (parsed.skipped) errors.push('缺少有效回执，转人工复核');
+      for (const item of parsed.items) {
+        for (const note of handoffNotes(item).warnings) warnings.push(item.clip_id + ' ' + note);
+      }
+      metrics = { clips: parsed.items.length, verdict: parsed.verdict, tiers: parsed.items.map(v => v.tier) };
+      if (parsed.verdict === 'REVISE' || parsed.verdict === 'REJECT') warnings.push('原回执要求返修或退回');
+      break;
+    }
+    default: {
+      requireInput(hasText(r.专项) && Object.hasOwn(cardChecks,r.专项), '专项须为编剧、美术、导演、剪辑、审片或已登记卡片');
+      requireInput(hasText(r.markdown), '缺少卡片 markdown 正文');
+      const report = cardChecks[r.专项](r);
+      errors.push(...report.errors);
+      warnings.push(...report.warnings);
+      metrics = report.metrics;
+    }
+  }
+  const result = { 状态: errors.length ? 'blocked' : 'prechecked', 错误: errors, 警告: warnings, 指标: metrics };
+  if (r.专项 === '编剧' && r.syncPolicy?.requireSourceMap === true
+    && (!/\|\s*行号\s*\|\s*原著要点\s*\|\s*处理\s*\|\s*理由\s*\|/u.test(r.script)
+      || [...warnings, ...errors].some(s => /原著对照|交接待补|默演未计时|弹幕混入|无有效场次|缺集末状态/u.test(s)))) {
+    result.契约 = screenplayContract();
+  }
+  return result;
+}
+
+const samples = {
+  导演表: () => ({markdown:'| 段号 | 观众看谁 | 必须看见什么变化 | 交给下一镜什么 | 机位·声源·参考取舍 |\n| --- | --- | --- | --- | --- |\n| S01 | 小汐 | 她伸掌护住票心 | 右手停在票角 | 固定近景，画内开口 |'}),
+  声线表: () => ({markdown:'| 角色 / 声域 | 默认出声策略 | 锁定母版 / voice_id | 推荐 cfg / temp |\n|---|---|---|---|\n| 小汐 | 视频原生直出 | 小汐.wav | 1.35 / 0.72 |',
+    samples:[{file:'小汐.wav',durationSec:4,source:'frozen',integratedLufs:-16,group:false}]}),
+  制片成本: () => ({markdown:'| 批次 / 集数 | 通道与计费口径 | 开工前余额 | 在途 + 本批预计上界 | 完工后实测余额 | 实耗积分 | 成片有效秒数 | 每有效秒成本 / 重抽率 |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| EP01 | HappyWan 按秒 | 1000 | 50 + 120 | 900 | 100 | 20 | 5 pts/s · 重抽 10% |'}),
+  角色卡: () => ({markdown:'---\nasset_id: PJ901-CHAR-001\nname: 小汐\naliases: []\nfirst_chapter: 1\n---\n| 字段 | 内容 |\n| --- | --- |\n| 身份定位 | 第1章 L1，渡口乘客 |\n| 可检查底线 | 场1，护住票心 |'}),
+  逐章索引: () => ({
+    markdown:'### 第1章 渡口（L2–L3）\n- **核心事件**：她回到渡口。\n- **原著必保金句与亮点反应**：『明天见。』(L3)',
+    totalChapters:1, chapters:[{chapter:1,startLine:2,lines:['第一章 渡口','明天见。']}],
+  }),
+  世界观: () => ({markdown:'| 起始章 | 生效规则与限制 |\n| --- | --- |\n| 第1章 | 凭票登船。 |'}),
+  道具台账: () => ({
+    markdown:'| 编号 | 名称 | 首次出现章 | 视觉参考与资产号 | 材质 | 持有人 |\n| --- | --- | --- | --- | --- | --- |\n| PROP-001 | 蓝鲸船票 | 第1章 | PJ901-PROP-001 | 纸 | 小汐 |',
+    items:[{seg:'S01',props:['PROP-001']},{seg:'S02',props:[{id:'PROP-001',core:true,inStartFrame:false}],
+      refs:[{mediaType:'image',asset_id:'PJ901-PROP-001',version:'1.0.0',file:'蓝鲸船票.png'}]}],
+  }),
+  原片索引: () => ({markdown:'| 编号 / 文件名 | 画面内容与可用区间 #t=in,out |\n| --- | --- |\n| A.mov | #t=0.4,6.4 |',
+    clips:[{clipId:'A.mov', videoDurationSec:6.4}]}),
+  编剧: () => ({ script: screenplayContract().分场格式, targetSec: 8, syncPolicy: { requireSourceMap: true } }),
+  美术: () => ({
+    images: [{ name: '蓝鲸船票.png' }],
+    argv: ['--图片目录', '工作室/示例/留一点海/参考/PJ901-PROP-001/1.0.0'],
+  }),
+  导演: () => ({
+    script: '## 场 1\n**小汐〔开口〕**　等等。',
+    items: [{ seg: 'S01', channel: 'oiioii_happywan', duration: 4,
+      prompt: '4 秒，16:9，1080p。\n固定中近景。@图片1 小汐右手接住船票。第1秒，画面左侧亮起 @图片2 登船卡，倒计时跳到零，第3秒熄灭。小汐抬头，以 @音频1 [画内开口]：“等等。”\nLocked-off tripod shot, no cuts.',
+      hud: { fields: ['倒计时'], start: 1, end: 3 },
+      refs: [{ mediaType: 'image', tag: '@图片1' }, { mediaType: 'image', tag: '@图片2' },
+        { mediaType: 'audio', tag: '@音频1' }] }],
+  }),
+  剪辑: () => ({ timeline: {
+    fps: 24, shots: [{ id: 'S01', video: { src: 's01.mp4', in: 0.25, out: 4.25, speed: 1, muted: false } }],
+    subtitles: [{ start: 3, end: 4, text: '等等。' }],
+    audioMix: { silenceDrops: [{ anchorShotId: 'S01', offsetSec: 2.6, duration: 0.4, tracks: ['bgm'] }] },
+  } }),
+  审片: () => {
+    const contract = mediaReviewContract({}, { repair:true, evidence:true });
+    const sha256 = '0'.repeat(64);
+    const clipId = 'S01';
+    const checks = pendingChecks();
+    const reply = { verdict: contract.verdict[0], base_sha256: sha256,
+      items: [{ clip_id: clipId, tier: contract.tier[0], checks }] };
+    return { sha256, optionalRepair:contract.optionalRepair, optionalEvidence:contract.optionalEvidence, clips: [{ clipId, videoDurationSec: 4 }],
+      reply: '<<<MEDIA_AUDIT_JSON>>>' + JSON.stringify(reply) + '<<<END_MEDIA_AUDIT_JSON>>>' };
+  },
+};
+
+const validClipName = id => hasText(id) && id === id.trim() && !/[\\/:<>"|?*\x00-\x1f]/u.test(id) && !/^\.+$/u.test(id);
+
+function draftReview(r) {
+  const allowed = r.manifest ? ['manifest', 'batch'] : ['sha256', 'clips', 'baseVersion'];
+  requireInput(Object.keys(r).every(k => ['id', '专项', ...allowed].includes(k)), '起草只接收空白批次，不覆盖回执或已有判断');
+  let { clips, sha256, baseVersion } = r;
+  if (r.manifest) {
+    const m = r.manifest;
+    const keys = mediaReviewContract().requiredChecks;
+    requireInput(Array.isArray(m.requiredChecks) && m.requiredChecks.length === keys.length
+      && keys.every(k => m.requiredChecks.includes(k)), '送审清单检查项不匹配');
+    requireInput(nonempty(m.batches), '清单没有发送批次');
+    const selected = r.batch === undefined && m.batches.length === 1 ? m.batches[0].batch : r.batch;
+    const diverted = m.localDivertedClips ?? [];
+    requireInput(Array.isArray(diverted) && diverted.every(validClipName), '本机分流清单无效');
+    const numbers = new Set(), all = [...diverted];
+    for (const b of m.batches) {
+      requireInput(Number.isSafeInteger(b.batch) && b.batch > 0 && !numbers.has(b.batch) && nonempty(b.clips), '批次重复或无效');
+      numbers.add(b.batch);
+      for (const id of b.clips) {
+        requireInput(validClipName(id), '片段名称无效');
+        all.push(id);
+      }
+    }
+    requireInput(new Set(all.map(id => id.toLowerCase())).size === all.length, '片段重复或已分流');
+    if (m.timelineOrder !== undefined) {
+      const order = m.timelineOrder;
+      const expected = new Set(Array.isArray(order) ? order : []);
+      requireInput(expected.size === all.length && expected.size === order.length && all.every(id => expected.has(id)),
+        '批次与本机分流清单未完整对应时间线');
+    }
+    const entry = m.batches.find(b => b.batch === selected);
+    requireInput(entry, '需指定清单中唯一批号 batch');
+    sha256 = m.baseSha256;
+    baseVersion = m.baseVersion;
+    clips = entry.clips.map(clipId => ({ clipId, videoDurationSec: m.clipDurationSecMap?.[clipId] }));
+  }
+  requireInput(typeof sha256 === 'string' && /^[a-f0-9]{64}$/iu.test(sha256), '底稿需完整 sha256');
+  requireInput(baseVersion == null || hasText(baseVersion), '底稿版本无效');
+  requireInput(nonempty(clips), '需非空片段清单');
+  const seen = new Set();
+  const items = clips.map(c => {
+    requireInput(Object.keys(c).every(k => ['clipId', 'videoDurationSec'].includes(k)), '片段仅需片名和画面时长');
+    requireInput(validClipName(c.clipId) && !seen.has(c.clipId.toLowerCase())
+      && Number.isFinite(c.videoDurationSec) && c.videoDurationSec > 0, '片段标识重复或画面时长无效');
+    seen.add(c.clipId.toLowerCase());
+    return { clip_id: c.clipId, tier: null, checks: pendingChecks() };
+  });
+  return { verdict: 'PROVISIONAL', base_sha256: sha256, ...(baseVersion ? { base_version: baseVersion.trim() } : {}), items };
+}
+
+function pendingChecks() {
+  return Object.fromEntries(mediaReviewContract().requiredChecks.map(key => [key, 'unverified']));
+}
+
+function draftHandoff(r) {
+  if (r.专项 === '审片') return {
+    状态: 'draft', 草稿: draftReview(r),
+    可选交接: { review_handoff: handoffFields },
+    待终审: Object.entries(REVIEW_PASSES).map(([key, 核对]) => ({key, 核对, 结论:null})),
+  };
+  requireInput(r.专项 === '编剧' && hasText(r.script), '起草需编剧 script 或审片清单');
+  return { 状态: 'draft', ...draftScreenplayHandoff(r.script, r.syncPolicy) };
+}
+
+async function run() {
+  const args = process.argv.slice(2);
+  if (args[0] === '--格式') {
+    const role = args[1];
+    if (args.length !== 2 || !Object.hasOwn(samples, role)) {
+      console.log(JSON.stringify({ '--格式': Object.keys(samples) }));
+      process.exitCode = 1;
+      return;
+    }
+    console.log(JSON.stringify({ id: '示例-' + role, 专项: role, ...samples[role]() }));
+    return;
+  }
+  const imageDir = args.length === 2 && args[0] === '--图片目录' && args[1] ? resolve(args[1]) : null;
+  const drafting = args.length === 1 && args[0] === '--起草';
+  if ((args.length && !imageDir && !drafting) || process.stdin.isTTY) {
+    const usage = { 输入: '标准输入，每行一个 JSON 对象', '--格式': Object.keys(samples),
+      '--起草': { 编剧: ['script'], 审片: [['sha256', 'clips[{clipId,videoDurationSec}]', 'baseVersion?'], ['manifest', 'batch?']] },
+      字段: { 导演表: ['markdown','script?','complex?'], 声线表: ['markdown','samples[{file,durationSec,source?,integratedLufs?,group?}]?'], 制片成本: ['markdown'],
+      角色卡: ['markdown'], 世界观: ['markdown'], 道具台账: ['markdown','items[{seg,props,refs?}]?'],
+      逐章索引: ['markdown','chapters[{chapter,startLine,lines}]?','currentChapter?','totalChapters?'], 原片索引: ['markdown','clips[{clipId,videoDurationSec,durationSec?}]?'],
+      编剧: ['script', 'targetSec', 'syncPolicy.requireSourceMap?', 'finalDraft?:boolean', 'adaptations?[{行号,分级,单段快剪秒?,改幅百分比?,方案?,确认记录?,复核依据?}]'],
+      美术: ['images[{name,base64,mime?,role?,asset_id?}]', 'prompt?', 'ownerTag?',
+        '有 prompt 与 CHAR/GRP ownerTag 时按人物静态生图查同剧锚点，顶层 role 可标立项首图、双参考换装',
+        '图 role 可标常驻空景、清晰四视图、服装正背图或画风锚点纯图', '--图片目录 <本地目录> 时可省略 base64，指定画风基准目录时省略 images 核全目录'],
+      导演: ['items[{seg,prompt,duration,refs?,hud?}]', 'script?'], 剪辑: ['timeline', 'videoTimeline?', 'transitionShotIds?'],
+      审片: ['reply', 'sha256', 'clips[{clipId,videoDurationSec}]', 'inspectedCapabilities?', 'baseVersion?'] },
+      示例: { id: 'EP01', 专项: '编剧', script: '## 场 1\n她接过船票。', targetSec: 5 } };
+    console.log(JSON.stringify(usage, null, 2));
+    if (args.length !== 1 || !['--help', '--帮助'].includes(args[0])) process.exitCode = 1;
+    return;
+  }
+  let line = 0, count = 0;
+  for await (const source of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
+    line++;
+    if (!source.trim()) continue;
+    count++;
+    let request, result;
+    try {
+      request = JSON.parse(source.trim());
+      requireInput(hasText(request?.id), '需要非空 id');
+      result = drafting ? draftHandoff(request) : inspectDraft(request, imageDir);
+    } catch (e) {
+      result = { 状态: 'blocked', 错误: [e.message], 警告: [] };
+      if (request?.专项 === '审片') result.契约 = mediaReviewContract(request.inspectedCapabilities);
+    }
+    if (result.状态 === 'blocked') process.exitCode = 1;
+    const record = { 行: line, id: hasText(request?.id) ? request.id : null, 专项: hasText(request?.专项) ? request.专项 : null, ...result };
+    if (!process.stdout.write(JSON.stringify(record) + '\n')) await once(process.stdout, 'drain');
+  }
+  if (!count) { process.exitCode = 1; console.error('输入为空'); }
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) await run().catch(e => { console.error(e.message); process.exitCode = 1; });

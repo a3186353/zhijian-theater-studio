@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { selectHappyWanContentRoute } from '../源码/视频内容路由.mjs';
+import { inspectDeclaredContact, selectHappyWanContentRoute } from '../源码/视频内容路由.mjs';
 
 test('明确内容重点优先于送模词中的次要线索', () => {
   assert.equal(selectHappyWanContentRoute({
@@ -53,4 +53,52 @@ test('刚体接触提示复核短段，普通打斗和已拆短镜没有拆分�
   assert.equal(selectHappyWanContentRoute({ contentProfile: '刚体接触', duration: 12 }).needsSplit, true);
   assert.equal(selectHappyWanContentRoute({ title: '首尾帧双锁', duration: 5 }).needsSplit, undefined);
   assert.equal(selectHappyWanContentRoute({ title: '动作打斗与绕场', duration: 28 }).needsSplit, undefined);
+});
+
+test('刚体接触的内容路由保留长段拆短提醒，时长下限不被误当成拆短信号', () => {
+  const refs = [{ mediaType: 'image', role: 'last_frame' }, { mediaType: 'image', role: 'first-frame' }];
+  for (const duration of [2.999, 3, 4, 5, 5.001]) {
+    const shot = { seg: 'S01', duration, contentProfile: '刚体接触', refs };
+    const route = selectHappyWanContentRoute(shot);
+    assert.equal(route.platform, 'oiioii');
+    assert.equal(route.needsSplit, duration > 5 ? true : undefined);
+    const result = inspectDeclaredContact(shot);
+    assert.equal(result.errors.length, duration < 3 || duration > 5 ? 1 : 0);
+    assert.deepEqual(result.warnings, []);
+  }
+});
+
+test('刚体接触首尾同槽提醒，两槽同哈希不等于同槽', () => {
+  const inspect = (a, b, duration) => inspectDeclaredContact({
+    seg: 'S02', contentProfile: '刚体接触', duration,
+    refs: [a, b].map((tag, i) => ({ mediaType: 'image', tag, role: i ? '尾帧' : '首帧', sha256: 'a'.repeat(64) })),
+  });
+  for (const [a, b] of [['@图片1', '@图片1'], ['{{ref 2}}', '{{ ref 2 }}']]) {
+    const r = inspect(a, b, 4);
+    assert.match(r.warnings.join(' '), /刚体首尾帧待核.*同一槽/u);
+    assert.deepEqual(r.errors, []);
+  }
+  assert.deepEqual(inspect('@图片1', '@图片2', 4), { errors: [], warnings: [] });
+});
+
+test('刚体接触非数值时长提醒核实，不凭猜测拦截', () => {
+  for (const duration of [null, undefined, '6s', NaN]) {
+    const r = inspectDeclaredContact({ seg: 'S01', contentProfile: '刚体接触', duration });
+    assert.match(r.warnings.join(' '), /刚体接触时长待核.*S01/u);
+    assert.deepEqual(r.errors, []);
+  }
+});
+
+test('刚体接触的文字线索、未知镜型或缺少参考清单不等于已证实缺帧', () => {
+  const cue = { seg: 'S01', duration: 20, title: '刚体接触准备', prompt: '检查首尾帧双锁。' };
+  assert.equal(selectHappyWanContentRoute(cue).needsSplit, true);
+  assert.deepEqual(inspectDeclaredContact(cue), { errors: [], warnings: [] });
+  const legacy = inspectDeclaredContact({ ...cue, duration: 4, contentProfile: '刚体接触' });
+  assert.deepEqual(legacy.errors, []);
+  assert.match(legacy.warnings[0], /首尾帧待核/);
+  const ambiguous = inspectDeclaredContact({ ...cue, duration: 4, contentProfile: '刚体接触', refs: [
+    { mediaType: 'image', role: '首帧' }, { role: '尾帧' },
+  ] });
+  assert.deepEqual(ambiguous.errors, []);
+  assert.match(ambiguous.warnings[0], /待核.*尾帧/);
 });

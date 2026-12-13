@@ -64,6 +64,40 @@ function deriveEpisode(t) {
   return { root, assetId, dir, toonsDir, fromDerived, compositionFile, resultFile, derived };
 }
 
+test('派生提交前重核画布，外部新建、替换或删除时不覆盖、不残留临时文件', t => {
+  for (const action of ['新增','替换','删除']) {
+    const {root, dir, assetId, derived} = deriveEpisode(t);
+    const file = path.resolve(dir, derived.画布文件);
+    const snapshot = readJson(file);
+    if (action === '新增') fs.unlinkSync(file);
+    const newer = JSON.stringify({...snapshot, name:'外部修改'});
+    let hit = false;
+    assert.throws(() => 运行项目(root, PROJECT, true, ctx => 派生采用分集产物(ctx, {
+      资产:assetId, 内存画布:snapshot,
+      _onBeforeCommitStep: ({targetPath}) => {
+        if (targetPath !== file) return;
+        hit = true;
+        if (action === '删除') fs.unlinkSync(file);
+        else fs.writeFileSync(file,newer);
+      },
+    })), /画布.*变化/u);
+    assert.ok(hit);
+    if (action === '删除') assert.equal(fs.existsSync(file),false);
+    else assert.equal(fs.readFileSync(file,'utf8'),newer);
+    assert.ok(!fs.readdirSync(dir,{recursive:true}).some(s => s.includes('.derive-')));
+  }
+});
+
+test('派生拒绝磁盘画布自证，允许独立回读文件', t => {
+  const {root, dir, assetId, derived} = deriveEpisode(t);
+  const file = path.resolve(dir, derived.画布文件);
+  const derive = mem => 运行项目(root, PROJECT, true, ctx =>
+    派生采用分集产物(ctx, {资产:assetId,内存画布:mem}));
+  assert.throws(() => derive(path.relative(dir,file)), /独立/u);
+  fs.copyFileSync(file,path.join(dir,'快照.json'));
+  assert.equal(derive('快照.json').状态,'ready');
+});
+
 test('采用清单派生按戏眼分流，并写出真实模型、画质和分流缘由', t => {
   const fixture = deriveEpisode(t);
   const { derived, dir, compositionFile, resultFile } = fixture;

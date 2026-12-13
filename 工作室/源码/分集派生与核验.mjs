@@ -8,10 +8,12 @@ import { parseArgs } from 'node:util';
 import { SHA, 安全输出路径, 本地路径, 文件摘要, 读取项目同步规则 } from './存储.mjs';
 import { 当前引用, 精确版本 } from './资产.mjs';
 import { readAdoptedEditorialHandoff } from './后期/采用版剪辑交接.mjs';
-import { checkToonflowWriteGuard } from './Toonflow写前校验.mjs';
+import { assertIndependentSnapshot, checkToonflowWriteGuard, orderIncomingEdges } from './Toonflow写前校验.mjs';
+export { parseReferenceOrderKey, orderIncomingEdges } from './Toonflow写前校验.mjs';
 import { matchesEpisodeFilter, naturalCompare, parseEpisodeNumber, parseStateLedger } from './连戏与批处理门禁.mjs';
 import { selectHappyWanContentRoute } from './视频内容路由.mjs';
 import { collectDerivedOiioiiPlan } from './OiiOii派生计划.mjs';
+import { assertDraftCommand } from './草稿命令.mjs';
 
 export const SHORT_SHOT_THRESHOLD_SEC = 20;
 export const MIN_SHOT_DURATION_SEC = 4;
@@ -140,7 +142,7 @@ export function commitFileBatchAtomically(writes, { onBeforeCommitStep = null } 
       const { targetPath, content } = writes[idx];
       ensureDirTracked(path.dirname(targetPath));
       const tmpPath = `${targetPath}.derive-tmp-${stamp}-${idx}`;
-      tempFiles.push({ targetPath, tmpPath });
+      tempFiles.push({ targetPath, tmpPath, expectedSha256: writes[idx].expectedSha256 });
       fs.writeFileSync(tmpPath, content, 'utf8');
     }
   } catch (err) {
@@ -156,28 +158,49 @@ export function commitFileBatchAtomically(writes, { onBeforeCommitStep = null } 
   // Phase 2: backup existing targets and rename temp files into place
   try {
     for (let idx = 0; idx < tempFiles.length; idx++) {
-      const { targetPath, tmpPath } = tempFiles[idx];
+      const { targetPath, tmpPath, expectedSha256 } = tempFiles[idx];
       if (typeof onBeforeCommitStep === 'function') {
         onBeforeCommitStep({ index: idx, targetPath, tmpPath });
       }
       const existed = fs.existsSync(targetPath);
+      const guarded = expectedSha256 !== undefined;
+      const conflict = () => Error('画布在写前核对后发生变化，请重新读回：' + targetPath);
+      if (guarded && (existed ? 文件摘要(targetPath).sha256 : null) !== expectedSha256) throw conflict();
       let backupPath = null;
       if (existed) {
         backupPath = `${targetPath}.derive-bak-${stamp}-${idx}`;
         fs.renameSync(targetPath, backupPath);
       }
-      backups.push({ targetPath, backupPath, existed });
-      fs.renameSync(tmpPath, targetPath);
+      const step = { targetPath, backupPath, existed, installed: false, guarded };
+      backups.push(step);
+      if (guarded) {
+        // 再核对移出的原件。独占创建，避免覆盖刚出现的同名文件。
+        if (backupPath && 文件摘要(backupPath).sha256 !== expectedSha256) throw conflict();
+        step.written = 文件摘要(tmpPath).sha256;
+        try { fs.linkSync(tmpPath, targetPath); }
+        catch (e) { throw e.code === 'EEXIST' ? conflict() : e; }
+        step.installed = true;
+        fs.unlinkSync(tmpPath);
+      } else {
+        fs.renameSync(tmpPath, targetPath);
+        step.installed = true;
+      }
     }
   } catch (err) {
     for (let i = backups.length - 1; i >= 0; i--) {
       const b = backups[i];
       try {
-        if (fs.existsSync(b.targetPath)) fs.rmSync(b.targetPath, { force: true });
+        if (b.installed && fs.existsSync(b.targetPath)) {
+          if (b.guarded && 文件摘要(b.targetPath).sha256 !== b.written) continue;
+          fs.rmSync(b.targetPath, { force: true });
+        }
       } catch {}
       if (b.existed && b.backupPath && fs.existsSync(b.backupPath)) {
         try {
-          fs.renameSync(b.backupPath, b.targetPath);
+          if (b.guarded) {
+            fs.linkSync(b.backupPath, b.targetPath);
+            fs.unlinkSync(b.backupPath);
+          } else fs.renameSync(b.backupPath, b.targetPath);
         } catch {}
       }
     }
@@ -567,7 +590,7 @@ function validatePrevEpisodeStateBinding({
   return errors;
 }
 
-function resolveShotAssetMediaRefs(ctx, sSnap, sData) {
+export function resolveShotAssetMediaRefs(ctx, sSnap, sData) {
   if (Array.isArray(sData?.refs)) {
     return sData.refs.filter(x => x && (x.file || x.rel || x.path));
   }
@@ -689,9 +712,17 @@ export function loadAdoptedEpisodeManifests(ctx, { episodeFilter = null } = {}) 
       }),
     );
 
+    // 在父集号回填、同镜去重之前保留来源声明，供在线签发逐项核对。
+    const declarations = [];
+    const remember = (source, label) => {
+      const numbers = [source.ep, source.episode, source.epNum].map(parseEpisodeNumber).filter(n => n !== null);
+      if (numbers.length) declarations.push({ label, numbers });
+    };
+    remember(data, ownerTag);
     const shots = [];
     if (Array.isArray(data.shots) && data.shots.length > 0) {
       for (const sh of data.shots) {
+        remember(sh, sh.seg);
         shots.push(normalizeManifestShot(sh, epLabel, ownerTag, defaultRatio));
       }
     }
@@ -704,6 +735,7 @@ export function loadAdoptedEpisodeManifests(ctx, { episodeFilter = null } = {}) 
         continue;
       }
       const sData = sSnap.body?.data || {};
+      remember(sData, ref.asset_id);
       if (!shots.some(existing => existing.seg === (sData.seg || sr.标题))) {
         shots.push(normalizeManifestShot({
           seg: sData.seg || sr.标题,
@@ -732,6 +764,7 @@ export function loadAdoptedEpisodeManifests(ctx, { episodeFilter = null } = {}) 
       ownerTag,
       episode: epLabel,
       epNum,
+      declarations,
       canvasFile: data.canvas_file ? normalizeSlash(data.canvas_file) : null,
       oiioiiDir: data.oiioii_dir ? normalizeSlash(data.oiioii_dir) : null,
       prevState: data.prev_state || null,
@@ -1152,6 +1185,18 @@ export function verifyAdoptedShotsAgainstTargets({
   };
 }
 
+export function verifyCanvasSnapshot(diskPath, relative, expectedDiskSha256, snapshot, { allowName = false } = {}) {
+  if (typeof snapshot === 'string' && snapshot) {
+    assertIndependentSnapshot(diskPath, snapshot);
+    snapshot = JSON.parse(fs.readFileSync(snapshot, 'utf8'));
+  }
+  const memoryCanvas = Array.isArray(snapshot?.nodes) ? snapshot
+    : snapshot?.[relative] ?? (allowName ? snapshot?.[path.posix.basename(relative)] : null);
+  if (!memoryCanvas) throw Error('Toonflow 写前校验阻断：请通过 --内存画布 提供 ' + relative + ' 的独立读回快照');
+  const guard = checkToonflowWriteGuard({ diskPath, memoryCanvas, expectedDiskSha256 });
+  if (!guard.允许写入) throw Error('Toonflow 写前校验阻断 (' + relative + ')：' + guard.结论);
+}
+
 /**
  * 从单一已采用分集快照（`当前引用`）单向派生 Toonflow 画布、OiiOii 清单与手点交接单。
  * 若目标 Toonflow 画布已存在：绝不触碰任何在途（running/queued/processing/pending）或已出片节点，且覆盖前强制核对写前校验。
@@ -1238,11 +1283,14 @@ export function 派生采用分集产物(ctx, r = {}) {
 
   // 1a. 预校验已存在 Toonflow 画布（在途节点拒绝破坏，已出片节点受保护，写盘前强制过写前哈希校验）
   const canvasExisted = fs.existsSync(canvasAbs);
+  let canvasSha = null;
   let existingCanvas = null;
   const existingGeneratedBySeg = new Map();
   const existingVgBySeg = new Map();
   if (canvasExisted) {
-    existingCanvas = JSON.parse(fs.readFileSync(canvasAbs, 'utf8'));
+    const original = fs.readFileSync(canvasAbs);
+    canvasSha = SHA(original);
+    existingCanvas = JSON.parse(original.toString('utf8'));
     const inFlightNodes = (existingCanvas.nodes || []).filter(n => inspectToonflowNodeLifecycle(n).inFlight);
     if (inFlightNodes.length > 0) {
       throw Error(`目标画布 ${canvasRel} 存在 ${inFlightNodes.length} 个在途生成节点（${inFlightNodes.map(n => n.id).join(', ')}），拒绝覆盖！`);
@@ -1250,19 +1298,8 @@ export function 派生采用分集产物(ctx, r = {}) {
     if (!r.内存画布) {
       throw Error(`目标 Toonflow 画布 ${canvasRel} 已存在，覆盖写盘前必须通过 --内存画布 提供 MCP 读回快照完成写前哈希校验！`);
     }
-    const rawMem = typeof r.内存画布 === 'string'
-      ? JSON.parse(fs.readFileSync(本地路径(ctx.dir, r.内存画布), 'utf8'))
-      : r.内存画布;
-    const memCanvas = (rawMem && typeof rawMem === 'object' && !Array.isArray(rawMem.nodes))
-      ? (rawMem[canvasRel] ?? rawMem[path.posix.basename(canvasRel)] ?? null)
-      : rawMem;
-    if (!memCanvas) {
-      throw Error(`Toonflow 写前校验拦截 (${canvasRel})：--内存画布 中未找到该画布的节点快照！`);
-    }
-    const guard = checkToonflowWriteGuard({ diskPath: canvasAbs, memoryCanvas: memCanvas });
-    if (!guard.允许写入) {
-      throw Error(`Toonflow 写前校验拦截 (${canvasRel})：${guard.结论}`);
-    }
+    verifyCanvasSnapshot(canvasAbs, canvasRel, canvasSha,
+      typeof r.内存画布 === 'string' ? 本地路径(ctx.dir, r.内存画布) : r.内存画布, { allowName: true });
     const existingNodeById = new Map((existingCanvas.nodes || []).map(n => [n.id, n]));
     const extractExistingRefRels = (vgNode) => {
       const orderKeys = Array.isArray(vgNode?.data?.referenceOrder?.in) ? vgNode.data.referenceOrder.in : [];
@@ -1626,6 +1663,7 @@ export function 派生采用分集产物(ctx, r = {}) {
 
     stagedWrites.push({
       targetPath: canvasAbs,
+      expectedSha256: canvasSha,
       content: JSON.stringify({
         ...preservedCanvasTop,
         toonflowCanvas: true,
@@ -2145,6 +2183,7 @@ function sleepMs(ms) {
 
 /** Execute @oiioii/cli with retry on transient network, timeout, or log-lock errors. */
 export function runOiioii(args, { cliJs = DEFAULT_CLI_JS, maxTries = 6, timeoutMs = 45000 } = {}) {
+  args = assertDraftCommand(args);
   for (let attempt = 1; attempt <= maxTries; attempt++) {
     try {
       const stdout = execFileSync(process.execPath, [cliJs, ...args], {
@@ -2166,33 +2205,6 @@ export function runOiioii(args, { cliJs = DEFAULT_CLI_JS, maxTries = 6, timeoutM
     }
   }
   throw new Error('OiiOii CLI retry exhausted');
-}
-
-/** Parse an entry from Toonflow `data.referenceOrder.in` into `{ source, sourceHandle }`. */
-export function parseReferenceOrderKey(entry) {
-  if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
-    if (typeof entry.source === 'string' && entry.source) {
-      return { source: entry.source, sourceHandle: typeof entry.sourceHandle === 'string' ? entry.sourceHandle : null };
-    }
-    throw new Error(`Invalid referenceOrder entry object: ${JSON.stringify(entry)}`);
-  }
-  if (typeof entry !== 'string' || !entry.trim()) {
-    throw new Error(`Invalid referenceOrder entry: ${JSON.stringify(entry)}`);
-  }
-  let decoded = entry;
-  try {
-    decoded = decodeURIComponent(entry);
-  } catch {
-    decoded = entry;
-  }
-  if (decoded.startsWith('[')) {
-    const parsed = JSON.parse(decoded);
-    if (!Array.isArray(parsed) || typeof parsed[0] !== 'string' || !parsed[0]) {
-      throw new Error(`Invalid referenceOrder tuple: ${entry}`);
-    }
-    return { source: parsed[0], sourceHandle: typeof parsed[1] === 'string' ? parsed[1] : null };
-  }
-  return { source: decoded, sourceHandle: null };
 }
 
 function inferMediaTypeFromOutputsOrNode(sourceNode, edge) {
@@ -2264,36 +2276,6 @@ export function resolveSourceOutput(sourceNode, edge, targetLabel = '') {
     sourceType: sourceNode.type,
     sourceLabel: sourceNode.data?.label || sourceNode.id,
   };
-}
-
-/**
- * Order incoming edges of a video generation node by `data.referenceOrder.in`,
- * appending any connected edges not yet listed in `referenceOrder.in` in edge order.
- */
-export function orderIncomingEdges(videoNode, allEdges) {
-  const incoming = (allEdges || []).filter(e => e.target === videoNode.id && (!e.targetHandle || e.targetHandle === 'in'));
-  const orderList = videoNode?.data?.referenceOrder?.in;
-  if (!Array.isArray(orderList) || orderList.length === 0) return incoming;
-
-  const remaining = incoming.map((edge, index) => ({ edge, index, used: false }));
-  const ordered = [];
-  for (const rawEntry of orderList) {
-    const { source, sourceHandle } = parseReferenceOrderKey(rawEntry);
-    const match = remaining.find(item => !item.used
-      && item.edge.source === source
-      && (sourceHandle === null || !item.edge.sourceHandle || item.edge.sourceHandle === sourceHandle));
-    if (!match) {
-      throw new Error(
-        `referenceOrder.in entry (${source}, ${sourceHandle ?? '*'}) has no matching incoming edge on node ${videoNode.id} (${videoNode.data?.label || ''})`,
-      );
-    }
-    match.used = true;
-    ordered.push(match.edge);
-  }
-  for (const item of remaining) {
-    if (!item.used) ordered.push(item.edge);
-  }
-  return ordered;
 }
 
 /** Assign independent 1-based `@图片i` / `@音频j` / `@视频k` tags per media type while keeping overall `{{ref k}}` slots. */
@@ -2677,6 +2659,26 @@ function matchDerivedDraft(node, entry, remoteAssets, retiredIds) {
   return match;
 }
 
+function migrationTargets(plan, remote, priorEntries, retiredIds, required = false) {
+  const claimed = new Set();
+  return plan.mapping.map((entry, index) => {
+    const byNode = priorEntries.filter(x => x.toonflowNodeId === entry.toonflowNodeId
+      && (!x.toonflowCanvas || x.toonflowCanvas === entry.toonflowCanvas));
+    if (byNode.length > 1) throw Error('迁移草稿的旧台账不能唯一匹配：' + entry.seg);
+    const source = { ...entry, oiioiiAssetId: byNode[0]?.oiioiiAssetId ?? entry.oiioiiAssetId };
+    const match = matchDerivedDraft(plan.nodes[index], source, remote, retiredIds);
+    if (!match && !required) return null;
+    const id = match?.assetId || match?.asset_id || match?.id;
+    const cid = match?.client_id || match?.metadata?.['openApi.compositionClientId'];
+    if (typeof id !== 'string' || !id.trim() || claimed.has(id) ||
+        (cid && cid !== entry.client_id) || (match.toonflowNodeId && match.toonflowNodeId !== entry.toonflowNodeId)) {
+      throw Error('迁移草稿缺少唯一匹配的远端资产编号：' + entry.seg);
+    }
+    claimed.add(id);
+    return match;
+  });
+}
+
 function recoverDerivedDraft(node, entry, asset) {
   const assetId = asset.assetId || asset.asset_id || asset.id;
   const clientId = asset.client_id || asset.metadata?.['openApi.compositionClientId'];
@@ -2909,7 +2911,7 @@ export function collectCompositionPlan({
  * explicit MCP `memoryCanvases` write-guard passes AND never touching in-flight (`running`/`queued`/`processing`/`pending`)
  * or already-generated nodes.
  */
-export function stripMigratedVgNodes({ toonsDir, mapping = [], memoryCanvases = null, verifyOnly = false } = {}) {
+export function stripMigratedVgNodes({ toonsDir, mapping = [], memoryCanvases = null, verifyOnly = false, baselines } = {}) {
   const byCanvas = new Map();
   for (const entry of mapping) {
     if (!entry?.toonflowCanvas) continue;
@@ -2919,12 +2921,18 @@ export function stripMigratedVgNodes({ toonsDir, mapping = [], memoryCanvases = 
   let strippedCount = 0;
   let skippedInFlightCount = 0;
   const canvasesTouched = [];
+  const writes = [];
   for (const [relCanvas, entries] of byCanvas) {
-    const absCanvas = path.join(toonsDir, relCanvas);
-    if (!fs.existsSync(absCanvas)) continue;
-    const cv = JSON.parse(fs.readFileSync(absCanvas, 'utf8'));
-    const targetIds = new Set(entries.map(e => e.toonflowNodeId).filter(Boolean));
-    const targetSegs = new Set(entries.map(e => extractSegFromLabel(e.seg || e.title || '')).filter(Boolean));
+    const absCanvas = 本地路径(toonsDir, relCanvas);
+    const bytes = fs.existsSync(absCanvas) ? fs.readFileSync(absCanvas) : null;
+    const expectedSha256 = bytes ? SHA(bytes) : null;
+    if (baselines) {
+      if (verifyOnly) baselines.set(relCanvas, expectedSha256);
+      else if (baselines.get(relCanvas) !== expectedSha256) throw Error('远端操作期间画布发生变化：' + relCanvas);
+    }
+    if (!bytes) continue;
+    const cv = JSON.parse(bytes.toString('utf8'));
+    const usedIds = new Set((cv.nodes || []).map(n => n.id));
     const removedIds = new Set();
     const nextNodes = [];
     const slotAdditions = [];
@@ -2933,7 +2941,9 @@ export function stripMigratedVgNodes({ toonsDir, mapping = [], memoryCanvases = 
     for (const n of cv.nodes || []) {
       const seg = extractSegFromLabel(n.data?.label || '');
       const life = inspectToonflowNodeLifecycle(n);
-      if (n.type === 'remote-videoGenerationNode' && (targetIds.has(n.id) || targetSegs.has(seg))) {
+      const matched = entries.find(e => e.toonflowNodeId ? e.toonflowNodeId === n.id
+        : seg && extractSegFromLabel(e.seg || e.title || '') === seg);
+      if (n.type === 'remote-videoGenerationNode' && matched) {
         if (life.inFlight) {
           skippedInFlightCount++;
           nextNodes.push(n);
@@ -2942,14 +2952,19 @@ export function stripMigratedVgNodes({ toonsDir, mapping = [], memoryCanvases = 
         if (!life.hasGenerated) {
           removedIds.add(n.id);
           strippedCount++;
-          const matched = entries.find(e => e.toonflowNodeId === n.id) || entries.find(e => extractSegFromLabel(e.seg || e.title || '') === seg);
+          if (!verifyOnly && (typeof matched.oiioiiAssetId !== 'string' || !matched.oiioiiAssetId.trim())) {
+            throw Error('缺少已确认的草稿资产编号：' + n.id);
+          }
           const slotPrefix = `回片槽位｜${seg}`;
-          if (![...existingLabels].some(l => l.startsWith(slotPrefix))) {
+          if (![...existingLabels].some(l => l === slotPrefix || l.startsWith(slotPrefix + '（'))) {
             const aidTag = matched?.oiioiiAssetId ? `（OiiOii ${matched.oiioiiAssetId.slice(0, 8)}）` : '';
             const slotLabel = `${slotPrefix}${slotPrefix.includes(aidTag) ? '' : aidTag}`;
             existingLabels.add(slotLabel);
+            let slotId = 'slot-' + n.id;
+            for (let suffix = 2; usedIds.has(slotId); suffix++) slotId = 'slot-' + n.id + '-' + suffix;
+            usedIds.add(slotId);
             slotAdditions.push({
-              id: `slot-${n.id.slice(0, 8)}`,
+              id: slotId,
               type: 'remote-textNode',
               initialized: false,
               position: n.position || { x: 1120, y: 0 },
@@ -2971,26 +2986,16 @@ export function stripMigratedVgNodes({ toonsDir, mapping = [], memoryCanvases = 
     }
 
     if (removedIds.size > 0) {
-      const memSnapshot = memoryCanvases && typeof memoryCanvases === 'object'
-        ? (memoryCanvases[relCanvas] ?? (Array.isArray(memoryCanvases.nodes) ? memoryCanvases : null))
-        : null;
-      if (!memSnapshot) {
-        throw new Error(
-          `Toonflow 写前校验阻断 (${relCanvas})：回写画布前必须提供 MCP 内存画布快照并通过 Toonflow写前校验！`,
-        );
-      }
-      const guard = checkToonflowWriteGuard({ diskPath: absCanvas, memoryCanvas: memSnapshot });
-      if (!guard.允许写入) {
-        throw new Error(`Toonflow 写前校验阻断 (${relCanvas})：${guard.结论}`);
-      }
+      verifyCanvasSnapshot(absCanvas, relCanvas, expectedSha256, memoryCanvases);
       if (!verifyOnly) {
         cv.nodes = [...nextNodes, ...slotAdditions];
         cv.edges = (cv.edges || []).filter(e => !removedIds.has(e.target) && !removedIds.has(e.source));
-        fs.writeFileSync(absCanvas, JSON.stringify(cv, null, 2) + '\n', 'utf8');
+        writes.push({ targetPath: absCanvas, content: JSON.stringify(cv, null, 2) + '\n', expectedSha256 });
       }
       canvasesTouched.push(relCanvas);
     }
   }
+  if (writes.length) commitFileBatchAtomically(writes);
   return { strippedCount, skippedInFlightCount, canvasesTouched };
 }
 
@@ -3108,10 +3113,14 @@ export function runBuildPipeline({
   }
   let workspaceId = explicitWorkspaceId || existingResult?.workspaceId || null;
   const shouldStripToonflowVg = Boolean(stripToonflowVg);
+  const baselines = new Map();
   if (shouldStripToonflowVg) {
+    if (explicitWorkspaceId && existingResult?.workspaceId && explicitWorkspaceId !== existingResult.workspaceId) {
+      throw Error('迁移草稿与台账绑定的工作区不一致。');
+    }
     // 前置写前哈希校验：若缺少内存画布或哈希不一致，在任何远端调用之前立即阻断，防止远端已建而本地未落账
     const earlyPlan = collectPlan(true);
-    stripMigratedVgNodes({ toonsDir, mapping: earlyPlan.mapping, memoryCanvases, verifyOnly: true });
+    stripMigratedVgNodes({ toonsDir, mapping: earlyPlan.mapping, memoryCanvases, verifyOnly: true, baselines });
   }
 
   if (!workspaceId) {
@@ -3143,7 +3152,7 @@ export function runBuildPipeline({
   let remoteAssets = [];
   if (workspaceId) {
     const assetsRes = oiioii(['workspace', 'assets', 'list', workspaceId, '--json']);
-    if (fromDerived && (!assetsRes.ok || !Array.isArray(assetsRes.data?.assets))) {
+    if ((fromDerived || shouldStripToonflowVg) && (assetsRes.ok !== true || !Array.isArray(assetsRes.data?.assets))) {
       throw Error('读取目标 OiiOii 工作区草稿失败，无法确认已有节点。');
     }
     remoteAssets = assetsRes.data?.assets || [];
@@ -3234,15 +3243,18 @@ export function runBuildPipeline({
 
   if (updateExisting) {
     const assetLookup = buildExistingAssetLookup(remoteAssets, existingResult);
+    const verified = shouldStripToonflowVg
+      ? migrationTargets(plan, remoteAssets, existingResult?.mapping || [], retiredAssetIds)
+      : null;
     const updateResults = [];
     const safeStripMapping = [];
     for (let i = 0; i < plan.nodes.length; i++) {
       const node = plan.nodes[i];
-      const existing = fromDerived ? derivedMatches.get(node.client_id) : matchExistingAsset(node, assetLookup);
+      const existing = verified ? verified[i] : fromDerived ? derivedMatches.get(node.client_id) : matchExistingAsset(node, assetLookup);
       const decision = buildSafeNodeUpdate(existing, node, { syncPrompt, replaceEmpty });
       if (decision.action === 'update') {
         const res = oiioii([...decision.cliArgs, '--workspace-id', workspaceId]);
-        if (!res.ok) {
+        if (res.ok !== true) {
           throw new Error(`Node update failed for ${decision.assetId} (${node.client_id}): ${JSON.stringify(res)}`);
         }
       }
@@ -3251,14 +3263,14 @@ export function runBuildPipeline({
         if (fromDerived && plan.mapping[i].oiioiiAssetId) {
           plan.mapping[i].oiioiiAssetUri = `hogi://asset/${plan.mapping[i].oiioiiAssetId}`;
         }
-        if (decision.action !== 'skip_unmapped' && plan.mapping[i].oiioiiAssetId) {
+        if (['update','noop'].includes(decision.action) && plan.mapping[i].oiioiiAssetId) {
           safeStripMapping.push(plan.mapping[i]);
         }
       }
       updateResults.push(decision);
     }
     const stripReport = shouldStripToonflowVg
-      ? stripMigratedVgNodes({ toonsDir, mapping: safeStripMapping, memoryCanvases })
+      ? stripMigratedVgNodes({ toonsDir, mapping: safeStripMapping, memoryCanvases, baselines })
       : { strippedCount: 0, skippedInFlightCount: 0, canvasesTouched: [] };
     const ptsAfter = oiioii(['points', 'balance', '--json']);
 
@@ -3390,10 +3402,11 @@ export function runBuildPipeline({
 
   const assetByClient = new Map();
   for (const n of (compRes.data?.nodes || [])) {
+    if (shouldStripToonflowVg && assetByClient.has(n.client_id)) throw Error('远端草稿重复返回同一客户端编号。');
     assetByClient.set(n.client_id, n.asset_id);
   }
   const createdMapping = plan.mapping.filter(entry => !toCreate || toCreate.has(entry.client_id));
-  if (fromDerived && createdMapping.some(entry => !assetByClient.get(entry.client_id))) {
+  if ((fromDerived || shouldStripToonflowVg) && createdMapping.some(entry => !assetByClient.get(entry.client_id))) {
     throw Error('OiiOii 未返回所有新草稿的资产编号，请用同一幂等键核对后重试。');
   }
   for (const m of createdMapping) {
@@ -3401,8 +3414,14 @@ export function runBuildPipeline({
     m.oiioiiAssetUri = m.oiioiiAssetId ? `hogi://asset/${m.oiioiiAssetId}` : null;
   }
 
+  if (shouldStripToonflowVg) {
+    if (compRes.ok !== true || assetsRes.ok !== true || !Array.isArray(assetsRes.data?.assets)) {
+      throw Error('远端草稿创建结果未核实，保留本地画布。');
+    }
+    migrationTargets(plan, assetsRes.data.assets, [], retiredAssetIds, true);
+  }
   const stripReport = shouldStripToonflowVg
-    ? stripMigratedVgNodes({ toonsDir, mapping: plan.mapping, memoryCanvases })
+    ? stripMigratedVgNodes({ toonsDir, mapping: plan.mapping, memoryCanvases, baselines })
     : { strippedCount: 0, skippedInFlightCount: 0, canvasesTouched: [] };
 
   const finalResult = {
@@ -3471,9 +3490,7 @@ if (isMain) {
       syncPrompt: values['sync-prompt'],
       replaceEmpty: values['replace-empty'],
       stripToonflowVg: Boolean(values['strip-toonflow-vg']) && !values['keep-toonflow-vg'],
-      memoryCanvases: values['memory-canvases']
-        ? JSON.parse(fs.readFileSync(path.resolve(values['memory-canvases']), 'utf8'))
-        : null,
+      memoryCanvases: values['memory-canvases'] ? path.resolve(values['memory-canvases']) : null,
       maxDurationSeconds: values['max-duration'] ? Number(values['max-duration']) : null,
       workspaceId: values['workspace-id'] || null,
       targetWsName: values['target-ws-name'],

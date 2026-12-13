@@ -1,3 +1,6 @@
+const CONTACT_MIN_SEC = 3;
+const CONTACT_MAX_SEC = 5;
+
 const PROFILES = new Map([
   ['精确分镜', { platform: 'oiioii', reason: '优先按指定构图与关键帧对齐' }],
   ['2D动画', { platform: 'oiioii', reason: '优先保住二维动画画风与构图' }],
@@ -39,6 +42,49 @@ export function selectHappyWanContentRoute({ title, prompt, refs = [], contentPr
   const route = hasVideoRef && profile !== '视频局改'
     ? { platform: 'oiioii', reason: '已绑定视频参考，使用支持视频输入的 HappyWan 通道' }
     : (PROFILES.get(profile) || { platform: 'oiioii', reason: '常规镜头沿用 HappyWan' });
-  const needsSplit = (explicit === '刚体接触' || cue === '刚体接触') && Number(duration) > 5;
+  const needsSplit = (explicit === '刚体接触' || cue === '刚体接触') && Number(duration) > CONTACT_MAX_SEC;
   return needsSplit ? { ...route, needsSplit } : { ...route };
+}
+
+// 标题、对白和运镜词只能建议分流。只有清单明确申报接触镜时，才核对时长和绑定槽。
+export function inspectDeclaredContact({ seg, contentProfile, duration, refs }) {
+  const errors = [], warnings = [];
+  if (typeof contentProfile !== 'string' || contentProfile.trim() !== '刚体接触') return { errors, warnings };
+  if (!Number.isFinite(duration)) {
+    warnings.push('[刚体接触时长待核] ' + seg + ' 未提供可核实的秒数');
+  } else if (duration < CONTACT_MIN_SEC || duration > CONTACT_MAX_SEC) {
+    errors.push('[刚体接触时长P0] ' + seg + ' 接触镜为 ' + duration + 's，须在 ' + CONTACT_MIN_SEC + '–' + CONTACT_MAX_SEC + 's 内');
+  }
+  if (!Array.isArray(refs)) {
+    warnings.push('[刚体首尾帧待核] ' + seg + ' 缺少参考槽清单');
+    return { errors, warnings };
+  }
+  const missing = new Set(['首帧', '尾帧']);
+  const slots = new Map();
+  let uncertain = 0;
+  for (const ref of refs) {
+    if (ref?.mediaType === 'audio' || ref?.mediaType === 'video') continue;
+    if (ref?.mediaType !== 'image') { uncertain++; continue; }
+    const role = String(ref.role ?? '').trim();
+    let frame;
+    if (/^(?:首帧|起始帧|(?:first|start)[_-]?frame)$/iu.test(role)) frame = '首帧';
+    else if (/^(?:尾帧|末帧|结束帧|(?:last|end)[_-]?frame)$/iu.test(role)) frame = '尾帧';
+    else {
+      if (!/^(?:画风锚点(?:纯图)?|画风参考|风格参考)$/u.test(role)) uncertain++;
+      continue;
+    }
+    missing.delete(frame);
+    const tag = String(ref.tag ?? '').replace(/\s+/gu, '').toLowerCase();
+    if (!tag) continue;
+    if (slots.has(tag) && slots.get(tag) !== frame) {
+      warnings.push('[刚体首尾帧待核] ' + seg + ' 首尾帧声明使用同一槽 ' + ref.tag);
+    }
+    slots.set(tag, frame);
+  }
+  if (missing.size > uncertain) {
+    errors.push('[刚体首尾帧P0] ' + seg + ' 实绑图槽不足以覆盖' + [...missing].join('、'));
+  } else if (missing.size) {
+    warnings.push('[刚体首尾帧待核] ' + seg + ' 请核实未标明职责的图槽是否对应' + [...missing].join('、'));
+  }
+  return { errors, warnings };
 }

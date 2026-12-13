@@ -184,6 +184,24 @@ test('质检 剧本工程：阻断慢热注水与受控目录覆写，高留存�
   assert.ok(helpOut.includes('质检 剧本工程'));
 });
 
+test('质检 剧本工程：交接缺项进入 CLI 与报告，保持旧稿可过和原稿不变', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-script-handoff-'));
+  t.after(() => fs.rmSync(root, { recursive:true, force:true }));
+  const { 项目目录 } = 初始化(root, { 项目:'PJ970', 名称:'试验' });
+  const draft = '# 晚渡\n> 目标时长：60–90 秒\n## 场 1｜渡口 ·\n她移掌。\n## 集末状态\n- 道具去向：待补';
+  fs.writeFileSync(path.join(项目目录, '稿.md'), draft);
+  const output = execFileSync(process.execPath, [CLI, '质检', '剧本工程', '--项目', 'PJ970', '--剧本', '稿.md',
+    '--目标时长', '95', '--输出', '报告.md'], { encoding:'utf8', cwd:root, env:{ ...process.env, STUDIO_ROOT:root, NODE_NO_WARNINGS:'1' } });
+  const { 结果 } = JSON.parse(output);
+  assert.equal(结果.状态, 'passed');
+  const report = fs.readFileSync(path.join(项目目录, 结果.报告文件), 'utf8');
+  for (const topic of ['剧本题头', '场头待补', '集末明细']) {
+    assert.ok(结果.警告.some(w => w.includes(topic)));
+    assert.ok(report.includes(topic));
+  }
+  assert.equal(fs.readFileSync(path.join(项目目录, '稿.md'), 'utf8'), draft);
+});
+
 test('弹幕体检与独狼主角 OS 阈值：加粗/混合/自由格式弹幕零重报泄密拦截，soloProtagonistSpeakers 放行高比例 OS', () => {
   const syncPolicy = {
     hasPublicLivestreamShell: true,

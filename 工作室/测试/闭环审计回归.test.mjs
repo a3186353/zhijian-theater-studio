@@ -815,7 +815,7 @@ test('C6–C8 门禁与安全收尾清理回归: STATE滞后阻断/验收看板�
     assert.equal(dry.protectedUnverifiedTransferDirs.length, 1);
     assert.ok(fs.existsSync(path.join(epProj, 'assets', 'unused_old.wav')), 'dryRun 不得删盘');
 
-    const execRes = cleanEpisodeProjectResidue({ projDir, episodeProjDir: epProj, dryRun: false });
+    const execRes = cleanEpisodeProjectResidue({ projDir, episodeProjDir: epProj, dryRun: false, planSha256: dry.planSha256 });
     assert.equal(execRes.unreferencedAssets.length, 1);
     assert.ok(fs.existsSync(path.join(epProj, 'assets', 'used.mp4')), '被引用的媒体必须保留');
     assert.ok(!fs.existsSync(path.join(epProj, 'assets', 'unused_old.wav')), '零引用废媒体应已清理');

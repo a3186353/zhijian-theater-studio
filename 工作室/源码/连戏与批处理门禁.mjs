@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { rawTableCells } from './卡片表格.mjs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
@@ -293,13 +294,7 @@ export function parseStateLedger(
   }
   if (cur) tables.push(cur);
 
-  const splitCells = rawLine => {
-    const trimmed = String(rawLine ?? '').trim();
-    const parts = trimmed.split('|');
-    if (trimmed.startsWith('|')) parts.shift();
-    if (trimmed.endsWith('|')) parts.pop();
-    return parts.map(c => c.trim());
-  };
+  const splitCells = rawTableCells;
 
   const isEpisodeHeaderTable = tbl => {
     if (!tbl || tbl.length < 2) return false;
@@ -338,15 +333,21 @@ export function parseStateLedger(
     errors.push(`STATE 台账 Schema 违规（L${target[0].lineNo}）：表头缺少状态/出入场/余额/结余语义列（${headerCells.join(' | ')}）`);
   }
 
-  const hasStandardCols = headerCells.length >= 5
-    && headerCells.some(c => /^入(?:场(?:状态)?)?$/u.test(c))
-    && headerCells.some(c => /^出|离场/u.test(c))
-    && headerCells.some(c => /数值|积分|余额|账本/u.test(c))
-    && headerCells.some(c => /集末|结余|外观/u.test(c));
-
-  let schemaMode = hasStandardCols ? 'standard_ssot' : 'legacy_compact';
+  const strict = (requireStandardColumns || !allowLegacyCompact) && !explicitLegacyTag;
+  const findings = strict ? errors : warnings;
+  const balanceColIdx = headerCells.findIndex(c => /数值|积分|余额|账本/u.test(c));
+  const versionColIdx = headerCells.findIndex(c => /剧本版本|现行版本|^版本$|工程状态/u.test(c));
+  const columns = [
+    0, versionColIdx, balanceColIdx,
+    headerCells.findIndex(c => /^入(?:场(?:状态)?)?$/u.test(c)),
+    headerCells.findIndex(c => /^(?:出|离场)/u.test(c)),
+    headerCells.findIndex(c => /知情|认知差/u.test(c)),
+    headerCells.findIndex((c, i) => i !== balanceColIdx && /集末|结余|外观/u.test(c)),
+  ];
+  const hasStandardCols = !columns.includes(-1) && new Set(columns).size === columns.length;
+  const schemaMode = hasStandardCols ? 'standard_ssot' : 'legacy_compact';
   if (!hasStandardCols) {
-    if ((requireStandardColumns || !allowLegacyCompact) && !explicitLegacyTag) {
+    if (strict) {
       errors.push(
         `STATE 台账 Schema 违规（L${target[0].lineNo}）：表头不符合标准分集 SSOT 列结构（当前 ${headerCells.length} 列：${headerCells.join(' | ')}），请按模板补齐表头或添加 <!-- STATE_SCHEMA: legacy-compact --> 显式兼容标记`,
       );
@@ -356,9 +357,6 @@ export function parseStateLedger(
       );
     }
   }
-
-  const balanceColIdx = headerCells.findIndex(c => /数值|积分|余额|账本/u.test(c));
-  const versionColIdx = headerCells.findIndex(c => /剧本版本|现行版本|^版本$|工程状态/u.test(c));
 
   const seenEps = new Map();
   const parsedRows = [];
@@ -384,7 +382,11 @@ export function parseStateLedger(
       .replace(/`[^`]*`/gu, '')
       .trim();
     const epNum = parseStateRowEpisodeNumber(primary, firstRaw);
-    const isPreFilled = isPreFilledUnshotStateRow(firstRaw) || isPreFilledUnshotStateRow(cells[1] || '');
+    const version = (cells[versionColIdx >= 0 ? versionColIdx : 1] || '').replace(/[*\x60]/gu, '').trim();
+    const isPreFilled = isPreFilledUnshotStateRow(firstRaw) || isPreFilledUnshotStateRow(version);
+    if (hasStandardCols && !isPreFilled && /^(?:[-—–]+|<版本与相对路径>)?$/u.test(version)) {
+      findings.push('STATE 台账 L' + lineNo + ' 的剧本版本为空或仍为占位符');
+    }
     if (isPreFilled) preFillCount++;
 
     if (epNum === null) {
@@ -445,6 +447,35 @@ export function parseStateLedger(
 
   if (preFillCount > maxPreFillRows) {
     errors.push(`STATE 台账 Schema 违规：存在 ${preFillCount} 行尚未开拍的规划预填行（上限 ${maxPreFillRows} 行），严禁批量预填未拍集污染连戏状态库`);
+  }
+
+  const foreshadowIds = new Set();
+  const units = [['章', /^(?:ch\s*(\d+)|第\s*(\S+)\s*章)$/iu], ['集', /^(?:ep\s*(\d+)|第\s*(\S+)\s*集)$/iu]];
+  for (const table of tables) {
+    const cleanCells = row => splitCells(row.raw).map(s => s.replace(/[*\x60]/gu, '').trim());
+    const head = cleanCells(table[0]);
+    const idCol = head.indexOf('伏笔编号');
+    const startCol = head.findIndex(c => /^埋设[章集]/u.test(c));
+    const endCol = head.findIndex(c => /^计划回收[章集]/u.test(c));
+    const statusCol = head.findIndex(c => /^状态(?:[（(]|$)/u.test(c));
+    if ([idCol, startCol, endCol, statusCol].includes(-1)) continue;
+    for (const row of table.slice(2)) {
+      const cells = cleanCells(row);
+      const label = 'STATE 伏笔 L' + row.lineNo + ' ';
+      const id = cells[idCol];
+      if (!id) findings.push(label + '编号为空');
+      else if (foreshadowIds.has(id)) findings.push(label + '编号重复 ' + id);
+      else foreshadowIds.add(id);
+      if (!['已埋', '待兑', '已兑', '废弃'].includes(cells[statusCol])) findings.push(label + '状态无效');
+      for (const [unit, re] of units) {
+        const value = col => {
+          const matches = (cells[col] || '').normalize('NFKC').split(/\s*\/\s*/u).map(s => s.match(re)).filter(Boolean);
+          return matches.length === 1 ? parseZhOrArabicInt(matches[0][1] ?? matches[0][2]) : null;
+        };
+        const start = value(startCol), end = value(endCol);
+        if (start !== null && end !== null && end < start) findings.push(label + '回收' + unit + '早于埋设' + unit);
+      }
+    }
   }
 
   return {
@@ -801,7 +832,7 @@ export function collectUnlockedCampStages(lines, { chColIdx, nameColIdx, upToCh 
   for (const line of lines) {
     const t = line.trim();
     if (!t.startsWith('|')) continue;
-    const cells = t.split('|').slice(1, -1).map(c => c.trim());
+    const cells = rawTableCells(t);
     if (cells.length <= Math.max(chColIdx, nameColIdx) || cells.every(c => /^:?-{2,}:?$/u.test(c))) continue;
     const chRanges = extractChapterRanges(cells[chColIdx], { stripNegated: false });
     const plainNum = cells[chColIdx].match(/(\d+)/u);
@@ -1237,4 +1268,16 @@ export function extractCanonicalShotKey(filename) {
   if (mNum) return mNum[1];
 
   return normalizeEpisodeAndSepInShotToken(base);
+}
+
+export function parseCardChapter(cell) {
+  const raw = String(cell ?? '').normalize('NFKC').replace(/[*\x60]/gu, '').trim();
+  const label = raw.match(/^第\s*(\S+?)\s*章$/u)?.[1] ?? raw.match(/^Ch\s*(\d+)$/iu)?.[1] ?? raw;
+  return parseZhOrArabicInt(label);
+}
+
+export function parseLedgerFirstChapter(cell) {
+  const raw = String(cell ?? '').normalize('NFKC').replace(/[*\x60]/gu,'').trim();
+  const leading = raw.match(/^(第\s*\S+?\s*章|Ch\s*\d+)\s*(?=[(/])/iu);
+  return parseCardChapter(leading?.[1] ?? raw);
 }

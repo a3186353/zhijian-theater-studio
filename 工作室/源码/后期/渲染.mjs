@@ -1,3 +1,4 @@
+import { MASTER_ENCODE_ARGS } from './交付编码.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -16,7 +17,7 @@ import {
 } from './环境与锁.mjs';
 import { 标准化媒体 } from './标准化.mjs';
 import { computeTimelineMediaDigest, 编译时间线 } from './编译与分流.mjs';
-import { auditOpenFilmProjectDir } from '../OpenFilm体检.mjs';
+import { auditMasterDigitalSilence, auditOpenFilmProjectDir } from '../OpenFilm体检.mjs';
 import { HUD_OPTICAL_TUNING } from './HUD模板.mjs';
 import { applyOpenFilmRuntimeEdits, withOpenFilmWriteLock } from './原生工程.mjs';
 import { auditOpenFilmHandoff, auditOpenFilmReleaseEvidence } from './剪辑交接.mjs';
@@ -1117,6 +1118,8 @@ function readReusableCandidate({ projDir, candidateDir, episodeId, stemEvents, r
   try { receipt = 读JSON(receiptPath); }
   catch { return null; }
   if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)) return null;
+  const previousArgs = receipt.qualityGates?.masterEncodeArgs;
+  if (previousArgs !== undefined && !isDeepStrictEqual(previousArgs, MASTER_ENCODE_ARGS)) return null;
   const look = receipt.qualityGates?.openfilmLook;
   if (receipt.batchKey !== batchKey || receipt.filmSha256 !== filmSha256 || receipt.status !== 'passed'
       || look?.status !== 'passed' || !receipt.stems?.full_mix) return null;
@@ -1287,6 +1290,7 @@ async function renderUnderLock(ctx, projDir, req) {
   const candidateDir = path.join(reviewDir, 'candidate');
   const qualityGates = formal ? { openfilmLook: { windows, outputs: {} } } : null;
   let editorialHandoff;
+  let silenceExemptions;
   let finalReview;
   let technicalReceipt;
   if (formal) {
@@ -1295,6 +1299,7 @@ async function renderUnderLock(ctx, projDir, req) {
       throw new Error('母版交付合规体检未通过：' + masterQc.错误.join('；'));
     }
     editorialHandoff = masterQc.剪辑交接;
+    silenceExemptions = masterQc.静音豁免区间;
     const preflight = await runOpenFilmLookGate({
       projDir, bins, fps: plan.fps, windows, evidenceDir: path.join(reviewDir, 'preflight'), gpuLockPath,
       nativeStateSha256: plan.nativeState.hash,
@@ -1322,6 +1327,9 @@ async function renderUnderLock(ctx, projDir, req) {
     projDir, candidateDir, episodeId: plan.episodeId, stemEvents, receiptPath, batchKey, filmSha256: plan.nativeState.filmSha256,
     outputs: { cleanMaster: cleanMasterPath, subMaster: subReleasePath }, subtitles: candidateSubtitles,
   }) : null;
+  if (formal && (!reusable || reusable.qualityGates.masterEncodeArgs !== undefined)) {
+    qualityGates.masterEncodeArgs = reusable?.qualityGates.masterEncodeArgs ?? MASTER_ENCODE_ARGS;
+  }
   const overlayStats = { 窗口数: 0, 命中缓存: 0, 本次渲染: 0 };
   let loudness = reusable?.qualityGates.openfilmLook.outputs.cleanMaster.measured;
   let candidateStems = reusable?.stems;
@@ -1375,19 +1383,13 @@ async function renderUnderLock(ctx, projDir, req) {
 
     fs.writeFileSync(overlayGraphScript, dualFilters.join(';\n') + '\n', 'utf8');
     const fcFlag = resolveFilterComplexFileFlag(bins.ffmpeg, bins.env);
-    const commonOutEncode = [
-      '-c:v', 'libx264', '-profile:v', 'high', '-crf', '15', '-preset', 'medium',
-      '-pix_fmt', 'yuv420p', '-color_range', 'tv', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709',
-      '-movflags', '+faststart',
-      '-c:a', 'aac', '-b:a', '192k',
-    ];
     compArgs.push(
       fcFlag, toProjRelSlash(projDir, overlayGraphScript),
       '-map', '[vclean]', '-map', `${audioInputIdx}:a:0`,
-      ...commonOutEncode,
+      ...MASTER_ENCODE_ARGS,
       toProjRelSlash(projDir, tmpCleanMasterPath),
       '-map', '[vsub]', '-map', `${audioInputIdx}:a:0`,
-      ...commonOutEncode,
+      ...MASTER_ENCODE_ARGS,
       toProjRelSlash(projDir, tmpSubReleasePath),
     );
     try {
@@ -1453,13 +1455,16 @@ async function renderUnderLock(ctx, projDir, req) {
       } catch (error) {
         meterError = error.message;
       }
-      const errors = [...look.errors, meterError ?? checkMasterLoudness(measured)].filter(Boolean);
+      const silence = auditMasterDigitalSilence(bins, file, silenceExemptions, probe);
+      const errors = [...look.errors, ...silence.errors, meterError ?? checkMasterLoudness(measured)].filter(Boolean);
       if (probe.videoFrames !== plan.totalFrames || probe.fps !== plan.fps
           || probe.width !== plan.width || probe.height !== plan.height || !probe.hasAudio
           || Math.abs(probe.videoStartTime) > 0.5 / plan.fps) {
         errors.push('母版帧数、帧率、尺寸、音轨或画面起点与编译计划不符。');
       }
       const result = { ...look, status: errors.length ? 'blocked' : 'passed', errors, measured, sha256: candidateOutputs[role].sha256 };
+      result.digitalSilence = silence.status;
+      if (silence.warnings.length) result.warnings = [...(look.warnings ?? []), ...silence.warnings];
       if (role === 'cleanMaster') mp4Loudness = measured;
       qualityGates.openfilmLook.outputs[role] = result;
       qualityErrors.push(...errors.map(message => role + '：' + message));

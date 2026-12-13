@@ -13,11 +13,19 @@ const PROP_TEXT_LABEL_RE = /(?:短信|手机|屏幕|字条|纸条|遗书|信件|
 const MISSING_MODE_DLG_HEAD_RE =
   /^\*\*(?!(?:场景|地点|时间|人物|角色|道具|环境|音效|音乐|字幕|画面|镜头|切镜|转场|备注|说明|注意|提示|锚点|戏眼|结余|钩子|背景|摘要|结论|定稿|交付|依据|状态|规则)\*\*)([^*〔\[\(（【〈\n]{1,14})\*\*\s*[：:]\s*[「『“"']\S/u;
 
-export const FOOTER_H2_RE = /^(?:[一二三四五六七八九十\d]+[、.．]\s*)?(?:后期公播弹幕层|(?:2D\s*)?(?:飘字)?弹幕(?:层|清单|表)?|集末状态|原著.*对照|知识库挑卡)/u;
+const NUMBERED_HEADING = /^(?:[一二三四五六七八九十\d]+[、.．]\s*)?/u.source;
+const SOURCE_MAP = /(?:原著|原文).*(?:对照|对应)/u.source;
+export const SOURCE_MAP_H2_RE = new RegExp('^##\\s+' + NUMBERED_HEADING.slice(1) + SOURCE_MAP, 'mu');
+export const EXCLUDED_BLIND_FOOTER_H2_RE = new RegExp(NUMBERED_HEADING + '(?:' + SOURCE_MAP + '|知识库挑卡)', 'u');
+const DANMAKU_TITLE = /后期公播弹幕层|直播弹幕(?:层|清单|表)?(?=$|[\s（(｜：:])|(?:2D\s*)?(?:飘字)?弹幕(?:层|清单|表)?/u.source;
+const DANMAKU_H2 = new RegExp(NUMBERED_HEADING + '(?:' + DANMAKU_TITLE + ')', 'u');
+const END_STATE_H2 = new RegExp(NUMBERED_HEADING + '(?:集末状态|集末物件归属)', 'u');
+export const FOOTER_H2_RE = new RegExp(EXCLUDED_BLIND_FOOTER_H2_RE.source + '|' + DANMAKU_H2.source + '|' + END_STATE_H2.source, 'u');
 export const NON_SCENE_H2_RE = /^(?:[一二三四五六七八九十\d]+[、.．]\s*)?(?:改编总览|全集总览|全集时序总览|本集总览|本集戏眼|本集信息|交接导演|导演交接|人物关系|角色列表|登场人物|场次总表|分场总表|背景设定|设定说明|制作说明|创作说明|附录|备注)/u;
 export const WRAPPER_BODY_H2_RE = /^(?:[一二三四五六七八九十\d]+[、.．]\s*)?(?:按观看顺序)?(?:分场剧本正文|分场正文|正剧正文|剧本正文)/u;
 export const H3_SCENE_RE = /^###\s+(?:【?\s*场\s*\d+[A-Za-z]?|第\s*\d+[A-Za-z]?\s*场)/u;
-const SILENT_ACTION_RE = /\[动作默演(?:约)?\s*(\d+(?:\.\d+)?)(?:\s*[—\-–~～至]\s*(\d+(?:\.\d+)?))?\s*(?:s|秒)\]/giu;
+export const SCENE_CODE_RE = /^(?:【?\s*场\s*(\d+[A-Za-z]?)|第\s*(\d+[A-Za-z]?)\s*场)/u;
+const SILENT_ACTION_RE = /\[动作默演(?:约)?\s*(\d+(?:\.\d+)?)(?:\s*[—\-–~～至]\s*(\d+(?:\.\d+)?))?\s*(?:s|秒)(?:[；;，,]([^\[\]\r\n]+))?\]/giu;
 const DRAMA_TAG_RE = /\[(首屏钩子|视觉锚点|情感锚点|视觉倒计时|上帝视角\/信息差|伏笔特写|伏笔回收|跨界余震|原著金句回归)[^\]]*\]/gu;
 const DEFAULT_FOREIGN_DANMAKU_RE = /\[(?:西方|外网|海外)[^\]]*\]|洋腔|塑料中文/u;
 
@@ -106,7 +114,9 @@ export function countPureSpokenChars(text) {
 }
 
 export function parseDialogueLine(trimmedLine) {
-  const s = String(trimmedLine ?? '').trim();
+  const s = String(trimmedLine ?? '').trim()
+    .replace(/^\*\*(?:\d+(?:\.\d+)?\s*[-–—~～]\s*\d+(?:\.\d+)?\s*(?:s|秒)|\d+:\d\d(?:\.\d+)?\s*[-–—~～]\s*\d+:\d\d(?:\.\d+)?)\*\*\s*(?=\*\*)/u, '')
+    .replace(/^[（(]\s*\d+(?:\.\d+)?\s*[-–—~～]\s*\d+(?:\.\d+)?\s*(?:s|秒)\s*[）)]\s*(?=\*\*)/u, '');
   const m = s.match(DIALOGUE_LINE_RE);
   if (m) {
     const speaker = m[1].trim();
@@ -178,7 +188,7 @@ export function classifyScreenplayDanmakuQuoteLine(trimmedLine) {
   if (!t.startsWith('>')) return { isDanmaku: false, isVoiced: false };
   const inner = t.replace(/^>\s*/u, '').trim();
   if (!inner) return { isDanmaku: false, isVoiced: false };
-  const inlineLayer = inner.match(/^\*\*(?:后期公播弹幕层|(?:2D\s*)?(?:飘字)?弹幕(?:层|清单|表)?)[^*]*\*\*[：:\s]*(.*)$/u);
+  const inlineLayer = inner.match(/^\*\*(?:后期公播弹幕层|直播弹幕层|(?:2D\s*)?(?:飘字)?弹幕(?:层|清单|表)?)[^*]*\*\*[：:\s]*(.*)$/u);
   if (inlineLayer) {
     const rest = (inlineLayer[1] || '').trim();
     if (!rest) return { isDanmaku: false, isVoiced: false };
@@ -287,7 +297,10 @@ export function parseScreenplayMarkdown(
   const recordVoicedDanmaku = (rawLine, rawInner, quotes, lineNo, sc) => {
     const joined = quotes.join('');
     const pureChars = countPureSpokenChars(joined);
-    if (pureChars <= 0) return;
+    if (pureChars <= 0) {
+      unclassifiedDanmakuLines.push({ lineNo, sceneLabel: sc?.shortName || '文末弹幕层', raw: rawLine, text: rawInner });
+      return;
+    }
     dmSeq += 1;
     const isForeign = effectiveForeignRe.test(rawInner);
     const dmRec = {
@@ -341,10 +354,10 @@ export function parseScreenplayMarkdown(
     if (h2 || h3Scene) {
       if (curScene) curScene.endLineNo = i;
       const heading = h2 ? h2[1].trim() : h3Scene;
-      if (h2 && /^(?:[一二三四五六七八九十]+[、.．]\s*)?(?:后期公播弹幕层|(?:2D\s*)?(?:飘字)?弹幕(?:层|清单|表)?)/u.test(heading)) {
+      if (h2 && DANMAKU_H2.test(heading)) {
         sectionMode = 'danmaku';
         curScene = null;
-      } else if (h2 && /^(?:[一二三四五六七八九十]+[、.．]\s*)?集末状态/u.test(heading)) {
+      } else if (h2 && END_STATE_H2.test(heading)) {
         sectionMode = 'end_state';
         curScene = null;
       } else if (h2 && (FOOTER_H2_RE.test(heading) || NON_SCENE_H2_RE.test(heading))) {
@@ -356,7 +369,7 @@ export function parseScreenplayMarkdown(
       } else {
         sectionMode = 'scene';
         const idx = scenes.length + 1;
-        const explicitNoMatch = heading.match(/^(?:【?\s*场\s*(\d+[A-Za-z]?)|第\s*(\d+[A-Za-z]?)\s*场)/u);
+        const explicitNoMatch = heading.match(SCENE_CODE_RE);
         const rawCode = explicitNoMatch ? String(explicitNoMatch[1] ?? explicitNoMatch[2]).toUpperCase() : String(idx);
         const sceneNum = explicitNoMatch ? parseInt(rawCode, 10) : idx;
         const shortTokens = heading.split(/[\s　｜|]+/u).filter(Boolean);
@@ -427,7 +440,7 @@ export function parseScreenplayMarkdown(
       if (metaMatch) {
         const k = metaMatch[1].trim();
         const v = metaMatch[2].trim();
-        if (/后期公播弹幕层/u.test(k)) {
+        if (/后期公播弹幕层|^直播弹幕层/u.test(k)) {
           if (v) {
             danmakuLayerLines.push(`[场 ${curScene.index}] ${v}`);
             const quotes = [...v.matchAll(/「([^」]+)」|“([^”]+)”|"([^"]+)"/gu)]
@@ -472,27 +485,35 @@ export function parseScreenplayMarkdown(
       if (!curScene.tags.includes(tm[0])) curScene.tags.push(tm[0]);
     }
     for (const sm of trimmed.matchAll(SILENT_ACTION_RE)) {
+      if (sm[3] && /\d:\d\d|[0-9零〇一二三四五六七八九十百千万两半]\s*(?:毫秒|秒|分钟|(?:ms|s|sec(?:ond)?s?|min)(?![a-z]))/iu.test(sm[3].normalize('NFKC'))) continue;
       const a = Number(sm[1]);
       const b = sm[2] !== undefined ? Number(sm[2]) : a;
       const mid = Number(((a + b) / 2).toFixed(2));
-      curScene.silentActionMarks.push({ lineNo, raw: sm[0], sec: mid });
+      curScene.silentActionMarks.push({ lineNo, raw: sm[0], sec: mid, minSec: Math.min(a, b) });
       curScene.silentActionSec = Number((curScene.silentActionSec + mid).toFixed(2));
     }
 
-    const dlg = parseDialogueLine(trimmed);
+    const timedAction = /^\*\*(?:\d+(?:\.\d+)?\s*[-–—~～]\s*\d+(?:\.\d+)?\s*(?:s|秒)|\d+:\d\d(?:\.\d+)?\s*[-–—~～]\s*\d+:\d\d(?:\.\d+)?)[。.:：]?\*\*\s*\[动作默演/u.test(trimmed);
+    const inlineDm = trimmed.match(/\*\*[^*〔\n]{1,24}〔(?:有声|无声)弹幕[^〕\n]*〕\*\*.+$/u);
+    const main = inlineDm ? trimmed.slice(0, inlineDm.index) : trimmed;
+    const dialogue = timedAction ? main.match(/\*\*[^*〔\n]{1,24}〔[^〕\n]+〕\*\*.+$/u)?.[0] : main;
+    const dlg = dialogue ? parseDialogueLine(dialogue) : null;
     const missingModeMatch = !dlg ? trimmed.match(MISSING_MODE_DLG_HEAD_RE) : null;
     const isPropTextLabel = missingModeMatch && PROP_TEXT_LABEL_RE.test(String(missingModeMatch[1] || '').trim());
     if (dlg && dlg.isFullwidth === false) {
       nonFullwidthHeadLines.push({ lineNo, sceneIndex: curScene.index, sceneId: curScene.sceneId, raw: trimmed });
-    } else if (!dlg && (NON_FULLWIDTH_DLG_HEAD_RE.test(trimmed) || (missingModeMatch && !isPropTextLabel))) {
+    } else if (!timedAction && !dlg && (NON_FULLWIDTH_DLG_HEAD_RE.test(trimmed) || (missingModeMatch && !isPropTextLabel))) {
       const errItem = { lineNo, sceneIndex: curScene.index, sceneId: curScene.sceneId, raw: trimmed };
       nonFullwidthHeadLines.push(errItem);
       curScene.events.push({ kind: 'non_fullwidth_dialogue_head', lineNo, raw: trimmed });
       continue;
     }
 
-    if (dlg && dlg.spoken) {
-      if (isDanmakuSpeaker(dlg.speaker, dlg.mode, syncPolicy)) {
+    const embedded = inlineDm && parseDialogueLine(inlineDm[0]);
+    const isPublic = dlg && isDanmakuSpeaker(dlg.speaker, dlg.mode, syncPolicy);
+    for (const publicLine of [embedded, isPublic && dlg]) {
+      if (publicLine?.spoken) {
+        const dlg = publicLine;
         const intrPureChars = countPureSpokenChars(dlg.spoken);
         const intrForeign = effectiveForeignRe.test(`${dlg.speaker} ${dlg.mode} ${dlg.spoken}`);
         const intr = {
@@ -507,10 +528,12 @@ export function parseScreenplayMarkdown(
         };
         danmakuIntrusionLines.push(intr);
         danmakuLayerLines.push(`[场 ${curScene.index} · ⚠️正场混入待迁弹幕 L${lineNo}] **${dlg.speaker}〔${dlg.mode}〕**「${dlg.spoken}」`);
-        recordVoicedDanmaku(trimmed, `${dlg.speaker}〔${dlg.mode}〕${dlg.spoken}`, [dlg.spoken], lineNo, curScene);
-        continue;
+        if (/^无声弹幕/u.test(dlg.mode)) recordSilentDanmaku(trimmed, dlg.spoken, lineNo, curScene);
+        else recordVoicedDanmaku(trimmed, `${dlg.speaker}〔${dlg.mode}〕${dlg.spoken}`, [dlg.spoken], lineNo, curScene);
       }
-
+    }
+    if (isPublic || (embedded && !dlg)) continue;
+    if (dlg && dlg.spoken) {
       dlgSeq += 1;
       const pureChars = countPureSpokenChars(dlg.spoken);
       const clauses = String(dlg.spoken || '')

@@ -3,11 +3,191 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { spawnSync } from 'node:child_process';
-import { auditContextGovernance } from '../源码/上下文审计.mjs';
+import { createHash } from 'node:crypto';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { auditContextGovernance, checkWebHelperThresholds } from '../源码/上下文审计.mjs';
 import { DEFAULT_PROMPT_POLICY } from '../源码/镜头正文.mjs';
 
 const ROOT = path.resolve(fileURLToPath(new URL('../../', import.meta.url)));
+
+test('网页盲审按各自含义核阈值，互换数字、只改正文或变更量纲也能检出',t=>{
+  const tmp=fs.mkdtempSync(path.join(ROOT,'工作室','测试','.审计测试-'));
+  t.after(()=>fs.rmSync(tmp,{recursive:true,force:true}));
+  const dir = path.join('工作室','源码','红队网页桥','prompts');
+  fs.cpSync(path.join(ROOT,dir),path.join(tmp,dir),{recursive:true});
+  const check = ()=> checkWebHelperThresholds(tmp,DEFAULT_PROMPT_POLICY);
+  assert.deepEqual(check(),[]);
+  for(const [kind,from,to] of [
+    ['分镜质检','350–800','800–350'],['分镜质检','4000','4000.9'],['分镜质检','< 0.8s','< 0.9s'],
+    ['分镜质检','15.0s','15.0 分钟'],['分镜质检','> 7.5','> 8.5'],
+    ['剧本审校','≤ 24','≤ 30'],['剧本审校','4.5–5.5','4.5–6.0'],['剧本审校','> 7.5','> 9.0']
+  ]){
+    const file=path.join(tmp,dir,'漫剧'+kind+'助手_提示词.md');
+    const original=fs.readFileSync(file,'utf8');
+    assert.ok(original.includes(from),from);
+    for (const i of new Set([original.indexOf(from),original.lastIndexOf(from)])) {
+      fs.writeFileSync(file,original.slice(0,i)+to+original.slice(i+from.length)+'\n附录旧值 '+from);
+      assert.ok(check().some(s=>s.includes(kind)),from+' at '+i);
+    }
+    fs.writeFileSync(file,original);
+  }
+});
+
+test('路由表只认有效行，目录、本体、表内名称及唯一版本互相对应', t => {
+  const tmp = fs.mkdtempSync(path.join(ROOT, '工作室', '测试', '.审计测试-'));
+  t.after(() => fs.rmSync(tmp, {recursive:true,force:true}));
+  const base = path.join(tmp,'.agents','skills');
+  fs.cpSync(path.join(ROOT,'.agents','skills'),base,{recursive:true});
+  const index = path.join(base,'SKILL-INDEX.md'), skill = path.join(base,'comic-studio','SKILL.md');
+  const src = fs.readFileSync(index,'utf8'), body = fs.readFileSync(skill,'utf8');
+  const row = src.split(/\r?\n/).find(s=>s.includes('(comic-studio/SKILL.md)'));
+  const report = () => auditContextGovernance(tmp,{includeProjects:false});
+  const issues = () => report().issues.filter(s=>s.includes('路由表')||s.includes('Skill 名称'));
+  assert.deepEqual(issues(),[]);
+  for (const bad of [row+'\n'+row, row.replace('[comic-studio]','[openfilm]'), '见 [入口](comic-studio/SKILL.md)',
+    '~~~md\n'+row+'\n~~~',row.replace(/\| [\d.]+ \|/u,'|   |'),
+    row+'\n'+row.replaceAll('comic-studio','ghost')]) {
+    fs.writeFileSync(index,src.replace(row,bad));
+    assert.ok(issues().length,bad);
+  }
+  for (const malformed of [src.replace(/^\| --- .*$/mu,''),src.replace(/^\| --- .*$/mu,'| --- | --- |'),
+    src.replace(/^\|/gmu,'    |')]) {
+    fs.writeFileSync(index,malformed);
+    assert.ok(issues().length);
+  }
+  fs.writeFileSync(index,src);
+  fs.writeFileSync(skill,body.replace('name: comic-studio','name: openfilm'));
+  assert.ok(issues().length);
+  fs.writeFileSync(skill,body);
+  assert.equal(report().skills.find(s=>s.name==='comic-studio').version, /version: ["']?([\d.]+)/u.exec(body)[1]);
+});
+
+test('核对版本只查本机固定 Skill，回传摘要匹配才归入实读清单，不采信扫描或旧版本', () => {
+  const rel='.agents/skills/comic-studio/SKILL.md';
+  const cli = (hits,scanned=[])=> {
+    const r=spawnSync(process.execPath,['工作室/源码/上下文审计.mjs','--读取记录','--核对版本'],{
+      cwd:ROOT, encoding:'utf8',input:JSON.stringify({hits,scanned})
+    });
+    const report=JSON.parse(r.stdout);
+    assert.equal(r.status,report.ok?0:1);return report;
+  };
+  const digest = createHash('sha256').update(fs.readFileSync(path.join(ROOT,rel))).digest('hex');
+  const hit={p:rel,lines:[1,2],sha:digest};
+  const r=cli([hit,{...hit,lines:[2,4]}],['.agents/skills/openfilm/SKILL.md']);
+  assert.equal(r.ok,true);
+  assert.deepEqual(r.skills,[{name:'comic-studio',version:/version: ["']?([\d.]+)/u.exec(fs.readFileSync(path.join(ROOT,rel),'utf8'))[1],lines:3}]);
+  assert.deepEqual(cli([{...hit,lines:[]}]).skills,[]);
+  for (const p of [path.join(ROOT,rel),rel.toLowerCase(),'.\\'+rel.replaceAll('/','\\')]) {
+    assert.equal(cli([{...hit,p,sha:'0'.repeat(64)}]).ok,false,p);
+  }
+  for (const bad of [{...hit,sha:'0'.repeat(64)}, {...hit,sha:undefined},
+    {...hit,p:rel.replace('comic-studio','unknown')},{...hit,lines:[9999999]}]){
+    const badReport=cli([hit,bad]);
+    assert.equal(badReport.ok,false);
+    assert.deepEqual(badReport.skills,[]);
+  }
+});
+
+test('制作基线覆盖已暂存、未跟踪及改名删除，避坑池只准向待消化表尾追加六列',t=>{
+  const tmp=fs.mkdtempSync(path.join(ROOT,'工作室','测试','.审计测试-'));
+  t.after(()=>fs.rmSync(tmp,{recursive:true,force:true}));
+  const git=(...args)=>execFileSync('git',args,{cwd:tmp,encoding:'utf8',windowsHide:true}).trim();
+  git('init','-q');
+  const pit='工作室/避坑池.md',read=p=>fs.readFileSync(path.join(ROOT,p),'utf8');
+  const put=(p,text)=>{fs.mkdirSync(path.dirname(path.join(tmp,p)),{recursive:true});fs.writeFileSync(path.join(tmp,p),text)};
+  const src=read(pit).replaceAll('\r\n','\n');
+  const anchor=/\n+---\n+## 二/u.exec(src)[0];
+  const append=(s)=>src.replace(anchor,'\n'+s+anchor);
+  const good='| 2026-12-12 | EP01 | 甲\\|乙 | 修复 | 2 | 待复核 |';
+  put(pit,src);
+  put('AGENTS.md','root');
+  put('.agents/skills/abc/SKILL.md','skill');
+  git('add','.');git('-c','user.name=Test','-c','user.email=test@example.invalid','-c','commit.gpgsign=false','commit','-qm','base');
+  const base=git('rev-parse','HEAD');
+  const cli=(b=base)=>{
+    const r=spawnSync(process.execPath,[path.join(ROOT,'工作室','源码','上下文审计.mjs'),'--制作基线',b],{cwd:tmp,encoding:'utf8',windowsHide:true});
+    assert.match(r.stdout,/^\{/u,r.stderr);
+    const report=JSON.parse(r.stdout);
+    assert.equal(r.status,report.ok?0:1);return report;
+  };
+  assert.equal(cli().ok,true);
+  assert.equal(cli('--help').ok,false);
+  put('工作室/测试/普通.test.mjs','export {};');
+  put(pit,append(good).replaceAll('\n','\r\n'));
+  const r=cli(); assert.equal(r.ok,true,JSON.stringify(r));assert.equal(r.review.length,1);
+  assert.doesNotMatch(JSON.stringify(r),/甲|乙/);
+  for(const bad of [append(good.replace(' | 修复','')),append(good.replace(' | 2 |',' | 0 |')),append(good.replace(' | 修复 |',' |   |')),
+    append(good.replace('甲','甲\n')),append(good.replace('\\|','|')),src+'\n'+good,
+    src.replace('示例，勿删','例'),src.replace('复用瓶颈','变化'),src.replace('周期修剪','修改')]){
+    put(pit,bad);assert.equal(cli().ok,false,bad.slice(-60));
+  }
+  put(pit,src);
+  put(pit,append(good));git('add',pit);put(pit,src);
+  assert.deepEqual(cli().review.map(s=>s.count),[2]);
+  git('restore','--staged',pit);
+  put('AGENTS.md','changed');git('add','AGENTS.md');
+  put('工作室/资料来源/知识库/新主题.md','fake');
+  git('mv','.agents/skills/abc/SKILL.md','普通文件.md');
+  const a=cli();assert.equal(a.ok,false);
+  for(const file of ['AGENTS.md','新主题.md','abc/SKILL.md'])assert.ok(a.issues.some(s=>s.includes(file)),file);
+});
+
+test('读取记录只认回传行和实际出包卡号，不能靠只扫目录、多次调用或同名荐卡误判', () => {
+  const book='工作室/资料来源/知识库/01_编剧与片头.md';
+  const audit = (...rows) => {
+    const cli=spawnSync(process.execPath,[path.join(ROOT,'工作室','源码','上下文审计.mjs'),'--读取记录'],{
+      cwd:ROOT,encoding:'utf8',input:rows.map(r=>JSON.stringify(r)).join('\n')
+    });
+    const report=JSON.parse(cli.stdout);
+    assert.equal(cli.status,report.ok?0:1);
+    return report;
+  };
+  const hit = (p,lines=[1]) => ({args:{file:p},hits:[{p,lines}],scanned:[p]});
+  const single = {结果:{命中知识卡:['卡 01'],备稿正文:'示例正文不回显'}};
+  const ok = audit({hits:[],scanned:[book]},hit('README.md',[1,2]),hit('README.md',[1]),single,
+    {推荐知识卡:['卡 01','卡 02'],命中知识卡:['卡 1']});
+  assert.equal(ok.ok,true);
+  assert.equal(ok.returnedLines,2);
+  assert.equal(ok.returnedFiles,1);
+  assert.deepEqual(ok.cards,[1]);
+  assert.doesNotMatch(JSON.stringify(ok), /示例正文/);
+  for (const bad of [hit(book),hit(book.replaceAll('/','\\')),hit('工作室/资料来源/知识库/冻结卡片库/赛道.md'),
+    {命中知识卡:['卡 02']},{命中知识卡:['卡 01','卡 02']},{命中知识卡:'卡 02'},
+    hit('文档.md',[0]),hit('文档.md',['3']),{unrelated:1}]){
+    assert.equal(audit(single,bad).ok,false,JSON.stringify(bad));
+  }
+  assert.equal(audit().ok,false);
+  assert.equal(audit(hit(book,[])).returnedFiles,0);
+  assert.equal(audit({...hit(book), ...single}).ok,false);
+  assert.equal(audit({...single, 命中知识卡:['卡 03']}).ok,false);
+  assert.equal(audit({结果:{输出文件:'甲.md',目标章节:[1,2]}}).ok,true);
+  assert.equal(audit({结果:{输出文件:'乙.md',剧本路径:'剧.md',场次拆解:[]}}).ok,true);
+  assert.equal(audit({结果:{输出文件:'乙.md'}}).ok,false);
+  assert.equal(audit({结果:{备镜包正文:'无卡',推荐知识卡:['卡 01','卡 02']}}).ok,true);
+});
+
+test('预算查询可在空目录运行，6000 B 的参考文件与资产模板走不同上限', () => {
+  const tmp = fs.mkdtempSync(path.join(ROOT, '工作室', '测试', '.预算测试-'));
+  try {
+    const cli = spawnSync(process.execPath, [path.join(ROOT, '工作室', '源码', '上下文审计.mjs'), '--预算'], { cwd: tmp, encoding: 'utf8' });
+    assert.equal(cli.status, 0, cli.stderr);
+    const limits = JSON.parse(cli.stdout);
+    assert.deepEqual([limits.refMaxBytes, limits.assetsMaxBytes], [6500, 5500]);
+    assert.deepEqual(fs.readdirSync(tmp), []);
+    for (const [dir, max] of [['references', limits.refMaxBytes], ['assets', limits.assetsMaxBytes]]) {
+      const base = path.join(tmp, '.agents', 'skills', 'comic-studio', dir);
+      fs.mkdirSync(base, { recursive: true });
+      for (const length of [max, max + 1, 6000]) {
+        fs.writeFileSync(path.join(base, length + '.md'), 'x'.repeat(length));
+      }
+    }
+    const { issues } = auditContextGovernance(tmp, { includeProjects: false });
+    const over = issues.filter(x => /^(?:reference 超限|asset 模板超限)/.test(x)).map(x => x.split('comic-studio/').at(-1)).sort();
+    assert.deepEqual(over, ['assets/5501.md', 'assets/6000.md', 'references/6501.md']);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
 
 test('真实工作区通过上下文审计：整树≤55KB、单Skill≤6.5KB、AGENTS≤5KB、5大核心Skill、0断链与0重复规则', () => {
   const res = auditContextGovernance(ROOT, { includeProjects: false });
@@ -69,6 +249,7 @@ test('上下文审计阻断未登记 Skill、超限文件、断链、重复规�
       fs.cpSync(path.join(ROOT, 'docs'), path.join(tmp, 'docs'), { recursive: true });
     }
     fs.mkdirSync(path.join(tmp, '工作室', '入口'), { recursive: true });
+    fs.copyFileSync(path.join(ROOT, '工作室', '入口', '专项预检.mjs'), path.join(tmp, '工作室', '入口', '专项预检.mjs'));
     fs.mkdirSync(path.join(tmp, '工作室', '测试'), { recursive: true });
     fs.writeFileSync(path.join(tmp, '工作室', '测试', '提示词预算.test.mjs'), '// stub\n');
     for (const dir of ['任务记录/历史归档', '项目/IP004/任务记录', '项目/IP004/制作资料/界面与特效']) {

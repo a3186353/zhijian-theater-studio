@@ -14,6 +14,10 @@ const FOREIGN_SCRIPT_RE = /[\u3040-\u30FF]{2,}|[\uAC00-\uD7AF]{2,}|[\u0400-\u04F
 const HAN_CHAR_RE = /\p{Script=Han}/u;
 const NON_STANDARD_DIALECT_RAW_RE = /(?:\[方言原文未转写\]|\[未译外文\])/u;
 
+// 老预设保留双声道。只有显式选择 _c0 的独立干声才复制首声道。
+const DANMAKU_FILTER = 'highpass=f=95,lowshelf=g=-1.5:f=180,acompressor=threshold=-19dB:ratio=2.2:attack=8:release=100:makeup=1.1,equalizer=f=6800:t=q:w=1.2:g=-2.0,lowpass=f=10500,stereotools=balance_out=';
+const DANMAKU_C0_FILTER = 'pan=stereo|c0=c0|c1=c0,' + DANMAKU_FILTER;
+
 /**
  * 广播级命名声场滤波预设（与 docs/工具与声画运维手册.md 口径同步）。
  * 每条预设均在 48kHz stereo fltp 状态下安全运行。
@@ -24,8 +28,10 @@ export const AUDIO_PRESETS = Object.freeze({
   dialogue_warm: 'highpass=f=75,lowshelf=g=1.6:f=200,deesser=i=0.4:m=0.5:f=0.5:s=o,acompressor=threshold=-19dB:ratio=2.5:attack=10:release=120:makeup=1.3',
   bgm_bed: 'highpass=f=60,equalizer=f=2800:t=q:w=1.2:g=-2.5',
   broadcast: 'highpass=f=340,lowpass=f=3200,aecho=0.8:0.75:18:0.18',
-  danmaku_l: 'highpass=f=95,lowshelf=g=-1.5:f=180,acompressor=threshold=-19dB:ratio=2.2:attack=8:release=100:makeup=1.1,equalizer=f=6800:t=q:w=1.2:g=-2.0,lowpass=f=10500,stereotools=balance_out=-0.14',
-  danmaku_r: 'highpass=f=95,lowshelf=g=-1.5:f=180,acompressor=threshold=-19dB:ratio=2.2:attack=8:release=100:makeup=1.1,equalizer=f=6800:t=q:w=1.2:g=-2.0,lowpass=f=10500,stereotools=balance_out=0.14',
+  danmaku_l: DANMAKU_FILTER + '-0.14',
+  danmaku_r: DANMAKU_FILTER + '0.14',
+  danmaku_l_c0: DANMAKU_C0_FILTER + '-0.14',
+  danmaku_r_c0: DANMAKU_C0_FILTER + '0.14',
   inner_os: 'highpass=f=90,lowshelf=g=1.5:f=180,aecho=0.8:0.85:28:0.12,volume=3.7dB',
 });
 
@@ -756,7 +762,7 @@ export function isDuckTriggerEvent(ev) {
   );
 }
 
-const SILENCE_DROP_TRACK_ALIASES = Object.freeze({
+export const SILENCE_DROP_TRACK_ALIASES = Object.freeze({
   bgm: 'track_bgm',
   music: 'track_bgm',
   track_bgm: 'track_bgm',
@@ -785,7 +791,7 @@ const SILENCE_DROP_TRACK_ALIASES = Object.freeze({
   track_vo_dm: 'track_vo_danmaku',
 });
 
-function resolveSilenceDropTargetSections(tracks) {
+export function resolveSilenceDropTargetSections(tracks) {
   const list = Array.isArray(tracks)
     ? tracks
     : (typeof tracks === 'string' && tracks.trim() ? [tracks] : null);
@@ -1024,7 +1030,6 @@ export function sanitizeSubtitlesForProHygiene(subs, { cutPoints = [], fps = 24,
   if (!Array.isArray(subs) || !subs.length || !options || typeof options !== 'object') return subs;
   const snapSec = clamp(finiteOr(options.snapToShotCutSec, 0), 0, 0.3);
   const minGapFrames = Math.max(0, Math.round(finiteOr(options.minGapFrames, 0)));
-  const minGapSec = minGapFrames / fps;
 
   const out = subs.map(s => ({ ...s }));
   if (snapSec >= 0.04 && cutPoints.length) {
@@ -1052,17 +1057,24 @@ export function sanitizeSubtitlesForProHygiene(subs, { cutPoints = [], fps = 24,
     }
   }
   out.sort((a, b) => a.start - b.start);
-  if (minGapSec > 0) {
+  if (minGapFrames > 0) {
+    // 计划、ASS（百分秒）和 VTT（毫秒）舍入后可能落在不同帧。
+    const firstFrames = t => [t, Math.round(t * 100) / 100, Math.round(t * 1000) / 1000]
+      .map(time => Math.ceil(time * fps - 1e-7));
     const minDurSec = Math.max(1 / fps, 0.12);
     for (let i = 1; i < out.length; i++) {
       const prev = out[i - 1];
       const cur = out[i];
-      if (prev.end > cur.start - minGapSec) {
-        const trimmedEnd = Number((cur.start - minGapSec).toFixed(6));
+      const firstVisible = firstFrames(cur.start);
+      const firstEmpty = firstFrames(prev.end);
+      if (firstVisible.some((frame, j) => frame - firstEmpty[j] < minGapFrames)) {
+        // 向前取整到三种格式都能精确表达的百分秒，不让 ASS 四舍五入吃掉空帧。
+        const latestFrame = Math.min(...firstVisible) - minGapFrames;
+        const trimmedEnd = Math.floor(latestFrame * 100 / fps + 1e-7) / 100;
         if (trimmedEnd >= prev.start + 0.3) {
           prev.end = trimmedEnd;
         } else if (prev.end > cur.start) {
-          prev.end = Number(Math.max(prev.start + minDurSec, cur.start - Math.min(minGapSec, 1 / fps)).toFixed(6));
+          prev.end = Number(Math.max(prev.start + minDurSec, cur.start - 1 / fps).toFixed(6));
           if (cur.start < prev.end && cur.end > prev.end + minDurSec) {
             cur.start = prev.end;
           }

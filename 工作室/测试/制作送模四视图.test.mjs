@@ -235,3 +235,26 @@ test('制作送模四视图：--neutral-bg 暗场18%中性灰衬底拆分与输�
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('显式中性灰的四张送模副本均为偶数尺寸、四角三通道均为 127，保留画芯与源图', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), '4v-corners-'));
+  t.after(() => fs.rmSync(dir,{recursive:true,force:true}));
+  const inputPath = path.join(dir, '暗场角色_清晰四视图.png');
+  makeSyntheticFourView(inputPath);
+  const source = fs.readFileSync(inputPath);
+  const { split } = makeVideoSafeFourView({ inputPath, split:true, neutralBg:true });
+  const { ffmpeg } = resolveMediaTools();
+  assert.deepEqual(Object.keys(split.neutralFiles).sort(), ['back','face','front','side']);
+  for (const [key,file] of Object.entries(split.neutralFiles)) {
+    assert.notEqual(file, split.files[key]);
+    const {width:w,height:h} = split.neutralSizes[key];
+    assert.ok(w > 0 && !(w%2) && h > 0 && !(h%2));
+    const rgb = decodeRgb24(file,ffmpeg);
+    assert.equal(rgb.length,w*h*3);
+    for (const at of [0,w-1,w*(h-1),w*h-1]) {
+      assert.deepEqual([...rgb.subarray(3*at,3*at+3)],[127,127,127],key);
+    }
+    assert.ok(rgb.some(v=>v!==127),key);
+  }
+  assert.deepEqual(fs.readFileSync(inputPath),source);
+});

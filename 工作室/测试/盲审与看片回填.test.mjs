@@ -37,9 +37,69 @@ import { 同步设定入库 } from '../源码/编剧备稿.mjs';
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const CLI_PATH = path.join(ROOT, '工作室', '入口', '工作室.mjs');
 const BASE = path.join(ROOT, '工作室', '测试');
-const IP004_SYNC_POLICY = JSON.parse(
-  fs.readFileSync(path.join(ROOT, '项目', 'IP004', '配置', '同步规则.json'), 'utf8').replace(/^\uFEFF/u, ''),
-);
+
+function 生成局修片段(t, name) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-window-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const bins = resolveMediaBinaries();
+  const srcVideoAbs = path.join(dir, name);
+  const opts = { encoding: 'utf8', env: bins.env, windowsHide: true };
+  execFileSync(bins.ffmpeg, [
+    '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=c=blue:s=160x90:r=25:d=4',
+    '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=7',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', name.endsWith('.mkv') ? 'pcm_s16le' : 'aac', srcVideoAbs,
+  ], opts);
+  const probe = JSON.parse(execFileSync(bins.ffprobe, ['-v','error','-select_streams','v:0','-show_streams','-show_format','-of','json',srcVideoAbs], opts));
+  assert.ok(Number(probe.format.duration) >= 7);
+  const build = (window = {}) => prepareFlowFixPack({ item: { clip_id: name, repair_in_sec: 3.75, repair_out_sec: 4, ...window },
+    srcVideoAbs, flowRootDir: path.join(dir, 'out'), bins });
+  return { build, stream: probe.streams[0], bins, opts };
+}
+
+function 验证局修末三秒({ build, bins, opts }) {
+  const result = build();
+  const { startSec, endSec } = JSON.parse(fs.readFileSync(path.join(result.dir, 'manifest.json'), 'utf8'));
+  assert.deepEqual([startSec,endSec], [1,4]);
+  const video = execFileSync(bins.ffprobe, ['-v','error','-select_streams','v:0','-show_entries','stream=duration','-of','json',result.trimmedClip], opts);
+  assert.ok(Math.abs(Number(JSON.parse(video).streams[0].duration) - 3) <= 1/25);
+}
+
+test('局修备料按真实画面回拉三秒，声音尾巴不能延长可截区间', t => {
+  验证局修末三秒(生成局修片段(t, 'clip.mp4'));
+});
+
+test('局修备料在 MKV 缺流时长时读取画面流 DURATION 标签', t => {
+  const clip = 生成局修片段(t, 'clip.mkv');
+  assert.equal(clip.stream.duration, undefined);
+  assert.match(clip.stream.tags.DURATION, /^00:00:04\.0+$/u);
+  验证局修末三秒(clip);
+});
+
+test('局修备料仅有容器时长时拒绝用音轨尾巴代替画面', t => {
+  const { stream, build } = 生成局修片段(t, 'clip.flv');
+  assert.equal(stream.duration, undefined);
+  assert.equal(stream.tags?.DURATION, undefined);
+  assert.throws(build, /没有可核实的画面时长/);
+});
+
+test('局修备料以实测视频流复核明确的区间，拒绝把音轨上的位置移到画面尾部', t => {
+  const { build } = 生成局修片段(t, 'clip.mkv');
+  assert.throws(() => build({ repair_out_sec: 4.001 }), /超过画面时长/u);
+  assert.throws(() => build({ repair_in_sec: 5, repair_out_sec: 6 }), /超过画面时长/u);
+  assert.throws(() => build({ repair_in_sec: 4 }), /局修区间/u);
+  assert.throws(() => build({ repair_out_sec: null }), /局修区间/u);
+});
+const localPolicy = path.join(ROOT, '项目', 'IP004', '配置', '同步规则.json');
+const redactions = fs.existsSync(localPolicy)
+  ? JSON.parse(fs.readFileSync(localPolicy, 'utf8').replace(/^\uFEFF/u, '')).blindReviewRedactions
+  : {
+    privateSystemLeakTerms: ['系统积分', '高级抽奖'],
+    publicExemptSpeakers: ['系统小向导'],
+    rawSensitiveOriginTerms: ['西八国', '二鬼子'],
+    costumeLockKeywords: ['深灰冬装', '宽树皮'],
+    objectiveLockReplacements: [['禁血腥入眼特写', '禁近景直拍受击要害']],
+    novelSliceReplacements: [['印国选手', '南亚区选手'], ['脖子，菊花，肚皮', '脖子，后臀，肚皮']],
+  };
 
 function makeWav(seconds, sampleRate = 8000) {
   const numSamples = Math.round(seconds * sampleRate);
@@ -83,7 +143,7 @@ function makeFixtureProject({ includeBlindReviewRedactions = true } = {}) {
           dualMetrics: ['系统积分', '国运值'],
           clear4ViewPatterns: ['田啸_清晰四视图'],
           extraLeakedMetaPatterns: ['蓝星观众'],
-          blindReviewRedactions: IP004_SYNC_POLICY.blindReviewRedactions,
+          blindReviewRedactions: redactions,
         }
         : {}),
     }, null, 2),
@@ -1204,6 +1264,21 @@ test('看片包端到端：960px 接触表、1:1 帧、连戏条、动态冻帧�
   assert.ok(metricMd.includes('960px') && metricMd.includes('动态质检（冻帧/频闪）'));
   assert.ok(fs.readdirSync(path.join(projDir, '生产过程/制作准备/盲审包/看片包/proxies')).length >= 2);
 
+
+  const oldDir=path.join(projDir,packRes.输出目录);
+  const protect=['hd_frames/随手记.md','sheets/手绘.jpg','proxies/不要动.mov','continuity/备忘.txt','01_分镜对照摘要.md','04_建议转本地初筛清单.md'];
+  for(const f of protect) fs.writeFileSync(path.join(oldDir,f),'手写批注');
+  const again=runStudio([
+    '盲审','导出看片包','--项目','PJWATCH','--视频','生产过程/制作准备/Toonflow工作区/02_回片',
+    '--间隔','1.5','--输出',packRes.输出目录,'--json',
+  ]);
+  assert.equal(again.status,0,again.stderr||again.stdout);
+  const fresh=JSON.parse(again.stdout).结果;
+  assert.notEqual(fresh.输出目录,packRes.输出目录);
+  for(const f of protect) assert.equal(fs.readFileSync(path.join(oldDir,f),'utf8'),'手写批注');
+  const newList=fs.readFileSync(path.join(projDir,fresh.输出目录,'03_附件发送清单.json'),'utf8');
+  assert.doesNotMatch(newList,/随手记|手绘|不要动|备忘/u);
+
   // 高敏镜头转本地 + 混排稀释
   const highDir = path.join(tmpRoot, 'high_clips');
   makeClip(path.join(highDir, 'EP4-EM02_剧烈爆炸焚烧.mp4'), { dur: 2.0 });
@@ -1230,6 +1305,12 @@ test('看片包端到端：960px 接触表、1:1 帧、连戏条、动态冻帧�
   // prepareFlowFixPack：24s 长镜 18-22s 穿帮精准裁切 18-22s（不盲切 0-15s）
   const longVid = path.join(tmpRoot, 'EP02_S05_24s.mp4');
   makeClip(longVid, { dur: 24.0 });
+  assert.throws(() => prepareFlowFixPack({
+    item: { clip_id: 'EP02_S05_24s.mp4', repair_in_sec: 4, repair_out_sec: 20 },
+    srcVideoAbs: longVid,
+    flowRootDir: path.join(tmpRoot, 'flow_out'),
+    bins,
+  }), /Flow.*15.*拆/u);
   const flowPack = prepareFlowFixPack({
     item: {
       clip_id: 'EP02_S05_24s.mp4',
@@ -1344,4 +1425,23 @@ test('盲审穿透门禁：四端解析一致、截断/空回执/REJECT禁写/�
   const rateVoicedOs = analyzePromptSpeechRate('8 秒，16:9。0-6s：陆凛静默潜行。最后 2 秒：陆凛眼神骤冷，低沉男声内心独白响起：“三秒之内必须切断主供氧阀否则全员陪葬！”', 8);
   assert.ok(rateVoicedOs.totalSpokenChars >= 16 && rateVoicedOs.peakSubWindow?.rate > 6.0);
   assert.equal(analyzePromptSpeechRate('6 秒，16:9。0-6s：陆凛默念“千万别出岔子”。', 6).totalSpokenChars, 0);
+});
+
+test('剧本拆附件五种交付都能重跑，五种同名手工批注均不覆盖',t=>{
+  const { temp, ctx, projDir, scriptPath } = makeFixtureProject();
+  t.after(()=>fs.rmSync(temp,{recursive:true,force:true}));
+  const run=()=>导出剧本盲审包(ctx,{剧本:scriptPath,集:'第5集',上集:'第4集',目标时长:120,拆附件目录:'盲读附件'}).附件包;
+  const b=run();
+  const files=[b.极简提示文件,b.纯盲读文件,b.声口复核文件,...b.附件文件列表].map(rel=>path.join(projDir,rel));
+  assert.equal(files.length,5);
+  run();
+  for(const f of files){
+    const original=fs.readFileSync(f);
+    fs.appendFileSync(f,'手工批注');
+    const edited=fs.readFileSync(f);
+    assert.throws(run,/覆盖/u);
+    assert.deepEqual(fs.readFileSync(f),edited);
+    fs.writeFileSync(f,original);
+  }
+  run();
 });

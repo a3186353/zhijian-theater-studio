@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { 安全输出路径, 解析项目输入路径 } from './存储.mjs';
+import { 写入派生文稿, 安全输出路径, 解析项目输入路径 } from './存储.mjs';
 import { discoverToonflowWorkspace, probeAudioDurationSeconds } from './同步检查.mjs';
 import { isClear4ViewPath, MAX_REF_AUDIO_SECONDS } from './同步检查.mjs';
 import { 提取按需知识卡 } from './编剧备稿.mjs';
@@ -329,7 +329,7 @@ export function 生成导演备镜包(ctx, r = {}) {
   const scriptText = fs.readFileSync(scriptAbs, 'utf8');
 
   const outAbs = r.输出 ? 安全输出路径(ctx.dir, r.输出) : null;
-  const pickedKb = r.挑卡 ? 提取按需知识卡(ctx.dir, r.挑卡, outAbs ? path.dirname(outAbs) : ctx.dir, { strict: true }) : { picked: [], missing: [], sections: [] };
+  const pickedKb = 提取按需知识卡(ctx.dir, r.挑卡, outAbs ? path.dirname(outAbs) : ctx.dir);
 
   const syncPolicy = loadProjectSyncPolicy(ctx.dir);
   const stageContext = inferEpisodeAndChapterContext({ scriptText, epHint: scriptRel });
@@ -345,6 +345,7 @@ export function 生成导演备镜包(ctx, r = {}) {
   const prevStateLabel = prevStateResolved.targetHint || r.上集 || '';
   const allRecommendedCards = [...new Set(parsed.scenes.flatMap(sc => sc.recommendedCards || []))];
 
+  const primaryCard = allRecommendedCards.find(c => c !== '卡51') || allRecommendedCards[0];
   const spPol = parsed.speechPolicy;
   const useContentRouting = syncPolicy.enableOiiOii !== false && isHappyWanOiioiiPolicy(syncPolicy);
   const lines = [
@@ -355,7 +356,7 @@ export function 生成导演备镜包(ctx, r = {}) {
     `- **场次与体量**：共 **${parsed.totals.sceneCount}** 场 ｜ 正场有声台词 **${parsed.totals.dialogueCount}** 句 / **${parsed.totals.spokenChars}** 纯汉字 ｜ 有声公播弹幕 **${parsed.totals.voicedDanmakuCount}** 句 / **${parsed.totals.voicedDanmakuChars}** 纯汉字 ｜ 默演标记累计 **${parsed.totals.silentActionSec}s**`,
     `- **硬时长容量预估**：说话最低净窗 **${parsed.totals.minSpeechSec}s**（按策略常态中值 ${spPol.normalCps} 字/秒）＋ 默演与呼吸余量 ➔ 建议总成片落位 **${parsed.totals.estEpisodeSecRange[0]}–${parsed.totals.estEpisodeSecRange[1]}s**`,
     `- **本地资产扫描**：工作区 \`${assets.workspaceRel || '未发现 Toonflow 工作区'}\`（图 ${assets.totalImages}［空景 ${assets.bgAssetCount} / 道具怪物 ${assets.propAssetCount} / 关键帧 ${assets.kfAssetCount}］ / 音 ${assets.totalAudios} / UI ${assets.totalUiAssets} / 既有回片 ${assets.reusableVideoCount}）｜待补资产角色 **${assets.speakerReadiness.filter(s => !s.ready).length}** 位`,
-    ...(allRecommendedCards.length > 0 ? [`- **外置知识卡按需路由**：推荐 \`--挑卡 ${allRecommendedCards.map(c => c.replace(/^卡/u, '')).join(',')}\`（已调取：${pickedKb.picked.length ? pickedKb.picked.join('、') : '未显式传入'}）`] : []),
+    ...(primaryCard ? [`- **外置知识卡按需路由**：推荐 \`--挑卡 ${primaryCard.slice(1)}\`（已调取：${pickedKb.picked.length ? pickedKb.picked.join('、') : '未显式传入'}）`] : []),
     ...(parsed.totals.breathExceededCount > 0 ? [`- **⚠️ 气口预警**：剧本含 **${parsed.totals.breathExceededCount}** 句超气口长句（画内 >${spPol.onCamMaxChars} 字或画外/OS >${spPol.offCamMaxChars} 字），拆镜时须留气口或拆子拍防爆窗`] : []),
     ...(parsed.danmakuIntrusionLines.length > 0 ? [`- **⚠️ 弹幕格式纠偏**：检测到 **${parsed.danmakuIntrusionLines.length}** 句公播弹幕角色误写进正场对白（已自动隔离至第四节弹幕清单，请挪回剧本 \`> **后期公播弹幕层**\` 块）`] : []),
     ...(prevState ? [`- **上集 STATE 结余（${prevStateLabel}｜来源：\`${prevStateResolved.entry?.name || 'STATE'}\`）**：${prevState}`] : []),
@@ -448,8 +449,7 @@ export function 生成导演备镜包(ctx, r = {}) {
   const markdown = lines.join('\n').trimEnd() + '\n';
   let outRel = null;
   if (outAbs) {
-    fs.mkdirSync(path.dirname(outAbs), { recursive: true });
-    fs.writeFileSync(outAbs, markdown, 'utf8');
+    写入派生文稿(outAbs, markdown);
     outRel = path.relative(ctx.dir, outAbs).replace(/\\/g, '/');
   }
 
