@@ -84,21 +84,13 @@ openfilm film render <ui_only_film.html> <start-end> --alpha --scale 1.5 --fps <
 
 ### 3.3 步骤三：1080p 单通双出合成（纯净母版＋硬字幕发布版零二压）
 
-- **单通双出零二压管线（`后期/渲染.mjs` 现役默认工艺）**：在同一次 FFmpeg `filter_complex` 中完成底片叠层与调色后，用 `[vfinal]split=2[vclean][vsub_in]` 一路直出**纯净母版**、另一路经 `ass=<subs_1080p.ass>:fontsdir=fonts` 直出**硬字幕发布版**（避免二次有损重编码，同时写入 `H.264 High`、`bt709` 与 `+faststart`）：
-
-```powershell
-& "D:\openfilm\resources\runtime\ffmpeg\ffmpeg.exe" -y -hide_banner `
-  -i <upscaled_1080p_clean.mov> -i <ui_1080p_alpha.mov> -i <mixed_audio_source> `
-  -filter_complex "[0:v][1:v]overlay=0:0:shortest=1,format=yuv420p,split=2[vclean][vsub_in];[vsub_in]ass=<subs_1080p.ass>:fontsdir=fonts[vsub]" `
-  -map "[vclean]" -map "2:a" -c:v libx264 -profile:v high -crf 15 -preset medium -pix_fmt yuv420p -colorspace bt709 -color_primaries bt709 -color_trc bt709 -c:a copy -movflags +faststart <episode_1080p_clean_master.mp4> `
-  -map "[vsub]"   -map "2:a" -c:v libx264 -profile:v high -crf 15 -preset medium -pix_fmt yuv420p -colorspace bt709 -color_primaries bt709 -color_trc bt709 -c:a copy -movflags +faststart <episode_1080p_subtitled.mp4>
-```
+[渲染器](../工作室/源码/后期/渲染.mjs)将叠层调色后的画面分两路，同时输出纯净母版和 ASS 硬字幕版。两路混音和画面共用[交付编码参数](../工作室/源码/后期/交付编码.mjs)，避免二次压制。
 
 - **1080p 手机大字硬字幕发布版**（基于 720p `48px` 按 `1.5×` 等比重算 `PlayRes 1920×1080` ASS 样式，与实测 `sub_1080p.ass` 一致）：
   - `PlayResX: 1920`，`PlayResY: 1080`
   - `MobileMain`：`Fontname=Noto Sans SC`，`Fontsize=72`（内心独白建议 `69`），`Bold=-1`，`Spacing=3`，`Outline=5.7`，`Shadow=2.7`，`MarginL=72`，`MarginR=72`，`MarginV=54`
     - 字体文件：静态 `NotoSansSC-Bold.ttf`（由 `NotoSansSC-VF.ttf` 经 `fontTools.varLib.instancer wght=700` 派生，SIL OFL 1.1 免费商用），建议存放在通用 `素材库/字体/` 或项目 `交付/OpenFilm工程/<UI模板工程>/fonts/`；禁止仅给 `libass` 喂 VF 文件（`libass 0.17.5` 经 `fontsdir` 或 DirectWrite 加载 VF 均会回落到 `NotoSansSC-Thin`，2026-11-27 实测）。`fontsdir` 建议在工作目录下使用相对路径（如 `fonts`）以避开 Windows 盘符冒号转义；首次压制加 `-loglevel verbose` 确认 `fontselect` 命中 `NotoSansSC-Bold`（2026-11-27 1 帧 `1920×1080` 实测通过：字重扎实无粘连、无缺字、描边与阴影锐利）。
-  - 使用 `-vf "ass=<subs_1080p.ass>:fontsdir=fonts"` 烧录并压制 `-c:v libx264 -crf 15 -preset medium -pix_fmt yuv420p -c:a copy`。
+  - 单独补烧字幕才用 `-vf "ass=<subs_1080p.ass>:fontsdir=fonts"`，从纯净母版取画面。
 - **`9:16` 竖屏 `1080×1920` 短剧兼容口径**：Topaz 超采样末尾改为 `,scale=1080:1920:flags=lanczos`；ASS 样式由编译管线自动切换为 `PlayResX: 1080`、`PlayResY: 1920`、`Fontsize=58`（内心 `55`）、`MarginL=70`、`MarginR=140`、`MarginV=269`（右侧留足 `13% / 140px` 避开抖音/红果头像点赞栏与底部文案区，四类 HUD 叠层同步切 `1080×1920` 自适应视口）。
 
 <a id="upscale-pitfalls"></a>
