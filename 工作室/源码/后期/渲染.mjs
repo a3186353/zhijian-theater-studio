@@ -19,6 +19,7 @@ import { 标准化媒体 } from './标准化.mjs';
 import { computeTimelineMediaDigest, 编译时间线 } from './编译与分流.mjs';
 import { auditMasterDigitalSilence, auditOpenFilmProjectDir } from '../OpenFilm体检.mjs';
 import { HUD_OPTICAL_TUNING } from './HUD模板.mjs';
+import { LIGHT_VERSION, attachGlassLight, hasClearGlassMarker, sampleGlassWindow } from './清透采光.mjs';
 import { applyOpenFilmRuntimeEdits, withOpenFilmWriteLock } from './原生工程.mjs';
 import { auditOpenFilmHandoff, auditOpenFilmReleaseEvidence } from './剪辑交接.mjs';
 import { auditUsableBands } from './可用带.mjs';
@@ -322,7 +323,7 @@ export function buildOverlayCompositeFilterGraph({ ovInputMap, fps, baseInputLab
   return filters;
 }
 
-async function renderOverlayAlphaWindows({ projDir, plan, bins, gpuLockPath }) {
+async function renderOverlayAlphaWindows({ projDir, plan, bins, gpuLockPath, baseVideoMp4 }) {
   if (!(plan.overlayPages || []).length) {
     return { renderedMovs: [], cacheHits: 0, renderedCount: 0 };
   }
@@ -331,10 +332,14 @@ async function renderOverlayAlphaWindows({ projDir, plan, bins, gpuLockPath }) {
     if (p.clipTag === 'img') return { ...p, dualPass: false };
     const abs = path.join(projDir, p.src);
     const html = fs.existsSync(abs) ? fs.readFileSync(abs, 'utf8') : '';
-    return { ...p, dualPass: html.includes(HUD_DUAL_PASS_MARKER) };
+    const clearGlass = plan.width === 1920 && plan.height === 1080 && hasClearGlassMarker(html);
+    return { ...p, dualPass: html.includes(HUD_DUAL_PASS_MARKER), clearGlass };
   });
   const dualPassByPageId = new Map(pageFlags.map(p => [p.id, p.dualPass]));
-  const windows = mergeOverlayWindows(plan.overlayRenderSpecs || [], { gapSec: 0.5, dualPassByPageId });
+  const maxWinEnd = Number.isFinite(plan.totalDuration) && plan.totalDuration > 0 ? plan.totalDuration : Infinity;
+  const windows = mergeOverlayWindows(plan.overlayRenderSpecs || [], { gapSec: 0.5, dualPassByPageId })
+    .map(w => ({ ...w, start: Math.max(0, w.start), end: Math.min(maxWinEnd, w.end) }))
+    .filter(w => w.end > w.start);
   if (!windows.length) {
     return { renderedMovs: [], cacheHits: 0, renderedCount: 0 };
   }
@@ -352,6 +357,8 @@ async function renderOverlayAlphaWindows({ projDir, plan, bins, gpuLockPath }) {
     return fs.existsSync(src) && fs.statSync(src).isFile() ? 文件摘要(src).sha256 : null;
   });
   const renderedMovs = [];
+  // 只有清透版的反射随底片改变。即使叠层文案相同，换底片也要重新取光。
+  const baseSha = pageFlags.some(p => p.clearGlass) ? 文件摘要(baseVideoMp4).sha256 : null;
   let cacheHits = 0;
   let renderedCount = 0;
 
@@ -362,9 +369,10 @@ async function renderOverlayAlphaWindows({ projDir, plan, bins, gpuLockPath }) {
     if (!winPages.length) continue;
 
     const winDualPass = winPages.some(p => p.dualPass);
+    const useLight = winPages.some(p => p.clearGlass);
     const winBlurPx = w.backdropBlurPx !== null && Number.isFinite(w.backdropBlurPx)
       ? w.backdropBlurPx
-      : Number(HUD_OPTICAL_TUNING.backdropBlurPx || 0);
+      : useLight ? 6.5 : Number(HUD_OPTICAL_TUNING.backdropBlurPx || 0);
     const winPagesKey = winPages.map(p => {
       const perWinHashes = w.windowHashes?.[p.id];
       const effHash = Array.isArray(perWinHashes) && perWinHashes.length > 0
@@ -375,6 +383,7 @@ async function renderOverlayAlphaWindows({ projDir, plan, bins, gpuLockPath }) {
 
     const winKey = SHA(JSON.stringify({
       rev: OPTICAL_COMPOSITE_REV,
+      ...(useLight ? { baseSha, lightVersion: LIGHT_VERSION } : {}),
       pagesKey: winPagesKey,
       fontSha,
       start: w.start,
@@ -420,9 +429,15 @@ async function renderOverlayAlphaWindows({ projDir, plan, bins, gpuLockPath }) {
         return;
       }
 
+      let light;
       const prepareStageDir = (targetDir, passMode) => {
         rmSafe(targetDir);
         fs.mkdirSync(path.join(targetDir, 'pages'), { recursive: true });
+        if (useLight && !light) {
+          light = sampleGlassWindow({
+            video: baseVideoMp4, dir: targetDir, fps: plan.fps, start: w.start, end: w.end, bins,
+          });
+        }
         fs.mkdirSync(path.join(targetDir, 'fonts'), { recursive: true });
         if (fs.existsSync(fontAbs)) {
           fs.copyFileSync(fontAbs, path.join(targetDir, OPENFILM_BOLD_FONT_REL));
@@ -444,7 +459,8 @@ async function renderOverlayAlphaWindows({ projDir, plan, bins, gpuLockPath }) {
           if (p.dualPass && passMode) {
             const rawHtml = fs.readFileSync(srcAbs, 'utf8');
             const stamped = rawHtml.replace(/<html\b([^>]*)>/iu, `<html$1 data-pass="${passMode}">`);
-            fs.writeFileSync(dstAbs, stamped, 'utf8');
+            const page = p.clearGlass ? attachGlassLight(stamped, light, passMode, p.at) : stamped;
+            fs.writeFileSync(dstAbs, page, 'utf8');
           } else {
             fs.copyFileSync(srcAbs, dstAbs);
           }
@@ -1342,11 +1358,11 @@ async function renderUnderLock(ctx, projDir, req) {
   let loudness = reusable?.qualityGates.openfilmLook.outputs.cleanMaster.measured;
   let candidateStems = reusable?.stems;
   if (!reusable) {
-    const overlayRes = await renderOverlayAlphaWindows({ projDir, plan, bins, gpuLockPath });
+    const baseVideoMp4 = await buildConcatVideoBase({ projDir, plan, bins });
+    const overlayRes = await renderOverlayAlphaWindows({ projDir, plan, bins, gpuLockPath, baseVideoMp4 });
     overlayStats.窗口数 = overlayRes.renderedMovs.length;
     overlayStats.命中缓存 = overlayRes.cacheHits;
     overlayStats.本次渲染 = overlayRes.renderedCount;
-    const baseVideoMp4 = await buildConcatVideoBase({ projDir, plan, bins });
     const audio = await buildMixedAudioMaster({ projDir, plan, bins, activeEvents });
     const { outAudioWav, appliedMasterGainDb } = audio;
     loudness = audio.loudness;

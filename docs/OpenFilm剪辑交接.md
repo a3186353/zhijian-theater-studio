@@ -21,6 +21,10 @@
 
 `required` 锁定对应通道的批准原片和保护秒窗。`replaceable` 允许从采用镜头中选择另一种拍法。两者都要逐项兑现同一事实。`optional` 允许省略。`migrated` 需要 `migration.approvedBy`、`migration.targetEpisode` 和 `migration.continuity`；沿用制作规则中的必停问。
 
+**留用旧片**时，在 `data.editorialHandoff.retainedShots` 逐镜填写 `{"seg":"EP06-S06A","sha256":"<留用原片 SHA-256>"}`。镜号用本集编号，每镜至少一个独立的 `required` 画面节拍，`shotIds` 只写该镜，`protectedSources` 锁定同一原片的哈希及保护秒窗。新拍清单 `data.shots` 保持原样，留用镜只参加后期核对。
+
+分集的 `data.exempt_path` 指向项目内的留用豁免清单。保存分集版本时以同名附件冻结这份 JSON，原件与附件须逐字节一致。清单的 `retainedShots` 字符串列表与剪辑留用镜一一对应，可在镜号后用括号注明来源，如 `"EP06-S06A (EP5-S11A1 · 闭口窗)"`。无留用时省略交接中的 `retainedShots`。
+
 剪辑人把派生文件中的 `editorialIdentity` 原样带进采用清单，再加入素材选择和 `beatBindings`。采用清单的 `clips` 沿用原有映射。每条绑定使用零基、右端不含的成片帧窗及原片的秒窗。一个长镜头可绑定多个独立节拍。
 
 ```json

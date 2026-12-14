@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { OPENFILM_BOLD_FONT_REL } from './环境与锁.mjs';
+import { CLEAR_GLASS_MARKER, isClearGlassStyle } from './清透采光.mjs';
 
 function escapeHtml(s) {
   return String(s ?? '')
@@ -1080,7 +1081,8 @@ function createHudParticleSystem({ seed, density, glowIntensity, rgb, goldRgb, z
  * - Dual-pass aware: base pass renders crisp 3D structural cores/wireframes;
  *   glow/combined pass renders HDR THREE.AdditiveBlending volumetric bloom, orbital rings & 3D GPU bokeh dust!
  */
-const SHARED_THREE_JS = `
+function buildSharedThreeJs(clear = false) {
+  return `
 async function initThreeHudEngine(canvasEl, { seed, density, glowIntensity, rgb, altRgb, zones, pass }) {
   if (!canvasEl) return null;
   let THREE = null;
@@ -1176,7 +1178,7 @@ async function initThreeHudEngine(canvasEl, { seed, density, glowIntensity, rgb,
           float grad = clamp(vLocalPos.y * 0.032 + 0.52, 0.0, 1.0);
           float scan = 0.86 + 0.14 * sin(vLocalPos.y * uScanDensity - uTime * 8.5);
           vec3 col = mix(uColorB, uColorA, grad) * (0.62 + 0.38 * ndv) + uRimColor * fresnel * 1.45;
-          float alpha = uOpacity * (0.28 + 0.72 * fresnel) * scan;
+          ${clear ? clearSource('水晶心.glsl') : 'float alpha = uOpacity * (0.28 + 0.72 * fresnel) * scan;'}
           gl_FragColor = vec4(col, clamp(alpha, 0.0, 1.0));
         }
       \`,
@@ -1494,6 +1496,30 @@ async function initThreeHudEngine(canvasEl, { seed, density, glowIntensity, rgb,
   };
 }
 `;
+}
+const SHARED_THREE_JS = buildSharedThreeJs();
+
+// 在出页时把固定样式与动效内联，离线工程仍只需原有的字体和 Three.js。
+const CLEAR_TUNING = { backdropBlurPx: 6.5, noiseOpacity: 0.012, scanlineOpacity: 0.007 };
+function clearSource(name) {
+  return fs.readFileSync(new URL('./清透公播/' + name, import.meta.url), 'utf8');
+}
+
+function clearHud(cfg, W, H, live) {
+  if (!isClearGlassStyle(cfg.hudStyle) || W !== 1920 || H !== 1080) return null;
+  const pulses = Array.isArray(cfg.hudPulses)
+    ? cfg.hudPulses.filter(p => Array.isArray(p) && p.length === 3 && p.every(Number.isFinite) && p[1] > 0 && p[2] > 0)
+    : [];
+  return {
+    meta: CLEAR_GLASS_MARKER + '\n',
+    css: clearSource('釉层.css'),
+    runtime: ['节奏.js', '反射.js', '细节.js', '光效.js'].map(clearSource).join('\n'),
+    data: {
+      hudPulses: pulses,
+      ...(live && Array.isArray(cfg.hudVoices) ? { hudVoices: cfg.hudVoices.filter(Boolean) } : {}),
+    },
+  };
+}
 
 function safeJson(obj) {
   return JSON.stringify(obj, null, 2)
@@ -1506,15 +1532,17 @@ function safeJson(obj) {
  */
 export function renderLiveHudPage(cfg) {
   const { W, H, isVertical } = resolveHudViewport(cfg);
+  const clear = clearHud(cfg, W, H, true);
+  const spacious = clear && cfg.danmakuLayout === 'spacious';
   const danmakuLeft = isVertical ? 36 : 50;
   const danmakuBottom = Number.isFinite(Number(cfg.danmakuBottom))
     ? Math.max(40, Math.round(Number(cfg.danmakuBottom)))
     : (isVertical ? 380 : 168);
   const danmakuHeight = Number.isFinite(Number(cfg.danmakuHeight))
     ? Math.max(140, Math.round(Number(cfg.danmakuHeight)))
-    : 220;
-  const danmakuViewportH = Math.max(112, danmakuHeight - 28);
-  const danmakuRowStep = isVertical ? 60 : 56;
+    : (spacious ? 296 : 220);
+  const danmakuViewportH = Math.max(112, danmakuHeight - (spacious ? 40 : 28));
+  const danmakuRowStep = isVertical ? 60 : (spacious ? 68 : 56);
   const liveBaseTuning = {
     glowIntensity: 1.15,
     backdropBlurPx: 9,
@@ -1531,7 +1559,7 @@ export function renderLiveHudPage(cfg) {
     particleDensity: 0.55,
     collapseDurationSec: 0.34,
   };
-  const tuning = resolveHudTuning({ ...liveBaseTuning, ...(cfg.tuning || {}) });
+  const tuning = resolveHudTuning({ ...liveBaseTuning, ...(clear && CLEAR_TUNING), ...(cfg.tuning || {}) });
   const theme = resolveHudTheme(cfg.theme, 'glacial');
   const showLikes = cfg.showLikes !== undefined ? Boolean(cfg.showLikes) : tuning.showLikesDefault;
   const player = cfg.player ?? cfg.playerName ?? '主角';
@@ -1551,6 +1579,7 @@ export function renderLiveHudPage(cfg) {
     windows: Array.isArray(cfg.windows) ? cfg.windows : [],
     tuning,
     theme,
+    ...clear?.data,
   };
 
   return `<!doctype html>
@@ -1558,7 +1587,7 @@ export function renderLiveHudPage(cfg) {
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<link rel="modulepreload" href="vendor/three.module.js">
+${clear?.meta ?? ''}<link rel="modulepreload" href="vendor/three.module.js">
 <style>${buildThemeCssVars(theme, tuning)}${buildSharedStyleHead(W, H)}
 html, body {
   font-family: "VerifiedNotoSC", "Noto Sans SC", "Meiryo", "Yu Gothic UI", "Segoe UI", sans-serif;
@@ -1896,7 +1925,7 @@ html[data-pass="combined"] #fxGlowCanvas {
   background: linear-gradient(90deg, rgba(36, 16, 28, 0.34), rgba(6, 22, 42, 0.34));
   box-shadow: none;
 }
-</style>
+${clear?.css ?? ''}${spacious ? clearSource('宽松弹幕.css') : ''}</style>
 </head>
 <body>
 <div id="liveLayer">
@@ -2079,10 +2108,10 @@ html[data-pass="combined"] #fxGlowCanvas {
 </div>
 <script type="module">
 ${SHARED_RUNTIME_JS}
-${SHARED_THREE_JS}
+${clear ? buildSharedThreeJs(true) : SHARED_THREE_JS}
 const TIMELINE_CFG = ${safeJson(data)};
 const T = TIMELINE_CFG.tuning;
-const TH = TIMELINE_CFG.theme;
+const TH = TIMELINE_CFG.theme;${clear?.runtime ?? ''}
 
 const nationBadgeEl = document.getElementById('nationBadge');
 nationBadgeEl.textContent = TIMELINE_CFG.nation;
@@ -2161,7 +2190,7 @@ function resolveNationClass(c) {
 const winEls = TIMELINE_CFG.windows.map(w => {
   const list = (w.comments || []).map(c => {
     const el = document.createElement('div');
-    const cls = resolveNationClass(c);
+    const cls = resolveNationClass(c);${clear ? "\n    const voice = clearVoice(c, w);\n    if (c.voiceVip && !voice) c = { ...c, voiceVip: false };" : ''}
     const lvl = Number(c.lvl ?? 12);
     const subTxt = c.sub || c.translation || '';
     el.className = \`bubble \${cls}\${c.voiceVip ? ' voice-vip' : ''}\`;
@@ -2171,7 +2200,7 @@ const winEls = TIMELINE_CFG.windows.map(w => {
     viewport.appendChild(el);
     return {
       el,
-      c,
+      c,${clear ? "\n      voice," : ''}
       sw: el.querySelector('.b-sweep'),
       w1: el.querySelector('.wave1'),
       w2: el.querySelector('.wave2'),
@@ -2490,7 +2519,7 @@ const threeReady = initThreeHudEngine(threeCanvas, {
     '  float ring2Base = (1.0 - smoothstep(0.36, 1.24, dRing2)) * occ2 * 0.42;',
     '  float ring2Glow = exp(-dRing2 * dRing2 / 3.2) * occ2 * 0.34;',
     '  // Orbiting satellite (smooth limb occlusion + restrained glow, zero strobe spikes)',
-    '  float satAng = uTime * 1.25 + 0.9;',
+    '  float satAng = ${clear ? "uTime * 1.16 + 0.9 + 0.18 * sin(1.8 * uTime)" : "uTime * 1.25 + 0.9"};',
     '  vec2 satRp = vec2(a1 * cos(satAng), b1 * sin(satAng));',
     '  float satBackMask = smoothstep(-0.8, 1.4, satRp.y) * smoothstep(R + 1.4, R - 1.4, length(satRp));',
     '  float satBack = mix(1.0, 0.22, satBackMask);',
@@ -2501,12 +2530,12 @@ const threeReady = initThreeHudEngine(threeCanvas, {
     '  float satHalo = (exp(-dSat * dSat / 7.0) * 0.45 + starCross) * satBack;',
     '  if (uPass < 0.5) {',
     '    // Base pass: deep-sapphire glass planet + crisp lat/lon + rim + depth-occluded orbit',
-    '    vec3 glassCol = mix(vec3(0.024, 0.094, 0.220), vec3(0.055, 0.275, 0.560), 0.35 + 0.65 * fresnel);',
+    ${clear ? safeJson(clearSource('星球.glsl')) + ',' : `'    vec3 glassCol = mix(vec3(0.024, 0.094, 0.220), vec3(0.055, 0.275, 0.560), 0.35 + 0.65 * fresnel);',
     '    float spec = pow(max(0.0, dot(nFront, normalize(vec3(-0.48, 0.52, 0.70)))), 14.0) * sphereMask;',
     '    vec3 col = glassCol + vec3(0.30, 0.78, 1.0) * spec * 0.32;',
     '    float bodyA = sphereMask * mix(0.76, 0.96, fresnel);',
     '    col = mix(col, vec3(0.16, 0.58, 0.92), gridBack * 0.36);',
-    '    col = mix(col, vec3(0.44, 0.92, 1.00), clamp(gridFront * 0.80, 0.0, 1.0));',
+    '    col = mix(col, vec3(0.44, 0.92, 1.00), clamp(gridFront * 0.80, 0.0, 1.0));',`}
     '    col += vec3(0.64, 0.95, 1.00) * (fresnel * 0.36 + rimLine * 0.72);',
     '    col = mix(col, vec3(0.88, 0.99, 1.00), surfNodes * 0.82);',
     '    float a = bodyA;',
@@ -2514,7 +2543,7 @@ const threeReady = initThreeHudEngine(threeCanvas, {
     '    vec3 ringCol = mix(vec3(0.42, 0.88, 1.0), vec3(0.86, 0.98, 1.0), ring1Base);',
     '    col = mix(col, ringCol, rTot);',
     '    a = max(a, rTot * 0.92);',
-    '    col = mix(col, vec3(1.0), satCore);',
+    '    col = mix(col, vec3(1.0), satCore);',${clear ? "\n    '    col += vec3(0.37,0.48,0.55) * starCross * satBack;'," : ''}
     '    a = max(a, satCore);',
     '    gl_FragColor = vec4(col, clamp(a * uAlpha * quadFade, 0.0, 1.0));',
     '  } else {',
@@ -2588,7 +2617,7 @@ const threeReady = initThreeHudEngine(threeCanvas, {
     const heartGlowMesh = new THREE.Mesh(heartGeo, heartGlowMat);
     const haloRose = makeHaloBillboard(38, '#ff4e82', 0.48);
     haloRose.position.z = -12;
-    heartBaseRoot.add(heartBaseMesh);
+    heartBaseRoot.add(heartBaseMesh);${clear ? "\n    cueFX.init(eng, heartBaseRoot);" : ''}
     heartGlowRoot.add(heartGlowMesh, haloRose);
     heartRig = { heartBaseRoot, heartGlowRoot, heartBaseMesh, heartGlowMesh, heartCoreMat, heartGlowMat, haloRose };
   }
@@ -2628,7 +2657,7 @@ window.film = {
   height: ${H},
   ready: Promise.all([fontReady, threeReady]),
   frame(t) {
-    let activeGroup = null;
+    let activeGroup = null;${clear ? "\n    window.focusName = '';" : ''}
     for (const g of winEls) {
       if (t >= g.w.start - 1e-5 && t < g.w.end - 1e-5) { activeGroup = g; break; }
     }
@@ -2651,7 +2680,7 @@ window.film = {
       return;
     }
 
-    const w = activeGroup.w;
+    const w = activeGroup.w;${clear ? "\n    const motion = cueFX.state(t);" : ''}
     // Update window-level tempText BEFORE transforms; only rebuild SVG/geometry if visibility actually toggled
     const nextTempText = w.tempText ?? TIMELINE_CFG.tempText ?? '';
     const nextHasTemp = Boolean(nextTempText);
@@ -2758,7 +2787,7 @@ window.film = {
 
     const orbCycle = (t % 1.45) / 1.45;
     if (orbCycle < 0.78) {
-      const lp = easeDamped(clamp01(orbCycle / 0.78));
+      const lp = ${clear ? "1 - Math.pow(1 - clamp01(orbCycle / 0.78), 1.9)" : "easeDamped(clamp01(orbCycle / 0.78))"};
       livePulseRing.setAttribute('r', (5.6 + lp * 7.8).toFixed(2));
       livePulseRing.setAttribute('stroke-opacity', ((1 - lp) * 0.92).toFixed(3));
     } else {
@@ -2798,8 +2827,7 @@ window.film = {
         lastLikesText = nextLikesText;
         likesCountText.textContent = nextLikesText;
       }
-      const tapCycle = (t % 0.38) / 0.38;
-      const btnScale = tapCycle < 0.32 ? (1 + 0.11 * Math.sin((tapCycle / 0.32) * Math.PI)) : 1;
+      ${clear ? "const tapCycle = motion.p;\n      const btnScale = 1 + .042 * motion.tap;" : "const tapCycle = (t % 0.38) / 0.38;\n      const btnScale = tapCycle < 0.32 ? (1 + 0.11 * Math.sin((tapCycle / 0.32) * Math.PI)) : 1;"}
       likeHoloBox.style.transform = \`scale(\${btnScale.toFixed(3)})\`;
       if (tapCycle < 0.74) {
         const rp = tapCycle / 0.74;
@@ -2809,7 +2837,7 @@ window.film = {
         likeRipple.style.opacity = '0';
       }
       for (const fr of FLOAT_REACTIONS) {
-        const p = ((t * 0.74 + fr.phase) % 1);
+        const p = ${clear ? "(t * (.49 + .17 * fr.phase) + fr.phase) % 1" : "((t * 0.74 + fr.phase) % 1)"};
         const y = -p * 206;
         const x = -11 + Math.sin(p * fr.freq + fr.phase * 7) * fr.amp;
         const rot = Math.sin(p * fr.freq * 0.8 + fr.phase * 5) * fr.rotAmp;
@@ -2819,7 +2847,10 @@ window.film = {
         fr.el.style.transform = \`translate(\${x.toFixed(1)}px, \${y.toFixed(1)}px) rotate(\${rot.toFixed(1)}deg) scale(\${sc.toFixed(2)})\`;
       }
     }
-
+${clear ? `
+    const speaker = drawOptics(t, w, motion);
+    window.focusName = speaker?.c.user ?? '';
+` : ''}
     if (RENDER_PASS !== 'base' && fxDirty) {
       fxCtx.clearRect(0, 0, ${W}, ${H});
       fxDirty = false;
@@ -2839,7 +2870,7 @@ window.film = {
       const act = g.list.map(item => {
         const dt = t - Number(item.c.at || 0);
         const inWindow = dt >= 0 && t < Number(item.c.end ?? g.w.end);
-        return { item, vis: inWindow, enter: inWindow ? easeDamped(dt / 0.16) : 0, dt };
+        return { item, vis: inWindow, enter: inWindow ? ${clear ? "1 - Math.pow(1 - clamp01(dt / .218), 3)" : "easeDamped(dt / 0.16)"} : 0, dt };
       });
       for (let i = 0; i < act.length; i++) {
         const cur = act[i];
@@ -2851,7 +2882,7 @@ window.film = {
         cur.item.el.style.opacity = (cur.enter * lc.contentOp).toFixed(3);
         cur.item.el.style.transform = \`translate3d(0, \${y.toFixed(1)}px, 0) scale(\${sc.toFixed(3)})\`;
 
-        if (cur.item.c.voiceVip) {
+        if (${clear ? 'cur.item === speaker' : 'cur.item.c.voiceVip'}) {
           if (cur.item.sw) {
             if (cur.dt >= 0 && cur.dt < 0.74) {
               const swP = cur.dt / 0.74;
@@ -2861,7 +2892,7 @@ window.film = {
               cur.item.sw.style.opacity = '0';
             }
           }
-          if (cur.item.w1 && cur.item.w2) {
+${clear ? '' : `          if (cur.item.w1 && cur.item.w2) {
             const ph = (cur.dt * 3.2) % 1;
             cur.item.w1.style.opacity = (ph > 0.15 ? 1 : 0.25).toFixed(2);
             cur.item.w2.style.opacity = (ph > 0.45 && ph < 0.90 ? 1 : 0.20).toFixed(2);
@@ -2872,7 +2903,7 @@ window.film = {
             cur.item.lastSpeaking = isSpeaking;
             cur.item.el.style.boxShadow = isSpeaking ? '0 0 20px rgba(255, 206, 84, 0.28)' : 'none';
           }
-
+`}
           // GOLD_RIM_MOTES strictly along outer bottom edge of active VIP card (zero per-frame reflow!)
           if (RENDER_PASS !== 'base' && cur.dt >= 0 && cur.dt < 0.95 && lc.contentOp > 0.2) {
             const dockBottomY = geom.vpBottomY;
@@ -2886,15 +2917,15 @@ window.film = {
               fxCtx.save();
               fxCtx.globalCompositeOperation = 'lighter';
               for (const gm of GOLD_RIM_MOTES) {
-                const gx = Math.min(cardLeft + cardWidth - 6, cardLeft + gm.oxRatio * cardWidth + gm.vx * cur.dt);
-                const gy = baseCardY + gm.oyOffset + gm.vy * cur.dt + Math.sin(cur.dt * 6 + gm.phase) * 2;
-                const grad = fxCtx.createRadialGradient(gx, gy, 0, gx, gy, gm.r * 2.3);
+                const gx = Math.min(cardLeft + cardWidth - 6, cardLeft + gm.oxRatio * cardWidth + ${clear ? "gm.vx * cur.dt * .65);" : "gm.vx * cur.dt);"}
+                const gy = baseCardY + ${clear ? "2 + gm.oyOffset * .5 + gm.vy * cur.dt * .32 + Math.sin(cur.dt * 6 + gm.phase) * 1.7;" : "gm.oyOffset + gm.vy * cur.dt + Math.sin(cur.dt * 6 + gm.phase) * 2;"}
+                const grad = fxCtx.createRadialGradient(gx, gy, 0, gx, gy, gm.r * ${clear ? 1.83 : 2.3});
                 grad.addColorStop(0, \`rgba(255, 250, 224, \${ga.toFixed(3)})\`);
                 grad.addColorStop(0.5, \`rgba(255, 214, 108, \${(ga * 0.65).toFixed(3)})\`);
                 grad.addColorStop(1, 'rgba(255, 214, 108, 0)');
                 fxCtx.fillStyle = grad;
                 fxCtx.beginPath();
-                fxCtx.arc(gx, gy, gm.r * 2.3, 0, Math.PI * 2);
+                fxCtx.arc(gx, gy, gm.r * ${clear ? 1.83 : 2.3}, 0, Math.PI * 2);
                 fxCtx.fill();
               }
               fxCtx.restore();
@@ -2919,9 +2950,9 @@ window.film = {
           globeRig.globeBase.scale.setScalar(gSc);
           globeRig.globeGlow.scale.setScalar(gSc);
           const gAlpha = lc.indicatorOp * dimMul;
-          globeRig.globeBaseMat.uniforms.uTime.value = t;
+          globeRig.globeBaseMat.uniforms.uTime.value = ${clear ? 'motion.orbit' : 't'};
           globeRig.globeBaseMat.uniforms.uAlpha.value = gAlpha;
-          globeRig.globeGlowMat.uniforms.uTime.value = t;
+          globeRig.globeGlowMat.uniforms.uTime.value = ${clear ? 'motion.orbit' : 't'};
           globeRig.globeGlowMat.uniforms.uAlpha.value = gAlpha;
         }
       }
@@ -2933,17 +2964,16 @@ window.film = {
         heartRig.heartBaseRoot.visible = vis;
         heartRig.heartGlowRoot.visible = vis;
         if (vis) {
-          const tapCycle = (t % 0.38) / 0.38;
-          const pulse = tapCycle < 0.32 ? (1 + 0.12 * Math.sin((tapCycle / 0.32) * Math.PI)) : 1;
+          ${clear ? "const pulse = 1 + .103 * motion.tap;" : "const tapCycle = (t % 0.38) / 0.38;\n          const pulse = tapCycle < 0.32 ? (1 + 0.12 * Math.sin((tapCycle / 0.32) * Math.PI)) : 1;"}
           const lifeSc = 0.88 + 0.12 * lc.plateOp;
           heartRig.heartBaseRoot.position.copy(pos);
-          heartRig.heartGlowRoot.position.copy(pos);
+          heartRig.heartGlowRoot.position.copy(pos);${clear ? "\n          cueFX.lift(t, heartRig, threeCtx, lc.contentOp * dimMul, motion);" : ''}
           heartRig.heartBaseRoot.scale.setScalar(lifeSc);
           heartRig.heartGlowRoot.scale.setScalar(lifeSc);
 
           // Gentle +/-10deg breathing tilt (never spins wildly!)
           const rx = Math.sin(t * 1.5) * 0.07;
-          const ry = Math.sin(t * 1.35) * 0.17;
+          const ry = ${clear ? "Math.sin(t * 1.89) * .22 + .11 * motion.tap" : "Math.sin(t * 1.35) * 0.17"};
           const rz = Math.cos(t * 1.1) * 0.04;
           heartRig.heartBaseMesh.rotation.set(rx, ry, rz);
           heartRig.heartGlowMesh.rotation.set(rx, ry, rz);
@@ -2963,7 +2993,7 @@ window.film = {
     }
   }
 };
-window.film.frame(0);
+${clear ? 'const drawOptics = initClearOptics(winEls);\n' : ''}window.film.frame(0);
 </script>
 </body>
 </html>`;
@@ -3544,6 +3574,7 @@ window.film.frame(0);
  */
 export function renderLocBadgePage(cfg) {
   const { W, H, isVertical } = resolveHudViewport(cfg);
+  const clear = clearHud(cfg, W, H, false);
   const locBadgeBaseTuning = {
     glowIntensity: 1.20,
     backdropBlurPx: 10,
@@ -3559,7 +3590,7 @@ export function renderLocBadgePage(cfg) {
     particleDensity: 0,
     collapseDurationSec: 0.26,
   };
-  const tuning = resolveHudTuning({ ...locBadgeBaseTuning, ...(cfg.tuning || {}) });
+  const tuning = resolveHudTuning({ ...locBadgeBaseTuning, ...(clear && CLEAR_TUNING), ...(cfg.tuning || {}) });
   const theme = resolveHudTheme(cfg.theme, 'glacial');
   const normalizeSubLabel = (raw) => {
     if (raw === undefined || raw === null) return null;
@@ -3579,6 +3610,7 @@ export function renderLocBadgePage(cfg) {
       : [],
     tuning,
     theme,
+    ...clear?.data,
   };
 
   return `<!doctype html>
@@ -3586,7 +3618,7 @@ export function renderLocBadgePage(cfg) {
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<link rel="modulepreload" href="vendor/three.module.js">
+${clear?.meta ?? ''}<link rel="modulepreload" href="vendor/three.module.js">
 <style>${buildThemeCssVars(theme, tuning)}${buildSharedStyleHead(W, H)}
 .loc-stage {
   position: fixed;
@@ -3638,7 +3670,7 @@ export function renderLocBadgePage(cfg) {
     0 0 10px rgba(var(--glow-outer-rgb), 0.28),
     0 2px 7px rgba(0, 6, 14, 0.96);
 }
-</style>
+${clear?.css ?? ''}</style>
 </head>
 <body>
 <div class="loc-stage">
@@ -3674,7 +3706,7 @@ ${SHARED_RUNTIME_JS}
 ${SHARED_THREE_JS}
 const TIMELINE_CFG = ${safeJson(data)};
 const T = TIMELINE_CFG.tuning;
-const TH = TIMELINE_CFG.theme;
+const TH = TIMELINE_CFG.theme;${clear?.runtime ?? ''}
 const badge = document.getElementById('locBadge');
 const frameSvg = document.getElementById('locFrameSvg');
 const reticleSlot = document.getElementById('locReticleSlot');
@@ -3830,7 +3862,7 @@ const threeReady = initThreeHudEngine(threeCanvas, {
     '    float ringBase = (1.0 - smoothstep(0.30, 1.05, dRing)) * occ;',
     '    float ringGlow = exp(-dRing * dRing / 3.4) * occ;',
     '    float rOuter = mix(19.6, 17.6, uEntry);',
-    '    float ang = atan(p.y, p.x) + uTime * 0.55;',
+    '    float ang = ${clear ? "atan(p.y, p.x) + uTime * 0.28 + 2.25 * uEntry" : "atan(p.y, p.x) + uTime * 0.55"};',
     '    float arcGap = smoothstep(0.24, 0.78, abs(sin(ang * 2.0)));',
     '    float outerArc = (1.0 - smoothstep(0.30, 0.95, abs(r - rOuter))) * arcGap * 0.76;',
     '    if (uPass < 0.5) {',
@@ -3862,11 +3894,11 @@ const threeReady = initThreeHudEngine(threeCanvas, {
     '    float tickAng = 1.0 - smoothstep(0.10, 0.24, abs(sin(ang * 6.0)));',
     '    float tickRad = smoothstep(8.7, 9.4, r) * smoothstep(11.6, 10.9, r);',
     '    float ticks = tickAng * tickRad * 0.78;',
-    '    float aMin = uTime * 1.15;',
+    '    float aMin = ${clear ? "6.2831853 * uEntry;" : "uTime * 1.15;"}',
     '    vec2 dMinV = vec2(sin(aMin), cos(aMin));',
     '    float dMin = length(p - dMinV * clamp(dot(p, dMinV), 0.0, 8.2)) - 0.62;',
     '    float minHand = smoothstep(0.55, -0.45, dMin);',
-    '    float aHr = uTime * 0.18 + 1.05;',
+    '    float aHr = ${clear ? "0.52359878 * (1.0 + uEntry);" : "uTime * 0.18 + 1.05;"}',
     '    vec2 dHrV = vec2(sin(aHr), cos(aHr));',
     '    float dHr = length(p - dHrV * clamp(dot(p, dHrV), 0.0, 5.2)) - 0.80;',
     '    float hrHand = smoothstep(0.55, -0.45, dHr);',
@@ -4058,22 +4090,22 @@ window.film = {
       locRig.locBaseRoot.visible = vis;
       locRig.locGlowRoot.visible = vis;
       if (vis) {
-        locRig.locBaseRoot.position.copy(pos);
+        locRig.locBaseRoot.position.copy(pos);${clear ? "\n        const lock = active.skipExpand ? 1 : 1 - Math.pow(1 - clamp01(dtIn / .52), 2.15);" : ''}
         locRig.locGlowRoot.position.copy(pos);
         locRig.locBaseMat.uniforms.uTime.value = t;
         locRig.locBaseMat.uniforms.uAlpha.value = cardOp;
         locRig.locBaseMat.uniforms.uKind.value = kindFloat;
-        locRig.locBaseMat.uniforms.uEntry.value = entryP;
+        locRig.locBaseMat.uniforms.uEntry.value = ${clear ? 'lock' : 'entryP'};
         locRig.locGlowMat.uniforms.uTime.value = t;
         locRig.locGlowMat.uniforms.uAlpha.value = cardOp;
         locRig.locGlowMat.uniforms.uKind.value = kindFloat;
-        locRig.locGlowMat.uniforms.uEntry.value = entryP;
+        locRig.locGlowMat.uniforms.uEntry.value = ${clear ? 'lock' : 'entryP'};
       }
       threeCtx.renderFrame(t, 0, []);
-    }
+    }${clear ? '\n    drawOptics(t, active, cueFX.state(t));' : ''}
   }
 };
-window.film.frame(0);
+${clear ? 'const drawOptics = initClearOptics();\n' : ''}window.film.frame(0);
 </script>
 </body>
 </html>`;

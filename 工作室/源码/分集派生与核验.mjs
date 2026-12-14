@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import os from 'node:os';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { SHA, 安全输出路径, 本地路径, 文件摘要, 读取项目同步规则 } from './存储.mjs';
 import { 当前引用, 精确版本 } from './资产.mjs';
@@ -2015,6 +2015,7 @@ export function resolveOiioiiConfigModelFamily(mcpMethodName, modelVersion) {
 // === OiiOii 工作区构建与槽位连线工具（原 build_oiioii_workspace.mjs 合并） ===
 
 const DEFAULT_CLI_JS = process.env.OIIOII_CLI_JS || String.raw`F:\oiioii-cli\npm\node_modules\@oiioii\cli\dist\cli.js`;
+const BATCH_RUNNER_JS = fileURLToPath(new URL('./OiiOii并发调用.mjs', import.meta.url));
 const DEFAULT_TARGET_WS_NAME = process.env.OIIOII_WORKSPACE_NAME || '';
 const MAX_REFERENCES = 50;
 
@@ -2194,7 +2195,7 @@ export function runOiioii(args, { cliJs = DEFAULT_CLI_JS, maxTries = 6, timeoutM
     } catch (e) {
       const msg = [e?.stdout, e?.stderr, e?.message, e?.code].filter(Boolean).join('\n');
       if (attempt < maxTries && (
-        /NETWORK_ERROR|fetch failed|ECONNRESET|ETIMEDOUT|EAI_AGAIN|UND_ERR|HttpRequestTimeoutError|AbortError|timed?\s*out/iu.test(msg)
+        /NETWORK_ERROR|fetch failed|ECONNRESET|ETIMEDOUT|EAI_AGAIN|UND_ERR|HttpRequestTimeoutError|AbortError|timed?\s*out|EBUSY|EPERM|ELOCKED/iu.test(msg)
       )) {
         sleepMs(2500 * attempt);
         continue;
@@ -2203,6 +2204,57 @@ export function runOiioii(args, { cliJs = DEFAULT_CLI_JS, maxTries = 6, timeoutM
     }
   }
   throw new Error('OiiOii CLI retry exhausted');
+}
+
+/** Execute multiple OiiOii draft commands with bounded concurrency while preserving sync callers and mock compatibility. */
+export function runOiioiiBatch(argvList, {
+  oiioii = runOiioii,
+  cliJs = DEFAULT_CLI_JS,
+  concurrency = 4,
+  maxTries = 6,
+  timeoutMs = 45000,
+  allowPartial = false,
+} = {}) {
+  const list = Array.isArray(argvList) ? argvList : [];
+  if (list.length === 0) return [];
+  if (oiioii !== runOiioii || list.length === 1) {
+    const invoke = oiioii === runOiioii
+      ? (args => runOiioii(args, { cliJs, maxTries, timeoutMs }))
+      : (args => oiioii(args));
+    const out = [];
+    for (const args of list) {
+      if (!allowPartial) {
+        out.push(invoke(args));
+        continue;
+      }
+      try {
+        out.push({ ok: true, value: invoke(args) });
+      } catch (err) {
+        out.push({ ok: false, error: err?.message || String(err) });
+      }
+    }
+    return out;
+  }
+  const checkedCalls = list.map(args => assertDraftCommand(args));
+  const waves = Math.ceil(checkedCalls.length / Math.max(1, Number(concurrency) || 4));
+  const tries = Math.max(1, Number(maxTries) || 6);
+  const perWaveCeilingMs = tries * Math.max(1000, Number(timeoutMs) || 45000) + (tries * (tries - 1) / 2) * 1500;
+  const stdout = execFileSync(process.execPath, [BATCH_RUNNER_JS], {
+    input: JSON.stringify({ calls: checkedCalls, cliJs, concurrency, maxTries, timeoutMs }),
+    encoding: 'utf8',
+    maxBuffer: 20 * 1024 * 1024,
+    timeout: Math.max(waves * perWaveCeilingMs + 30000, 180000),
+    windowsHide: true,
+  });
+  const parsed = JSON.parse(stdout);
+  const results = Array.isArray(parsed?.results) ? parsed.results : [];
+  if (results.length !== checkedCalls.length) {
+    throw new Error(`OiiOii 并发调用返回数量异常：期望 ${checkedCalls.length}，实际 ${results.length}`);
+  }
+  if (allowPartial) return results;
+  const failed = results.find(item => !item?.ok);
+  if (failed) throw new Error(failed.error || 'OiiOii batch execution failed');
+  return results.map(item => item.value);
 }
 
 function inferMediaTypeFromOutputsOrNode(sourceNode, edge) {
@@ -3139,21 +3191,30 @@ export function runBuildPipeline({
     );
   }
 
-  const ptsBefore = oiioii(['points', 'balance', '--json']);
-
-  if (!workspaceId) {
-    const wsList = oiioii(['workspaces', 'list', '--limit', '20', '--search', resolvedSearch, '--json']);
-    const ws = (wsList.data?.workspaces || []).find(w => w.name === resolvedTargetWsName);
-    if (ws) workspaceId = ws.workspace_id;
-  }
-
+  let ptsBefore;
   let remoteAssets = [];
   if (workspaceId) {
-    const assetsRes = oiioii(['workspace', 'assets', 'list', workspaceId, '--json']);
+    const [ptsRes, assetsRes] = runOiioiiBatch([
+      ['points', 'balance', '--json'],
+      ['workspace', 'assets', 'list', workspaceId, '--json'],
+    ], { oiioii });
+    ptsBefore = ptsRes;
     if ((fromDerived || shouldStripToonflowVg) && (assetsRes.ok !== true || !Array.isArray(assetsRes.data?.assets))) {
       throw Error('读取目标 OiiOii 工作区草稿失败，无法确认已有节点。');
     }
     remoteAssets = assetsRes.data?.assets || [];
+  } else {
+    ptsBefore = oiioii(['points', 'balance', '--json']);
+    const wsList = oiioii(['workspaces', 'list', '--limit', '20', '--search', resolvedSearch, '--json']);
+    const ws = (wsList.data?.workspaces || []).find(w => w.name === resolvedTargetWsName);
+    if (ws) {
+      workspaceId = ws.workspace_id;
+      const assetsRes = oiioii(['workspace', 'assets', 'list', workspaceId, '--json']);
+      if ((fromDerived || shouldStripToonflowVg) && (assetsRes.ok !== true || !Array.isArray(assetsRes.data?.assets))) {
+        throw Error('读取目标 OiiOii 工作区草稿失败，无法确认已有节点。');
+      }
+      remoteAssets = assetsRes.data?.assets || [];
+    }
   }
 
   const hasExistingWorkspace = Boolean(workspaceId) && (remoteAssets.length > 0 || (existingResult?.nodesCreatedCount || 0) > 0);
@@ -3220,21 +3281,42 @@ export function runBuildPipeline({
     };
   }
 
-  for (const item of pendingPlan.pendingUploads) {
-    const expectedPrefix = MEDIA_PREFIX[item.mediaType];
-    const res = oiioii(['upload', 'resource', item.abs, '--json']);
-    if (!res.ok || !res.data?.file_uri || !String(res.data.file_uri).startsWith(expectedPrefix)) {
-      throw new Error(`Upload failed or unexpected URI scheme for ${item.mediaType} ${item.rel}: ${JSON.stringify(res)}`);
+  if (pendingPlan.pendingUploads.length > 0) {
+    const uploadResults = runOiioiiBatch(
+      pendingPlan.pendingUploads.map(item => ['upload', 'resource', item.abs, '--json']),
+      { oiioii, allowPartial: true },
+    );
+    let cacheDirty = false;
+    let shaDirty = false;
+    let firstUploadErr = null;
+    for (let idx = 0; idx < pendingPlan.pendingUploads.length; idx++) {
+      const item = pendingPlan.pendingUploads[idx];
+      const expectedPrefix = MEDIA_PREFIX[item.mediaType];
+      const entryRes = uploadResults[idx];
+      const res = entryRes?.ok ? entryRes.value : null;
+      if (!entryRes?.ok || !res?.ok || !res.data?.file_uri || !String(res.data.file_uri).startsWith(expectedPrefix)) {
+        if (!firstUploadErr) {
+          const detail = entryRes?.ok ? JSON.stringify(res) : (entryRes?.error || 'unknown upload error');
+          firstUploadErr = new Error(`Upload failed or unexpected URI scheme for ${item.mediaType} ${item.rel}: ${detail}`);
+        }
+        continue;
+      }
+      cache[item.rel] = res.data.file_uri;
+      cacheDirty = true;
+      if (fs.existsSync(item.abs) && fs.statSync(item.abs).isFile()) {
+        cacheShaMap[item.rel] = createHash('sha256').update(fs.readFileSync(item.abs)).digest('hex');
+        shaDirty = true;
+      }
     }
-    cache[item.rel] = res.data.file_uri;
-    if (fs.existsSync(item.abs) && fs.statSync(item.abs).isFile()) {
-      cacheShaMap[item.rel] = createHash('sha256').update(fs.readFileSync(item.abs)).digest('hex');
+    if (shaDirty) {
       fs.mkdirSync(path.dirname(actualCacheShaPath), { recursive: true });
       fs.writeFileSync(actualCacheShaPath, JSON.stringify(cacheShaMap, null, 2) + '\n', 'utf8');
     }
-    fs.mkdirSync(path.dirname(actualCachePath), { recursive: true });
-    fs.writeFileSync(actualCachePath, JSON.stringify(cache, null, 2) + '\n', 'utf8');
-    sleepMs(350);
+    if (cacheDirty) {
+      fs.mkdirSync(path.dirname(actualCachePath), { recursive: true });
+      fs.writeFileSync(actualCachePath, JSON.stringify(cache, null, 2) + '\n', 'utf8');
+    }
+    if (firstUploadErr) throw firstUploadErr;
   }
 
   const plan = collectPlan(false);
@@ -3246,16 +3328,28 @@ export function runBuildPipeline({
       : null;
     const updateResults = [];
     const safeStripMapping = [];
+    const plannedUpdates = [];
+    const pendingRemoteUpdates = [];
     for (let i = 0; i < plan.nodes.length; i++) {
       const node = plan.nodes[i];
       const existing = verified ? verified[i] : fromDerived ? derivedMatches.get(node.client_id) : matchExistingAsset(node, assetLookup);
       const decision = buildSafeNodeUpdate(existing, node, { syncPrompt, replaceEmpty });
+      plannedUpdates.push({ i, node, existing, decision });
       if (decision.action === 'update') {
-        const res = oiioii([...decision.cliArgs, '--workspace-id', workspaceId]);
-        if (res.ok !== true) {
+        pendingRemoteUpdates.push({ node, decision, argv: [...decision.cliArgs, '--workspace-id', workspaceId] });
+      }
+    }
+    if (pendingRemoteUpdates.length > 0) {
+      const batchRes = runOiioiiBatch(pendingRemoteUpdates.map(item => item.argv), { oiioii });
+      for (let k = 0; k < pendingRemoteUpdates.length; k++) {
+        const res = batchRes[k];
+        if (res?.ok !== true) {
+          const { node, decision } = pendingRemoteUpdates[k];
           throw new Error(`Node update failed for ${decision.assetId} (${node.client_id}): ${JSON.stringify(res)}`);
         }
       }
+    }
+    for (const { i, existing, decision } of plannedUpdates) {
       if (plan.mapping[i]) {
         plan.mapping[i].oiioiiAssetId = existing?.assetId || existing?.asset_id || existing?.id || decision.assetId || null;
         if (fromDerived && plan.mapping[i].oiioiiAssetId) {
@@ -3372,9 +3466,16 @@ export function runBuildPipeline({
 
   const compositionNodes = plan.nodes.filter(node => !toCreate || toCreate.has(node.client_id))
     .map(({ rawPrompt, slotMappings, toonflowNodeId, modelId, ...rest }) => rest);
+  const createdClientIds = new Set(compositionNodes.map(node => node.client_id));
+  const compositionGroups = (plan.groups || [])
+    .map(group => ({
+      ...group,
+      members: (group.members || []).filter(member => createdClientIds.has(member.client_node_id)),
+    }))
+    .filter(group => group.members.length > 0);
   const compositionPayload = JSON.stringify({
     nodes: compositionNodes,
-    groups: fromDerived && hasExistingWorkspace ? [] : plan.groups,
+    groups: compositionGroups,
   }, null, 2) + '\n';
   const tempDir = fromDerived ? fs.mkdtempSync(path.join(os.tmpdir(), 'oiioii-draft-')) : null;
   const pushPath = tempDir ? path.join(tempDir, 'composition.json') : actualCompositionPath;
@@ -3394,9 +3495,11 @@ export function runBuildPipeline({
   }
   if (!compRes.ok) throw new Error(`Canvas create failed: ${JSON.stringify(compRes)}`);
 
-  const openRes = oiioii(['workspace', 'open', workspaceId, '--no-browser', '--json']);
-  const assetsRes = oiioii(['workspace', 'assets', 'list', workspaceId, '--json']);
-  const ptsAfter = oiioii(['points', 'balance', '--json']);
+  const [openRes, assetsRes, ptsAfter] = runOiioiiBatch([
+    ['workspace', 'open', workspaceId, '--no-browser', '--json'],
+    ['workspace', 'assets', 'list', workspaceId, '--json'],
+    ['points', 'balance', '--json'],
+  ], { oiioii });
 
   const assetByClient = new Map();
   for (const n of (compRes.data?.nodes || [])) {

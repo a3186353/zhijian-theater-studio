@@ -1,0 +1,153 @@
+/* 复用原始裁切、描边和字面。不向布局流添加任何元素。 */
+.plate-bg .iceSkin {
+  position:absolute;inset:0;pointer-events:none;
+  background:
+    linear-gradient(135deg,transparent 7px,#ccfcffcc 8px,#ccfcff33 10px,transparent 12px) left top/24px 24px no-repeat,
+    linear-gradient(-45deg,transparent 7px,#c3fdffad 8px,#60edff33 11px,transparent 13px) right bottom/24px 24px no-repeat,
+    radial-gradient(ellipse 18% 2.2px at var(--sheen) 1.5px,#fff,#bcf6ffbe 32%,transparent 98%),
+    radial-gradient(ellipse 24% 1.8px at calc(100% - var(--sheen)) calc(100% - 2px),#bdfbffe0,#68edff63 38%,transparent);
+}
+.loc-badge .plate-bg .iceSkin {mask-image:linear-gradient(90deg,transparent,#000 9%,#000 77%,transparent)}
+.holo-plate .iceFlare, .loc-badge .iceFlare {
+  position:absolute!important;pointer-events:none;z-index:4;transform:translate(-50%,-50%);width:114px;height:32px;top:1px;
+  background:radial-gradient(ellipse 55px 1.8px,#dfffff,#53ebff80 32%,transparent),
+    radial-gradient(ellipse 4px 3px,white,#c9ffff 48%,transparent),
+    radial-gradient(ellipse 1.1px 11px,#c9ffff88,transparent),
+    radial-gradient(ellipse 30px 14px,#50caff96,#12d2ff33 50%,transparent);
+}
+.bubble.voice-vip .b-lvl {
+  background:linear-gradient(122deg,#ffbf42,#fff7b1 32%,#ffdc72 48%,#edab30 88%,#ffe188);
+  box-shadow:inset 0 1px 0 #fff9d9da,inset 0 -1px 0 #9e641a,0 2px 4px #0006
+}
+.bubble.voice-vip.rest .b-lvl {background:linear-gradient(130deg,#7acbe6,#d1f5ff,#6aa8c4);box-shadow:inset 0 1px 0 #def8ffad;color:#072436}
+.bubble.voice-vip.rest .b-nation,.bubble.voice-vip.rest .b-user {color:#b0e1f3}
+.bubble.voice-vip.rest .b-border {border-color:#78d5f57d}
+.bubble.voice-vip.rest .post-speaker {filter:grayscale(1);opacity:.65}
+.bubble.voice-vip.rest .b-glow-rim {background:#6cd6ff77}
+.bubble.voice-vip.rest .b-sweep-clip {display:none}
+.bubble.voice-vip.rest .b-msg {color:#fff;text-shadow:0 2px 6px #020b16,0 0 9px #081827d1}
+.bubble.voice-vip .b-sweep-clip {mask-image:linear-gradient(#000,transparent 20%,transparent 76%,#000)}
+.bubble.voice-vip:not(.rest) .b-border:after {
+  content:"";position:absolute;left:2%;bottom:-1px;width:56%;height:2px;
+  opacity:var(--amp,.7);
+  background:radial-gradient(ellipse 37% 95% at var(--ray,20%) 50%,#fffde9,#ffe687 40%,transparent);
+}
+.bubble.voice-vip .b-glow-rim {opacity:var(--amp,.7)}
+.like-holo-box .plate-bg {box-shadow:inset 0 1px 1px #ffedf9bb,inset 0 -3px 3px #ff73b050,inset 0 0 13px #ffe2f91c}
+
+
+/* 镜头照度、火光反射、侧壁与内缘。lens 层仅在底色通道可见。 */
+/* 反光只在上沿与下切面自然衰减，不设贯穿内区的硬转折。 */
+.holo-plate .plate-bg,.loc-badge .plate-bg {
+  background:
+    radial-gradient(ellipse 56% 36% at var(--hotSpot,60%) 109%,rgba(255,163,98,var(--ember,0)),transparent 98%),
+    radial-gradient(ellipse 60% 68% at var(--sheen,30%) -27%,rgba(191,244,255,var(--sky,.19)),transparent 99%),
+    radial-gradient(ellipse 64% 48% at calc(100% - var(--sheen,30%)) 124%,rgba(60,176,221,.14),transparent 100%),
+    linear-gradient(to bottom,rgba(95,177,206,.077),rgba(39,108,137,.017) 31%,rgba(1,16,36,.04) 68%,rgba(5,31,46,.051) 88%,rgba(48,142,169,.07)),
+    rgba(3,24,41,var(--ink,.36));
+  box-shadow:inset 0 1px 0 #deffff6b,inset 0 -1px 1px #012e47a6,inset 0 0 8px #3785b114;
+}
+.plate-bg .lens {position:absolute;inset:0;pointer-events:none;z-index:2}
+.plate-bg .iceSkin {opacity:var(--reflection,.7)}
+.loc-badge .plate-bg {mask-image:linear-gradient(90deg,#000 0%,#000 83%,transparent 100%)}
+.cyan-orb-core {
+  background:radial-gradient(ellipse 32% 24% at 32% 23%,#fff 0%,#fff7 46%,transparent 93%),
+    radial-gradient(ellipse 58% 32% at 62% 87%,#fff3ebc0,#ff5646a0 68%,transparent),
+    radial-gradient(ellipse at 46% 56%,#ff2d3e 0%,#fa0328 41%,#c00022 72%,#ff617d 92%);
+  box-shadow:0 0 0 .8px #ff9baf,0 0 5px #ff164aa6,inset 0 0 2px #fffc;
+}
+.loc-reticle-slot{position:relative}
+.dialEcho {pointer-events:none;position:absolute;top:50%;left:50%;width:42px;height:42px;z-index:4}
+.dialEcho:before,.dialEcho:after {content:'';position:absolute;inset:0;border-radius:50%}
+.dialEcho:before{border:1.6px solid transparent;border-top-color:#b8ffff;border-bottom-color:#65efff;filter:drop-shadow(0 0 3px #3dc1ff)}
+.dialEcho:after{background:radial-gradient(ellipse 55% 8% at 50% 50%,#e0ffff,#82f9ff55 57%,transparent);opacity:var(--lock,0)}
+.bubble .bubble-bg,.bubble.voice-vip.rest .bubble-bg,
+.bubble.voice-vip:not(.rest) .bubble-bg {
+  mask-image:linear-gradient(90deg,#000 0%,#000 calc(100% - 46px),transparent 100%);
+  background:
+    radial-gradient(ellipse 42% 160% at 0% 14%,rgba(88,210,251,.135),transparent),
+    linear-gradient(to bottom,#56ccff13,transparent 22%,#02071825 70%,#00040a17),
+    rgba(1,16,31,var(--dmShade,.49));
+  box-shadow:inset 0 1px 0 #a0eaff56,inset 0 -2px 0 #102d4099;
+}
+.bubble.voice-vip:not(.rest) .bubble-bg {
+  background:
+    radial-gradient(ellipse 35% 142% at 0% 18%,rgba(255,196,65,var(--fizz,.2)),transparent),
+    linear-gradient(177deg,#ffda950f,transparent 27%,#0f09151c 82%,#f4b4590f),
+    rgba(17,15,14,var(--voiceShade,.59));
+  box-shadow:inset 0 1px 0 #ffecaa91,inset 0 -2px 0 #9f74404d;
+}
+.bubble.voice-vip.rest .b-lvl{background:linear-gradient(127deg,#7bbbd4dd,#c2e9f9d1 48%,#649fbbd1);color:#092437}
+.bubble.voice-vip.rest .b-nation,.bubble.voice-vip.rest .b-user{color:#a3ccdcca}
+.bubble.voice-vip.rest .b-msg{color:#e2f0f7}
+.bubble.voice-vip .b-msg,.bubble .b-msg{text-shadow:0 1.5px 2px #020610ef,0 0 6px #000e}
+.bubble.voice-vip:not(.rest) .b-border:after{
+  top:auto;height:2.4px;bottom:-1px;width:93%;left:0;
+  background:radial-gradient(ellipse 15% 90% at var(--ray) 50%,#fff,#fff2ba 28%,#ffd87599 65%,transparent);
+}
+.bubble.voice-vip:not(.rest) .b-border:before{
+  content:'';position:absolute;left:0;top:-1px;height:1.8px;width:65%;
+  background:radial-gradient(ellipse 21% 84% at var(--ray) 50%,#fff,#ffdb78ac 44%,transparent);
+  opacity:var(--amp);
+}
+.bubble.voice-vip:not(.rest) .post-speaker{filter:drop-shadow(0 0 3px rgba(255,199,57,var(--amp,.6)))}
+.bubble.voice-vip.rest .b-border{opacity:var(--tail,.86)}
+.bubble.voice-vip.rest .bubble-bg{opacity:var(--tail,.86)}
+.bubble.voice-vip .b-sweep-clip{mask-image:linear-gradient(#fff,transparent 13%,transparent 80%,#fff)}
+.bubble.voice-vip .b-border .bDew{
+  position:absolute;display:block;bottom:0;height:4px;
+  background:radial-gradient(ellipse 46px 4px at 50% 100%,#fff2c993,#ffc95749,transparent);
+  width:92px;transform:translateX(-50%);opacity:var(--amp);left:var(--ray)
+}
+.like-holo-box .plate-bg{
+  background:radial-gradient(ellipse 64% 35% at 40% 4%,#fff5fd52,transparent),
+  linear-gradient(145deg,#55263f86,#17112980 62%,#14344a9d);
+  box-shadow:inset 0 2px 1px #ffeaff75,inset 0 0 7px #ff7aaa93,inset 0 -2px 2px #ff98c693
+}
+.likes-count-tag .plate-bg {background:linear-gradient(153deg,#50283c98,#0913299f);box-shadow:inset 0 1px #fff3fc48}
+
+
+/* 暖场只让开向火源的下切面接暖色，保留青色外边框 */
+.iceSkin:before{
+  content:"";position:absolute;inset:0;
+  background:radial-gradient(ellipse 39% 14px at var(--hotSpot,58%) calc(100% - 2px),#ffa15591,#ff7a2b4d 29%,transparent),
+    radial-gradient(ellipse 32% 2.8px at var(--hotSpot,58%) calc(100% - 3px),#fff4cf,#ffc887 41%,transparent);
+  opacity:var(--radiance,0)
+}
+#globeSlot{position:relative}
+#globeSlot:after{
+  content:"";position:absolute;inset:-5px -7px;pointer-events:none;
+  opacity:var(--halo,0);background:radial-gradient(ellipse 47% 48%,#65f2ff4a,transparent 77%),radial-gradient(ellipse 55% 2px,#befbff77,#7fe7ff40,transparent)
+}
+.bubble.voice-vip:not(.rest) .b-lvl {box-shadow:inset 0 1px 0 #fff7d2,inset 0 -1px 0 #9e641a,0 1px 3px #0006,0 0 9px rgba(247,175,46,var(--fizz,.22))}
+
+
+.holo-plate .plate-frame-svg .glow-only{opacity:.61}
+.holo-plate .plate-frame-svg .base-only path:nth-of-type(2){opacity:.64}
+.holo-plate .viewer-unit,.holo-plate .temp-txt{ text-shadow:0 1px 3px #031728dc,0 1px 7px #02102488 }
+
+/* 进位时只转动实际变动的整位。小数位保留定稿每帧更新的原值。 */
+#likesCountText{white-space:nowrap;line-height:1.25;vertical-align:middle}
+#likesCountText .wheel {display:inline-block;vertical-align:baseline;transform-origin:50% 53%;font-variant-numeric:tabular-nums}
+/* 语音收尾分成浅金、银白和冷青。纯时间计算，倒放和跳帧保持同一状态。 */
+html:not([data-pass="glow"]) .bubble.voice-vip .b-lvl {
+  --warm-left:color-mix(in srgb,#ffbe40 var(--gold,0%),#82c4da);
+  --warm-mid:color-mix(in srgb,#fff1a1 var(--gold,0%),#ceeefa);
+  --warm-right:color-mix(in srgb,#f1ae2e var(--gold,0%),#6ba8be);
+  background:linear-gradient(110deg,var(--warm-left),var(--warm-mid) 41%,var(--warm-right));
+  box-shadow:inset 0 1px 0 #fffc,inset 0 -1px 0 #0a213e33,0 1px 3px #0005,0 0 8px rgba(251,178,59,var(--bloom,0));
+}
+html:not([data-pass="glow"]) .bubble.voice-vip .b-user {color:color-mix(in srgb,#ffda70 var(--gold,0%),#acd5e6)}
+html:not([data-pass="glow"]) .bubble.voice-vip .b-nation {color:color-mix(in srgb,#fff09c var(--gold,0%),#a5cbda)}
+html:not([data-pass="glow"]) .bubble.voice-vip .b-msg {color:color-mix(in srgb,#fffdf5 var(--gold,0%),#e2eff8)}
+html:not([data-pass="glow"]) .bubble.voice-vip .b-border {border-color:color-mix(in srgb,#ffe279ce var(--gold,0%),#83cbdf7e)}
+html:not([data-pass="glow"]) .bubble.voice-vip .bubble-bg {
+  mask-image:linear-gradient(to right,#000 calc(100% - 42px),transparent 100%);
+  background:radial-gradient(ellipse 35% 130% at 0% 22%,rgba(255,208,95,var(--bloom)),transparent),
+     linear-gradient(to bottom,#d3f2ff10,transparent 32%,#0610280c 81%,#bbecff0d),
+     color-mix(in srgb,rgba(26,20,10,var(--voiceShade)) var(--gold,0%),rgba(3,23,38,var(--dmShade)));
+  box-shadow:inset 0 1px 0 color-mix(in srgb,#ffdf7785 var(--gold,0%),#98d6eb55),inset 0 -1px 1px #0004;
+}
+html:not([data-pass="glow"]) .bubble.voice-vip .post-speaker{filter:grayscale(var(--cold)) drop-shadow(0 0 3px rgba(255,195,55,var(--bloom)));opacity:var(--symbol)}
+.bubble.voice-vip .b-glow-rim {background:color-mix(in srgb,#ffdc76ed var(--gold,0%),#6cd6ff75)}
+.bubble.voice-vip.rest .bDew {display:none}

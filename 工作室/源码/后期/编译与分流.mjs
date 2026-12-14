@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { 文件摘要, 读JSON, SHA, 读取项目同步规则 } from '../存储.mjs';
+import { buildHudVoices } from './弹幕声纹.mjs';
+import { isClearGlassStyle } from './清透采光.mjs';
 
 const THREE_VENDOR_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'vendor');
 import { OPENFILM_BOLD_FONT_REL, escapeFfmpegFilterPath, findStaticNotoBoldFont, probeMedia, readAssFontFamily, resolveMediaBinaries, resolveTargetDir, runExec, snapToFrame } from './环境与锁.mjs';
@@ -134,7 +136,16 @@ export function computeTimelineMediaDigest(projDir, timeline, ctxDir = null, pro
       pushRef(c?.fgSrc);
     }
   }
-  for (const helperRel of ['./HUD模板.mjs', './剪辑精修.mjs']) {
+  const helpers = ['./HUD模板.mjs', './剪辑精修.mjs'];
+  const defaults = 读取项目同步规则(ctxDir)?.hudDefaults;
+  if ([...(timeline?.overlays || []), ...collectOpenFilmInlineOverlays(timeline)].some(o =>
+    (o?.type === 'live_hud' || o?.type === 'loc_badge') && isClearGlassStyle(o.hudStyle ?? defaults?.hudStyle))) {
+    helpers.push('./弹幕声纹.mjs', './清透采光.mjs');
+    for (const file of fs.readdirSync(new URL('./清透公播/', import.meta.url)).sort()) {
+      if (/\.(?:m?js|css|glsl)$/iu.test(file)) helpers.push('./清透公播/' + file);
+    }
+  }
+  for (const helperRel of helpers) {
     const helperAbs = fileURLToPath(new URL(helperRel, import.meta.url));
     if (fs.existsSync(helperAbs)) {
       pushRef(path.basename(helperAbs), path.dirname(helperAbs));
@@ -1049,6 +1060,7 @@ async function compileProject(ctx, req, projDir, timelinePath, tx) {
     track_bgm: 'track_bgm',
   };
   const usedTrackAssetRels = new Set();
+  const danmakuVoices = [];
   for (const [bucket, items] of iterTimelineAudioTracks(timeline.audioTracks)) {
     for (let itemIdx = 0; itemIdx < (items || []).length; itemIdx++) {
       const item = items[itemIdx];
@@ -1132,6 +1144,12 @@ async function compileProject(ctx, req, projDir, timelinePath, tx) {
         return 'track_sfx';
       })();
       const section = item.track ? resolveVoiceSection(item.track) : inferredBucketSection;
+      if (section === 'track_vo_danmaku') {
+        danmakuVoices.push({
+          id: item.id || safeId, commentId: item.commentId, speaker: item.speaker,
+          absPath: useAbs, at: resolvedAt, in: aIn, out: aOut, speed: aSpeed, volume: Number(item.volume ?? 1),
+        });
+      }
       registerOverrides(item.id || safeId, item.overrides);
       if (item.replaceWindow && anchorId && shotById.has(anchorId)) {
         const targetShot = shotById.get(anchorId);
@@ -1316,12 +1334,26 @@ async function compileProject(ctx, req, projDir, timelinePath, tx) {
 
     let htmlStr = null;
     let windows = [];
+    const hudStyle = ov.hudStyle ?? hudDefaults.hudStyle;
+    const clearHud = isClearGlassStyle(hudStyle) && width === 1920 && height === 1080
+      && (ov.type === 'live_hud' || ov.type === 'loc_badge');
+    const glassBlur = ov.tuning?.backdropBlurPx ?? (clearHud ? 6.5 : undefined);
+    let hudVoices;
     if (ov.type === 'live_hud') {
-      htmlStr = renderLiveHudPage({ ...hudDefaults, ...ov, duration: totalDuration, fps, width, height });
+      if (clearHud) {
+        // 正片从已解算音轨读发声区间。无语音的演示工程可显式给出样例时窗。
+        hudVoices = danmakuVoices.length
+          ? buildHudVoices(ov.windows || [], danmakuVoices, bins)
+          : (Array.isArray(ov.hudVoices) ? ov.hudVoices : []);
+      }
+      htmlStr = renderLiveHudPage({
+        ...hudDefaults, ...ov, hudStyle, ...(hudVoices ? { hudVoices } : {}),
+        duration: totalDuration, fps, width, height,
+      });
       windows = (ov.windows || []).map(w => ({
         start: Number(w.start),
         end: Number(w.end),
-        backdropBlurPx: w.tuning?.backdropBlurPx ?? ov.tuning?.backdropBlurPx,
+        backdropBlurPx: w.tuning?.backdropBlurPx ?? glassBlur,
       }));
     } else if (ov.type === 'sys_bar') {
       htmlStr = renderSysBarPage({ ...hudDefaults, ...ov, duration: totalDuration, fps, width, height });
@@ -1331,11 +1363,11 @@ async function compileProject(ctx, req, projDir, timelinePath, tx) {
         backdropBlurPx: c.tuning?.backdropBlurPx ?? ov.tuning?.backdropBlurPx,
       }));
     } else if (ov.type === 'loc_badge') {
-      htmlStr = renderLocBadgePage({ ...ov, duration: totalDuration, fps, width, height });
+      htmlStr = renderLocBadgePage({ ...ov, hudStyle, duration: totalDuration, fps, width, height });
       windows = (ov.cues || []).map(c => ({
         start: Number(c.start),
         end: Number(c.end),
-        backdropBlurPx: c.tuning?.backdropBlurPx ?? ov.tuning?.backdropBlurPx,
+        backdropBlurPx: c.tuning?.backdropBlurPx ?? glassBlur,
       }));
     } else if (ov.type === 'parallax_25d') {
       htmlStr = renderParallax25dPage({ ...ov, duration: totalDuration, fps, width, height });
@@ -1399,6 +1431,10 @@ async function compileProject(ctx, req, projDir, timelinePath, tx) {
           dependencyHash,
           fps,
           ovBaseCfg,
+          ...(clearHud ? {
+            hudDefaults,
+            hudVoices: hudVoices?.filter(v => winIntervalsOverlap(v.voice.at, v.voice.end, w.start, w.end)),
+          } : {}),
           items: overlappingItems,
           ...(extraLiveState ? { extraLiveState } : {}),
         }));

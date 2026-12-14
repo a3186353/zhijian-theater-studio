@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { assertDraftCommand } from '../源码/草稿命令.mjs';
-import { buildSafeNodeUpdate, runOiioii } from '../源码/分集派生与核验.mjs';
+import { buildSafeNodeUpdate, runOiioii, runOiioiiBatch } from '../源码/分集派生与核验.mjs';
 
 const update = (...fields) => ['workspace', 'canvas', 'node', 'update', 'asset-1', ...fields, '--json', '--workspace-id', 'ws-1'];
 const blocked = /禁止代点或触发付费生成/;
@@ -94,4 +94,54 @@ test('检查和执行使用同一份参数快照，调用方无法在检查后�
   Object.defineProperty(argv, 0, { get: () => ++reads === 1 ? 'points' : 'generate' });
   assert.deepEqual(cli.run(argv), { ok: true });
   assert.deepEqual(cli.calls(), [copy]);
+});
+
+test('runOiioiiBatch 并发执行多条合法草稿命令且在启动子进程前拦截非法命令', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-batch-cli-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const cliJs = path.join(dir, 'fake-batch.mjs');
+  const log = path.join(dir, 'calls.jsonl');
+  fs.writeFileSync(log, '');
+  fs.writeFileSync(cliJs, `
+    import fs from 'node:fs';
+    const args = process.argv.slice(2);
+    fs.appendFileSync(new URL('./calls.jsonl', import.meta.url), JSON.stringify(args) + '\\n');
+    setTimeout(() => console.log(JSON.stringify({ ok: true, echo: args[0], arg2: args[2] || null })), 80);
+  `);
+
+  assert.throws(() => runOiioiiBatch([
+    ['points', 'balance', '--json'],
+    ['generate', 'video', '--json'],
+  ], { cliJs }), blocked);
+  assert.equal(fs.readFileSync(log, 'utf8'), '');
+
+  const res = runOiioiiBatch([
+    ['points', 'balance', '--json'],
+    ['workspace', 'assets', 'list', 'ws-1', '--json'],
+    ['upload', 'resource', path.join(dir, 'a.png'), '--json'],
+    ['upload', 'resource', path.join(dir, 'b.png'), '--json'],
+  ], { cliJs, concurrency: 4 });
+  assert.deepEqual(res.map(r => r.echo), ['points', 'workspace', 'upload', 'upload']);
+  assert.equal(fs.readFileSync(log, 'utf8').trim().split('\n').length, 4);
+});
+
+test('runOiioiiBatch 单条命令透传 cliJs 选项，且并发 stdout 错误不泄漏提示词参数', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-batch-single-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const okCli = path.join(dir, 'ok.mjs');
+  fs.writeFileSync(okCli, 'console.log(JSON.stringify({ ok: true, via: "custom-cli" }));\n');
+  assert.deepEqual(
+    runOiioiiBatch([['points', 'balance', '--json']], { cliJs: okCli, maxTries: 1, timeoutMs: 5000 }),
+    [{ ok: true, via: 'custom-cli' }],
+  );
+
+  const errCli = path.join(dir, 'err.mjs');
+  fs.writeFileSync(errCli, 'console.log(JSON.stringify({ ok: false, error: "REMOTE_QUOTA_LIMIT" })); process.exit(2);\n');
+  const partial = runOiioiiBatch([
+    update('--prompt', '绝密未公开剧情正文_DO_NOT_LEAK'),
+    ['points', 'balance', '--json'],
+  ], { cliJs: errCli, maxTries: 1, timeoutMs: 5000, allowPartial: true });
+  assert.equal(partial[0].ok, false);
+  assert.match(partial[0].error, /REMOTE_QUOTA_LIMIT/);
+  assert.ok(!partial[0].error.includes('绝密未公开剧情正文_DO_NOT_LEAK'));
 });

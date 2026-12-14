@@ -1,0 +1,18 @@
+/* 较宽松的横屏编排。底线和总高度由当前镜头的字幕避让参数决定。 */
+.danmaku-dock { display: block; }
+.danmaku-caption { gap: 10px; margin-bottom: 10px; font-size: 18px; }
+.dc-tick { width: 12px; }
+.danmaku-viewport {
+  mask-image: linear-gradient(to bottom, transparent 0%, rgba(0, 0, 0, 0.06) 14%,
+    rgba(0, 0, 0, 0.28) 30%, rgba(0, 0, 0, 0.68) 48%, rgba(0, 0, 0, 0.94) 64%, #000 76%);
+}
+.bubble { gap: 10px; padding: 8.5px 52px 8.5px 18px; border-radius: 14px; }
+.b-lvl { font-size: 18px; }
+.b-nation { font-size: 19px; }
+.b-user { font-size: 21px; }
+.b-msg { font-size: 26px; }
+.b-sub { font-size: 20px; }
+.bubble.voice-vip { padding: 9.5px 52px 9.5px 18px; }
+.bubble.voice-vip .b-lvl { padding: 2px 10px; }
+.bubble.voice-vip .b-user { font-size: 22px; }
+.bubble.voice-vip .b-msg { font-size: 27px; }

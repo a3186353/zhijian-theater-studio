@@ -257,7 +257,8 @@ test('改派已有空稿后保留台账，向原工作区仅提交新增镜头',
   assert.deepEqual(pushed.mapping.map(row => row.seg), ['EP01-S04']);
   assert.equal(pushed.nodesRecoveredCount, 1);
   assert.deepEqual(createPayloads[1].nodes.map(node => node.client_id), [added.client_id]);
-  assert.deepEqual(createPayloads[1].groups, []);
+  assert.equal(createPayloads[1].groups.length, 1);
+  assert.deepEqual(createPayloads[1].groups[0].members, [{ client_node_id: added.client_id }]);
   assert.equal(uploadCalls.length, 1);
   assert.deepEqual(readJson(resultFile).mapping.map(row => [row.seg, row.oiioiiAssetId]), [
     ['EP01-S02', priorSpaceShot.oiioiiAssetId],

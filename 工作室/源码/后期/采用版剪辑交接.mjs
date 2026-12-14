@@ -3,7 +3,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { 精确版本 } from '../资产.mjs';
 import { extractCanonicalShotKey, parseEpisodeNumber } from '../连戏与批处理门禁.mjs';
-import { 本地路径, 文件摘要 } from '../存储.mjs';
+import { 本地路径, 文件摘要, 读JSON } from '../存储.mjs';
 
 export const isEditorialSha = value => /^[\da-f]{64}$/iu.test(String(value ?? ''));
 export const editorialSourceWindow = value => Array.isArray(value) && value.length === 2
@@ -43,6 +43,79 @@ export function readAdoptedEditorialHandoff(ctx, episodeAssetId, episodeHint = n
       try { ownedDb.close(); } catch {}
     }
   }
+}
+
+// 豁免清单的括注常含原集镜号。只取行首的新集镜号，避免把旧片名当成当前镜号。
+function frozenRetainedKeys(ctx, snap) {
+  const rel = snap.body.data.exempt_path;
+  if (!editorialText(rel)) throw Error('未声明 exempt_path');
+  const name = path.posix.basename(rel.replaceAll('\\', '/'));
+  const frozen = snap.files[name];
+  if (!frozen || name === 'asset.json' || !fsHashMatches(ctx.dir, rel, frozen.sha256)) {
+    throw Error('缺少同名冻结附件或磁盘清单哈希已漂移');
+  }
+  const list = 读JSON(本地路径(snap.dir, name))?.retainedShots;
+  if (!Array.isArray(list) || !list.length) throw Error('缺少 retainedShots 镜号列表');
+  const keys = new Set();
+  for (const entry of list) {
+    const seg = typeof entry === 'string' && entry.trim().match(/^(EP\d+[-_]S\d+[a-z0-9]*)(?:\s*[（(].*[）)])?$/iu)?.[1];
+    if (!seg) throw Error('镜号无效，须以本集镜号开头，说明放入括号');
+    const key = extractCanonicalShotKey(seg);
+    if (keys.has(key)) throw Error(`镜号重复：${seg}`);
+    keys.add(key);
+  }
+  return keys;
+}
+
+// 仅给剪辑交接补充已拍原片。拍摄派生仍只读取 data.shots 和已采用的 SHOT。
+function retainedShotIds(ctx, snap, episode, adoptedShots, errors) {
+  const { retainedShots, beats } = snap.body.data.editorialHandoff;
+  if (retainedShots === undefined) return [];
+  if (!Array.isArray(retainedShots) || !retainedShots.length) {
+    errors.push('剪辑交接 retainedShots 须为非空的留用镜头列表');
+    return [];
+  }
+  let pending;
+  try {
+    pending = frozenRetainedKeys(ctx, snap);
+  } catch (err) {
+    errors.push('留用镜头豁免清单校验失败：' + err.message);
+    return [];
+  }
+  const existing = new Set(adoptedShots.map(extractCanonicalShotKey));
+  const ids = [];
+  for (const shot of retainedShots) {
+    const { seg, sha256 } = shot ?? {};
+    if (!editorialText(seg) || !/^EP\d+[-_]S\d+[a-z0-9]*$/iu.test(seg) || parseEpisodeNumber(seg) !== episode) {
+      errors.push(`留用镜头编号无效或跨集：${seg ?? '(空)'}`);
+      continue;
+    }
+    const key = extractCanonicalShotKey(seg);
+    if (existing.has(key) || existing.has(key.replace(/^EP\d+-/u, ''))) {
+      errors.push(`留用镜头重复或与已拍清单冲突：${seg}`);
+      continue;
+    }
+    existing.add(key);
+    if (!pending.delete(key)) {
+      errors.push(`留用镜头 ${seg} 未列入冻结豁免清单`);
+      continue;
+    }
+    // 单镜必兑现节拍保证该原片不能被同一节拍内的其他备选画面替代。
+    const protectedPicture = beats.some(beat => {
+      if (beat?.kind !== 'required' || !Array.isArray(beat.shotIds) || beat.shotIds.length !== 1
+        || extractCanonicalShotKey(beat.shotIds[0]) !== key || !Array.isArray(beat.channels)
+        || !beat.channels.includes('picture') || !Array.isArray(beat.protectedSources)) return false;
+      const pictures = beat.protectedSources.filter(source => source?.channel === 'picture');
+      return pictures.length > 0 && pictures.every(source => source.sha256 === sha256 && editorialSourceWindow(source.windowSec));
+    });
+    if (!editorialText(sha256) || !isEditorialSha(sha256) || !protectedPicture) {
+      errors.push(`留用镜头 ${seg} 缺少单镜必兑现画面节拍，或原片哈希、保护秒窗不符`);
+      continue;
+    }
+    ids.push(seg);
+  }
+  if (pending.size) errors.push(`剪辑交接漏列冻结豁免清单中的留用镜头：${[...pending].join('、')}`);
+  return ids;
 }
 
 function readAdoptedEditorialHandoffWithDb(ctx, episodeAssetId, episodeHint = null) {
@@ -124,6 +197,7 @@ function readAdoptedEditorialHandoffWithDb(ctx, episodeAssetId, episodeHint = nu
     errors.push(`采用版 ${row.id}@${row.version} 缺少导演确认的必兑现节拍清单`);
     return { adopted, adoptedShots, errors };
   }
+  adoptedShots.push(...retainedShotIds(ctx, snap, episode, adoptedShots, errors));
   const shotKeys = new Set(adoptedShots.map(extractCanonicalShotKey));
   const beatIds = new Set();
   let requiredCount = 0;
