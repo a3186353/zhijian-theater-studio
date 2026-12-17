@@ -1085,6 +1085,9 @@ function buildSharedThreeJs(clear = false) {
   return `
 async function initThreeHudEngine(canvasEl, { seed, density, glowIntensity, rgb, altRgb, zones, pass }) {
   if (!canvasEl) return null;
+  if (pass === 'combined' && typeof getComputedStyle === 'function' && getComputedStyle(canvasEl).display === 'none') {
+    return null;
+  }
   let THREE = null;
   try {
     THREE = await import('./vendor/three.module.js');
@@ -1541,6 +1544,16 @@ export function renderLiveHudPage(cfg) {
   const danmakuHeight = Number.isFinite(Number(cfg.danmakuHeight))
     ? Math.max(140, Math.round(Number(cfg.danmakuHeight)))
     : (spacious ? 296 : 220);
+  const hasDanmakuWidth = cfg.danmakuWidth != null && cfg.danmakuWidth !== '' && typeof cfg.danmakuWidth !== 'boolean' && Number.isFinite(Number(cfg.danmakuWidth));
+  const danmakuDockW = hasDanmakuWidth
+    ? Math.max(520, Math.min(W - danmakuLeft * 2, Math.round(Number(cfg.danmakuWidth))))
+    : (isVertical ? Math.max(520, W - 216) : 980);
+  const danmakuViewportW = hasDanmakuWidth
+    ? Math.min(W - danmakuLeft * 2, danmakuDockW + 80)
+    : (isVertical ? Math.max(520, W - 196) : 1060);
+  const danmakuBubbleMaxW = hasDanmakuWidth
+    ? Math.min(W - danmakuLeft * 2 - 20, danmakuViewportW - 20)
+    : (isVertical ? Math.max(500, W - 216) : 1040);
   const danmakuViewportH = Math.max(112, danmakuHeight - (spacious ? 40 : 28));
   const danmakuRowStep = isVertical ? 60 : (spacious ? 68 : 56);
   const liveBaseTuning = {
@@ -1636,7 +1649,7 @@ html[data-pass="combined"] #fxGlowCanvas {
 }
 .live-dock { top: ${isVertical ? 156 : 32}px; left: ${isVertical ? 36 : 50}px; }
 .telemetry-dock { top: ${isVertical ? 236 : 32}px; right: ${isVertical ? 36 : 50}px; }
-.danmaku-dock { left: ${danmakuLeft}px; bottom: ${danmakuBottom}px; width: ${isVertical ? Math.max(520, W - 216) : 980}px; height: ${danmakuHeight}px; display: flex; flex-direction: column; justify-content: flex-end; }
+.danmaku-dock { left: ${danmakuLeft}px; bottom: ${danmakuBottom}px; width: ${danmakuDockW}px; height: ${danmakuHeight}px; display: flex; flex-direction: column; justify-content: flex-end; }
 .likes-dock {
   position: absolute;
   right: ${isVertical ? 148 : 50}px;
@@ -1798,12 +1811,12 @@ html[data-pass="combined"] #fxGlowCanvas {
 }
 .dc-tick { width: 11px; height: 3px; background: #2bc2ff; box-shadow: 0 0 9px #18a8ff; }
 .danmaku-viewport {
-  position: relative; width: ${isVertical ? Math.max(520, W - 196) : 1060}px; height: ${danmakuViewportH}px; overflow: hidden;
+  position: relative; width: ${danmakuViewportW}px; height: ${danmakuViewportH}px; overflow: hidden;
   -webkit-mask-image: linear-gradient(to bottom, transparent 0%, rgba(0, 0, 0, 0.16) 10%, rgba(0, 0, 0, 0.72) 26%, rgba(0, 0, 0, 0.96) 42%, #000 54%);
   mask-image: linear-gradient(to bottom, transparent 0%, rgba(0, 0, 0, 0.16) 10%, rgba(0, 0, 0, 0.72) 26%, rgba(0, 0, 0, 0.96) 42%, #000 54%);
 }
 .bubble {
-  position: absolute; left: 0; bottom: 0; max-width: ${isVertical ? Math.max(500, W - 216) : 1040}px; white-space: nowrap;
+  position: absolute; left: 0; bottom: 0; max-width: ${danmakuBubbleMaxW}px; white-space: nowrap;
   display: inline-flex; align-items: center; gap: 9px; padding: 6.5px 44px 6.5px 15px;
   border-radius: 13px; overflow: hidden; opacity: 0; transform-origin: left bottom;
 }
@@ -2667,6 +2680,7 @@ window.film = {
         wasActive = false;
         lastLayerOp = '0';
         liveLayer.style.opacity = '0';
+        liveLayer.style.visibility = 'hidden';
         if (threeCtx) {
           if (globeRig) { globeRig.globeBase.visible = false; globeRig.globeGlow.visible = false; }
           if (heartRig) { heartRig.heartBaseRoot.visible = false; heartRig.heartGlowRoot.visible = false; }
@@ -2712,6 +2726,7 @@ window.film = {
         wasActive = false;
         lastLayerOp = '0';
         liveLayer.style.opacity = '0';
+        liveLayer.style.visibility = 'hidden';
         if (threeCtx) {
           if (globeRig) { globeRig.globeBase.visible = false; globeRig.globeGlow.visible = false; }
           if (heartRig) { heartRig.heartBaseRoot.visible = false; heartRig.heartGlowRoot.visible = false; }
@@ -2724,6 +2739,7 @@ window.film = {
       }
       return;
     }
+    if (!wasActive) liveLayer.style.visibility = 'visible';
     wasActive = true;
 
     // soloDimWindows: smoothly dim HUD during protagonist dialogue/inner voice without collapsing
@@ -3620,13 +3636,23 @@ export function renderLocBadgePage(cfg) {
 <meta charset="utf-8">
 ${clear?.meta ?? ''}<link rel="modulepreload" href="vendor/three.module.js">
 <style>${buildThemeCssVars(theme, tuning)}${buildSharedStyleHead(W, H)}
+/* loc_badge combined preview: disable iframe backdrop-filter & mix-blend-mode:screen to prevent Windows D3D11 DirectComposition MPO flicker over hardware <video> (1080p frosted glass & bloom are composited by FFmpeg dual-pass) */
+html[data-pass="combined"] .plate-bg {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+html[data-pass="combined"] .glow-only,
+html[data-pass="combined"] #fxGlowCanvas {
+  mix-blend-mode: normal !important;
+}
+html[data-pass="combined"] #threeFxCanvas {
+  display: none !important;
+}
 .loc-stage {
   position: fixed;
   top: ${isVertical ? 156 : 32}px;
   left: ${isVertical ? 36 : 50}px;
   z-index: 12;
-  perspective: var(--hud-persp);
-  transform-style: preserve-3d;
   pointer-events: none;
 }
 .loc-badge {
@@ -3749,6 +3775,7 @@ function rgbTripletToColor(THREE, rgbStr, fallbackHex) {
 }
 
 let lastLayoutSig = '';
+let cachedReticlePos = { x: ${isVertical ? 75 : 89}, y: ${isVertical ? 192 : 68} };
 function syncLocFrame() {
   const sig = \`\${badge.offsetWidth}x\${badge.offsetHeight}\`;
   if (sig === lastLayoutSig) return;
@@ -3766,12 +3793,20 @@ function syncLocFrame() {
     chromaBlueRgb: TH.chromaBlueRgb,
     secondaryRgb: TH.secondaryRgb,
   });
+  const stageTop = ${isVertical ? 156 : 32};
+  const stageLeft = ${isVertical ? 36 : 50};
+  if (reticleSlot.offsetWidth > 4) {
+    cachedReticlePos = {
+      x: stageLeft + reticleSlot.offsetLeft + reticleSlot.offsetWidth * 0.5,
+      y: stageTop + reticleSlot.offsetTop + reticleSlot.offsetHeight * 0.5,
+    };
+  }
 }
 
 // Analytic GLSL SDF Holographic Emblem Shader at z=0 (location globe / time clock-dial / person lock crystal)
 let threeCtx = null;
 let locRig = null;
-const threeReady = initThreeHudEngine(threeCanvas, {
+const threeReady = (RENDER_PASS === 'combined' ? Promise.resolve(null) : initThreeHudEngine(threeCanvas, {
   seed: T.particleSeed + 303,
   density: 0,
   glowIntensity: T.glowIntensity,
@@ -3779,7 +3814,7 @@ const threeReady = initThreeHudEngine(threeCanvas, {
   altRgb: TH.signalRgb,
   zones: [{ x: ${isVertical ? 32 : 42}, y: ${isVertical ? 144 : 22}, w: ${Math.min(540, W - 64)}, h: 104 }],
   pass: RENDER_PASS,
-}).then(eng => {
+})).then(eng => {
   if (!eng) return;
   threeCtx = eng;
   const { THREE, baseGroup, glowGroup } = eng;
@@ -4000,6 +4035,10 @@ const fontReady = document.fonts.load('700 28px VerifiedNotoSC').then(() => {
   syncLocFrame();
 });
 let locWasActive = true;
+let lastLocSub = null;
+let lastLocText = null;
+let lastBadgeOp = '';
+let lastBadgeTf = '';
 if (RENDER_PASS !== 'base') fxCtx.clearRect(0, 0, ${W}, ${H});
 window.film = {
   duration: TIMELINE_CFG.duration,
@@ -4014,7 +4053,9 @@ window.film = {
     if (!active) {
       if (locWasActive) {
         locWasActive = false;
+        lastBadgeOp = '0';
         badge.style.opacity = '0';
+        badge.style.visibility = 'hidden';
         if (threeCtx) {
           if (locRig) { locRig.locBaseRoot.visible = locRig.locGlowRoot.visible = false; }
           threeCtx.renderFrame(t, 0, []);
@@ -4035,7 +4076,9 @@ window.film = {
     if (!lc.active) {
       if (locWasActive) {
         locWasActive = false;
+        lastBadgeOp = '0';
         badge.style.opacity = '0';
+        badge.style.visibility = 'hidden';
         if (threeCtx) {
           if (locRig) { locRig.locBaseRoot.visible = locRig.locGlowRoot.visible = false; }
           threeCtx.renderFrame(t, 0, []);
@@ -4043,28 +4086,34 @@ window.film = {
       }
       return;
     }
+    if (!locWasActive) badge.style.visibility = 'visible';
     locWasActive = true;
 
     const kind = inferLocKind(active.text, active.kind);
     const kindFloat = kind === 'time' ? 1.0 : (kind === 'person' ? 2.0 : 0.0);
     const cueSub = active.subLabel !== undefined ? active.subLabel : TIMELINE_CFG.subLabel;
     const resolvedSub = cueSub === null ? LOC_SUB_DEFAULTS[kind] : String(cueSub).trim();
+    const resolvedText = active.text || '';
 
-    locSub.textContent = resolvedSub;
-    locSub.style.display = resolvedSub ? '' : 'none';
-    badge.classList.toggle('single-line', !resolvedSub);
-    locText.textContent = active.text || '';
-    syncLocFrame();
+    if (resolvedSub !== lastLocSub || resolvedText !== lastLocText) {
+      lastLocSub = resolvedSub;
+      lastLocText = resolvedText;
+      locSub.textContent = resolvedSub;
+      locSub.style.display = resolvedSub ? '' : 'none';
+      badge.classList.toggle('single-line', !resolvedSub);
+      locText.textContent = resolvedText;
+      syncLocFrame();
+    }
     if (T.rimSweepIntensity > 0) {
       updateRimSweep(frameSvg, t, T.rimSweepPeriodSec, T.rimSweepIntensity, 0.65);
     }
 
-    // 2D fallback rotation when WebGL is unavailable
+    // 2D fallback rotation when WebGL is unavailable or skipped in combined preview
     reticleOuter.style.transform = \`rotate(\${((t * 36) % 360).toFixed(1)}deg)\`;
     reticleInner.style.transform = \`rotate(\${((-(t * 64)) % 360).toFixed(1)}deg)\`;
     reticleCore.style.opacity = (0.72 + 0.28 * Math.sin(t * 4.2)).toFixed(2);
 
-    // Clean unified slide-in / fade-in and retract / dissolve exit (zero empty-box or center-line artifacts)
+    // Clean unified 2D slide-in / fade-in and retract / dissolve exit (zero 3D rotateY/preserve-3d GPU MPO conflict!)
     const dtIn = t - active.start;
     const dtOut = active.end - t;
     const entryP = active.skipExpand ? 1 : easeDamped(clamp01(dtIn / 0.24));
@@ -4074,17 +4123,17 @@ window.film = {
     const cardOp = clamp01(inOp * (1 - outP));
     const shiftX = (active.skipExpand ? 0 : -(1 - entryP) * 22) - outP * 16;
 
-    badge.style.opacity = cardOp.toFixed(3);
-    badge.style.clipPath = '';
-    badge.style.transform = \`translate3d(\${shiftX.toFixed(1)}px, 0, 0) rotateY(\${T.tiltYDeg.toFixed(2)}deg)\`;
+    const nextBadgeOp = cardOp.toFixed(3);
+    const nextBadgeTf = \`translate3d(\${shiftX.toFixed(1)}px, 0, 0)\`;
+    if (nextBadgeOp !== lastBadgeOp) { lastBadgeOp = nextBadgeOp; badge.style.opacity = nextBadgeOp; }
+    if (nextBadgeTf !== lastBadgeTf) { lastBadgeTf = nextBadgeTf; badge.style.transform = nextBadgeTf; }
     reticleSlot.style.opacity = '1';
     locCopy.style.opacity = '1';
     locCopy.style.transform = 'none';
 
     if (threeCtx && locRig) {
-      const r = reticleSlot.getBoundingClientRect();
-      const rx = r.width > 4 ? (r.left + r.width * 0.5) : ${isVertical ? 75 : 89};
-      const ry = r.height > 4 ? (r.top + r.height * 0.5) : ${isVertical ? 192 : 68};
+      const rx = cachedReticlePos.x + shiftX;
+      const ry = cachedReticlePos.y;
       const pos = threeCtx.toWorld(rx, ry, 0);
       const vis = cardOp > 0.01;
       locRig.locBaseRoot.visible = vis;
@@ -4103,6 +4152,388 @@ window.film = {
       }
       threeCtx.renderFrame(t, 0, []);
     }${clear ? '\n    drawOptics(t, active, cueFX.state(t));' : ''}
+  }
+};
+${clear ? 'const drawOptics = initClearOptics();\n' : ''}window.film.frame(0);
+</script>
+</body>
+</html>`;
+}
+
+/**
+ * 1080p deterministic lower-third dual-line clear-glass character introduction nameplate (`type: 'char_badge'`).
+ * Replicates the approved `左右标签一览` clear-frosted double-line character plate (`name` + ice-cyan `role`,
+ * `side: 'left' | 'right'`, default `y = 684` avoiding actor faces & bottom subtitle safe zone, dual-pass real frosted glass).
+ */
+export function renderCharBadgePage(cfg = {}) {
+  const { W, H, isVertical } = resolveHudViewport(cfg);
+  const clear = clearHud(cfg, W, H, false);
+  const charBadgeBaseTuning = {
+    glowIntensity: 1.18,
+    backdropBlurPx: 10,
+    plateBgAlpha: 0.54,
+    edgeHairlineAlpha: 0.92,
+    perspectivePx: 1400,
+    tiltYDeg: 0,
+    tiltXDeg: 0,
+    floatAmpPx: 0,
+    chromaOffsetPx: 0,
+    rimSweepPeriodSec: 4.0,
+    rimSweepIntensity: 0.28,
+    particleDensity: 0,
+    collapseDurationSec: 0.28,
+  };
+  const tuning = resolveHudTuning({ ...charBadgeBaseTuning, ...(clear && CLEAR_TUNING), ...(cfg.tuning || {}) });
+  const theme = resolveHudTheme(cfg.theme, 'glacial');
+  const defaultSide = String(cfg.side || 'left').trim().toLowerCase() === 'right' ? 'right' : 'left';
+  const defaultY = Number.isFinite(Number(cfg.y))
+    ? Math.max(40, Math.min(H - 120, Math.round(Number(cfg.y))))
+    : (isVertical ? Math.round(H * 0.67) : 684);
+  const defaultMarginX = Number.isFinite(Number(cfg.marginX ?? cfg.x))
+    ? Math.max(24, Math.round(Number(cfg.marginX ?? cfg.x)))
+    : (isVertical ? 42 : 82);
+
+  const normalizeCue = (c) => {
+    const rawName = String(c?.name ?? '').trim();
+    const rawRole = String(c?.role ?? c?.title ?? c?.subLabel ?? '').trim();
+    const rawText = String(c?.text ?? '').trim();
+    let name = rawName;
+    let role = rawRole;
+    if (!name && rawText) {
+      const parts = rawText.split(/\s*[｜|／/]\s*|\s+·\s+/u).map(s => s.trim()).filter(Boolean);
+      name = parts[0] || rawText;
+      if (!role && parts.length > 1) role = parts.slice(1).join(' · ');
+    }
+    const side = String(c?.side || defaultSide).trim().toLowerCase() === 'right' ? 'right' : 'left';
+    const y = Number.isFinite(Number(c?.y)) ? Math.max(40, Math.min(H - 120, Math.round(Number(c.y)))) : defaultY;
+    const marginX = Number.isFinite(Number(c?.marginX ?? c?.x)) ? Math.max(24, Math.round(Number(c.marginX ?? c.x))) : defaultMarginX;
+    return {
+      ...c,
+      name,
+      role,
+      side,
+      y,
+      marginX,
+    };
+  };
+
+  const data = {
+    duration: Number(cfg.duration || 10),
+    fps: Number(cfg.fps || 24),
+    defaultSide,
+    defaultY,
+    defaultMarginX,
+    cues: Array.isArray(cfg.cues) ? cfg.cues.map(normalizeCue) : [],
+    tuning,
+    theme,
+    ...clear?.data,
+  };
+
+  return `<!doctype html>
+<!-- HUD_DUAL_PASS_V2 -->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+${clear?.meta ?? ''}<style>${buildThemeCssVars(theme, tuning)}${buildSharedStyleHead(W, H)}
+html[data-pass="combined"] .plate-bg {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+html[data-pass="combined"] .glow-only,
+html[data-pass="combined"] #fxGlowCanvas {
+  mix-blend-mode: normal !important;
+}
+.char-stage {
+  position: fixed;
+  top: ${defaultY}px;
+  left: ${defaultMarginX}px;
+  z-index: 14;
+  pointer-events: none;
+}
+.char-stage.side-right {
+  left: auto;
+  right: ${defaultMarginX}px;
+}
+.char-badge {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 16px;
+  min-width: 320px;
+  min-height: 92px;
+  padding: 13px 46px 15px 20px;
+  transform-origin: left center;
+  will-change: transform, opacity;
+  opacity: 0;
+}
+.char-stage.side-right .char-badge {
+  flex-direction: row-reverse;
+  padding: 13px 20px 15px 46px;
+  transform-origin: right center;
+}
+.char-badge .plate-bg {
+  clip-path: polygon(0 0, calc(100% - 14px) 0, 100% 14px, 100% 100%, 12px 100%, 0 calc(100% - 12px));
+  background:
+    linear-gradient(118deg, transparent 8%, rgba(196, 250, 255, 0.095) 26%, rgba(214, 252, 255, 0.028) 44%, transparent 60%),
+    linear-gradient(90deg, rgba(${theme.plateTopRgb}, 0.64) 0%, rgba(${theme.plateMidRgb}, 0.50) 74%, rgba(${theme.plateDeepRgb}, 0.20) 92%, transparent 100%);
+  box-shadow: inset 0 1px 0 rgba(202, 250, 255, 0.18), inset 0 -1px 0 rgba(2, 18, 34, 0.34);
+  mask-image: linear-gradient(90deg, #000 0%, #000 84%, transparent 100%);
+  -webkit-mask-image: linear-gradient(90deg, #000 0%, #000 84%, transparent 100%);
+}
+.char-stage.side-right .char-badge .plate-bg {
+  clip-path: polygon(14px 0, 100% 0, 100% calc(100% - 12px), calc(100% - 12px) 100%, 0 100%, 0 14px);
+  background:
+    linear-gradient(242deg, transparent 8%, rgba(196, 250, 255, 0.095) 26%, rgba(214, 252, 255, 0.028) 44%, transparent 60%),
+    linear-gradient(270deg, rgba(${theme.plateTopRgb}, 0.64) 0%, rgba(${theme.plateMidRgb}, 0.50) 74%, rgba(${theme.plateDeepRgb}, 0.20) 92%, transparent 100%);
+  mask-image: linear-gradient(270deg, #000 0%, #000 84%, transparent 100%);
+  -webkit-mask-image: linear-gradient(270deg, #000 0%, #000 84%, transparent 100%);
+}
+.char-emblem-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+.char-stage.side-right .char-emblem-wrap {
+  flex-direction: row-reverse;
+}
+.char-pillar {
+  width: 3px;
+  height: 50px;
+  border-radius: 2px;
+  background: linear-gradient(180deg, rgba(224, 253, 255, 0.96), rgba(${theme.accentRgb}, 0.85) 55%, rgba(${theme.glowOuterRgb}, 0.25));
+  box-shadow: 0 0 8px rgba(${theme.accentRgb}, 0.62);
+}
+.char-emblem {
+  width: 44px;
+  height: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.char-copy {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 180px;
+}
+.char-stage.side-right .char-copy {
+  align-items: flex-end;
+  text-align: right;
+}
+.char-name-row {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 10px;
+}
+.char-stage.side-right .char-name-row {
+  flex-direction: row-reverse;
+}
+.char-name {
+  color: rgba(247, 254, 255, var(--hud-primary-alpha));
+  font-size: 33px;
+  font-weight: 900;
+  letter-spacing: 0.10em;
+  line-height: 1.12;
+  white-space: nowrap;
+  text-shadow:
+    0 0 11px rgba(var(--glow-outer-rgb), 0.30),
+    0 2px 7px rgba(0, 6, 14, 0.96);
+}
+.char-ticks {
+  display: inline-flex;
+  gap: 3px;
+  opacity: 0.76;
+}
+.char-ticks i {
+  display: inline-block;
+  width: 4px;
+  height: 9px;
+  transform: skewX(-20deg);
+  background: rgba(${theme.accentRgb}, 0.85);
+}
+.char-ticks i:nth-child(2) { opacity: 0.58; }
+.char-ticks i:nth-child(3) { opacity: 0.32; }
+.char-rule {
+  position: relative;
+  width: 100%;
+  height: 1.5px;
+  background: linear-gradient(90deg, rgba(${theme.glowCoreRgb}, 0.88) 0%, rgba(${theme.accentRgb}, 0.42) 68%, transparent 100%);
+}
+.char-stage.side-right .char-rule {
+  background: linear-gradient(270deg, rgba(${theme.glowCoreRgb}, 0.88) 0%, rgba(${theme.accentRgb}, 0.42) 68%, transparent 100%);
+}
+.char-role {
+  color: rgba(168, 240, 255, 0.94);
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: 0.11em;
+  line-height: 1.18;
+  white-space: nowrap;
+  text-shadow: 0 1.5px 5px rgba(0, 6, 14, 0.94);
+}
+${clear?.css ?? ''}
+.char-badge .plate-bg {
+  clip-path: polygon(0 0, calc(100% - 14px) 0, 100% 14px, 100% 100%, 12px 100%, 0 calc(100% - 12px));
+  mask-image: linear-gradient(90deg, #000 0%, #000 84%, transparent 100%);
+  -webkit-mask-image: linear-gradient(90deg, #000 0%, #000 84%, transparent 100%);
+}
+.char-stage.side-right .char-badge .plate-bg {
+  clip-path: polygon(14px 0, 100% 0, 100% calc(100% - 12px), calc(100% - 12px) 100%, 0 100%, 0 14px);
+  mask-image: linear-gradient(270deg, #000 0%, #000 84%, transparent 100%);
+  -webkit-mask-image: linear-gradient(270deg, #000 0%, #000 84%, transparent 100%);
+}
+.char-badge .plate-bg canvas.lens {
+  display: none !important;
+}</style>
+</head>
+<body>
+<div id="charStage" class="char-stage">
+  <div id="charBadge" class="char-badge holo-plate holo-plate-surface">
+    <div class="plate-bg abs-layer base-only"></div>
+    <svg id="charFrameSvg" class="plate-frame-svg abs-layer" fill="none"></svg>
+    <span class="char-emblem-wrap">
+      <span class="char-pillar base-box-hide"></span>
+      <span class="char-emblem">
+        <svg class="base-box-hide" width="44" height="44" viewBox="0 0 44 44" fill="none">
+          <g id="charRingOuter" style="transform-origin:22px 22px;">
+            <polygon points="22,4 37.6,13 37.6,31 22,40 6.4,31 6.4,13" stroke="rgba(${theme.accentRgb},0.82)" stroke-width="1.35" stroke-dasharray="12 4"/>
+          </g>
+          <g id="charRingInner" style="transform-origin:22px 22px;">
+            <circle cx="22" cy="22" r="11.5" stroke="rgba(${theme.signalRgb},0.92)" stroke-width="1.5" stroke-dasharray="18 7"/>
+          </g>
+          <polygon id="charCore" points="22,15.5 28.5,22 22,28.5 15.5,22" fill="rgba(230,253,255,0.92)" stroke="rgba(${theme.glowCoreRgb},0.95)" stroke-width="1"/>
+        </svg>
+      </span>
+    </span>
+    <span id="charCopy" class="char-copy">
+      <span class="char-name-row">
+        <span id="charName" class="char-name base-text-hide"></span>
+        <span class="char-ticks base-only"><i></i><i></i><i></i></span>
+      </span>
+      <span class="char-rule base-box-hide"></span>
+      <span id="charRole" class="char-role base-only"></span>
+    </span>
+  </div>
+</div>
+<canvas id="fxGlowCanvas" width="${W}" height="${H}"></canvas>
+<script type="module">
+${SHARED_RUNTIME_JS}
+const TIMELINE_CFG = ${safeJson(data)};
+const T = TIMELINE_CFG.tuning;
+const TH = TIMELINE_CFG.theme;${clear?.runtime ?? ''}
+const stage = document.getElementById('charStage');
+const badge = document.getElementById('charBadge');
+const frameSvg = document.getElementById('charFrameSvg');
+const ringOuter = document.getElementById('charRingOuter');
+const ringInner = document.getElementById('charRingInner');
+const coreDiamond = document.getElementById('charCore');
+const charNameEl = document.getElementById('charName');
+const charRoleEl = document.getElementById('charRole');
+const fxCtx = document.getElementById('fxGlowCanvas').getContext('2d');
+
+let lastLayoutSig = '';
+function syncCharFrame() {
+  const isRight = stage.classList.contains('side-right');
+  const sig = \`\${badge.offsetWidth}x\${badge.offsetHeight}:\${isRight ? 'R' : 'L'}\`;
+  if (sig === lastLayoutSig) return;
+  lastLayoutSig = sig;
+  syncBroadcastFrame(badge, frameSvg, {
+    id: 'charf',
+    slantSide: isRight ? 'left' : 'right',
+    chromaPx: T.chromaOffsetPx,
+    glowIntensity: T.glowIntensity,
+    edgeOp: T.edgeHairlineAlpha,
+    secOp: T.secondaryInkAlpha,
+    accentRgb: TH.accentRgb,
+    glowCoreRgb: TH.glowCoreRgb,
+    glowOuterRgb: TH.glowOuterRgb,
+    chromaRedRgb: TH.chromaRedRgb,
+    chromaBlueRgb: TH.chromaBlueRgb,
+    signalRgb: TH.signalRgb,
+  });
+}
+
+const fontReady = document.fonts.load('900 33px VerifiedNotoSC').then(() => {
+  lastLayoutSig = '';
+  syncCharFrame();
+});
+
+let wasActive = true;
+let lastSig = '';
+let lastOp = '';
+let lastTf = '';
+if (RENDER_PASS !== 'base') fxCtx.clearRect(0, 0, ${W}, ${H});
+
+window.film = {
+  duration: TIMELINE_CFG.duration,
+  width: ${W},
+  height: ${H},
+  ready: fontReady,
+  frame(t) {
+    let active = null;
+    for (const c of TIMELINE_CFG.cues) {
+      if (t >= c.start - 1e-5 && t < c.end - 1e-5) { active = c; break; }
+    }
+    if (!active) {
+      if (wasActive) {
+        wasActive = false;
+        lastOp = '0';
+        badge.style.opacity = '0';
+        badge.style.visibility = 'hidden';
+      }
+      return;
+    }
+    if (!wasActive) badge.style.visibility = 'visible';
+    wasActive = true;
+
+    const side = active.side === 'right' ? 'right' : 'left';
+    const cueY = Number.isFinite(Number(active.y)) ? Number(active.y) : TIMELINE_CFG.defaultY;
+    const cueMx = Number.isFinite(Number(active.marginX)) ? Number(active.marginX) : TIMELINE_CFG.defaultMarginX;
+    const curSig = \`\${side}|\${cueY}|\${cueMx}|\${active.name || ''}|\${active.role || ''}\`;
+    if (curSig !== lastSig) {
+      lastSig = curSig;
+      stage.classList.toggle('side-right', side === 'right');
+      stage.style.top = \`\${cueY}px\`;
+      if (side === 'right') {
+        stage.style.left = 'auto';
+        stage.style.right = \`\${cueMx}px\`;
+      } else {
+        stage.style.right = 'auto';
+        stage.style.left = \`\${cueMx}px\`;
+      }
+      charNameEl.textContent = active.name || '';
+      charRoleEl.textContent = active.role || '';
+      charRoleEl.style.display = active.role ? '' : 'none';
+      lastLayoutSig = '';
+      syncCharFrame();
+    }
+
+    if (T.rimSweepIntensity > 0) {
+      updateRimSweep(frameSvg, t, T.rimSweepPeriodSec, T.rimSweepIntensity, 0.68);
+    }
+    ringOuter.style.transform = \`rotate(\${((t * 28) % 360).toFixed(1)}deg)\`;
+    ringInner.style.transform = \`rotate(\${((-(t * 52)) % 360).toFixed(1)}deg)\`;
+    coreDiamond.style.opacity = (0.76 + 0.24 * Math.sin(t * 4.4)).toFixed(2);
+
+    const dtIn = Math.max(0, t - active.start);
+    const dtOut = Math.max(0, active.end - t);
+    // 保留定版前 12 帧展开与主副字错峰出现节奏，收尾 8 帧干净收拢
+    const entryP = active.skipExpand ? 1 : easeDamped(clamp01(dtIn / 0.46));
+    const roleP = active.skipExpand ? 1 : easeDamped(clamp01((dtIn - 0.09) / 0.38));
+    const inOp = active.skipExpand ? 1 : easeDamped(clamp01(dtIn / 0.24));
+    const outDur = Math.min(T.collapseDurationSec, Math.max(0.16, (active.end - active.start) * 0.22));
+    const outP = active.skipCollapse ? 0 : easeInCubic(clamp01((outDur - dtOut) / outDur));
+    const cardOp = clamp01(inOp * (1 - outP));
+    const dir = side === 'right' ? 1 : -1;
+    const shiftX = dir * ((active.skipExpand ? 0 : (1 - entryP) * 26) + outP * 18);
+
+    const nextOp = cardOp.toFixed(3);
+    const nextTf = \`translate3d(\${shiftX.toFixed(1)}px, 0, 0)\`;
+    if (nextOp !== lastOp) { lastOp = nextOp; badge.style.opacity = nextOp; }
+    if (nextTf !== lastTf) { lastTf = nextTf; badge.style.transform = nextTf; }
+    charRoleEl.style.opacity = (roleP * (1 - outP)).toFixed(3);${clear ? '\n    drawOptics(t, active, cueFX.state(t));' : ''}
   }
 };
 ${clear ? 'const drawOptics = initClearOptics();\n' : ''}window.film.frame(0);
@@ -4436,6 +4867,20 @@ export function deriveHudUiSfx(overlays = []) {
             src: c.sfx || ov.sfx || null,
             at: Number(c.start),
             volume: isWarn ? 0.46 : 0.40,
+          });
+        }
+      }
+    } else if (ov.type === 'char_badge') {
+      for (const c of ov.cues || []) {
+        if (c.muteDefaultSfx === true) continue;
+        const explicitSfx = c.sfx || ov.sfx || null;
+        if (explicitSfx && Number.isFinite(c.start)) {
+          cues.push({
+            id: `ui_char_${cues.length + 1}`,
+            kind: 'hud_open',
+            src: explicitSfx,
+            at: Number(c.start),
+            volume: Number.isFinite(Number(c.sfxVolume ?? ov.sfxVolume)) ? Number(c.sfxVolume ?? ov.sfxVolume) : 0.34,
           });
         }
       }

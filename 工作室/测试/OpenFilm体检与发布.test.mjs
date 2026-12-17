@@ -9,6 +9,9 @@ import { auditOpenFilmProjectDir, 检查OpenFilm工程, 核验平台发布包 } 
 import { 构建原片索引 } from '../源码/画布预览.mjs';
 import { auditChineseSubtitleAlignment } from '../源码/后期/剪辑精修.mjs';
 import { 编译时间线 } from '../源码/后期/编译与分流.mjs';
+import { 补齐母版人物标签 } from '../源码/后期/渲染.mjs';
+import { collectOpenFilmDependencies } from '../源码/后期/原生工程.mjs';
+import { renderCharBadgePage } from '../源码/后期/HUD模板.mjs';
 import { resolveMediaBinaries } from '../源码/后期/环境与锁.mjs';
 import { 初始化, 运行项目 } from '../源码/项目.mjs';
 import { 登记, 保存, 采用版本 } from '../源码/资产.mjs';
@@ -857,6 +860,135 @@ test('OpenFilm体检自动抓出专业剪辑缺陷：字幕闪烁/超长/快闪/
     const redRep = auditOpenFilmProjectDir(temp);
     assert.equal(redRep.状态, 'passed', JSON.stringify(redRep.错误));
     assert.equal(redRep.错误.some(e => e.includes('打击特效禁用红闪')), false);
+
+    // 演播室播完硬接纯无声动作短插镜 -> 触发音画分家假蒙太奇提醒；拉 audioTailSec 声桥叠合后告警自动解除
+    fs.writeFileSync(
+      path.join(temp, 'timeline.json'),
+      JSON.stringify({
+        fps: 24,
+        shots: [
+          { id: 'S1', scene: 'studio', pictureDomain: 'studio', silentOk: true, shortOk: true, video: { src: 'assets/s1.mp4', muted: true } },
+          { id: 'S2', scene: 'river', pictureDomain: 'live', shortOk: true, colorJumpOk: true, video: { src: 'assets/s2.mp4', muted: true, ambientOnly: true } },
+          { id: 'S3', scene: 'cave', pictureDomain: 'live', silentOk: true, shortOk: true, colorJumpOk: true, video: { src: 'assets/s3.mp4', muted: true } },
+        ],
+        subtitles: [
+          { start: 0.05, end: 0.80, text: '演播室聊烧陶罐' },
+        ],
+      }, null, 2),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(temp, 'film.html'),
+      [
+        '<film>',
+        '<section id="track_main_picture">',
+        '  <video id="S1" src="assets/s1.mp4#t=0,0.9" at="0" muted data-silent-ok="true"></video>',
+        '  <video id="S2" src="assets/s2.mp4#t=0,0.9" at="0.9" muted data-silent-ok="true"></video>',
+        '  <video id="S3" src="assets/s3.mp4#t=0,0.9" at="1.8" muted data-silent-ok="true"></video>',
+        '</section>',
+        '<section id="track_vo_main">',
+        '  <audio id="vo_loud" src="assets/vo_loud.wav#t=0,0.75" at="0.05" volume="0.18"></audio>',
+        '</section>',
+        '</film>',
+      ].join('\n'),
+      'utf8',
+    );
+    const fakeMontageRep = auditOpenFilmProjectDir(temp);
+    assert.ok(fakeMontageRep.警告.some(w => w.includes('音画分家假蒙太奇提醒') && w.includes('video/S1 → video/S2')), JSON.stringify(fakeMontageRep.警告));
+
+    // 收短 S1 坐席画面至 0.45s，让 S2 动作画面提前在 0.45s 切入叠在 vo_loud (0.05–0.85s) 解说后半段上 -> 告警自动解除
+    fs.writeFileSync(
+      path.join(temp, 'film.html'),
+      [
+        '<film>',
+        '<section id="track_main_picture">',
+        '  <video id="S1" src="assets/s1.mp4#t=0,0.45" at="0" muted data-silent-ok="true"></video>',
+        '  <video id="S2" src="assets/s2.mp4#t=0,0.9" at="0.45" muted data-silent-ok="true"></video>',
+        '  <video id="S3" src="assets/s3.mp4#t=0,0.9" at="1.35" muted data-silent-ok="true"></video>',
+        '</section>',
+        '<section id="track_vo_main">',
+        '  <audio id="vo_loud" src="assets/vo_loud.wav#t=0,0.80" at="0.05" volume="0.18"></audio>',
+        '</section>',
+        '</film>',
+      ].join('\n'),
+      'utf8',
+    );
+    const fixedMontageRep = auditOpenFilmProjectDir(temp);
+    assert.ok(!fixedMontageRep.警告.some(w => w.includes('音画分家假蒙太奇提醒')), JSON.stringify(fixedMontageRep.警告));
+
+    // Netflix TTSG：L-Cut 声桥（vo_loud 0.05..0.57s 跨过 0.45s 硬切点自然落尾，字幕随声在 0.57s 收口距切点 120ms）应豁免切点闪烁带误报
+    fs.writeFileSync(
+      path.join(temp, 'timeline.json'),
+      JSON.stringify({
+        fps: 24,
+        shots: [
+          { id: 'S1', scene: 'studio', pictureDomain: 'studio', silentOk: true, shortOk: true, video: { src: 'assets/s1.mp4', muted: true } },
+          { id: 'S2', scene: 'river', pictureDomain: 'live', shortOk: true, colorJumpOk: true, video: { src: 'assets/s2.mp4', muted: true, ambientOnly: true } },
+          { id: 'S3', scene: 'cave', pictureDomain: 'live', silentOk: true, shortOk: true, colorJumpOk: true, video: { src: 'assets/s3.mp4', muted: true } },
+        ],
+        subtitles: [
+          { start: 0.05, end: 0.57, text: '演播室声桥' },
+          { start: 0.66, end: 1.12, text: '继续叠画' },
+        ],
+      }, null, 2),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(temp, 'film.html'),
+      [
+        '<film>',
+        '<section id="track_main_picture">',
+        '  <video id="S1" src="assets/s1.mp4#t=0,0.45" at="0" muted data-silent-ok="true"></video>',
+        '  <video id="S2" src="assets/s2.mp4#t=0,0.9" at="0.45" muted data-silent-ok="true"></video>',
+        '  <video id="S3" src="assets/s3.mp4#t=0,0.9" at="1.35" muted data-silent-ok="true"></video>',
+        '</section>',
+        '<section id="track_vo_main">',
+        '  <audio id="vo_loud" src="assets/vo_loud.wav#t=0,0.80" at="0.05" volume="0.18"></audio>',
+        '</section>',
+        '</film>',
+      ].join('\n'),
+      'utf8',
+    );
+    const lCutSubRep = auditOpenFilmProjectDir(temp);
+    assert.ok(!lCutSubRep.警告.some(w => w.includes('字幕切点闪烁带预警')), JSON.stringify(lCutSubRep.警告));
+
+    // 专项预检.mjs 剪辑入口同样支持 L-Cut 声桥字幕豁免与假蒙太奇提醒
+    const precheckCli = fileURLToPath(new URL('../入口/专项预检.mjs', import.meta.url));
+    const precheckInput = [
+      JSON.stringify({
+        id: 'pre-fake',
+        专项: '剪辑',
+        timeline: {
+          fps: 24,
+          shots: [
+            { id: 'S1', pictureDomain: 'studio', video: { src: 's1.mp4', in: 0, out: 3, muted: false } },
+            { id: 'S2', pictureDomain: 'live', video: { src: 's2.mp4', in: 0, out: 3, muted: true, ambientOnly: true } },
+          ],
+          subtitles: [{ start: 0.2, end: 2.8, text: '坐着干聊完' }],
+        },
+        videoTimeline: [{ id: 'S1', start: 0 }, { id: 'S2', start: 3 }],
+      }),
+      JSON.stringify({
+        id: 'pre-lcut',
+        专项: '剪辑',
+        timeline: {
+          fps: 24,
+          shots: [
+            { id: 'S1', pictureDomain: 'studio', video: { src: 's1.mp4', in: 0, out: 2, muted: false, audioTailSec: 1.2 } },
+            { id: 'S2', pictureDomain: 'live', video: { src: 's2.mp4', in: 0, out: 3, muted: true, ambientOnly: true } },
+          ],
+          subtitles: [{ start: 0.2, end: 2.12, text: '声桥跨切点自然收口' }],
+        },
+        videoTimeline: [{ id: 'S1', start: 0 }, { id: 'S2', start: 2 }],
+      }),
+    ].join('\n') + '\n';
+    const preOut = execFileSync(process.execPath, [precheckCli], { input: precheckInput, encoding: 'utf8' })
+      .trim()
+      .split(/\r?\n/)
+      .map(line => JSON.parse(line));
+    assert.ok(preOut[0].警告.some(w => w.includes('音画分家假蒙太奇提醒')), JSON.stringify(preOut[0].警告));
+    assert.ok(!preOut[1].警告.some(w => w.includes('音画分家假蒙太奇提醒')), JSON.stringify(preOut[1].警告));
+    assert.ok(!preOut[1].警告.some(w => w.includes('字幕切点闪烁带预警')), JSON.stringify(preOut[1].警告));
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
   }
@@ -1106,6 +1238,161 @@ test('OpenFilm体检拦截左上角 loc_badge 与 live_hud 叠字及同期声>1�
     assert.equal(collision(), false);
     fs.writeFileSync(filmPath, baseHtml.replace('<film>', '<film>' + renderPage('', 2.5)));
     assert.equal(collision(), false);
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+test('原生双行清透人物介绍标签 char_badge：非不透明依赖隔离、左下弹幕防撞与漏挂首秀提醒', () => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'of-char-badge-'));
+  try {
+    fs.mkdirSync(path.join(temp, 'pages'), { recursive: true });
+    fs.mkdirSync(path.join(temp, 'assets'), { recursive: true });
+    fs.mkdirSync(path.join(temp, 'fonts'), { recursive: true });
+    fs.writeFileSync(path.join(temp, 'fonts', 'NotoSansSC-Bold.ttf'), 'font');
+    fs.writeFileSync(path.join(temp, 'assets', 'shot1.mp4'), 'v');
+    fs.writeFileSync(path.join(temp, 'assets', 'unrelated_junk.png'), 'unused');
+
+    // 1) renderCharBadgePage 生成的动态 HUD 页面虽然含 JS 几何模板字面量，但 conservative 依赖扫描不得误标 opaque 吸进无关 assets
+    const charHtml = renderCharBadgePage({
+      hudStyle: 'ip004-clear',
+      width: 1920,
+      height: 1080,
+      fps: 24,
+      duration: 6,
+      cues: [{ start: 0.4, end: 2.9, name: '李冰儿', role: '龙国科研院 · 青年研究员', side: 'right' }],
+    });
+    fs.writeFileSync(path.join(temp, 'pages', 'ov_char.html'), charHtml, 'utf8');
+    const deps = collectOpenFilmDependencies(temp, '<iframe src="pages/ov_char.html"></iframe>', { conservative: true });
+    assert.equal(deps.opaque, false, '自产动态 HUD 页纯几何模板字面量不得触发 opaque 全目录扫描');
+    assert.equal(deps.files.has('assets/unrelated_junk.png'), false);
+
+    // 而真正动态拼本地素材路径的模板字面量仍必须标 opaque
+    fs.writeFileSync(path.join(temp, 'pages', 'dyn.html'), '<script>const u = `assets/${id}.png`;</script>', 'utf8');
+    const dynDeps = collectOpenFilmDependencies(temp, '<iframe src="pages/dyn.html"></iframe>', { conservative: true });
+    assert.equal(dynDeps.opaque, true);
+
+    // 2) char_badge(side="left") 与左下公播弹幕窗重叠阻断，改 side="right" 后解除；debutCharacters 漏挂时触发 P1 提醒
+    fs.writeFileSync(path.join(temp, 'film.html'), [
+      '<film data-fps="24">',
+      '<section id="track_main_picture"><video id="S01" src="assets/shot1.mp4#t=0,6" at="0"></video></section>',
+      '<section id="layer_overlays"><iframe id="ov_live" src="pages/ov_char.html" at="0"></iframe><iframe id="ov_char" src="pages/ov_char.html" at="0"></iframe></section>',
+      '</film>',
+    ].join('\n'), 'utf8');
+
+    const writeTl = (side, debutCharacters) => {
+      fs.writeFileSync(path.join(temp, 'timeline.json'), JSON.stringify({
+        fps: 24,
+        width: 1920,
+        height: 1080,
+        debutCharacters,
+        shots: [{ id: 'S01', duration: 6, video: { src: 'assets/shot1.mp4', in: 0, out: 6, muted: true }, silentOk: true }],
+        overlays: [
+          {
+            id: 'ov_live',
+            type: 'live_hud',
+            windows: [{ id: 'W1', start: 0.2, end: 4.0, comments: [{ user: '网友甲', msg: '好快！', at: 0.5 }] }],
+          },
+          {
+            id: 'ov_char',
+            type: 'char_badge',
+            cues: [{ id: 'C1', start: 0.5, end: 3.0, name: '李冰儿', role: '青年研究员', side }],
+          },
+        ],
+      }, null, 2), 'utf8');
+    };
+
+    writeTl('left', ['李冰儿', '李中将']);
+    const repLeft = auditOpenFilmProjectDir(temp, { checkVoiceTrim: false, checkDigitalSilence: false });
+    assert.ok(repLeft.错误.some(e => e.includes('左下角公播UI叠字阻断')), JSON.stringify(repLeft.错误));
+    assert.ok(repLeft.警告.some(w => w.includes('[疑似漏挂人物介绍标签]') && w.includes('李中将') && !w.includes('李冰儿')), JSON.stringify(repLeft.警告));
+
+    writeTl('right', ['李冰儿']);
+    const repRight = auditOpenFilmProjectDir(temp, { checkVoiceTrim: false, checkDigitalSilence: false });
+    assert.equal(repRight.错误.some(e => e.includes('左下角公播UI叠字阻断')), false, JSON.stringify(repRight.错误));
+    assert.equal(repRight.警告.some(w => w.includes('[疑似漏挂人物介绍标签]')), false, JSON.stringify(repRight.警告));
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+test('后期 补人物标签 补齐母版人物标签：防覆写保护与真实 OpenFilm 叠层 + -c:a copy 零损音轨补挂', async () => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'of-char-patch-e2e-'));
+  const bins = resolveMediaBinaries();
+  try {
+    const cleanIn = path.join(temp, 'clean_master.mp4');
+    const cleanOut = path.join(temp, 'patched_clean.mp4');
+    execFileSync(bins.ffmpeg, [
+      '-y', '-v', 'error',
+      '-f', 'lavfi', '-i', 'color=c=0x162436:s=640x360:r=24:d=2.0',
+      '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=2.0',
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac', '-b:a', '128k',
+      cleanIn,
+    ], { env: bins.env });
+
+    const cues = [{ id: 'c1', name: '李冰儿', role: '材料研究员', side: 'right', start: 0.4, end: 1.5 }];
+
+    await assert.rejects(
+      () => 补齐母版人物标签({ dir: temp, id: 'TEST' }, { 纯净母版: cleanIn, 输出母版: cleanIn, 标签: cues }),
+      /禁止与输入纯净母版同路径/u,
+    );
+    fs.writeFileSync(cleanOut, 'existing');
+    await assert.rejects(
+      () => 补齐母版人物标签({ dir: temp, id: 'TEST' }, { 纯净母版: cleanIn, 输出母版: cleanOut, 标签: cues }),
+      /输出母版已存在/u,
+    );
+    fs.rmSync(cleanOut, { force: true });
+
+    const openfilmStub = path.join(temp, 'openfilm-alpha-stub.mjs');
+    fs.writeFileSync(openfilmStub, `
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+const args = process.argv.slice(2);
+const outIdx = args.indexOf('--out');
+const outFile = outIdx >= 0 ? args[outIdx + 1] : null;
+const range = (args[2] || '0-1').split('-').map(Number);
+const dur = Math.max(0.1, (range[1] || 1) - (range[0] || 0)).toFixed(3);
+const html = fs.readFileSync(path.join(process.cwd(), 'pages', 'ov_char_patch.html'), 'utf8');
+if (!html.includes('李冰儿') || !html.includes('材料研究员')) process.exit(3);
+fs.mkdirSync(path.dirname(outFile), { recursive: true });
+execFileSync(${JSON.stringify(bins.ffmpeg)}, [
+  '-y', '-v', 'error',
+  '-f', 'lavfi', '-i', \`color=c=black@0.0:s=640x360:r=24:d=\${dur},format=rgba,drawbox=x=380:y=260:w=220:h=68:color=0x38bdf8@0.85:t=fill\`,
+  '-c:v', 'png', outFile,
+]);
+`, 'utf8');
+
+    const assFile = path.join(temp, 'subs.ass');
+    fs.writeFileSync(assFile, [
+      '[Script Info]', 'ScriptType: v4.00+', 'PlayResX: 640', 'PlayResY: 360', '',
+      '[V4+ Styles]', 'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
+      'Style: Default,Arial,24,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,1,0,0,0,100,100,0,0,1,2,1,2,20,20,20,1', '',
+      '[Events]', 'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
+      'Dialogue: 0,0:00:00.20,0:00:01.80,Default,,0,0,0,,测试无损补标字幕', '',
+    ].join('\n'), 'utf8');
+    const subOut = path.join(temp, 'patched_sub.mp4');
+
+    const res = await 补齐母版人物标签({ dir: temp, id: 'TEST' }, {
+      纯净母版: cleanIn,
+      字幕: assFile,
+      输出母版: cleanOut,
+      输出成片: subOut,
+      标签: cues,
+      _bins: { ...bins, openfilmCmd: process.execPath, openfilmArgsPrefix: [openfilmStub] },
+      _gpuLockPath: path.join(temp, '.test-gpu.lock'),
+    });
+    assert.equal(res.状态, 'patched');
+    assert.equal(res.音轨模式, 'copy_lossless');
+    assert.ok(fs.existsSync(cleanOut));
+    assert.ok(fs.existsSync(subOut));
+
+    const audioHash = (file) => execFileSync(bins.ffmpeg, [
+      '-v', 'error', '-i', file, '-map', '0:a:0', '-c', 'copy', '-f', 'md5', '-',
+    ], { encoding: 'utf8', env: bins.env }).trim();
+    assert.equal(audioHash(cleanOut), audioHash(cleanIn), '-c:a copy 补挂人物标签须保持音轨压缩包 100% 比特级无损一致');
+    assert.equal(audioHash(subOut), audioHash(cleanIn), '同步输出带字幕成片同样保持音轨 100% 比特级无损一致');
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
   }

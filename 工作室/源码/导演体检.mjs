@@ -29,7 +29,7 @@ import {
   resolveShotAssetMediaRefs,
   resolveOiioiiConfigModelFamily,
 } from './分集派生与核验.mjs';
-import { DEFAULT_PROMPT_POLICY, 统计提示词分段预算, 剥离参考职责头, 扫描镜头导演信号 } from './镜头正文.mjs';
+import { DEFAULT_PROMPT_POLICY, hasIntentionalInternalCut, 统计提示词分段预算, 剥离参考职责头, 扫描镜头导演信号 } from './镜头正文.mjs';
 import {
   analyzePromptSpeechRate,
   arabicNumberToChineseReading,
@@ -178,8 +178,7 @@ function checkContinuousTail(body, seg, dur, warnings) {
   const declared = /(?:^|[。,;:【】\s])(?:全程|固定机位)?(?:一镜到底|单一长镜头|(?:单镜头)?连续镜头?)(?=[。,;:】\s]|$)/u.test(body);
   if (!declared && !body.includes(locked) && !body.includes(moving)) return;
   const picture = body.replace(/(?:^|\n)\s*【(?:声音|配音|音效)】[^【]*$/u, '').trimEnd();
-  const cuts = picture.replace(/(?:禁止|严禁|不要|避免|不可|不得|不|无)\s*(?:硬切|反打|切至|骤切|切镜|多镜头)/gu, '');
-  if (/硬切|反打|切至|骤切|切镜|多镜头/u.test(cuts)) return;
+  if (hasIntentionalInternalCut(picture)) return;
   const fixed = /固定机位|固定镜头|三脚架/u.test(picture) && !EXPLICIT_CAM_MOVE_RE.test(picture);
   if (!picture.endsWith(locked) && (fixed || !picture.endsWith(moving))) {
     warnings.push('[连续镜尾签待核] ' + seg + ' 镜尾应为 ' + (fixed ? locked : moving + ' 或 ' + locked));
@@ -246,16 +245,19 @@ function declaredEpisode(item) {
 const validDeg = n => Number.isFinite(n) && n >= 0 && n <= 360;
 const sameId = (a, b) => typeof a === 'string' && a.trim() && a === b;
 
-function checkDeclaredSequence(items, warnings) {
+function checkDeclaredSequence(items, warnings, syncPolicy = {}) {
   const episodes = new Map();
   let previous, run = 0;
+  const policyMaxReactions = Number(syncPolicy?.maxReactionShotsPerEp);
   for (const item of items) {
     const d = declaredShot(item);
     const { seg } = item;
     const ep = d && declaredEpisode(item);
     if (!d || ep === null) { previous = null; run = 0; continue; }
-    if (!episodes.has(ep)) episodes.set(ep, { reactions: [], zooms: [] });
-    const { reactions, zooms } = episodes.get(ep);
+    if (!episodes.has(ep)) episodes.set(ep, { reactions: [], zooms: [], wavePulseHigh: false });
+    const epBucket = episodes.get(ep);
+    const { reactions, zooms } = epBucket;
+    if (d.wavePulseHigh) epBucket.wavePulseHigh = true;
     if (Number.isFinite(d.reactionSec) && d.reactionSec >= 0) reactions.push(seg);
     if (d.cameraMove === 'DOLLY_ZOOM') zooms.push(seg);
 
@@ -279,8 +281,11 @@ function checkDeclaredSequence(items, warnings) {
     const changes = [p.height !== d.height, steps > 0, angle > 0, p.cameraMove !== d.cameraMove].filter(Boolean).length;
     if (changes < 2) warnings.push('[同侧机位待核] ' + pair + ' 高度、景别、角度和运动只变化 ' + changes + ' 项，建议至少两项');
   }
-  for (const { reactions, zooms } of episodes.values()) {
-    if (reactions.length > 2) warnings.push('[反应镜处数待核] ' + reactions.join('、') + ' 同集超过两处');
+  for (const { reactions, zooms, wavePulseHigh } of episodes.values()) {
+    const maxReactions = Number.isFinite(policyMaxReactions) && policyMaxReactions > 0
+      ? policyMaxReactions
+      : (wavePulseHigh ? 5 : 2);
+    if (reactions.length > maxReactions) warnings.push('[反应镜处数待核] ' + reactions.join('、') + ` 同集超过${maxReactions === 2 ? '两' : ` ${maxReactions} `}处`);
     if (zooms.length > 1) warnings.push('[眩晕变焦待核] ' + zooms.join('、') + ' 同集超过一次，请复核设计依据');
   }
 }
@@ -288,7 +293,7 @@ function checkDeclaredSequence(items, warnings) {
 function checkHudWindows(hud, seg, errors, warnings) {
   for (const [i, card] of (Array.isArray(hud) ? hud : [hud]).entries()) {
     // OpenFilm 的公播壳层可跨镜，不是单屏信息卡。
-    if (!card || ['live_hud', 'loc_badge', 'sys_bar'].includes(card.type)) continue;
+    if (!card || ['live_hud', 'loc_badge', 'char_badge', 'sys_bar'].includes(card.type)) continue;
     const { fields, start, end } = card;
     const label = seg + ' 第' + (i + 1) + '张';
     if (Array.isArray(fields)) {
@@ -325,7 +330,7 @@ function checkShotImageRoles(body, seg, refs, warnings) {
     const role = String(ref.role || '').trim();
     const file = path.win32.basename(String(ref.file || ref.rel || ''));
     if (role ? /^(?:角色图?|人物图|角色定妆|脸部特写|[正侧背]面全身)$/u.test(role)
-      : /_(?:脸部特写|[正侧背]面全身)(?:_中性灰送模)?\.(?:png|jpe?g)$/iu.test(file)) characters++;
+      : /_(?:脸部特写|[正侧背]面全身)(?:_面部模糊|_无五官(?:素面)?|_无脸(?:素面)?)?(?:_中性灰送模)?\.(?:png|jpe?g)$/iu.test(file)) characters++;
     if (offscreen && (role ? role === '活兽母版' : /(?:^|[_-])活兽母版\.(?:png|jpe?g)$/iu.test(file))) {
       warnings.push('[活兽母版待核] ' + seg + ' 本镜明确不拍兽体或正面，请核对 ' + (ref.tag || file || role) + ' 是否需要保留');
     }
@@ -517,6 +522,12 @@ const bannedHudBases = (syncPolicy.bannedHudBasenames || []).map(s => String(s |
       || bannedHudUriRes.some(re => re.test(rFull) || (rUri && re.test(rUri)))
     ) {
       errors.push(`[禁用公播壳层送模P0] ${seg} 实绑禁送模公播壳层「${r.file || r.rel}」（公播壳层仅交 OpenFilm 渲染，严禁送视频模型）`);
+    }
+    if (r.mediaType === 'image' && !r.isKeyFrame) {
+      const rawBase = path.basename(String(r.rel || r.file || ''));
+      if (/_(?:正面全身|侧面全身)(?:_中性灰送模)?\.(?:png|jpe?g|webp)$/iu.test(rawBase) && !/(?:面部模糊|无五官|无脸|打码)/u.test(rawBase)) {
+        warnings.push(`[全身参考未打码提醒] ${seg} 实绑未打码正/侧全身图「${r.file || rawBase}」→ 建议优先使用 *_面部模糊.png 或无五官素面全身图，防小脸抢脸部特写权重`);
+      }
     }
     if (r.mediaType === 'image' && Number.isFinite(r.bytes) && imageTooLarge(r.bytes)) {
       errors.push(`[参考图超体积上限P0] ${seg} 参考图「${r.file || r.rel}」体积 ${(r.bytes / (1024 * 1024)).toFixed(2)} MiB >= 10 MiB 网关上限`);
@@ -765,7 +776,7 @@ const bannedHudBases = (syncPolicy.bannedHudBasenames || []).map(s => String(s |
 /**
  * 整集/多镜序列级导演诊断：机械运镜复读、时长均分平推、景别失衡、同首帧跳切与同场跳光。
  */
-export function auditSequenceDirecting(shotReports, items, { retainedShotSet = null } = {}) {
+export function auditSequenceDirecting(shotReports, items, { retainedShotSet = null, syncPolicy = {} } = {}) {
   const errors = [];
   const warnings = [];
   const active = [], activeItems = [];
@@ -789,9 +800,9 @@ export function auditSequenceDirecting(shotReports, items, { retainedShotSet = n
   };
   if (active.length < 2) return { errors, warnings, metrics: baseMetrics };
 
-  checkDeclaredSequence(activeItems, warnings);
+  checkDeclaredSequence(activeItems, warnings, syncPolicy);
 
-  // 1. 未完整标注的三连缓推保留原文本预警，完整机位改由上面的景别与运镜组合判断。
+  // 1. 未完整标注的三连缓推保留原文本预警（内部已含切镜/反打/穿屏的多拍复合镜不计入单一死板缓推连击）。
   let pushStreak = [], lastEp = null, needsLegacyCheck = false;
   const finishPush = () => {
     if (pushStreak.length >= 3 && needsLegacyCheck) {
@@ -803,9 +814,11 @@ export function auditSequenceDirecting(shotReports, items, { retainedShotSet = n
   for (const [idx, s] of active.entries()) {
     const item = activeItems[idx];
     const ep = declaredEpisode(item);
-    if (s.cameraMove !== 'PUSH' || (ep !== null && lastEp !== null && ep !== lastEp)) finishPush();
+    const cleanPrompt = 剥离参考职责头(stripDialogueQuotes(item?.prompt || ''));
+    const hasInternalMultiShot = hasIntentionalInternalCut(cleanPrompt);
+    if (s.cameraMove !== 'PUSH' || hasInternalMultiShot || (ep !== null && lastEp !== null && ep !== lastEp)) finishPush();
     lastEp = ep;
-    if (s.cameraMove !== 'PUSH') continue;
+    if (s.cameraMove !== 'PUSH' || hasInternalMultiShot) continue;
     const d = declaredShot(item);
     if (ep === null || !DECLARED_MOVES.has(d?.cameraMove) || !SIZE_STEPS.includes(d?.shotSize)) needsLegacyCheck = true;
     pushStreak.push(s.seg);
@@ -830,12 +843,12 @@ export function auditSequenceDirecting(shotReports, items, { retainedShotSet = n
     warnings.push(`[节奏均分平推预警] 连续 ${durStreak.length} 镜均为 ${lastDur}s（${durStreak.join('、')}）→ 建议建立镜拉长、逼近缩短、收势放缓，构建非均分剪辑密度曲线`);
   }
 
-  // 3. 景别分布失衡（≥5 镜时核全景与近景比例）
+  // 3. 景别分布失衡（红果短剧小屏高留存本身依赖 80%–90% 中近景抓表情，仅在 ≥6 镜且 >92% 极端贴脸无空间呼吸时提醒）
   if (sizedTotal >= 5) {
     if (sizeCounts.W === 0 && sizeCounts.M === 0) {
       warnings.push(`[缺乏建立空间镜] 本批 ${sizedTotal} 条已识别景别镜头中无全景/中景建立镜（全为中近景/特写），易导致观众空间迷失与大头贴疲劳`);
-    } else if ((sizeCounts.MS + sizeCounts.CU + sizeCounts.ECU) / sizedTotal > 0.80) {
-      warnings.push(`[景别偏挤预警] 中近景/特写占比 ${Math.round(((sizeCounts.MS + sizeCounts.CU + sizeCounts.ECU) / sizedTotal) * 100)}%（${sizedTotal} 镜中仅 ${sizeCounts.W + sizeCounts.M} 镜远/中景），建议补全空间呼吸镜与 ECU 细节插入镜`);
+    } else if (sizedTotal >= 6 && (sizeCounts.MS + sizeCounts.CU + sizeCounts.ECU) / sizedTotal > 0.92) {
+      warnings.push(`[景别偏挤预警] 中近景/特写占比 ${Math.round(((sizeCounts.MS + sizeCounts.CU + sizeCounts.ECU) / sizedTotal) * 100)}%（${sizedTotal} 镜中仅 ${sizeCounts.W + sizeCounts.M} 镜远/中景），建议补全空间呼吸镜`);
     }
   }
 
@@ -1006,6 +1019,99 @@ export function auditSequenceDirecting(shotReports, items, { retainedShotSet = n
     warnings.push(
       `[全局画风套话批量复读] 共 ${styleBoilerplateSegs.length}/${activeItems.length} 条镜头逐镜复述全局 UE5/3D CG 画风套话 → 建议归口单剧补充与参考图，把字数预算还给动作、微表演与布光变化`,
     );
+  }
+
+  // 9. HappyWan 全集过度碎拆预警（防常规连戏全切 5–9s 短镜放弃 12–25s 整场多镜优势；小批补拍不误报）
+  const hwShots = active.filter(s => /happywan|\bwan\b/iu.test(`${s.channel || ''} ${s.modelLabel || ''}`) && Number.isFinite(s.duration) && s.duration > 0);
+  if (hwShots.length >= 16) {
+    const avgDur = hwShots.reduce((sum, s) => sum + s.duration, 0) / hwShots.length;
+    const longCount = hwShots.filter(s => s.duration >= 12).length;
+    if (avgDur < 9.5 && longCount / hwShots.length < 0.25) {
+      warnings.push(
+        `[全集分镜偏碎预警] 本批 HappyWan 共 ${hwShots.length} 镜、均长 ${avgDur.toFixed(1)}s（≥12s 长段仅 ${longCount} 镜）→ 常规同场景连戏宜合并为 12–45s 整场多镜（主力甜区 12–25s，单集建议 15–20 镜），仅高危接触/密字 UI/极端颜艺拆短`,
+      );
+    }
+  }
+
+  // 10. 同集已建道具/生物参考疑似漏挂预警（仅从道具/生物资产文件名提取实体核心词，排除场景/UI/关键帧与同集人名，零剧目硬编码）
+  const NON_PROP_ASSET_RE = /^(?:LOC|CHAR|UI|KF|SC|BG|L\d+)[-_0-9]|^\d+秒_|(?:空景|内景|外景|全景|远景|四机位|场景|无人净底|取火净底|鉴别(?:卡|框|面板)?|鉴定(?:卡|框)?|扫描卡|全息(?:卡|面板|界面)|字卡|界面|定妆|角色|面部|音色|样音|线稿)/iu;
+  const PROP_OR_CREATURE_SIGNAL_RE = /(?:^|[\\/_-])(?:PROP|MON|MOB|BEAST|P\d+)[-_0-9A-Za-z]*|(?:^|[\\/])(?:道具|怪物|异兽|单品)(?:[\\/]|$)|(?:道具|单品|活兽|异兽|巨兽|猛兽|凶兽|野兽|怪物)(?:母版|参考|三视图|四视图|正背图|净底)?/iu;
+  const GENERIC_ASSET_TOKEN_RE = /^(?:道具|净底|母版|单品|怪物|异兽|巨兽|猛兽|生物|野兽|凶兽|空景|场景|背景|首帧|尾帧|起始帧|定妆|送模|四视图|三视图|正背图|正面|侧面|背面|特写|全身|中性灰|高光|全息|面板|界面|标牌|牌匾|卡片|图片|视频|音频|总成|阶段|参考|参考图|定版|定稿|原版|高清|候选|轻修|块茎|物资|组套|照片)$/u;
+  const knownCharTokens = new Set();
+  for (const it of activeItems) {
+    for (const ref of (it?.refs || [])) {
+      const base = path.basename(String(ref?.file || ref?.rel || ''), path.extname(String(ref?.file || ref?.rel || '')));
+      const meta = `${base} ${ref?.rel || ''} ${ref?.role || ''}`;
+      if (ref?.mediaType === 'audio' || /^(?:CHAR)[-_0-9]|(?:角色|人物|定妆|音色|样音)/iu.test(meta)) {
+        const cleanedChar = base
+          .replace(/(?:送模四视图|四视图|三视图|正背图|定妆|面部特写|特写|精裁音色|音色|样音|原声|母版|中性灰)/gu, ' ')
+          .replace(/[A-Za-z0-9_-]+/gu, ' ');
+        for (const seg of cleanedChar.split(/[\s、，,。；;（()）【】\[\]｜|]+/u)) {
+          const t = seg.trim();
+          if (t.length >= 2 && t.length <= 4 && /^[\p{Script=Han}]+$/u.test(t) && !GENERIC_ASSET_TOKEN_RE.test(t)) {
+            knownCharTokens.add(t);
+          }
+        }
+      }
+    }
+  }
+  const extractEntityTokens = ref => {
+    const fileOrRel = String(ref?.file || ref?.rel || '');
+    const baseName = path.basename(fileOrRel, path.extname(fileOrRel));
+    if (!baseName || NON_PROP_ASSET_RE.test(baseName) || NON_PROP_ASSET_RE.test(fileOrRel)) return [];
+    const signalHaystack = `${baseName} ${fileOrRel} ${String(ref?.role || '')}`;
+    const hasExplicitPropSignal = PROP_OR_CREATURE_SIGNAL_RE.test(signalHaystack);
+    const hasCreatureViewSuffix = /(?:送模四视图|[三四]视图|正背图|单品母版|无字净底|净底母版)/u.test(baseName) && !/CHAR|角色|人物|定妆/iu.test(signalHaystack);
+    if (!hasExplicitPropSignal && !hasCreatureViewSuffix) return [];
+    let cleaned = baseName
+      .replace(/(?:无字净底|净底母版|三视图定版|四视图定版|无獠牙|送模四视图|中性灰送模|单品母版|活兽母版|三视图|四视图|正背图|母版|净底|单品|定版|道具|总成|满载|原版|高清|写实|专属|特制|自制|古法|圆锥|极地|异星巨型|异星|巨型|含鞘|实体|块茎|阶段\d+|候选\d+)/gu, ' ')
+      .replace(/[A-Za-z0-9_-]+/gu, ' ');
+    for (const charName of knownCharTokens) {
+      cleaned = cleaned.replaceAll(charName, ' ');
+    }
+    const tokens = [];
+    for (const seg of cleaned.split(/[\s、，,。；;（()）【】\[\]｜|与和及]+/u)) {
+      const t = seg.trim().replace(/^(?:空|新|旧)(?=.{3,})/u, '');
+      if (t.length >= 2 && t.length <= 8 && /^[\p{Script=Han}]+$/u.test(t) && !GENERIC_ASSET_TOKEN_RE.test(t) && !knownCharTokens.has(t)) {
+        tokens.push(t);
+      }
+    }
+    return [...new Set(tokens)];
+  };
+  const episodeEntities = new Map();
+  for (const it of activeItems) {
+    for (const ref of (it?.refs || [])) {
+      if (ref?.mediaType !== 'image' || ref.isKeyFrame) continue;
+      for (const tok of extractEntityTokens(ref)) {
+        if (!episodeEntities.has(tok)) episodeEntities.set(tok, ref.file || ref.rel || tok);
+      }
+    }
+  }
+  if (episodeEntities.size > 0) {
+    for (const it of activeItems) {
+      const refs = Array.isArray(it?.refs) ? it.refs : [];
+      if (!refs.length) continue;
+      const actionText = 剥离参考职责头(stripDialogueQuotes(it?.prompt || ''));
+      if (!actionText) continue;
+      const boundRefHaystack = refs
+        .filter(r => r?.mediaType === 'image')
+        .map(r => `${r.file || ''} ${r.rel || ''} ${r.role || ''}`)
+        .join(' ');
+      const rawMissing = [];
+      for (const [entity] of episodeEntities.entries()) {
+        if (!actionText.includes(entity)) continue;
+        if (boundRefHaystack.includes(entity)) continue;
+        const negatedMention = new RegExp(`(?:不拍|不出镜|不入画|无需|避开|无)${entity}|${entity}(?:不出镜|不入画|在画外)`, 'u');
+        if (negatedMention.test(actionText)) continue;
+        rawMissing.push(entity);
+      }
+      const missingEntities = rawMissing.filter(e => !rawMissing.some(other => other !== e && other.includes(e)));
+      if (missingEntities.length > 0) {
+        warnings.push(
+          `[疑似漏挂道具/生物参考] ${it.seg} 画面提及「${missingEntities.join('、')}」，同集已有参考图但本镜未绑定（若拍到死尸亦须挂原母版并显式锁死双目紧闭僵垂静止态）`,
+        );
+      }
+    }
   }
 
   return {
@@ -2006,7 +2112,7 @@ export function auditStoryboardDirecting({
   const retainedShotSet = parsedExemption?.valid
     ? new Set(parsedExemption.retainedShots.map(s => String(s || '').toUpperCase()))
     : null;
-  const seq = auditSequenceDirecting(shotReports, items, { retainedShotSet });
+  const seq = auditSequenceDirecting(shotReports, items, { retainedShotSet, syncPolicy });
   errors.push(...(seq.errors || []));
   warnings.push(...seq.warnings);
 

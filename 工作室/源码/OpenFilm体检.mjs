@@ -164,6 +164,99 @@ function filmShotLookup(videoById) {
   };
 }
 
+function extractCharBadgeCuesFromPage(pageHtml, pageRel) {
+  if (!pageHtml || !pageHtml.includes('id="charBadge"')) return [];
+  const m = pageHtml.match(/const\s+TIMELINE_CFG\s*=\s*(\{[\s\S]*?\});\s*\r?\n\s*const\s+T\s*=/u);
+  if (!m) return [];
+  try {
+    const parsed = JSON.parse(m[1]);
+    return (parsed.cues || [])
+      .map((c, idx) => {
+        const name = String(c.name || c.text || '').trim();
+        const role = String(c.role || c.title || c.subLabel || '').trim();
+        return {
+          overlayId: path.basename(pageRel, '.html'),
+          id: c.id || `${path.basename(pageRel, '.html')}_${idx + 1}`,
+          name,
+          role,
+          text: role ? `${name} · ${role}` : name,
+          side: String(c.side || parsed.defaultSide || 'left').trim().toLowerCase() === 'right' ? 'right' : 'left',
+          y: Number.isFinite(Number(c.y ?? parsed.defaultY)) ? Number(c.y ?? parsed.defaultY) : 684,
+          start: toFiniteOpt(c.start),
+          end: toFiniteOpt(c.end),
+          anchorShotId: c.anchorShotId ?? c.startShot ?? c.shotId ?? null,
+          endAnchorShotId: c.endAnchorShotId ?? c.endShot ?? null,
+          allowCrossShot: Boolean(c.allowCrossShot),
+        };
+      })
+      .filter(c => Number.isFinite(c.start) && Number.isFinite(c.end) && c.end > c.start);
+  } catch {
+    return [];
+  }
+}
+
+function collectCharBadgeCues({ projDir, timeline, compiledPlan, videoById, referencedPages }) {
+  if (Array.isArray(compiledPlan?.charBadgeCues)) return compiledPlan.charBadgeCues;
+
+  if (timeline) {
+    const cues = [];
+    const lookupShot = filmShotLookup(videoById);
+    const resolveRawCue = (cue, fallbackShotId, overlayId, idx, fallbackUsesAnchor, defSide = 'left', defY = 684) => {
+      const { start, end } = resolveOpenFilmCueWindow(cue, {
+        fallbackShotId, overlayType: 'char_badge', fallbackUsesAnchor, lookupShot,
+      });
+      const startShotId = cue.anchorShotId ?? (fallbackUsesAnchor ? fallbackShotId : null)
+        ?? cue.startShot ?? cue.shotId ?? fallbackShotId;
+      if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return;
+      const name = String(cue.name || cue.text || '').trim();
+      const role = String(cue.role ?? cue.title ?? cue.subLabel ?? '').trim();
+      cues.push({
+        overlayId,
+        id: cue.id || `${overlayId}_${idx + 1}`,
+        name,
+        role,
+        text: role ? `${name} · ${role}` : name,
+        side: String(cue.side || defSide).trim().toLowerCase() === 'right' ? 'right' : 'left',
+        y: Number.isFinite(Number(cue.y ?? defY)) ? Number(cue.y ?? defY) : 684,
+        start,
+        end,
+        anchorShotId: startShotId || null,
+        endAnchorShotId: cue.endAnchorShotId ?? cue.endShot ?? null,
+        allowCrossShot: Boolean(cue.allowCrossShot),
+      });
+    };
+
+    for (const ov of timeline.overlays || []) {
+      if (ov?.type !== 'char_badge') continue;
+      const ovId = ov.id || 'char_badge';
+      const defSide = String(ov.side || 'left').trim().toLowerCase() === 'right' ? 'right' : 'left';
+      const defY = Number.isFinite(Number(ov.y)) ? Number(ov.y) : 684;
+      (ov.cues || []).forEach((c, idx) => resolveRawCue(c, ov.anchorShotId ?? null, ovId, idx, Boolean(ov.anchorShotId), defSide, defY));
+    }
+    for (const shot of timeline.shots || []) {
+      if (!shot?.hud) continue;
+      const specs = Array.isArray(shot.hud) ? shot.hud : [shot.hud];
+      specs.forEach((h, hIdx) => {
+        if (h?.type !== 'char_badge') return;
+        const ovId = h.id || `ov_inline_${shot.id}_${hIdx + 1}`;
+        const defSide = String(h.side || 'left').trim().toLowerCase() === 'right' ? 'right' : 'left';
+        const defY = Number.isFinite(Number(h.y)) ? Number(h.y) : 684;
+        const list = Array.isArray(h.cues) ? h.cues : [h];
+        list.forEach((c, cIdx) => resolveRawCue(c, shot.id, ovId, cIdx, false, defSide, defY));
+      });
+    }
+    return cues;
+  }
+
+  const pageCues = [];
+  for (const pageRel of referencedPages) {
+    const pageAbs = path.resolve(projDir, pageRel);
+    if (!fs.existsSync(pageAbs)) continue;
+    pageCues.push(...extractCharBadgeCuesFromPage(fs.readFileSync(pageAbs, 'utf8'), pageRel));
+  }
+  return pageCues;
+}
+
 function collectLocBadgeCues({ projDir, timeline, compiledPlan, videoById, referencedPages }) {
   if (Array.isArray(compiledPlan?.locBadgeCues)) return compiledPlan.locBadgeCues;
 
@@ -374,16 +467,36 @@ function checkNativeSync(items, videoById, projDir, fps, toleranceSec) {
   return errors;
 }
 
-export function collectSubtitleWarnings(subs, { videoTimeline, transitionShotIds, fps, maxLineChars = 16, maxCps = 9.5, minDurSec = 0.50, comfortStats }) {
+export function collectSubtitleWarnings(subs, {
+  videoTimeline,
+  transitionShotIds,
+  shotMetaById = null,
+  voiceItems = [],
+  fps,
+  maxLineChars = 16,
+  maxCps = 9.5,
+  minDurSec = 0.50,
+  comfortStats,
+}) {
   // 统计 [上一句结束, 下一句开始) 内实际落入的输出帧，消除帧边界上的浮点误差。
   const frameAtOrAfter = time => Math.ceil(time * fps - 1e-7);
   const gapFrames = (prev, next) => frameAtOrAfter(next.start) - frameAtOrAfter(prev.end);
   const warnings = [];
   if (!subs.length) return warnings;
-  const hardCutPoints = videoTimeline
-    .slice(1)
-    .filter(v => !transitionShotIds.has(v.id))
-    .map(v => v.start);
+  const hardCuts = [];
+  for (let vi = 1; vi < videoTimeline.length; vi++) {
+    const curV = videoTimeline[vi];
+    if (transitionShotIds.has(curV.id)) continue;
+    const prevV = videoTimeline[vi - 1];
+    const cut = curV.start;
+    const prevMeta = shotMetaById?.get(prevV.sourceShotId || prevV.id) || shotMetaById?.get(prevV.id) || {};
+    const curMeta = shotMetaById?.get(curV.sourceShotId || curV.id) || shotMetaById?.get(curV.id) || {};
+    const hasJCutLead = Number(curMeta.audioLeadSec || 0) >= 0.05
+      || voiceItems.some(it => it.start < cut - 0.03 && it.end > cut + 0.15);
+    const hasLCutTail = (!prevMeta.videoMuted && Number(prevMeta.audioTailSec || 0) >= 0.05)
+      || voiceItems.some(it => it.start < cut - 0.15 && it.end > cut + 0.03);
+    hardCuts.push({ time: cut, hasJCutLead, hasLCutTail });
+  }
 
   for (let i = 0; i < subs.length; i++) {
     const cur = subs[i];
@@ -437,17 +550,20 @@ export function collectSubtitleWarnings(subs, { videoTimeline, transitionShotIds
         );
       }
     }
-    for (const cut of hardCutPoints) {
+    for (const { time: cut, hasJCutLead, hasLCutTail } of hardCuts) {
       const dStart = Math.abs(cur.start - cut);
       if (dStart > 0.04 && dStart <= 0.18) {
-        warnings.push(
-          `字幕切点闪烁带预警: #${i + 1} "${preview}" 入点 ${cur.start.toFixed(2)}s 距镜头切点 ${cut.toFixed(2)}s 仅差 ${(dStart * 1000).toFixed(0)}ms（易产生切点闪跳，建议贴齐切点或拉开关隙）`,
-        );
-        break;
+        // Netflix TTSG：J-Cut 声音提前先入时字幕随声起，豁免画面后切导致的入点闪烁误报
+        if (!(hasJCutLead && cur.start < cut)) {
+          warnings.push(
+            `字幕切点闪烁带预警: #${i + 1} "${preview}" 入点 ${cur.start.toFixed(2)}s 距镜头切点 ${cut.toFixed(2)}s 仅差 ${(dStart * 1000).toFixed(0)}ms（易产生切点闪跳，建议贴齐切点或拉开关隙）`,
+          );
+          break;
+        }
       }
       const dEnd = Math.abs(cur.end - cut);
       if (dEnd > 0.04 && dEnd <= 0.18) {
-        // Netflix TTSG：当下一句恰好贴齐该硬切点开出时，本句提前 2 帧避让属合法间隙而非闪跳
+        // Netflix TTSG：下一句贴齐切点提前 2 帧避让，或 L-Cut 拖尾余音跨过切点自然收口均属合法声画错位
         const nextSnappedToCut = Boolean(
           next
           && cur.end < cut
@@ -455,12 +571,44 @@ export function collectSubtitleWarnings(subs, { videoTimeline, transitionShotIds
           && gapFrames(cur, next) >= 2
           && (next.start - cur.end) <= 0.15,
         );
-        if (!nextSnappedToCut) {
+        const lCutTrailingClose = Boolean(hasLCutTail && cur.end > cut);
+        if (!nextSnappedToCut && !lCutTrailingClose) {
           warnings.push(
             `字幕切点闪烁带预警: #${i + 1} "${preview}" 出点 ${cur.end.toFixed(2)}s 距镜头切点 ${cut.toFixed(2)}s 仅差 ${(dEnd * 1000).toFixed(0)}ms（易产生切点闪跳，建议贴齐切点或拉开关隙）`,
           );
           break;
         }
+      }
+    }
+  }
+  return warnings;
+}
+
+export function collectFakeMontageWarnings({ videoTimeline = [], shotMetaById = null, projectSubs = [], voiceItems = [] }) {
+  const warnings = [];
+  if (!shotMetaById || videoTimeline.length < 2) return warnings;
+  for (let vi = 1; vi < videoTimeline.length; vi++) {
+    const v = videoTimeline[vi];
+    const dur = Number.isFinite(v.dur) ? v.dur : (Number.isFinite(v.end) && Number.isFinite(v.start) ? v.end - v.start : 0);
+    const meta = shotMetaById.get(v.sourceShotId || v.id) || shotMetaById.get(v.id) || {};
+    const effTrIn = meta.transitionIn || v.htmlTransitionIn || null;
+    if (effTrIn || meta.silentOk || meta.montageSplitOk || !meta.ambientOnly || dur <= 0.5 || dur > 6.5) continue;
+    const prevV = videoTimeline[vi - 1];
+    const prevMeta = shotMetaById.get(prevV.sourceShotId || prevV.id) || shotMetaById.get(prevV.id) || {};
+    const isLiveInsert = meta.pictureDomain === 'live' || meta.pictureDomain === 'private';
+    const hasNativeTailBridge = !prevMeta.videoMuted && Number(prevMeta.audioTailSec || 0) >= 0.25;
+    if (prevMeta.pictureDomain === 'studio' && isLiveInsert && !hasNativeTailBridge) {
+      const pad = Math.min(0.12, dur * 0.15);
+      const winStart = v.start + pad;
+      const winEnd = (Number.isFinite(v.end) ? v.end : v.start + dur) - pad;
+      const hasSub = projectSubs.some(s => Number(s.end) > winStart && Number(s.start) < winEnd);
+      const hasOverlayVoice = voiceItems.some(
+        it => it.jlSource !== v.id && it.jlSource !== v.sourceShotId && it.end > winStart && it.start < winEnd,
+      );
+      if (!hasSub && !hasOverlayVoice) {
+        warnings.push(
+          `音画分家假蒙太奇提醒: video/${prevV.id} → video/${v.id} 演播室解说播完后硬接 ${dur.toFixed(2)}s 纯无声动作插镜，建议裁短坐席画面拉 audioTailSec 声桥或用 cutaways 把动作叠进解说后半段`,
+        );
       }
     }
   }
@@ -700,6 +848,19 @@ export function auditTimelineFilterAndSpeedHazards(timeline, { videoById, cueByI
     const brightVal = brightMatch ? Number(brightMatch[1]) : Number(v.color?.brightness ?? v.grade?.brightness);
     if (Number.isFinite(brightVal) && brightVal <= -0.10 && !/curves=/iu.test(rawFilters)) {
       warnings.push(`[暗部压死风险C3] ${sid}: 大幅负亮度压黑 (brightness=${brightVal}) 易致暗部结块发糊，建议改用锁定黑点的 curves 曲线调色`);
+    }
+    const shotVol = Number(v.volume ?? sh?.volume ?? 1);
+    if (!v.muted && !v.gainOk && !sh?.gainOk && Number.isFinite(shotVol) && shotVol > 1.15) {
+      warnings.push(`[高增益削波风险提醒] ${sid}: 原片同期声 volume=${shotVol} > 1.15，高瞬态火光/撞击易削波或踩穿 -1.0 dBTP，请先实测峰值再设增益（确需高增益可标 gainOk: true）`);
+    }
+  }
+  for (const [trackName, items] of iterTimelineAudioTracks(timeline.audioTracks)) {
+    for (const it of items || []) {
+      const vol = Number(it?.volume ?? 1);
+      if (!it?.gainOk && Number.isFinite(vol) && vol > 1.15) {
+        const aid = it?.id || path.basename(String(it?.src || 'audio'));
+        warnings.push(`[高增益削波风险提醒] ${trackName}/${aid}: 音频 volume=${vol} > 1.15，高瞬态易削波，请核对峰值（确需高增益可标 gainOk: true）`);
+      }
     }
   }
   return warnings;
@@ -1379,6 +1540,9 @@ export function auditOpenFilmProjectDir(
     shotMetaById.set(sh.id, {
       checkPortraitFit: isPortrait && !sh.reframe && String(sh.fitMode ?? timeline.fitMode ?? 'contain').toLowerCase() !== 'cover',
       scene: sh.scene ?? sh.sceneId ?? sh.location ?? null,
+      pictureDomain: String(sh.pictureDomain || '').trim().toLowerCase(),
+      montageSplitOk: Boolean(sh.montageSplitOk),
+      videoMuted: Boolean(sh.video?.muted),
       silentOk: sh.silentOk === true || sh.silentOk === 1 || sh.silentOk === 'true',
       ambientOnly: Boolean(sh.video?.ambientOnly || sh.danmakuOverlapOk),
       shortOk: Boolean(sh.shortOk),
@@ -1777,50 +1941,56 @@ export function auditOpenFilmProjectDir(
     };
     const locCues = collectLocBadgeCues({ projDir, timeline, compiledPlan, videoById, referencedPages })
       .flatMap(cue => placeCompiledWindow(cue, cue.overlayId));
-    for (const cue of locCues) {
-      if (cue.allowCrossShot) continue;
-      let boundaryEnd = null;
-      let boundaryLabel = '';
-      if (cue.endAnchorShotId && videoById.has(cue.endAnchorShotId)) {
-        const endV = videoById.get(cue.endAnchorShotId);
-        boundaryEnd = endV.end;
-        boundaryLabel = endV.id;
-      } else {
-        let startIdx = cue.anchorShotId ? videoTimeline.findIndex(v => v.id === cue.anchorShotId) : -1;
-        if (startIdx === -1) {
-          startIdx = videoTimeline.findIndex(v => cue.start >= v.start - 0.05 && cue.start < v.end - 0.02);
-        }
-        if (startIdx >= 0) {
-          const startV = videoTimeline[startIdx];
-          let endIdx = startIdx;
-          if (startV.scene) {
-            while (endIdx + 1 < videoTimeline.length && videoTimeline[endIdx + 1].scene === startV.scene) {
-              endIdx++;
-            }
-          }
-          const endV = videoTimeline[endIdx];
+    const charCues = collectCharBadgeCues({ projDir, timeline, compiledPlan, videoById, referencedPages })
+      .flatMap(cue => placeCompiledWindow(cue, cue.overlayId));
+    const checkBadgeCutSpill = (cuesList, tagLabel, typeCode) => {
+      for (const cue of cuesList) {
+        if (cue.allowCrossShot) continue;
+        let boundaryEnd = null;
+        let boundaryLabel = '';
+        if (cue.endAnchorShotId && videoById.has(cue.endAnchorShotId)) {
+          const endV = videoById.get(cue.endAnchorShotId);
           boundaryEnd = endV.end;
-          boundaryLabel = startV.scene ? `${startV.scene}(${endV.id})` : endV.id;
+          boundaryLabel = endV.id;
+        } else {
+          let startIdx = cue.anchorShotId ? videoTimeline.findIndex(v => v.id === cue.anchorShotId) : -1;
+          if (startIdx === -1) {
+            startIdx = videoTimeline.findIndex(v => cue.start >= v.start - 0.05 && cue.start < v.end - 0.02);
+          }
+          if (startIdx >= 0) {
+            const startV = videoTimeline[startIdx];
+            let endIdx = startIdx;
+            if (startV.scene) {
+              while (endIdx + 1 < videoTimeline.length && videoTimeline[endIdx + 1].scene === startV.scene) {
+                endIdx++;
+              }
+            }
+            const endV = videoTimeline[endIdx];
+            boundaryEnd = endV.end;
+            boundaryLabel = startV.scene ? `${startV.scene}(${endV.id})` : endV.id;
+          }
+        }
+        if (boundaryEnd !== null && cue.end > boundaryEnd + locBadgeSpillToleranceSec) {
+          const spill = cue.end - boundaryEnd;
+          warnings.push(
+            `${tagLabel}跨切点溢出预警 (${typeCode}): "${cue.text || cue.name || cue.id}" [${cue.start.toFixed(3)}–${cue.end.toFixed(3)}s] 越过所属镜头/场景 ${boundaryLabel} 切点 ${boundaryEnd.toFixed(3)}s，溢出 ${spill.toFixed(3)}s`,
+          );
         }
       }
-      if (boundaryEnd !== null && cue.end > boundaryEnd + locBadgeSpillToleranceSec) {
-        const spill = cue.end - boundaryEnd;
-        warnings.push(
-          `地点角标跨切点溢出预警 (loc_badge): "${cue.text || cue.id}" [${cue.start.toFixed(3)}–${cue.end.toFixed(3)}s] 越过所属镜头/场景 ${boundaryLabel} 切点 ${boundaryEnd.toFixed(3)}s，溢出 ${spill.toFixed(3)}s`,
-        );
-      }
-    }
+    };
+    checkBadgeCutSpill(locCues, '地点角标', 'loc_badge');
+    checkBadgeCutSpill(charCues, '人物介绍标签', 'char_badge');
 
-    // Check top-left corner UI collision between loc_badge cues and live_hud windows
-    if (timeline && locCues.length > 0) {
+    // Check top-left corner UI collision (loc_badge vs live_hud) and bottom-left collision (char_badge side=left vs live_hud danmaku)
+    if (timeline && (locCues.length > 0 || charCues.length > 0)) {
       const compiledOverlays = compiledPlan?.editorialOverlays;
       const overlays = compiledOverlays ?? [...(timeline.overlays || []), ...collectOpenFilmInlineOverlays(timeline)];
       const lookupShot = filmShotLookup(videoById);
       const liveWins = [];
+      const danmakuWins = [];
       for (const ov of overlays) {
         if (ov?.type !== 'live_hud') continue;
         const corner = String(ov.corner || ov.position || 'top-left').toLowerCase();
-        if (corner !== 'top-left') continue;
         for (const w of ov.windows || []) {
           const window = compiledOverlays ? w : resolveOpenFilmCueWindow(w, {
             fallbackShotId: ov.anchorShotId ?? ov._boundShotId ?? null,
@@ -1829,7 +1999,12 @@ export function auditOpenFilmProjectDir(
           const ws = toFiniteOpt(window.start);
           const we = toFiniteOpt(window.end);
           if (Number.isFinite(ws) && Number.isFinite(we) && we > ws) {
-            liveWins.push(...placeCompiledWindow({ id: w.id || ov.id || 'live_hud', start: ws, end: we }, ov.id));
+            if (corner === 'top-left') {
+              liveWins.push(...placeCompiledWindow({ id: w.id || ov.id || 'live_hud', start: ws, end: we }, ov.id));
+            }
+            if (Array.isArray(w.comments) && w.comments.length > 0) {
+              danmakuWins.push(...placeCompiledWindow({ id: w.id || ov.id || 'live_hud_dm', start: ws, end: we }, ov.id));
+            }
           }
         }
       }
@@ -1842,6 +2017,29 @@ export function auditOpenFilmProjectDir(
             );
           }
         }
+      }
+      for (const cue of charCues) {
+        if (cue.side === 'right' || Number(cue.y) < 520) continue;
+        for (const w of danmakuWins) {
+          const ovSec = Math.min(cue.end, w.end) - Math.max(cue.start, w.start);
+          if (ovSec > 0.15) {
+            errors.push(
+              `左下角公播UI叠字阻断: char_badge("${cue.text || cue.name || cue.id}" side=left ${cue.start.toFixed(3)}–${cue.end.toFixed(3)}s) 与左下公播弹幕窗 live_hud(${w.id} ${w.start.toFixed(3)}–${w.end.toFixed(3)}s) 重叠 ${ovSec.toFixed(3)}s（须将该条 char_badge 设为 side:"right" 或错峰避让弹幕）`,
+            );
+          }
+        }
+      }
+    }
+
+    if (timeline && Array.isArray(timeline.debutCharacters) && timeline.debutCharacters.length > 0) {
+      const badgedNames = new Set(charCues.flatMap(c => [c.name, c.text]).filter(Boolean));
+      const missingDebuts = timeline.debutCharacters
+        .map(x => typeof x === 'string' ? x.trim() : String(x?.name || '').trim())
+        .filter(n => n && ![...badgedNames].some(bn => bn.includes(n) || n.includes(bn)));
+      if (missingDebuts.length > 0) {
+        warnings.push(
+          `[疑似漏挂人物介绍标签] 本集声明的新登场角色（${missingDebuts.join('、')}）尚未配置对应的 char_badge 双行人物介绍标签`,
+        );
       }
     }
 
@@ -2004,7 +2202,14 @@ export function auditOpenFilmProjectDir(
   const comfortStats = { 停留超出范围: [], 读速超出范围: [] };
   if (checkSubtitles && projectSubs.length) {
     warnings.push(
-      ...collectSubtitleWarnings(projectSubs, { videoTimeline, transitionShotIds, fps: effectiveFps, comfortStats }),
+      ...collectSubtitleWarnings(projectSubs, {
+        videoTimeline,
+        transitionShotIds,
+        shotMetaById,
+        voiceItems,
+        fps: effectiveFps,
+        comfortStats,
+      }),
     );
   }
 
@@ -2022,10 +2227,11 @@ export function auditOpenFilmProjectDir(
     warnings.push(...subAlignWarnings);
   }
 
-  // Pro Editing QC 2: 仅拦截极端异常转场时长参数（不再压制快切蒙太奇、前15s回忆叠化、红黑动漫冲击帧或连击顿帧）
+  // Pro Editing QC 2: 仅拦截极端异常转场时长参数 ＋ 演播室聊完硬接无声哑巴插镜（音画分家假蒙太奇）提醒
   if (checkPacingAndStyle && videoTimeline.length > 0) {
-    for (const v of videoTimeline) {
-      const meta = shotMetaById.get(v.id) || {};
+    for (let vi = 0; vi < videoTimeline.length; vi++) {
+      const v = videoTimeline[vi];
+      const meta = shotMetaById.get(v.sourceShotId || v.id) || shotMetaById.get(v.id) || {};
       const effTrIn = meta.transitionIn || v.htmlTransitionIn || null;
       if (effTrIn && !meta.transitionOk) {
         const td = Number(effTrIn.duration ?? effTrIn.durationSec ?? 0);
@@ -2036,6 +2242,7 @@ export function auditOpenFilmProjectDir(
         }
       }
     }
+    warnings.push(...collectFakeMontageWarnings({ videoTimeline, shotMetaById, projectSubs, voiceItems }));
   }
 
   // Pro Editing QC 3: Adjacent-line dialogue loudness jump (> 8.0 dB within 8s on same track, factoring in <audio volume> & inner_os preset)

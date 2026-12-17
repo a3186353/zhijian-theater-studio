@@ -43,3 +43,30 @@ export async function requireOpenFilmLookVersion(bins, cwd) {
   }
   return version;
 }
+
+/**
+ * 将工程目录注册并推送到运行中的 OpenFilm Studio 工作台（通过 node + npx-cli.js 绕开 Windows PowerShell 执行策略拦截）。
+ */
+export async function openOpenFilmStudio(bins, projDir, { timeout = 45_000 } = {}) {
+  const absDir = path.resolve(projDir);
+  if (bins?.skipStudioOpen || process.env.OPENFILM_SKIP_STUDIO_OPEN === '1') {
+    return { opened: false, skipped: true, projectDir: absDir, stdout: '', stderr: '' };
+  }
+  const env = { ...(bins.env || process.env) };
+  delete env.OPENFILM_NO_BROWSER;
+  const result = await runExec(
+    bins.openfilmCmd,
+    [...(bins.openfilmArgsPrefix || []), 'open', absDir],
+    { cwd: absDir, env, timeout },
+  );
+  const stdout = String(result.stdout || '').trim();
+  const studioUrl = stdout.match(/^Studio\s+(https?:\/\/\S+)/mu)?.[1] || null;
+  return {
+    opened: true,
+    skipped: false,
+    projectDir: absDir,
+    ...(studioUrl ? { studioUrl } : {}),
+    stdout,
+    stderr: String(result.stderr || '').trim(),
+  };
+}

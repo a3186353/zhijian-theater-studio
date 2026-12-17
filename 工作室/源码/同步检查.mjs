@@ -6,7 +6,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { 文件摘要, 本地路径, 读取项目同步规则 } from './存储.mjs';
 import { 精确版本 } from './资产.mjs';
-import { resolveMediaTools, imageTooLarge, imageReadiness } from './制作送模四视图.mjs';
+import { resolveMediaTools, imageTooLarge, imageReadiness, auditKeyframeImageGenNodes, buildProjectKfCatalog } from './制作送模四视图.mjs';
 import { DEFAULT_PROMPT_POLICY, 统计提示词分段预算, 格式化分段超限明细 } from './镜头正文.mjs';
 import {
   detectShadowSettingFiles,
@@ -80,6 +80,39 @@ export function validatePromptLength(label, promptText, errors, warnings, limits
   }
   if (Array.isArray(tips) && Array.isArray(report.优化建议) && report.优化建议.length) {
     for (const tip of report.优化建议) tips.push(`${label}: ${tip}`);
+  }
+}
+
+function auditSyncPromptText(label, promptText, { effectiveMetaRe, errors, warnings, tips = null, zhLeakMsg = false }) {
+  validatePromptLength(label, promptText, errors, warnings, PROMPT_LENGTH_LIMITS, tips);
+  const fragHits = findFragmentRun(promptText);
+  if (fragHits.length >= 3) {
+    warnings.push(
+      zhLeakMsg
+        ? `${label} 动作段含 ${fragHits.length} 处 < 0.8s 碎秒拍: ${fragHits.join(',')}`
+        : `${label}: 动作段含 ${fragHits.length} 处 < 0.8s 碎秒拍（建议按连贯动作合并）: ${fragHits.join(',')}`,
+    );
+  }
+  const promptNoDlg = stripDialogueQuotes(promptText);
+  if (effectiveMetaRe && effectiveMetaRe.test(promptNoDlg)) {
+    const hits = promptNoDlg.match(new RegExp(effectiveMetaRe.source, 'gu')) || [];
+    errors.push(
+      zhLeakMsg
+        ? `${label} 含泄露元词/否定词: ${[...new Set(hits)].join(',')}`
+        : `${label}: leaked meta/negative terms in prompt: ${hits.join(',')}`,
+    );
+  }
+  const hardTextHits = scanConcreteTextDeadlines(promptText);
+  if (hardTextHits.length) {
+    errors.push(`${label}${zhLeakMsg ? '' : ':'} 触犯极简真违法底线: ${[...new Set(hardTextHits)].join(',')}`);
+  }
+  const visualWarnHits = scanConcreteVisualDeadlines(promptNoDlg);
+  if (visualWarnHits.length) {
+    warnings.push(
+      zhLeakMsg
+        ? `${label} 含视频模型易拒审画面词（建议借位或改写）: ${visualWarnHits.join(',')}`
+        : `${label}: 含视频模型易拒审画面词（建议借位或改写防送审失败）: ${visualWarnHits.join(',')}`,
+    );
   }
 }
 
@@ -990,25 +1023,7 @@ export function checkOiioiiManifestAndRemote({
     }
     const canonicalPrompt = compileOiiOiiPromptTags(compNode.prompt, expectedRefs);
     const expectedPromptHash = sha256Text(canonicalPrompt);
-    validatePromptLength(segLabel, canonicalPrompt, errors, warnings);
-    const fragHits = findFragmentRun(canonicalPrompt);
-    if (fragHits.length >= 3) {
-      warnings.push(`${segLabel}: 动作段含 ${fragHits.length} 处 < 0.8s 碎秒拍（建议按连贯动作合并）: ${fragHits.join(',')}`);
-    }
-
-    const promptNoDlg = stripDialogueQuotes(canonicalPrompt);
-    if (effectiveMetaRegex && effectiveMetaRegex.test(promptNoDlg)) {
-      const hits = promptNoDlg.match(new RegExp(effectiveMetaRegex.source, 'gu')) || [];
-      errors.push(`${segLabel}: leaked meta/negative terms in prompt: ${hits.join(',')}`);
-    }
-    const oiioiiTextHits = scanConcreteTextDeadlines(canonicalPrompt);
-    if (oiioiiTextHits.length) {
-      errors.push(`${segLabel}: 触犯极简真违法底线: ${[...new Set(oiioiiTextHits)].join(',')}`);
-    }
-    const oiioiiVisualWarns = scanConcreteVisualDeadlines(promptNoDlg);
-    if (oiioiiVisualWarns.length) {
-      warnings.push(`${segLabel}: 含视频模型易拒审画面词（建议借位或改写防送审失败）: ${oiioiiVisualWarns.join(',')}`);
-    }
+    auditSyncPromptText(segLabel, canonicalPrompt, { effectiveMetaRe: effectiveMetaRegex, errors, warnings });
 
     if (uiMasterUri && expectedRefs.includes(uiMasterUri) && expectedRefs.some(u => singleCardUris.has(u))) {
       errors.push(`${segLabel}: mixes ${uiMasterBasename || 'UI master'} with single-item/points card URI`);
@@ -2208,24 +2223,12 @@ export function checkHandoffSheets(ctx, errors, warnings, passes, syncPolicy = {
           resMatch ? resMatch[1] : '',
         );
         if (resErr) errors.push(resErr);
-        validatePromptLength(`${relSheet} -> ${path.basename(absTarget)}`, txtContent, errors, warnings);
-        const promptNoDlg = stripDialogueQuotes(txtContent);
-        if (effectiveMetaRe && effectiveMetaRe.test(promptNoDlg)) {
-          const hits = promptNoDlg.match(new RegExp(effectiveMetaRe.source, 'gu')) || [];
-          errors.push(`${relSheet} -> ${path.basename(absTarget)} 含泄露元词/否定词: ${[...new Set(hits)].join(',')}`);
-        }
-        const fragHits = findFragmentRun(txtContent);
-        if (fragHits.length >= 3) {
-          warnings.push(`${relSheet} -> ${path.basename(absTarget)} 动作段含 ${fragHits.length} 处 < 0.8s 碎秒拍: ${fragHits.join(',')}`);
-        }
-        const hardTextHits = scanConcreteTextDeadlines(txtContent);
-        if (hardTextHits.length) {
-          errors.push(`${relSheet} -> ${path.basename(absTarget)} 触犯极简真违法底线: ${[...new Set(hardTextHits)].join(',')}`);
-        }
-        const visualWarnHits = scanConcreteVisualDeadlines(promptNoDlg);
-        if (visualWarnHits.length) {
-          warnings.push(`${relSheet} -> ${path.basename(absTarget)} 含视频模型易拒审画面词（建议借位或改写）: ${visualWarnHits.join(',')}`);
-        }
+        auditSyncPromptText(`${relSheet} -> ${path.basename(absTarget)}`, txtContent, {
+          effectiveMetaRe,
+          errors,
+          warnings,
+          zhLeakMsg: true,
+        });
       } else if (['.wav', '.mp3', '.m4a'].includes(ext)) {
         let sec;
         try {
@@ -2401,9 +2404,18 @@ export async function 同步检查(ctx, options = {}) {
   }
 
   const syncPolicy = 读取项目同步规则(ctx.dir, { strict: true });
+  const rawDurationReader = options.durationReader || options.audioDurationReader || probeAudioDurationSeconds;
+  const audioDurCache = new Map();
+  const effectiveDurationReader = (abs) => {
+    const key = String(abs || '');
+    if (audioDurCache.has(key)) return audioDurCache.get(key);
+    const sec = rawDurationReader(abs);
+    audioDurCache.set(key, sec);
+    return sec;
+  };
 
   // 1b. Independent handoff checklists, standalone Magi-2 clean prompts & project supplement current refs
-  checkHandoffSheets(ctx, errors, warnings, ssotPasses, syncPolicy, options.audioDurationReader);
+  checkHandoffSheets(ctx, errors, warnings, ssotPasses, syncPolicy, effectiveDurationReader);
   checkSupplementCurrentRefs(ctx, errors);
 
   // 2. Discover Toonflow + OiiOii compilation workspace
@@ -2423,6 +2435,45 @@ export async function 同步检查(ctx, options = {}) {
     };
   }
 
+  // 2b. 待点关键帧（KF）出图台参考图双锁与道具防漏门禁（仅拦截尚未出图的待点 KF 节点，不误伤已出图历史台；传入 --集 时跳过其他集画布）
+  {
+    let kfCatalog = null;
+    let pendingKfChecked = 0;
+    const kfErrBefore = errors.length;
+    const targetEpNum = options.集 ? parseEpisodeNumber(options.集) : null;
+    for (const ent of fs.readdirSync(toonsDir, { withFileTypes: true })) {
+      if (!ent.isFile() || !ent.name.endsWith('.json')) continue;
+      if (/^00(?:\s|_|\||｜|$|首屏|预览)/iu.test(ent.name)) continue;
+      if (targetEpNum !== null) {
+        const canvasEpNum = parseEpisodeNumber(ent.name);
+        if (canvasEpNum !== null && canvasEpNum !== targetEpNum) continue;
+      }
+      let canvasObj;
+      try {
+        canvasObj = JSON.parse(fs.readFileSync(path.join(toonsDir, ent.name), 'utf8'));
+      } catch {
+        continue;
+      }
+      if (isArchivedCanvas(ent.name, canvasObj)) continue;
+      if (!Array.isArray(canvasObj?.nodes) || !canvasObj.nodes.some(n => /imageGenerationNode$/i.test(String(n?.type || '')))) {
+        continue;
+      }
+      kfCatalog ??= buildProjectKfCatalog(ctx.dir);
+      const rep = auditKeyframeImageGenNodes({
+        projectDir: ctx.dir,
+        canvasObj,
+        catalog: kfCatalog,
+        onlyPending: true,
+      });
+      pendingKfChecked += rep.auditedCount;
+      for (const e of rep.errors) errors.push(`关键帧出图台 ${ent.name}: ${e}`);
+      for (const w of rep.warnings) warnings.push(`关键帧出图台 ${ent.name}: ${w}`);
+    }
+    if (pendingKfChecked > 0 && errors.length === kfErrBefore) {
+      ssotPasses.push(`关键帧出图台参考门禁通过：核对 ${pendingKfChecked} 个待点关键帧节点（人物双锁与道具母版齐全）。`);
+    }
+  }
+
   const oiioiiDir = options.OiiOii目录
     ? (path.isAbsolute(options.OiiOii目录) ? options.OiiOii目录 : 本地路径(ctx.dir, options.OiiOii目录))
     : path.join(toonsDir, 'OiiOii短段手点入口');
@@ -2435,7 +2486,6 @@ export async function 同步检查(ctx, options = {}) {
   const adoptedManifests = loadAdoptedEpisodeManifests(ctx, { episodeFilter: options.集 || null });
   const allAdoptedShotsUseToonflow = adoptedManifests.allShots.length > 0
     && adoptedManifests.allShots.every(shot => resolveEpisodeShotVideoRoute(shot, effectiveSyncPolicy).platform === 'toonflow');
-  const effectiveDurationReader = options.durationReader || options.audioDurationReader || probeAudioDurationSeconds;
   const syncReport = verifyAllSync({
     toonsDir,
     oiioiiDir: options.OiiOii目录 ? oiioiiDir : null,
@@ -2489,7 +2539,7 @@ export async function 同步检查(ctx, options = {}) {
   });
 
   const allErrors = [...errors, ...syncReport.错误, ...adoptedShotCheck.errors];
-  const allWarnings = [...warnings, ...(syncReport.warnings || syncReport.警告 || [])];
+  const allWarnings = [...new Set([...warnings, ...(syncReport.warnings || syncReport.警告 || [])])];
   const allPasses = [
     ...ssotPasses,
     ...syncReport.通过项,
@@ -2509,6 +2559,7 @@ export async function 同步检查(ctx, options = {}) {
       let totalDirP0 = 0;
       let totalDirP1 = 0;
       const dirErrorPreviews = [];
+      const dirWarningPreviews = [];
       const dirMissingDialogues = [];
       for (const ep of adoptedManifests.episodes) {
         const loaded = loadAdoptedEpStoryboardItems(ctx, {
@@ -2537,7 +2588,10 @@ export async function 同步检查(ctx, options = {}) {
         totalDirP0 += rep.统计.P0硬阻断数;
         totalDirP1 += rep.统计.P1导演预警数;
         for (const de of rep.错误) {
-          if (dirErrorPreviews.length < 6) dirErrorPreviews.push(`${ep.assetId}: ${de}`);
+          if (dirErrorPreviews.length < 20) dirErrorPreviews.push(`${ep.assetId}: ${de}`);
+        }
+        for (const dw of rep.警告) {
+          if (dirWarningPreviews.length < 16) dirWarningPreviews.push(`${ep.assetId}: ${dw}`);
         }
         for (const md of rep.剧本对账?.unexemptMissingDialogues || []) {
           dirMissingDialogues.push({
@@ -2557,6 +2611,7 @@ export async function 同步检查(ctx, options = {}) {
           P0硬阻断数: totalDirP0,
           P1导演预警数: totalDirP1,
           阻断预览: dirErrorPreviews,
+          ...(dirWarningPreviews.length > 0 ? { 预警预览: dirWarningPreviews } : {}),
           ...(dirMissingDialogues.length > 0 ? { 漏拍台词明细: dirMissingDialogues } : {}),
         };
         if (totalDirP0 > 0) {

@@ -600,9 +600,26 @@ export function auditScreenplayQuality(scriptText, { syncPolicy = {}, targetSec 
   }
 
   const osChainLimit = Number(DEFAULT_PROMPT_POLICY.对白气口上限?.闭口心声连写) || 45;
+  const STUDIO_TITLE_RE = /(?:主持|解说|评论员|专家|教授)/u;
+  const STUDIO_LOC_RE = /(?:演播室|演播厅|解说台|直播室)/u;
+  const FIELD_RETURN_RE = /(?:切回|镜头一转|与此同时|另一边|异星|寒林|密林|雪林|洞内|山洞|熊洞|溪畔|湖畔|林间|雪地)/u;
+  const TIME_PHASE_BREAK_RE = /(?:次日|翌日|半小时后|数小时后|入夜|深夜|零点|天亮|破晓|片刻后)/u;
+  const PREMATURE_RELIEF_RE = /(?:得亏|幸亏|亏得|还好|好在)[^。！？\n]{0,14}(?:提前躲|躲在?树后|躲进|避开|藏好|机灵|跑得快|没被发现|没事|安全了)/u;
+  const ONGOING_THREAT_RE = /(?:巨鹰|巨鸟|巨蟒|巨熊|巨兽|猛兽|凶兽|狼群|扑杀|腾空|俯冲|咆哮|追击|嘶吼|袭来)/u;
+  const SYS_OR_COSMIC_RE = /系统|向导|宇宙意志|公告/u;
+  const customStudioSpeakers = Array.isArray(syncPolicy?.studioCommentatorSpeakers)
+    ? syncPolicy.studioCommentatorSpeakers.map(s => String(s || '').trim()).filter(Boolean)
+    : [];
+  const soloProtagonists = Array.isArray(syncPolicy?.soloProtagonistSpeakers)
+    ? syncPolicy.soloProtagonistSpeakers.map(s => String(s || '').trim()).filter(Boolean)
+    : [];
+  const isNamedCommentator = sp => STUDIO_TITLE_RE.test(sp) || customStudioSpeakers.some(n => sp === n || sp.includes(n));
   const allActionTextParts = [];
+  let prevSceneFieldTail = [];
   for (const sc of parsed.scenes) {
     const evs = sc.events.filter(e => e.kind === 'action' || e.kind === 'dialogue');
+    const curSceneFieldTexts = [];
+    let inStudioBlock = STUDIO_LOC_RE.test(sc.heading) && !/[×↔→]/u.test(sc.heading);
     let osRunSpeaker = null;
     let osRunChars = 0;
     let osRunCount = 0;
@@ -612,6 +629,15 @@ export function auditScreenplayQuality(scriptText, { syncPolicy = {}, targetSec 
       const cur = evs[k];
       const prev = k > 0 ? evs[k - 1] : null;
       if (cur.kind === 'action') {
+        if (STUDIO_LOC_RE.test(cur.text)) {
+          inStudioBlock = true;
+        } else if (
+          inStudioBlock
+          && !/(?:屏幕|大屏|主屏|画面)(?:里|中|上)/u.test(cur.text)
+          && (FIELD_RETURN_RE.test(cur.text) || soloProtagonists.some(n => cur.text.includes(n)))
+        ) {
+          inStudioBlock = false;
+        }
         osRunSpeaker = null;
         osRunChars = 0;
         osRunCount = 0;
@@ -625,6 +651,14 @@ export function auditScreenplayQuality(scriptText, { syncPolicy = {}, targetSec 
         }
       } else if (cur.kind === 'dialogue') {
         const sp = cur.dlg.speaker;
+        const isSys = SYS_OR_COSMIC_RE.test(sp);
+        const isProtagonist = soloProtagonists.some(n => sp === n || sp.includes(n));
+        if (isNamedCommentator(sp)) {
+          inStudioBlock = true;
+        } else if (!isSys && (isProtagonist || isPrivateVoiceMode(cur.dlg.mode))) {
+          inStudioBlock = false;
+        }
+        const isStudioSpeaker = !isSys && !isProtagonist && (isNamedCommentator(sp) || (inStudioBlock && !isPrivateVoiceMode(cur.dlg.mode)));
         // 连续空想〔闭口 OS〕独白墙拦截：整串连续同人 OS 累计 > osChainLimit(45) 字无动作承托，或含空想盘算/忍耐水独白均触发警告
         if (isPrivateVoiceMode(cur.dlg.mode)) {
           if (osRunSpeaker === sp) {
@@ -656,18 +690,18 @@ export function auditScreenplayQuality(scriptText, { syncPolicy = {}, targetSec 
 
         // 系统/公告紧邻下一句 OS/开口同义复读检测（允许中间隔 1 条 ≤45 字纯生理/微表情短反应行）
         let nearSysEvt = null;
-        if (prev && prev.kind === 'dialogue' && /系统|向导|宇宙意志|公告/u.test(prev.dlg.speaker)) {
+        if (prev && prev.kind === 'dialogue' && SYS_OR_COSMIC_RE.test(prev.dlg.speaker)) {
           nearSysEvt = prev;
         } else if (
           k >= 2
           && prev?.kind === 'action'
           && String(prev.text || '').replace(/\[动作默演[^\]]*\]/gu, '').trim().length <= 45
           && evs[k - 2]?.kind === 'dialogue'
-          && /系统|向导|宇宙意志|公告/u.test(evs[k - 2].dlg.speaker)
+          && SYS_OR_COSMIC_RE.test(evs[k - 2].dlg.speaker)
         ) {
           nearSysEvt = evs[k - 2];
         }
-        if (nearSysEvt && !/系统|向导|宇宙意志|公告/u.test(sp)) {
+        if (nearSysEvt && !isSys) {
           const normSys = normalizeForEcho(nearSysEvt.text);
           const normCur = normalizeForEcho(cur.text);
           if (Math.min(normSys.length, normCur.length) >= 6) {
@@ -679,7 +713,7 @@ export function auditScreenplayQuality(scriptText, { syncPolicy = {}, targetSec 
           }
         }
         // 动作行已演完紧邻真人角色台词又用嘴复述一遍
-        if (prev && prev.kind === 'action' && !/系统|向导|宇宙意志|公告/u.test(sp)) {
+        if (prev && prev.kind === 'action' && !isSys) {
           const cleanAct = prev.text.replace(/\[动作默演约[^\]]*\]/gu, '');
           const normAct = normalizeForEcho(cleanAct);
           const normCur = normalizeForEcho(cur.text);
@@ -691,7 +725,38 @@ export function auditScreenplayQuality(scriptText, { syncPolicy = {}, targetSec 
             }
           }
         }
+        // 演播室/解说跨拍复读前段已演明的现场动作/心声，或在当波危机未落定前提前报平安泄气
+        if (isStudioSpeaker) {
+          const fieldPool = curSceneFieldTexts.length > 0 ? curSceneFieldTexts.slice(-4) : prevSceneFieldTail;
+          if (fieldPool.length > 0) {
+            const normField = normalizeForEcho(fieldPool.join(''));
+            const normCur = normalizeForEcho(cur.text);
+            if (normCur.length >= 8 && normField.length >= 10 && directionalBigramCoverage(normCur, normField) >= 0.58) {
+              echoHitCount++;
+              warnings.push(`[演播室复读已知动作] L${cur.lineNo} ${sp}切回演播室重复前段已演明的现场动作/心声 → 演播室禁当复读机，仅限补主角未知新隐患或科普反差`);
+            }
+          }
+          if (PREMATURE_RELIEF_RE.test(cur.text)) {
+            const nearFollowParts = [];
+            for (const nxt of evs.slice(k + 1, k + 5)) {
+              const txt = String(nxt.text || '');
+              if (nxt.kind === 'action' && TIME_PHASE_BREAK_RE.test(txt)) break;
+              if (nxt.kind === 'dialogue' && SYS_OR_COSMIC_RE.test(nxt.dlg.speaker)) continue;
+              nearFollowParts.push(txt);
+            }
+            if (ONGOING_THREAT_RE.test(nearFollowParts.join('\n'))) {
+              warnings.push(`[场外提前报平安泄气] L${cur.lineNo} ${sp}在当波危机落定前替主角松气报平安 → 建议待怪兽离场落定后再切演播室，严禁腰斩危机泄气`);
+            }
+          }
+        }
       }
+      const isSysDlg = cur.kind === 'dialogue' && SYS_OR_COSMIC_RE.test(cur.dlg.speaker);
+      if (!inStudioBlock && !isSysDlg) {
+        curSceneFieldTexts.push(String(cur.text || '').replace(/\[动作默演[^\]]*\]/gu, ''));
+      }
+    }
+    if (curSceneFieldTexts.length > 0) {
+      prevSceneFieldTail = curSceneFieldTexts.slice(-3);
     }
   }
 
@@ -748,6 +813,186 @@ export function auditScreenplayQuality(scriptText, { syncPolicy = {}, targetSec 
     const scSpeakers = new Set(sc.dialogues.filter(d => d.category === '画内开口').map(d => d.speaker));
     if (scSpeakers.size >= 4) {
       warnings.push(`[可拍性预提醒] 场 ${sc.index}（${sc.shortName}）含 ${scSpeakers.size} 名画内开口角色，下游分镜须按红线④拆为 ≤2 人短镜防口型互串`);
+    }
+  }
+
+  // 公播疑似泄露私域精确数值检测（双向支持中文数字与阿拉伯数字，排除整十/整百/整千单有效位圆数与估算前缀）
+  const ZH_DIGIT_MAP = { 零: 0, 〇: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
+  const ZH_SMALL_UNIT = { 十: 10, 百: 100, 千: 1000 };
+  const ZH_BIG_UNIT = { 万: 10_000, 亿: 100_000_000 };
+  const parseMeasureNumberToken = (rawToken) => {
+    const clean = String(rawToken || '').replace(/,/gu, '').trim();
+    if (!clean) return null;
+    if (/^\d+(?:\.\d+)?$/u.test(clean)) {
+      const val = Number(clean);
+      return Number.isFinite(val) ? { val, norm: String(val) } : null;
+    }
+    const [intPart, decPart] = clean.split('点');
+    let total = 0;
+    let section = 0;
+    let curr = 0;
+    let lastUnit = 0;
+    for (const ch of intPart) {
+      if (Object.hasOwn(ZH_DIGIT_MAP, ch)) {
+        curr = ZH_DIGIT_MAP[ch];
+      } else if (Object.hasOwn(ZH_SMALL_UNIT, ch)) {
+        const u = ZH_SMALL_UNIT[ch];
+        section += (curr || (u === 10 && section === 0 ? 1 : 0)) * u;
+        curr = 0;
+        lastUnit = u;
+      } else if (Object.hasOwn(ZH_BIG_UNIT, ch)) {
+        const U = ZH_BIG_UNIT[ch];
+        section = (section + curr) * U;
+        total += section;
+        section = 0;
+        curr = 0;
+        lastUnit = U;
+      } else {
+        return null;
+      }
+    }
+    if (curr > 0 && lastUnit >= 100 && !/[零〇][一二两三四五六七八九]$/u.test(intPart)) {
+      total += section + curr * (lastUnit / 10);
+    } else {
+      total += section + curr;
+    }
+    let val = total;
+    if (decPart !== undefined) {
+      if (!decPart) return null;
+      let decDigits = '';
+      for (const ch of decPart) {
+        if (!Object.hasOwn(ZH_DIGIT_MAP, ch)) return null;
+        decDigits += String(ZH_DIGIT_MAP[ch]);
+      }
+      val = Number(`${total}.${decDigits}`);
+    }
+    return Number.isFinite(val) ? { val, norm: String(val) } : null;
+  };
+  const isSuspiciousExactMeasure = (val, normStr, unitLower, afterChar = '') => {
+    if (!Number.isFinite(val) || val <= 0) return false;
+    if (unitLower === '分') {
+      if (val < 100 || /^[钟秒之]/u.test(afterChar)) return false;
+    }
+    if (normStr.includes('.')) return true;
+    if (val < 10) return false;
+    // 排除 10、20、50、100、500、1000 等单有效位整圆目测数，仅抓含 >=2 位有效数字的精确测量值（如 21、310、820、1700、21910）
+    if (/^[1-9]0+$/u.test(normStr)) return false;
+    return true;
+  };
+  const MEASURE_RE = /(?<![\d零〇一二两三四五六七八九十百千万亿点])(\d+(?:,\d{3})*(?:\.\d+)?|(?:[零〇一二两三四五六七八九十百万亿]|千(?!克))+(?:点[零〇一二三四五六七八九]+)?)\s*(kg|千克|公斤|斤|吨|克|g|米|厘米|cm|毫米|mm|毫升|ml|升|积分|分|马赫|%|℃|度)/giu;
+  const UNIT_FAMILY = {
+    kg: 'weight_kg', 千克: 'weight_kg', 公斤: 'weight_kg',
+    斤: 'weight_jin', 吨: 'weight_ton', 克: 'weight_g', g: 'weight_g',
+    米: 'len_m', 厘米: 'len_cm', cm: 'len_cm', 毫米: 'len_mm', mm: 'len_mm',
+    毫升: 'vol_ml', ml: 'vol_ml', 升: 'vol_l',
+    分: 'score', 积分: 'score', 马赫: 'speed_mach', '%': 'pct', '℃': 'temp', 度: 'temp',
+  };
+  const APPROX_PREFIX_RE = /(?:约|大约|怕有|少说|估计|起码|至少|差不多|将近|快|超|近|足有|左右|大概|估摸|逾|过)[^，。！？；;\n]{0,4}$/u;
+  const APPROX_SUFFIX_RE = /^(?:左右|上下|开外|出头|多|余|来)/u;
+  const privateMeasures = new Map();
+  const collectPrivateMeasures = (text, lineNo) => {
+    const src = String(text || '');
+    for (const m of src.matchAll(MEASURE_RE)) {
+      const parsedNum = parseMeasureNumberToken(m[1]);
+      if (!parsedNum) continue;
+      const unitLower = m[2].toLowerCase();
+      const afterIdx = (m.index ?? 0) + m[0].length;
+      const afterSlice = src.slice(afterIdx, afterIdx + 3);
+      if (!isSuspiciousExactMeasure(parsedNum.val, parsedNum.norm, unitLower, afterSlice)) continue;
+      const fam = UNIT_FAMILY[unitLower] || unitLower;
+      const key = `${parsedNum.norm}:${fam}`;
+      if (!privateMeasures.has(key)) {
+        privateMeasures.set(key, { raw: m[0], norm: parsedNum.norm, fam, lineNo });
+      }
+    }
+  };
+  for (const sc of parsed.scenes) {
+    for (const ev of sc.events) {
+      if (ev.kind === 'dialogue' && (ev.dlg.category === '画外系统' || isPrivateVoiceMode(ev.dlg.mode) || /系统|向导/u.test(ev.dlg.speaker))) {
+        collectPrivateMeasures(ev.dlg.spoken, ev.lineNo);
+      } else if (ev.kind === 'action' && /私域|系统面板|鉴别卡|鉴定卡|扫描卡|结算卡|属性面板/u.test(ev.text)) {
+        collectPrivateMeasures(ev.text, ev.lineNo);
+      }
+    }
+  }
+  if (privateMeasures.size > 0) {
+    const checkPublicTextMeasures = (text, lineNo, where, speaker) => {
+      const src = String(text || '');
+      const hitKeys = new Set();
+      for (const m of src.matchAll(MEASURE_RE)) {
+        const parsedNum = parseMeasureNumberToken(m[1]);
+        if (!parsedNum) continue;
+        const unitLower = m[2].toLowerCase();
+        const afterIdx = (m.index ?? 0) + m[0].length;
+        const afterSlice = src.slice(afterIdx, afterIdx + 3);
+        if (!isSuspiciousExactMeasure(parsedNum.val, parsedNum.norm, unitLower, afterSlice)) continue;
+        const fam = UNIT_FAMILY[unitLower] || unitLower;
+        const key = `${parsedNum.norm}:${fam}`;
+        if (!privateMeasures.has(key) || hitKeys.has(key)) continue;
+        const prefix = src.slice(Math.max(0, (m.index ?? 0) - 8), m.index ?? 0);
+        if (APPROX_PREFIX_RE.test(prefix) || APPROX_SUFFIX_RE.test(afterSlice)) continue;
+        hitKeys.add(key);
+        warnings.push(
+          `[公播疑似泄露私域精确数值] L${lineNo}（${where}）「${speaker}」报出私域精确数值「${m[0]}」（私域首见 L${privateMeasures.get(key).lineNo}）→ 场外解说/弹幕应改为目测估算词`,
+        );
+      }
+    };
+    for (const d of parsed.dialogueLines) {
+      if (isPrivateVoiceMode(d.mode) || SYS_OR_COSMIC_RE.test(d.speaker) || soloSpeakers.has(d.speaker) || redactions.publicExemptSet.has(d.speaker)) {
+        continue;
+      }
+      checkPublicTextMeasures(d.spoken, d.lineNo, `场 ${d.sceneIndex}`, d.speaker);
+    }
+    for (const dmRec of allDanmakuRecords) {
+      if (/^\s*[-*]?\s*\*\*场\s*\d+[^*\n]*\*\*[^「“"\n]*[：:]\s*$/u.test(dmRec.raw)) continue;
+      checkPublicTextMeasures(dmRec.spoken, dmRec.lineNo, dmRec.sceneLabel, '公播弹幕');
+    }
+  }
+
+  // 有声弹幕文案质量体检：拦截 >20 字朗读腔长句与同集外网刻板口头禅机械连贴
+  const FOREIGN_DANMAKU_CLICHE_RE = /纳尼|哎一古|斯国一|马萨卡|思密达|上帝啊|我的上帝|Oh\s*my\s*god/giu;
+  const foreignDanmakuHits = [];
+  for (const dm of parsed.voicedDanmakuLines) {
+    const pureLen = dm.pureChars ?? countPureSpokenChars(dm.spoken || '');
+    const maxClause = Math.max(0, ...String(dm.spoken || '')
+      .split(/[，,。\.！!？?；;：:—\-–~～…\s]+/u)
+      .map(s => countPureSpokenChars(s)));
+    if (pureLen > 20 || maxClause > 13) {
+      warnings.push(
+        `[有声弹幕过长易出朗读腔] L${dm.lineNo} 有声弹幕共 ${pureLen} 字（最长连气 ${maxClause} 字）易致 TTS 播音朗读腔 → 建议精简为 8–16 字短促口语反差碎句`,
+      );
+    }
+    for (const m of String(dm.spoken || '').matchAll(FOREIGN_DANMAKU_CLICHE_RE)) {
+      foreignDanmakuHits.push(`L${dm.lineNo}:${m[0]}`);
+    }
+  }
+  if (foreignDanmakuHits.length >= 2) {
+    warnings.push(
+      `[外网弹幕口头禅机械复读] 本集有声弹幕重复外网刻板口头禅 ${foreignDanmakuHits.length} 次（${foreignDanmakuHits.join('、')}）→ 建议改写为各国具体利益或认知破防反差短句`,
+    );
+  }
+
+  // 同场多条有声弹幕连播净窗核查（防 3.5s/32字类双人接力弹幕后期爆窗）
+  const voicedBySceneIdx = new Map();
+  for (const dm of parsed.voicedDanmakuLines) {
+    let scIdx = dm.sceneIndex;
+    if (!scIdx && dm.raw) {
+      const m = dm.raw.match(/场\s*(\d+)/u);
+      if (m) scIdx = Number(m[1]);
+    }
+    if (!scIdx) continue;
+    if (!voicedBySceneIdx.has(scIdx)) voicedBySceneIdx.set(scIdx, []);
+    voicedBySceneIdx.get(scIdx).push(dm);
+  }
+  for (const sc of parsed.scenes) {
+    const group = voicedBySceneIdx.get(sc.index) || [];
+    if (group.length < 2) continue;
+    const totalChars = group.reduce((sum, item) => sum + (item.pureChars || 0), 0);
+    const minNeededSec = Number((totalChars / 5.5 + (group.length - 1) * 0.45).toFixed(1));
+    if (sc.silentActionSec > 0 && sc.silentActionSec + 0.2 < minNeededSec) {
+      warnings.push(
+        `[有声弹幕连播净窗偏紧] 场 ${sc.index} 共 ${group.length} 条有声弹幕（${totalChars} 字），至少需 ${minNeededSec}s 连播净窗，当前场内默演仅 ${sc.silentActionSec}s → 建议扩宽空窗或转纯字防后期爆窗`,
+      );
     }
   }
 

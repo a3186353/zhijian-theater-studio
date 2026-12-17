@@ -138,3 +138,60 @@ test('同步签发：核验期间另一连接采用同内容的新版本，旧�
   assert.deepEqual(fresh.核验采用版本, [epId + '@1.1.0']);
   assert.equal(fresh.送生成交接结论, 'ready_for_paid_generation');
 });
+
+test('同步签发：单次同步对同一参考音频仅测一次时长，并在导演体检摘要直接透出 P1 预警预览免重跑', async t => {
+  const { root, id, epId } = fixture(t, {
+    shots: [{
+      seg: 'EP01-S01',
+      duration: 20,
+      ratio: '16:9',
+      resolution: '720p',
+      prompt: '20秒，16:9，720p。0-0.4s：推门，0.4-0.8s：抬手，0.8-1.2s：按表盘。1.2-20s：晨光落在表盘上。',
+    }],
+  });
+  const dir = path.join(root, '项目', id);
+  const ws = path.join(dir, '生产过程', '制作准备', 'Toonflow工作区');
+  const wavAbs = path.join(ws, 'ref_voice.wav');
+  const wavBuf = Buffer.alloc(44 + 16000);
+  wavBuf.write('RIFF', 0);
+  wavBuf.writeUInt32LE(36 + 16000, 4);
+  wavBuf.write('WAVEfmt ', 8);
+  wavBuf.writeUInt32LE(16, 16);
+  wavBuf.writeUInt16LE(1, 20);
+  wavBuf.writeUInt16LE(1, 22);
+  wavBuf.writeUInt32LE(8000, 24);
+  wavBuf.writeUInt32LE(16000, 28);
+  wavBuf.writeUInt16LE(2, 32);
+  wavBuf.writeUInt16LE(16, 34);
+  wavBuf.write('data', 36);
+  wavBuf.writeUInt32LE(16000, 40);
+  fs.writeFileSync(wavAbs, wavBuf);
+
+  // 让画布节点与手点交接单同时引用同一条 ref_voice.wav，验证单次同步检查只探测一次时长
+  const canvasPath = path.join(ws, '11 制作｜正剧第1集.json');
+  const cv = JSON.parse(fs.readFileSync(canvasPath, 'utf8'));
+  cv.nodes.push({ id: 'aud1', type: 'remote-audioNode', data: { label: '样音', outputs: { audio: { value: { url: 'ref_voice.wav', mimeType: 'audio/wav' } } } } });
+  cv.nodes[0].data.prompt = '参考 {{ref 1}}。' + cv.nodes[0].data.prompt;
+  cv.edges = [{ id: 'e1', source: 'aud1', sourceHandle: 'audio', target: 'EP01-S01', targetHandle: 'in' }];
+  fs.writeFileSync(canvasPath, JSON.stringify(cv));
+  const handoffDir = path.join(dir, '制作资料', '剧本');
+  fs.writeFileSync(path.join(handoffDir, 'EP01_手点交接单.md'), '# EP01 手点交接单\n- 样音：[ref_voice.wav](../../生产过程/制作准备/Toonflow工作区/ref_voice.wav)\n');
+
+  运行项目(root, id, true, ctx => {
+    const body = 精确版本(ctx, epId, '1.0.0').body;
+    const nextShots = [{ ...body.data.shots[0], prompt: cv.nodes[0].data.prompt, refs: [{ mediaType: 'audio', rel: 'ref_voice.wav' }] }];
+    保存(ctx, { 资产编号: epId, 版本号: '1.1.0', 资产正文对象: { ...body, version: '1.1.0', data: { ...body.data, shots: nextShots } } });
+    采用版本(ctx, { 资产编号: epId, 版本号: '1.1.0', 基于版本: '1.0.0', 依据: '补挂音色' });
+  });
+
+  let probeCalls = 0;
+  const rep = await 运行项目(root, id, false, ctx => 同步检查(ctx, {
+    provider: createOfflineMockProvider(),
+    oiioii: () => assert.fail('禁止外联'),
+    durationReader: () => { probeCalls++; return 1.0; },
+  }));
+  assert.equal(rep.送生成交接结论, 'ready_for_paid_generation', JSON.stringify(rep.错误));
+  assert.equal(probeCalls, 1, '同一参考音频在交接单、画布同步与离线预检三处应复用同一次时长探测');
+  assert.ok(rep.导演体检摘要.P1导演预警数 >= 1);
+  assert.ok(Array.isArray(rep.导演体检摘要.预警预览) && rep.导演体检摘要.预警预览.some(w => w.includes('[碎秒拍提醒]')));
+});

@@ -49,7 +49,7 @@ node 工作室/入口/工作室.mjs 后期 起稿 --项目 PJ001 --工程 交付
 
 有声弹幕还要填写 `voice: {disposition: "voiced", eventId, speaker, sourceSha256, allowedFrames}`；音频事件写同一 `commentId` 和 `speaker`，字卡填写 `voiceVip: true` 和同名 `user`。跨镜声桥登记 `bridge: {sameAction: true, shotIds, evidence}`。独听或混音失败时，保留文字和 `commentId`，移除声轨并登记 `voice: {disposition: "text-only", reason, reviewedBy}`。原因取 `dry-failed` 或 `mix-failed`。
 
-正式渲染先生成可看片的候选双母版。独立看片人先静音复述因果，再拆独立 WAV 听表演和尾音，最后在 1× 看前后镜并对照已采用剧本。将机器回执写入工程的 `final_review.json`。示例中的哈希从该轮候选报告读取。
+剪辑就绪后先运行 `后期 送审台` 推送进 OpenFilm Studio 供主创预览或微调；获主创确认满意后运行 `后期 渲染 --档位 master --工作台已确认` 先生成可看片的候选双母版。独立看片人先静音复述因果，再拆独立 WAV 听表演和尾音，最后在 1× 看前后镜并对照已采用剧本。将机器回执写入工程根目录的 `final_review.json`。示例中的哈希从该轮候选报告读取。
 
 ```json
 {
@@ -86,7 +86,7 @@ node 工作室/入口/工作室.mjs 质检 发布核验 --项目 PJ001 --工程 
 
 | 编辑 | 正式出片的回读范围 |
 | --- | --- |
-| 轨道开关 | 编译保留 `locked` 轨原文和关联文件。`hidden` 停画停声，`muted` 停声，片段 `disabled` 跳过该片段。关闭产生的空窗由成片门禁检查。 |
+| 轨道开关 | 编译保留 `locked` 轨原文和关联文件；`timeline.json` 未变更的升级重编译同步保留桌面手调的片段起点、裁点、速度、静音与音量。`hidden` 停画停声，`muted` 停声，片段 `disabled` 跳过该片段。关闭产生的空窗由成片门禁检查。 |
 | `<audio>` 与视频同期声 | 读取入出点、速度、静音与音量。片段 `fade` 以秒计。`volume` 曲线的坐标是片源秒数，支持线性与 `ease-in`、`ease-out`、`ease-in-out`。OpenFilm 0.5.5 的独立音频轨需要正播。 |
 | 主画 `<video>` | 同步裁点与原声。简单倒放可以回读，与撞击、叠化或对白错位冲突时阻断。跨帧重排需回 `timeline.json` 重算字幕和锚点。手改的视频定位、复杂 CSS 或冲击切片与计划不一致时阻断。 |
 | 切镜 `<video>` | 支持位于主画上方、页面层下方的切镜，原声音量随轨道开关。叠层视频透明淡变或混排到页面层上方时阻断。 |

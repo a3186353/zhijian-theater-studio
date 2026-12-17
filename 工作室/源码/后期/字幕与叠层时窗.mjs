@@ -56,7 +56,7 @@ export function resolveOpenFilmCueWindow(cue, {
   const hasOffsetEnd = cue.offsetEnd !== undefined || cue.offsetOut !== undefined;
   const clampToEnd = cue.clampToShotEnd === true
     || cue.followShotEnd === true
-    || (overlayType === 'loc_badge' && Boolean(explicitAnchorStart || explicitAnchorEnd) && cue.clampToShotEnd !== false);
+    || ((overlayType === 'loc_badge' || overlayType === 'char_badge') && Boolean(explicitAnchorStart || explicitAnchorEnd) && cue.clampToShotEnd !== false);
 
   let end = rawEnd;
   if (explicitAnchorEnd || (!Number.isFinite(rawEnd) && (cue.endShot || hasOffsetEnd))) {

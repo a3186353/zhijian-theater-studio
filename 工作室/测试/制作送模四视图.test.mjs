@@ -4,7 +4,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { cleanSplitPrefix, computeSplitCrops, decodeRgb24, makeVideoSafeFourView, resolveMediaTools } from '../源码/制作送模四视图.mjs';
+import {
+  auditKeyframeImageGenNodes,
+  cleanSplitPrefix,
+  computeSplitCrops,
+  decodeRgb24,
+  makeVideoSafeFourView,
+  makeVideoSafeSingleView,
+  resolveMediaTools,
+} from '../源码/制作送模四视图.mjs';
 import { isClear4ViewPath } from '../源码/同步检查.mjs';
 
 /** Synthesize a clean white-background 4-column character sheet via ffmpeg drawbox. */
@@ -92,7 +100,7 @@ test('制作送模四视图：支持手动坐标覆盖且保持原分辨率', ()
   }
 });
 
-test('制作送模四视图：--split 默认无损拆出全清晰四张单图，传 blurSplitFaces 才模糊正侧', () => {
+test('制作送模四视图：--split 默认对正侧全身做面部模糊，传 blurSplitFaces:false 保留全清晰四张单图', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), '4v-split-'));
   try {
     const { ffmpeg } = resolveMediaTools();
@@ -102,7 +110,7 @@ test('制作送模四视图：--split 默认无损拆出全清晰四张单图，
     assert.equal(cleanSplitPrefix(inImg), '田啸_征召冬装_对脸返修');
     assert.equal(cleanSplitPrefix('菲儿_清晰四视图.jpg'), '菲儿');
 
-    // 默认路径 A：全部 4 张单图均从清晰原图无损裁切（0 像素差分）
+    // 默认路径 A：正/侧单图默认输出 *_面部模糊.png，脸特与背面从清晰原图无损裁切
     const res = makeVideoSafeFourView({ inputPath: inImg, split: true });
     assert.ok(res.split);
     assert.equal(res.split.prefix, '田啸_征召冬装_对脸返修');
@@ -110,8 +118,8 @@ test('制作送模四视图：--split 默认无损拆出全清晰四张单图，
     const { crops, files, sizes } = res.split;
     const sumW = sizes.face.width + sizes.front.width + sizes.side.width + sizes.back.width;
     assert.equal(sumW, 1024);
-    assert.equal(path.basename(files.front), '田啸_征召冬装_对脸返修_正面全身.png');
-    assert.equal(path.basename(files.side), '田啸_征召冬装_对脸返修_侧面全身.png');
+    assert.equal(path.basename(files.front), '田啸_征召冬装_对脸返修_正面全身_面部模糊.png');
+    assert.equal(path.basename(files.side), '田啸_征召冬装_对脸返修_侧面全身_面部模糊.png');
     for (const key of ['face', 'front', 'side', 'back']) {
       assert.ok(fs.existsSync(files[key]), `缺少单图: ${files[key]}`);
       assert.equal(sizes[key].height, 576);
@@ -140,22 +148,22 @@ test('制作送模四视图：--split 默认无损拆出全清晰四张单图，
     };
 
     assert.equal(compareRegion(files.face, crops.face).maxDiff, 0);
-    assert.equal(compareRegion(files.front, crops.front).maxDiff, 0);
-    assert.equal(compareRegion(files.side, crops.side).maxDiff, 0);
+    assert.ok(compareRegion(files.front, crops.front).changedPx > 100);
+    assert.ok(compareRegion(files.side, crops.side).changedPx > 100);
     assert.equal(compareRegion(files.back, crops.back).maxDiff, 0);
 
-    // 可选 --blur-split-faces：正/侧单图才输出 *_面部模糊.png
-    const blurSplitDir = path.join(tmp, 'blur_split_out');
-    const resBlurSplit = makeVideoSafeFourView({
+    // 可选 blurSplitFaces: false（CLI --keep-clear-split）：备查无损全清晰拆图
+    const clearSplitDir = path.join(tmp, 'clear_split_out');
+    const resClearSplit = makeVideoSafeFourView({
       inputPath: inImg,
       split: true,
-      blurSplitFaces: true,
-      splitDir: blurSplitDir,
+      blurSplitFaces: false,
+      splitDir: clearSplitDir,
     });
-    assert.equal(path.basename(resBlurSplit.split.files.front), '田啸_征召冬装_对脸返修_正面全身_面部模糊.png');
-    assert.equal(path.basename(resBlurSplit.split.files.side), '田啸_征召冬装_对脸返修_侧面全身_面部模糊.png');
-    assert.ok(compareRegion(resBlurSplit.split.files.front, resBlurSplit.split.crops.front).changedPx > 100);
-    assert.ok(compareRegion(resBlurSplit.split.files.side, resBlurSplit.split.crops.side).changedPx > 100);
+    assert.equal(path.basename(resClearSplit.split.files.front), '田啸_征召冬装_对脸返修_正面全身.png');
+    assert.equal(path.basename(resClearSplit.split.files.side), '田啸_征召冬装_对脸返修_侧面全身.png');
+    assert.equal(compareRegion(resClearSplit.split.files.front, resClearSplit.split.crops.front).maxDiff, 0);
+    assert.equal(compareRegion(resClearSplit.split.files.side, resClearSplit.split.crops.side).maxDiff, 0);
 
     // 边界：空白 splitPrefix 回退文件名清洗结果，含清晰四视图的自定义前缀自动剥离，且清晰四视图目录下的单图送模目录不误拦
     const clearDir = path.join(tmp, '清晰四视图');
@@ -257,4 +265,114 @@ test('显式中性灰的四张送模副本均为偶数尺寸、四角三通道�
     assert.ok(rgb.some(v=>v!==127),key);
   }
   assert.deepEqual(fs.readFileSync(inputPath),source);
+});
+
+test('单视角全身打码 makeVideoSafeSingleView (--single)：仅模糊头部五官，躯干下半区严守 0 像素漂移', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), '1v-single-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const { ffmpeg } = resolveMediaTools();
+  const singleIn = path.join(dir, '胡帆_战略部指挥服_正面全身.png');
+  const boxes = [
+    'drawbox=x=300:y=40:w=168:h=150:color=0x2a2420:t=fill',
+    'drawbox=x=334:y=82:w=100:h=96:color=0xe0b899:t=fill',
+    'drawbox=x=352:y=114:w=18:h=12:color=0x111111:t=fill',
+    'drawbox=x=398:y=114:w=18:h=12:color=0x111111:t=fill',
+    'drawbox=x=250:y=194:w=268:h=790:color=0x334455:t=fill',
+  ].join(',');
+  execFileSync(ffmpeg, [
+    '-y', '-v', 'error', '-f', 'lavfi', '-i', 'color=c=white:s=768x1024:r=1',
+    '-vf', boxes, '-frames:v', '1', singleIn,
+  ]);
+  const res = makeVideoSafeSingleView({ inputPath: singleIn, neutralBg: true });
+  assert.equal(res.ok, true);
+  assert.equal(path.basename(res.output), '胡帆_战略部指挥服_正面全身_面部模糊.png');
+  assert.equal(res.diff.lowerBodyMaxDiff, 0);
+  assert.ok(res.diff.faceChanged > 100);
+  assert.ok(res.neutralOutput && fs.existsSync(res.neutralOutput));
+
+  const backIn = path.join(dir, '胡帆_战略部指挥服_背面全身.png');
+  fs.copyFileSync(singleIn, backIn);
+  assert.throws(() => makeVideoSafeSingleView({ inputPath: backIn }), /背面全身无需面部模糊/u);
+});
+
+test('关键帧生图防漏门禁 auditKeyframeImageGenNodes：拦截漏脸特、漏全身、漏道具、四视图直喂与槽位悬空', () => {
+  const catalog = {
+    characters: ['田啸'],
+    props: [
+      { key: 'PROP-008A', label: 'PROP-008A（铬锰合金直刀）', patterns: ['PROP-008A', '铬锰合金直刀', '合金直刀'] },
+      { key: 'PROP-029', label: 'PROP-029（一体纯石短标枪）', patterns: ['PROP-029', '一体纯石短标枪', '纯石短标枪'] },
+      { key: 'PROP-025B', label: 'PROP-025B（宽头废木铲）', patterns: ['PROP-025B', '废木铲'] },
+    ],
+  };
+
+  // 1) 缺脸特 + 漏挂石标枪 + 全身未打码警告
+  const badMd = [
+    '## 加餐①｜`KF_E10_16`（木屋安睡首帧）',
+    '- `@图片1`：[LOC_A07.png](file:///tmp/LOC_A07.png)',
+    '- `@图片2`：[田啸_无针织拉严冬装_正面全身.png](file:///tmp/田啸_无针织拉严冬装_正面全身.png)',
+    '```text',
+    '16:9，2K。@图片1 木屋内，身穿 @图片2 冬装的田啸面容舒展安睡，墙角斜靠两根一体纯石短标枪；严禁出现废木铲。',
+    '```',
+  ].join('\n');
+  const r1 = auditKeyframeImageGenNodes({ text: badMd, catalog });
+  assert.equal(r1.ok, false);
+  assert.match(r1.errors.join('\n'), /KF_E10_16.*田啸.*漏绑独立脸部特写/u);
+  assert.match(r1.errors.join('\n'), /KF_E10_16.*PROP-029/u);
+  assert.doesNotMatch(r1.errors.join('\n'), /PROP-025B/u, '显式否定排除词不得误报漏绑道具');
+  assert.match(r1.warnings.join('\n'), /KF全身参考未打码提醒/u);
+
+  // 2) 补齐脸特 + 打码全身 + 石标枪母版后 0 错误 0 警告绿灯
+  const goodCanvas = {
+    nodes: [
+      { id: 'img1', type: 'remote-imageNode', data: { label: 'LOC_A07', outputs: { image: { value: { url: 'LOC_A07.png' } } } } },
+      { id: 'img2', type: 'remote-imageNode', data: { label: '田啸正面全身打码', outputs: { image: { value: { url: '田啸_正面全身_面部模糊.png' } } } } },
+      { id: 'img3', type: 'remote-imageNode', data: { label: '田啸脸特', outputs: { image: { value: { url: '田啸_脸部特写.png' } } } } },
+      { id: 'img4', type: 'remote-imageNode', data: { label: '石标枪', outputs: { image: { value: { url: 'PROP-029_自制一体纯石短标枪.png' } } } } },
+      {
+        id: 'kf1',
+        type: 'remote-imageGenerationNode',
+        data: {
+          label: '01｜KF_E10_16 木屋安睡首帧',
+          prompt: '{{ref 1}} 木屋内，身穿 {{ref 2}} 冬装的 {{ref 3}} 田啸面容舒展安睡，墙角斜靠 {{ref 4}} 一体纯石短标枪。',
+        },
+      },
+    ],
+    edges: [
+      { id: 'e1', source: 'img1', target: 'kf1', targetHandle: 'in' },
+      { id: 'e2', source: 'img2', target: 'kf1', targetHandle: 'in' },
+      { id: 'e3', source: 'img3', target: 'kf1', targetHandle: 'in' },
+      { id: 'e4', source: 'img4', target: 'kf1', targetHandle: 'in' },
+    ],
+  };
+  const r2 = auditKeyframeImageGenNodes({ canvasObj: goodCanvas, catalog, onlyPending: true });
+  assert.equal(r2.ok, true);
+  assert.deepEqual(r2.errors, []);
+  assert.deepEqual(r2.warnings, []);
+
+  // 3) 译名间隔号（麦克·薇儿 <-> 麦克薇儿）、角色别名（田父 <-> 田国华）与 *_无脸素面.png 互通零误拦
+  const aliasCatalog = {
+    characters: [
+      { name: '麦克·薇儿' },
+      { name: '田国华', aliases: ['田父'] },
+    ],
+    props: [],
+  };
+  const r3 = auditKeyframeImageGenNodes({
+    catalog: aliasCatalog,
+    items: [
+      {
+        id: 'KF_E15_04',
+        prompt: '石林中，@图片1 麦克·薇儿身穿 @图片2 战术夹克眼神冷傲；客厅里 @图片3 田父身穿 @图片4 家居服微笑欢呼。',
+        refs: [
+          { file: '麦克薇儿_脸部特写.png', tag: '@图片1' },
+          { file: '麦克薇儿_正面全身_无脸素面.png', tag: '@图片2' },
+          { file: '田国华_家居_脸部特写.png', tag: '@图片3' },
+          { file: '田国华_家居_正面全身_面部模糊.png', tag: '@图片4' },
+        ],
+        tagStyle: 'oiioii',
+      },
+    ],
+  });
+  assert.equal(r3.ok, true, JSON.stringify(r3.errors));
+  assert.deepEqual(r3.warnings, [], JSON.stringify(r3.warnings));
 });

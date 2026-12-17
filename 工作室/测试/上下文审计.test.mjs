@@ -500,7 +500,9 @@ test('上下文审计阻断未登记 Skill、超限文件、断链、重复规�
     fs.mkdirSync(path.join(tfTestDir, 'assets', 'card-1'), { recursive: true });
     fs.mkdirSync(path.join(tfTestDir, 'assets', 'card-arch'), { recursive: true });
     fs.mkdirSync(path.join(tfTestDir, '已完结画布'), { recursive: true });
+    fs.mkdirSync(path.join(tfTestDir, '01_成片', '定稿成片'), { recursive: true });
     fs.mkdirSync(path.join(tfTestDir, '回片审看_EP1'), { recursive: true });
+    fs.writeFileSync(path.join(tfTestDir, '01_成片', '定稿成片', 'EP01_master.mp4'), 'stub-master');
     fs.writeFileSync(path.join(tfTestDir, '回片审看_EP1', 'clip1.mp4'), 'stub-mp4');
     fs.writeFileSync(
       path.join(tfTestDir, 'assets', 'card-1', 'content.md'),

@@ -3,11 +3,12 @@ import path from 'node:path';
 import { 写入派生文稿, 安全输出路径, 解析项目输入路径 } from './存储.mjs';
 import { discoverToonflowWorkspace, probeAudioDurationSeconds } from './同步检查.mjs';
 import { isClear4ViewPath, MAX_REF_AUDIO_SECONDS } from './同步检查.mjs';
-import { 提取按需知识卡 } from './编剧备稿.mjs';
+import { 提取按需知识卡, 提取上集剧本末态 } from './编剧备稿.mjs';
 import { loadProjectSyncPolicy } from './盲审打包与回填.mjs';
 import { parseDialogueLine, parseScreenplayMarkdown } from './剧本解析.mjs';
 import { describeEffectiveEpisodeRouting, isHappyWanOiioiiPolicy } from './分集派生与核验.mjs';
 import {
+  extractChapterRanges,
   filterStageValidImages,
   inferEpisodeAndChapterContext,
   loadAdoptedStateLedger,
@@ -21,6 +22,7 @@ const RIGID_WEAPON_IMPACT_RE = /(?:刺入|捅入|扎进|扎入|穿透|贯穿|劈
 const VFX_CUE_RE = /扫光|光柱|双螺旋|声呐|涟漪|波纹|流光|金幕|星环|法阵|预警微光|微光掠过|能量|星尘|闪电|火光暴涨/u;
 const CROWD_CHEER_RE = /欢呼|呐喊|相拥|沸腾|齐声|人群|官兵.*喊|群众|鼓掌/u;
 const B_TRACK_CUE_RE = /搏杀|智杀|猎杀|绝杀|高潮|对决|生死|爆发|奇观|闪回|断章|决裂|牺牲|反杀|核弹|重击|催泪|泪点|摊牌|情感锚点|诀别|离别|认亲|重逢|团聚|守夜|忍泪|暗涌|试探|博弈|抉择|两难|撕心|哭喊|生离死别|剥离|崩溃|狂欢|泪崩|嘶吼/u;
+const YANYI_SCENE_RE = /颜艺|翻白眼|石化|瞳孔地震|下巴脱臼|风火轮|崩颜|老六|破功|夸张.*表情|梦游/u;
 
 const IGNORE_ASSET_DIRS = new Set(['02_回片', '已完结画布', '回收站', '.pipeline-cache', '废片', '备份', '淘汰', 'node_modules']);
 
@@ -67,15 +69,51 @@ export function parseScriptForDirector(scriptText, syncPolicy = {}) {
     const onCamSpeakers = [...new Set(onCamDialogues.map(d => d.speaker))];
 
     const redlines = [];
-    if (/[×↔→]/u.test(sc.heading)) redlines.push('红线①跨异地切场（分场地拆 <20s 短镜）');
-    if (FINE_HAND_PROP_RE.test(bodyOnly)) redlines.push('红线②精细手部/小道具交互（单拆 4–7s 稳镜）');
-    if (UI_SIGNBOARD_RE.test(bodyOnly)) redlines.push('红线③汉字牌匾或带字 3D UI（单卡稳镜，禁双 UI 塞同镜）');
+    const longShotFit = [];
+    const hardSplitPoints = [];
+    const isScreenOrHolo = /演播室|曲面屏|三联屏|主屏|大屏|全息|连线/u.test(`${sc.heading}\n${bodyOnly}`);
+    const hudCardHits = bodyOnly.match(/鉴别(?:卡|框|面板)|鉴定(?:卡|框|面板)|识别(?:框|面板)|结算(?:卡|面板)|属性面板|扫描卡/gu) || [];
+    const hasPhysicalPlaque = /牌匾|大匾|标牌/u.test(bodyOnly);
+    const hasFineHand = FINE_HAND_PROP_RE.test(bodyOnly);
+    const hasRigidImpact = RIGID_WEAPON_IMPACT_RE.test(bodyOnly);
+
+    if (/[×↔→]/u.test(sc.heading)) {
+      redlines.push(
+        isScreenOrHolo
+          ? '红线①跨异地切场（演播室/全息优先用 HappyWan 喂齐双边参考直出「向屏直推＋硬切全屏同向快切，单子拍≥3–5s禁morph变形」；若≥4角防串脸分拍须标后期叠画）'
+          : '红线①跨异地切场（HappyWan 可喂齐参考走动势硬切原生多镜；Seedance/旧通道或≥4角混战宜分场地拆短）',
+      );
+      if (isScreenOrHolo && onCamSpeakers.length <= 2) {
+        longShotFit.push('演播室向屏直推快切/全息跨场同镜 12–22s');
+      }
+    }
+    if (hasFineHand) {
+      redlines.push('红线②精细手部/小道具交互（单拆 4–7s 稳镜）');
+      hardSplitPoints.push('精细手部交互(4–7s)');
+    }
+    if (UI_SIGNBOARD_RE.test(bodyOnly)) {
+      redlines.push('红线③汉字牌匾或带字 3D UI（单卡稳镜，禁双 UI 塞同镜）');
+      if (hasPhysicalPlaque || hudCardHits.length >= 2) {
+        hardSplitPoints.push('实体牌匾或多张带字UI(逐张单拆)');
+      } else if (!hasRigidImpact && onCamSpeakers.length <= 1) {
+        longShotFit.push('动作→单卡HUD亮3–5s柔收→主角决断一镜连拍 12–20s');
+      }
+    }
     if (onCamSpeakers.length >= 3 || onCamDialogues.length >= 4) {
       redlines.push(`红线④高频多角交替口型（${onCamSpeakers.length} 角 / ${onCamDialogues.length} 句画内开口，近景/特写吃重口型镜宜拆短保 ≤30°）`);
+      if (onCamSpeakers.length >= 3) hardSplitPoints.push(`${onCamSpeakers.length}角开口防串音(拆≤2人镜)`);
     }
-    if (RIGID_WEAPON_IMPACT_RE.test(bodyOnly)) {
+    if (onCamSpeakers.length >= 1 && onCamSpeakers.length <= 2 && onCamDialogues.length >= 2 && !hasRigidImpact && !hasFineHand) {
+      longShotFit.push(`≤2角异声线交锋/正反打原生多镜 14–28s`);
+    }
+    if (hasRigidImpact) {
       redlines.push('红线⑤刚体接触（走位按场面分流，关键接触拆 3–5s 首尾帧双锁）');
+      hardSplitPoints.push('刚体刺入/折断(拆3–5s FLF2V)');
     }
+    if (!longShotFit.length && !hardSplitPoints.length) {
+      longShotFit.push('同场连戏动作与呼吸留白 12–25s');
+    }
+    const hasYanYiWindow = YANYI_SCENE_RE.test(signalText);
 
     const directIo = [];
     if (UI_SIGNBOARD_RE.test(bodyOnly)) directIo.push('片内 UI/牌匾带字直出');
@@ -92,7 +130,7 @@ export function parseScriptForDirector(scriptText, syncPolicy = {}) {
     if (/巨兽|凶兽|怪兽|巨蟒|巨熊|妖兽|兽潮|庞然(?:大物|巨兽)|(?:体长|身高)逾?[两三四五六七八九十\d]+\s*米|(?:千斤|百千克)[^。！？\n]{0,12}(?:兽|熊|蟒|鳄|鹰|狼|怪)/u.test(signalText)) {
       recommendedCards.push('卡41', '卡42');
     }
-    if (/突刺|挥砍|搏杀|猎杀|反杀|撞断|对决|绝杀/u.test(signalText)) recommendedCards.push('卡40', '卡43');
+    if (/突刺|挥砍|搏杀|猎杀|反杀|撞断|对决|绝杀|追杀|空袭|围攻|混战/u.test(signalText)) recommendedCards.push('卡40', '卡43');
     if (/对峙|谈判|试探|摊牌|逼选|博弈/u.test(signalText)) recommendedCards.push('卡13');
     if (/搜身|卸武|包扎|止血|窄舱|窄岩|贴耳|呼吸拂过|呼吸压迫|眼神拉丝|扣住手?腕/u.test(signalText)) recommendedCards.push('卡50');
     if (/倒计时|分钟内|时限|截标/u.test(signalText)) recommendedCards.push('卡46');
@@ -117,6 +155,9 @@ export function parseScriptForDirector(scriptText, syncPolicy = {}) {
       estRangeSec: [estSceneMinSec, estSceneMaxSec],
       onCamSpeakers,
       redlines,
+      longShotFit,
+      hardSplitPoints,
+      hasYanYiWindow,
       directIo,
       suggestedTrack,
       recommendedCards: uniqueRecCards,
@@ -179,9 +220,13 @@ function buildSpeakerTokens(speakerName) {
     const inner = pm[1].trim();
     if (inner.length >= 2) tokens.add(inner);
   }
-  // 去掉通用中文职务/声域前缀保留核心称谓（零特定剧目硬编码，不做盲目 2 字切片防目录串匹）
+  // 去掉通用中文职务/声域前缀保留核心称谓，并补充去译名间隔号（·）变体以匹配磁盘无点文件名（如 麦克·薇儿 -> 麦克薇儿）
   const stripped = baseNoParen.replace(/^(?:系统|广播|现场|播报|青年|老年|年轻|中年|画外)/u, '').trim();
   if (stripped.length >= 2) tokens.add(stripped);
+  for (const t of [...tokens]) {
+    const dotless = t.replace(/[·•・]/gu, '').trim();
+    if (dotless.length >= 2) tokens.add(dotless);
+  }
   return [...tokens].filter(t => t.length >= 2);
 }
 
@@ -256,6 +301,43 @@ export function scanProjectDirectorAssets(projectDir, speakers = [], explicitWor
     const rawSafeImgs = matchedImgs.filter(f => !f.isClear4v && !f.isWebp);
     const { validImages: safeImgs, blockedByStage } = filterStageValidImages(rawSafeImgs, sp.speaker, stageContext, stageAssetRules);
     const splitFace = safeImgs.find(f => /脸部特写|face/iu.test(f.base)) || null;
+    const blurredBody = safeImgs.find(f => /正面全身_(?:面部模糊|无五官|无脸)/iu.test(f.base))
+      || safeImgs.find(f => /侧面全身_(?:面部模糊|无五官|无脸)/iu.test(f.base))
+      || safeImgs.find(f => /正面全身|单人净底/iu.test(f.base))
+      || safeImgs.find(f => /侧面全身/iu.test(f.base))
+      || safeImgs.find(f => /背面全身/iu.test(f.base))
+      || null;
+    let firstChapter = null;
+    let badgeRole = null;
+    let cardDisplayName = null;
+    if (cardHit) {
+      try {
+        const cardTxt = fs.readFileSync(path.join(roleCardsDir, cardHit), 'utf8');
+        const chM = /^first_chapter:\s*(\d+)/mu.exec(cardTxt);
+        if (chM) firstChapter = Number(chM[1]);
+        const nmM = /^name:\s*(.+)$/mu.exec(cardTxt);
+        if (nmM) cardDisplayName = nmM[1].trim().replace(/^["']|["']$/g, '');
+        const roleM = /\|\s*\*{0,2}身份定位\*{0,2}\s*\|\s*([^|\n]+)/u.exec(cardTxt);
+        if (roleM) {
+          let cleanedRole = roleM[1]
+            .replace(/<br\s*\/?>/giu, ' ')
+            .split(/[（(。；;、，,]/u)[0]
+            .replace(/\*{1,2}|`/gu, '')
+            .replace(/^(?:海外)?架空(?:海外)?阵营\s*/u, '')
+            .replace(/^\d{3,4}\s*年(?:蓝星)?\s*/u, '')
+            .replace(/^\d+\+?\s*岁.*?(?=(?:资深|首席|官方|国家|龙国|海东区|星旗|北熊))/u, '')
+            .trim();
+          if (cleanedRole.length > 16) cleanedRole = cleanedRole.slice(0, 16).trim();
+          badgeRole = cleanedRole || null;
+        }
+      } catch { /* ignore unreadable role card */ }
+    }
+    const isEpisodeDebut = Boolean(
+      firstChapter !== null
+      && Number.isFinite(stageContext?.minCh)
+      && firstChapter >= stageContext.minCh
+      && firstChapter <= (Number.isFinite(stageContext?.maxCh) ? stageContext.maxCh : stageContext.minCh),
+    );
     const onlyClear4v = matchedImgs.length > 0 && rawSafeImgs.length === 0 && matchedImgs.some(f => f.isClear4v);
     const onlyWrongStage = rawSafeImgs.length > 0 && safeImgs.length === 0 && blockedByStage.length > 0;
     const matchedAudios = audioFiles.filter(f => matchName(f.base) || matchParentDir(f.rel));
@@ -292,6 +374,12 @@ export function scanProjectDirectorAssets(projectDir, speakers = [], explicitWor
       roleCard: cardHit,
       visualCount: safeImgs.length,
       faceRef: splitFace ? splitFace.base : (safeImgs[0]?.base || null),
+      bodyRef: blurredBody ? blurredBody.base : null,
+      firstChapter,
+      isEpisodeDebut,
+      suggestedCharBadge: (!isOffscreenVoiceOnly && badgeRole)
+        ? { name: cardDisplayName || sp.speaker, role: badgeRole }
+        : null,
       audioRef: preferredAudio ? `${preferredAudio.base}${preferredAudio.sec !== null ? ` (${preferredAudio.sec}s)` : ''}` : null,
       ready: gaps.length === 0,
       gaps,
@@ -319,6 +407,39 @@ export function scanProjectDirectorAssets(projectDir, speakers = [], explicitWor
   };
 }
 
+function enrichStageContextFromNovelLineSpan(projectDir, scriptText, stageContext) {
+  if (!stageContext || (stageContext.minCh !== null && stageContext.maxCh !== null)) return stageContext;
+  const lineM = /原著起止行号\s*[：:]\s*L?(\d+)\s*[—\-–~至]\s*L?(\d+)/u.exec(String(scriptText || ''));
+  if (!lineM) return stageContext;
+  const sLine = Number(lineM[1]);
+  const eLine = Number(lineM[2]);
+  if (!Number.isFinite(sLine) || !Number.isFinite(eLine) || sLine <= 0 || eLine < sLine) return stageContext;
+  const novelBase = path.join(projectDir, '来源', '小说接入');
+  if (!fs.existsSync(novelBase)) return stageContext;
+  try {
+    for (const ent of fs.readdirSync(novelBase, { withFileTypes: true })) {
+      if (!ent.isDirectory()) continue;
+      const idxPath = path.join(novelBase, ent.name, '来源索引.json');
+      if (!fs.existsSync(idxPath)) continue;
+      const idx = JSON.parse(fs.readFileSync(idxPath, 'utf8'));
+      const chNums = [];
+      let chSeq = 0;
+      for (const seg of idx?.片段 || []) {
+        if (seg?.类型 !== '章节') continue;
+        chSeq++;
+        if (Number(seg.结束行) >= sLine && Number(seg.起始行) <= eLine) {
+          const ranges = extractChapterRanges(String(seg.标题 || ''), { stripNegated: false });
+          chNums.push(ranges.length ? ranges[0][0] : chSeq);
+        }
+      }
+      if (chNums.length > 0) {
+        return { ...stageContext, minCh: Math.min(...chNums), maxCh: Math.max(...chNums) };
+      }
+    }
+  } catch { /* fallback to existing stageContext */ }
+  return stageContext;
+}
+
 /**
  * CLI 入口能力：`导演 备镜包` —— 从纯戏剧分场剧本一键生成导演案头拆解、硬时长账、4 红线预判与资产就绪盘点包。
  */
@@ -332,22 +453,41 @@ export function 生成导演备镜包(ctx, r = {}) {
   const pickedKb = 提取按需知识卡(ctx.dir, r.挑卡, outAbs ? path.dirname(outAbs) : ctx.dir);
 
   const syncPolicy = loadProjectSyncPolicy(ctx.dir);
-  const stageContext = inferEpisodeAndChapterContext({ scriptText, epHint: scriptRel });
+  const stageContext = enrichStageContextFromNovelLineSpan(
+    ctx.dir,
+    scriptText,
+    inferEpisodeAndChapterContext({ scriptText, epHint: scriptRel }),
+  );
   const parsed = parseScriptForDirector(scriptText, syncPolicy);
   const assets = scanProjectDirectorAssets(ctx.dir, parsed.speakers, r.工作区 || null, stageContext);
-  const stateBundle = loadAdoptedStateLedger(ctx, { allowLegacyCompact: true });
-  const prevStateResolved = resolvePrevEpisodeFromLedger(stateBundle, {
-    prevEpHint: r.上集 ?? null,
-    currentEpNum: stageContext.epNum,
-    minCh: stageContext.minCh,
-  });
-  const prevState = prevStateResolved.matchedRow ? prevStateResolved.matchedRow.raw.trim() : null;
-  const prevStateLabel = prevStateResolved.targetHint || r.上集 || '';
+  let prevState = null;
+  let prevStateLabel = r.上集 || '';
+  let prevStateSource = 'STATE';
+  if (r.上集剧本) {
+    const prevScript = 提取上集剧本末态(ctx.dir, r.上集剧本);
+    prevState = prevScript.markdown.replace(/\s*\n+\s*/gu, ' ； ');
+    prevStateLabel = r.上集 || prevScript.title;
+    prevStateSource = `${prevScript.rel}（并行只读集末状态）`;
+  } else {
+    const stateBundle = loadAdoptedStateLedger(ctx, { allowLegacyCompact: true });
+    const prevStateResolved = resolvePrevEpisodeFromLedger(stateBundle, {
+      prevEpHint: r.上集 ?? null,
+      currentEpNum: stageContext.epNum,
+      minCh: stageContext.minCh,
+    });
+    prevState = prevStateResolved.matchedRow ? prevStateResolved.matchedRow.raw.trim() : null;
+    prevStateLabel = prevStateResolved.targetHint || r.上集 || '';
+    prevStateSource = prevStateResolved.entry?.name || 'STATE';
+  }
   const allRecommendedCards = [...new Set(parsed.scenes.flatMap(sc => sc.recommendedCards || []))];
 
   const primaryCard = allRecommendedCards.find(c => c !== '卡51') || allRecommendedCards[0];
   const spPol = parsed.speechPolicy;
   const useContentRouting = syncPolicy.enableOiiOii !== false && isHappyWanOiioiiPolicy(syncPolicy);
+  const debutBadges = assets.speakerReadiness
+    .filter(sr => sr.isEpisodeDebut && sr.suggestedCharBadge)
+    .map(sr => sr.suggestedCharBadge);
+  const yanyiScenes = parsed.scenes.filter(sc => sc.hasYanYiWindow);
   const lines = [
     `# ${ctx.id} 导演案头备镜包｜${parsed.title}`,
     '',
@@ -356,10 +496,12 @@ export function 生成导演备镜包(ctx, r = {}) {
     `- **场次与体量**：共 **${parsed.totals.sceneCount}** 场 ｜ 正场有声台词 **${parsed.totals.dialogueCount}** 句 / **${parsed.totals.spokenChars}** 纯汉字 ｜ 有声公播弹幕 **${parsed.totals.voicedDanmakuCount}** 句 / **${parsed.totals.voicedDanmakuChars}** 纯汉字 ｜ 默演标记累计 **${parsed.totals.silentActionSec}s**`,
     `- **硬时长容量预估**：说话最低净窗 **${parsed.totals.minSpeechSec}s**（按策略常态中值 ${spPol.normalCps} 字/秒）＋ 默演与呼吸余量 ➔ 建议总成片落位 **${parsed.totals.estEpisodeSecRange[0]}–${parsed.totals.estEpisodeSecRange[1]}s**`,
     `- **本地资产扫描**：工作区 \`${assets.workspaceRel || '未发现 Toonflow 工作区'}\`（图 ${assets.totalImages}［空景 ${assets.bgAssetCount} / 道具怪物 ${assets.propAssetCount} / 关键帧 ${assets.kfAssetCount}］ / 音 ${assets.totalAudios} / UI ${assets.totalUiAssets} / 既有回片 ${assets.reusableVideoCount}）｜待补资产角色 **${assets.speakerReadiness.filter(s => !s.ready).length}** 位`,
+    ...(debutBadges.length > 0 ? [`- **🏷️ 本集新登场首秀人物铭牌（后期 \`char_badge\` 必挂）**：${debutBadges.map(b => `\`${b.name}｜${b.role}\``).join('、')}`] : []),
+    ...(yanyiScenes.length > 0 ? [`- **💡 颜艺×有声弹幕黄金咬合位**：${yanyiScenes.map(sc => `场 ${sc.index}`).join('、')} 含颜艺/反差喜剧高光（走无遮挡「重眨眼+抿唇清嗓/呼白气」收放自如弹性回正，破功 \`+0.3s\` 切入 \`8–16\` 字活人反差有声弹幕托平收功）`] : []),
     ...(primaryCard ? [`- **外置知识卡按需路由**：推荐 \`--挑卡 ${primaryCard.slice(1)}\`（已调取：${pickedKb.picked.length ? pickedKb.picked.join('、') : '未显式传入'}）`] : []),
     ...(parsed.totals.breathExceededCount > 0 ? [`- **⚠️ 气口预警**：剧本含 **${parsed.totals.breathExceededCount}** 句超气口长句（画内 >${spPol.onCamMaxChars} 字或画外/OS >${spPol.offCamMaxChars} 字），拆镜时须留气口或拆子拍防爆窗`] : []),
     ...(parsed.danmakuIntrusionLines.length > 0 ? [`- **⚠️ 弹幕格式纠偏**：检测到 **${parsed.danmakuIntrusionLines.length}** 句公播弹幕角色误写进正场对白（已自动隔离至第四节弹幕清单，请挪回剧本 \`> **后期公播弹幕层**\` 块）`] : []),
-    ...(prevState ? [`- **上集 STATE 结余（${prevStateLabel}｜来源：\`${prevStateResolved.entry?.name || 'STATE'}\`）**：${prevState}`] : []),
+    ...(prevState ? [`- **上集 STATE 结余（${prevStateLabel}｜来源：\`${prevStateSource}\`）**：${prevState}`] : []),
     '',
     '---',
     '',
@@ -399,8 +541,14 @@ export function 生成导演备镜包(ctx, r = {}) {
   if (assets.speakerReadiness.length) {
     lines.push('| 说话人 | 台词量 | 声域 | 角色卡 | 视觉安全参考 | 音色样音（≤15.0s） | 就绪状态 |', '| :--- | :---: | :--- | :--- | :--- | :--- | :--- |');
     for (const sr of assets.speakerReadiness) {
+      const visSummary = sr.faceRef
+        ? `${sr.faceRef}${sr.bodyRef && sr.bodyRef !== sr.faceRef ? ` + ${sr.bodyRef}` : ''} (共${sr.visualCount}张)`
+        : '—';
+      const debutTag = sr.isEpisodeDebut && sr.suggestedCharBadge
+        ? ` ｜ 🏷️首秀挂牌「${sr.suggestedCharBadge.name}·${sr.suggestedCharBadge.role}」`
+        : '';
       lines.push(
-        `| ${sr.speaker} | ${sr.lines}句/${sr.chars}字 | ${sr.categories.join('/')} | ${sr.roleCard || '—'} | ${sr.faceRef ? `${sr.faceRef} (共${sr.visualCount}张)` : '—'} | ${sr.audioRef || '—'} | ${sr.ready ? '✅ 就绪' : `⚠️ ${sr.gaps.join('；')}`} |`,
+        `| ${sr.speaker} | ${sr.lines}句/${sr.chars}字 | ${sr.categories.join('/')} | ${sr.roleCard || '—'} | ${visSummary} | ${sr.audioRef || '—'} | ${sr.ready ? '✅ 就绪' : `⚠️ ${sr.gaps.join('；')}`}${debutTag} |`,
       );
     }
   } else {
@@ -419,7 +567,19 @@ export function 生成导演备镜包(ctx, r = {}) {
 
   lines.push(
     '',
-    '## 六、导演案头待填骨架（动笔写词前先填完）',
+    '## 六、导演案头待填骨架（动笔写提示词正文前必先锁死，对齐唯一正式《导演分镜与调度表》）',
+    '',
+    '### 6.0 分镜焦点与取舍表（唯一正式表：先锁长短合并 15–20 镜与实看库存原图参考，再写正文防返工）',
+    '| 段号 | 场次·轨别 | 观众看谁 | 必须看见什么变化 | 交给下一镜什么 | 机位·声源·参考取舍 | 分端与时长 |',
+    '| :-: | :-: | :--- | :--- | :--- | :--- | :--- |',
+    ...parsed.scenes.map(sc => {
+      const planLabel = sc.hardSplitPoints.length === 0
+        ? `✨ 优先合拍 12–25s 长镜（${sc.longShotFit[0] || '常规连戏'}）`
+        : (sc.longShotFit.length > 0
+          ? `主体合拍 12–25s + 仅拆[${sc.hardSplitPoints.join('、')}]`
+          : `局部拆短[${sc.hardSplitPoints.join('、')}]`);
+      return `| \`S${String(sc.index).padStart(2, '0')}\` | 场 ${sc.index} · ${sc.suggestedTrack.startsWith('B') ? 'B' : 'A'} | 待填 | 待填 | 待填 | 待核实图（露脸同挂脸特+打码全身，道具母版必实查） | ${planLabel} · \`${sc.estRangeSec[0]}–${sc.estRangeSec[1]}s\` |`;
+    }),
     '',
     '### 6.1 单集视觉弧线与色彩脚本（4–6 段，确立唯一主峰）',
     '| 场次 / 色段 | 视觉强度 | 主色 → 辅色 | 物理光源与光比 | 换段触发动作 |',
@@ -478,6 +638,8 @@ export function 生成导演备镜包(ctx, r = {}) {
       建议时长区间秒: sc.estRangeSec,
       片内直出: sc.directIo,
       拆短红线: sc.redlines,
+      长视频合拍范式: sc.longShotFit,
+      真拆短点: sc.hardSplitPoints,
       推荐挑卡: sc.recommendedCards,
     })),
     输出文件: outRel,

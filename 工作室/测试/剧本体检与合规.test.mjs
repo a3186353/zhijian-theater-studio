@@ -206,6 +206,7 @@ test('弹幕体检与独狼主角 OS 阈值：加粗/混合/自由格式弹幕�
   const syncPolicy = {
     hasPublicLivestreamShell: true,
     soloProtagonistSpeakers: ['田啸'],
+    studioCommentatorSpeakers: ['高菁菁', '韩专家'],
     blindReviewRedactions: {
       privateSystemLeakTerms: ['温馨提示系统', '系统积分'],
       rawSensitiveOriginTerms: ['东瀛'],
@@ -249,4 +250,100 @@ test('弹幕体检与独狼主角 OS 阈值：加粗/混合/自由格式弹幕�
 
   assert.ok(auditScreenplayQuality(soloScript, { syncPolicy: {} }).警告.some(w => w.includes('[高比例报幕OS预警]')));
   assert.ok(!auditScreenplayQuality(soloScript, { syncPolicy }).警告.some(w => w.includes('[高比例报幕OS预警]')));
+
+  const montageLeakScript = [
+    '# 第 7 集《蒙太奇防泄气与防复读体检》',
+    '## 场 1｜深山雾林 × 演播室 · 午后',
+    '巨蟒昂首扑近，田啸闪身躲在树后握刀屏息。',
+    '**高菁菁〔开口〕**　得亏田啸机灵，提前躲树后头了！',
+    '纯蓝巨鹰双爪抓起巨蟒拔地腾空，苍穹砸下死亡通告！',
+    '## 场 2｜深山熊洞 × 演播室 · 夜',
+    '田啸闻到洞里浓烈兽味，拿大火堵着洞门只留一人宽缝。',
+    '演播室内气氛紧绷。',
+    '**高菁菁〔开口〕**　拿大火堵着洞门，洞里留着浓烈兽味！',
+    '## 集末状态',
+    '- 双熊狂追断章！',
+  ].join('\n');
+  const montageAudit = auditScreenplayQuality(montageLeakScript, { syncPolicy });
+  assert.ok(montageAudit.警告.some(w => w.includes('[场外提前报平安泄气]')), montageAudit.警告.join('\n'));
+  assert.ok(montageAudit.警告.some(w => w.includes('[演播室复读已知动作]')), montageAudit.警告.join('\n'));
+
+  // 零单剧配置通用头衔同样生效；演播室无地点词动作不串台污染现场池；落定后播他国死讯不误报提前泄气
+  const cleanStudioScript = [
+    '# 第 8 集《演播室无串台与落定死讯零误报》',
+    '## 场 1｜异星雪林 × 演播室 · 午后',
+    '巨鹰抓着巨蟒飞远消失在天际，林间重归死寂。',
+    '演播室里灯光微亮。',
+    '解说嘉宾推了推黑框眼镜，把手里的铅笔搁在桌面。',
+    '**女主持〔开口〕**　还好刚才提前躲进树洞避开了，咱们总算安全了！',
+    '**女主持〔开口〕**　你看嘉宾连黑框眼镜都推歪了，铅笔也搁在桌面上了。',
+    '**宇宙意志〔画外〕**　通告：南亚区选手试炼死亡，寿命减半！',
+    '## 集末状态',
+    '- 继续前行。',
+  ].join('\n');
+  const cleanStudioAudit = auditScreenplayQuality(cleanStudioScript, { syncPolicy: {} });
+  assert.ok(!cleanStudioAudit.警告.some(w => w.includes('[演播室复读已知动作]')), cleanStudioAudit.警告.join('\n'));
+  assert.ok(!cleanStudioAudit.警告.some(w => w.includes('[场外提前报平安泄气]')), cleanStudioAudit.警告.join('\n'));
+});
+
+test('剧本体检自动预警公播泄露私域精确数值与同场多条有声弹幕连播净窗偏紧', () => {
+  const leakScript = [
+    '# 第 11 集《私域精确数值与弹幕连播净窗》',
+    '## 场 1｜雪林 × 演播室 · 午后',
+    '田啸目光扫过私域扫描卡，屏上跳出净重 1700kg。',
+    '**系统提示音〔画外〕**　扫描完成，目标净重 1700kg，价值 850 积分。',
+    '[动作默演 3.5 秒] 演播室大屏拉近巨兽轮廓。',
+    '**专家〔开口〕**　天哪，这头巨兽居然足有 1700kg，简直不可思议！',
+    '**主持〔开口〕**　这重量起码有 1700 公斤吧，看着太吓人了！',
+    '> **后期公播弹幕层**：',
+    '> - 有声：网友甲「这玩意净重一千七百公斤也太离谱了吧！」',
+    '> - 有声：网友乙「赶紧拖回去炖肉够全村吃整整一年！」',
+    '## 集末状态',
+    '- 积分：850 分。',
+  ].join('\n');
+
+  const rep = auditScreenplayQuality(leakScript, { syncPolicy: { soloProtagonistSpeakers: ['田啸'] } });
+  // 专家带“足有”估算前缀免误报？注意“足有”在 APPROX_PREFIX_RE 内，而网友甲不带估算前缀必触发；下面再测无估算词专家
+  assert.ok(rep.警告.some(w => w.includes('[公播疑似泄露私域精确数值]') && w.includes('一千七百公斤')), rep.警告.join('\n'));
+  assert.ok(rep.警告.some(w => w.includes('[有声弹幕连播净窗偏紧]')), rep.警告.join('\n'));
+
+  const directExpertLeak = leakScript.replace('足有 1700kg', '精准重达 1700kg').replace('[动作默演 3.5 秒]', '[动作默演 7.0 秒]');
+  const rep2 = auditScreenplayQuality(directExpertLeak, { syncPolicy: { soloProtagonistSpeakers: ['田啸'] } });
+  assert.ok(rep2.警告.some(w => w.includes('[公播疑似泄露私域精确数值]') && w.includes('专家')), rep2.警告.join('\n'));
+  assert.ok(!rep2.警告.some(w => w.includes('[有声弹幕连播净窗偏紧]')), rep2.警告.join('\n'));
+
+  // 真实剧本系统台词常用纯中文数字（如“三百一十千克”）：公播报“310kg”或口语“三百一公斤”均应命中，而整百圆数“一百米”与文末剪辑空窗组标题不误报
+  const zhPrivateScript = [
+    '# 第 12 集《纯中文私域数值互通检测》',
+    '## 场 1｜大湖 × 演播室 · 午后',
+    '百米外大湖水花炸起 [动作默演约 2.5s]。',
+    '**系统小向导〔画外〕**　中级风翼鹰，三百一十千克，距离一百米。',
+    '**专家〔开口〕**　大湖离岸边一百米，这头巨鹰重达三百一公斤！',
+    '## 后期公播弹幕层',
+    '- **场 1 · 风翼鹰三百一十千克破水公播空窗（约 3.0s）**：',
+    '  - 无声滚动：网友丙「这水花太猛了！」',
+    '## 集末状态',
+    '- 撤回木屋。',
+  ].join('\n');
+  const rep3 = auditScreenplayQuality(zhPrivateScript, { syncPolicy: { soloProtagonistSpeakers: ['田啸'] } });
+  const leakWarns3 = rep3.警告.filter(w => w.includes('[公播疑似泄露私域精确数值]'));
+  assert.equal(leakWarns3.length, 1, leakWarns3.join('\n'));
+  assert.match(leakWarns3[0], /专家.*三百一公斤/u);
+});
+
+test('有声弹幕文案质量体检：拦截 >20 字朗读腔长句与外网刻板口头禅机械复读', () => {
+  const dmQualityScript = [
+    '# 第 10 集《弹幕口语感测试》',
+    '## 场 1｜异星密林 · 白昼',
+    '田啸脚下风火轮狂飙把青岩巨蜥甩在身后吃灰 [动作默演约 6.0s]。',
+    '> **后期公播弹幕层**：',
+    '> - 有声：龙国网友「这波操作真是太不可思议了简直让人叹为观止完全超出了人类极限啊」',
+    '> - 有声：樱花网友「纳尼？这怎么可能跑得这么快！」',
+    '> - 有声：泡菜网友「哎一古思密达，我们选手还在树上发抖呢！」',
+    '## 集末状态',
+    '- 甩脱巨蜥。',
+  ].join('\n');
+  const rep = auditScreenplayQuality(dmQualityScript);
+  assert.ok(rep.警告.some(w => w.includes('[有声弹幕过长易出朗读腔]')), rep.警告.join('\n'));
+  assert.ok(rep.警告.some(w => w.includes('[外网弹幕口头禅机械复读]')), rep.警告.join('\n'));
 });

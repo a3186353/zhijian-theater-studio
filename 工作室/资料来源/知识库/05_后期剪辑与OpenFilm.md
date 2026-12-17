@@ -14,8 +14,8 @@
 
 ### 卡 57｜film.html 安全改写
 
-锁轨保留原文、顺序及依赖，旁路只收新增事件。以片段 ID 继承 overrides、disabled 和桌面手改样式。副时间线和手工资产参与引用保护。页面 frame(t) 由时间决定，避免随机数与 requestAnimationFrame。受控动画只写 translate、scale 或 rotate。
+锁轨保留原文、顺序及依赖，旁路只收新增事件。以片段 ID 继承 overrides、disabled 和桌面手改样式；timeline.json 未变时升级重编译同步保留桌面手调起点、裁点、速度与音量。副时间线和手工资产参与引用保护。页面 frame(t) 由时间决定，避免随机数与 requestAnimationFrame。受控动画只写 translate、scale 或 rotate。
 
 ### 卡 58｜出片前 look 与响度闸门
 
-预检用锁版 OpenFilm 0.5.5 执行 openfilm film look --loudness=-14。编码后分别核双母版异常帧、帧数、-14.0 ± 1.5 LUFS 与 ≤ -1.0 dBTP。故障帧豁免须限定原因和实际帧窗。技术闸门与盲审都要绑定双母版 SHA-256，验完再更新交付组。
+剪完先跑「后期 送审台」推工作台待主创满意，再带 --工作台已确认 正式渲染（仅对 720p 低分片段超分）。预检用锁版 OpenFilm 0.5.5 执行 openfilm film look --loudness=-14。编码后分别核双母版异常帧、帧数、-14.0 ± 1.5 LUFS 与 ≤ -1.0 dBTP。故障帧豁免须限定原因和实际帧窗。技术闸门与盲审都要绑定双母版 SHA-256，验完再更新交付组。

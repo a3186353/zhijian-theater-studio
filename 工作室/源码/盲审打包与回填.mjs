@@ -1,5 +1,5 @@
 import { MAX_WEB_ATTACHMENTS_PER_BATCH, MAX_WEB_SINGLE_FILE_BYTES, MAX_WEB_VIDEO_SECONDS_PER_BATCH } from './红队网页桥/附件预算.mjs';
-import { auditReviewReply, auditSceneChange, isEndStateTag } from './红队网页桥/回执核验.mjs';
+import { auditReviewReply, auditSceneChange, isDanmakuFooterTag, isEndStateTag } from './红队网页桥/回执核验.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -18,6 +18,7 @@ import {
   arabicNumberToChineseReading,
   classifyScreenplayDanmakuQuoteLine,
   countPureSpokenChars,
+  DANMAKU_H2_RE,
   FOOTER_H2_RE,
   SOURCE_MAP_H2_RE,
   EXCLUDED_BLIND_FOOTER_H2_RE,
@@ -461,7 +462,67 @@ function parseChapterMarkdown(fileAbs) {
   return { meta, rawLines, bodyLines, bodyStartFileLine };
 }
 
-function parseLineRangeSpecs(scriptText, explicitSpec) {
+function readChapterLineBounds(chAbs) {
+  const fd = fs.openSync(chAbs, 'r');
+  let head = '';
+  try {
+    const buf = Buffer.alloc(4096);
+    const n = fs.readSync(fd, buf, 0, buf.length, 0);
+    head = buf.subarray(0, n).toString('utf8').replace(/\r\n?/gu, '\n');
+  } finally {
+    fs.closeSync(fd);
+  }
+  const markerIdx = head.indexOf('<!-- ORIGINAL_BODY_START -->');
+  const headerText = markerIdx >= 0 ? head.slice(0, markerIdx) : head;
+  let startLine = null;
+  let endLine = null;
+  for (const line of headerText.split('\n')) {
+    const m = line.match(/^(start_line|end_line)\s*:\s*(\d+)\s*$/u);
+    if (!m) continue;
+    if (m[1] === 'start_line') startLine = Number(m[2]);
+    if (m[1] === 'end_line') endLine = Number(m[2]);
+  }
+  if (Number.isSafeInteger(startLine) && Number.isSafeInteger(endLine) && endLine >= startLine) {
+    return { startLine, endLine };
+  }
+  const parsed = parseChapterMarkdown(chAbs);
+  const gStart = Number(parsed.meta.start_line ?? 1);
+  const gEnd = Number(parsed.meta.end_line ?? (gStart + parsed.bodyLines.length - 1));
+  return { startLine: gStart, endLine: gEnd };
+}
+
+function resolveGlobalLineSpecsFromChapters(bodyDir, globalRanges) {
+  if (!bodyDir || !fs.existsSync(bodyDir) || !globalRanges.length) return [];
+  const chapters = [];
+  for (const name of fs.readdirSync(bodyDir)) {
+    const m = name.match(/^Ch0*(\d+)\.md$/iu);
+    if (!m) continue;
+    const chNo = Number(m[1]);
+    try {
+      const bounds = readChapterLineBounds(path.join(bodyDir, name));
+      chapters.push({ chapterNo: chNo, ...bounds });
+    } catch { /* skip unreadable chapter */ }
+  }
+  chapters.sort((a, b) => a.chapterNo - b.chapterNo);
+  const specs = [];
+  const seen = new Set();
+  for (const { reqStart, reqEnd } of globalRanges) {
+    const lo = Math.min(reqStart, reqEnd);
+    const hi = Math.max(reqStart, reqEnd);
+    for (const ch of chapters) {
+      if (ch.endLine < lo || ch.startLine > hi) continue;
+      const s = Math.max(lo, ch.startLine);
+      const e = Math.min(hi, ch.endLine);
+      const key = `${ch.chapterNo}:${s}-${e}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      specs.push({ chapterNo: ch.chapterNo, reqStart: s, reqEnd: e });
+    }
+  }
+  return specs;
+}
+
+function parseLineRangeSpecs(scriptText, explicitSpec, { bodyDir = null } = {}) {
   const specs = [];
   if (explicitSpec && String(explicitSpec).trim()) {
     for (const rawPart of String(explicitSpec).trim().split(/[,，;；]+/u)) {
@@ -469,13 +530,31 @@ function parseLineRangeSpecs(scriptText, explicitSpec) {
       if (!part) continue;
       const bareRange = part.match(/^L?(\d+)\s*[—\-–~至]\s*L?(\d+)$/iu);
       if (bareRange) {
-        const autoSpecs = parseLineRangeSpecs(scriptText, null);
+        const bStart = Number(bareRange[1]);
+        const bEnd = Number(bareRange[2]);
+        const autoSpecs = parseLineRangeSpecs(scriptText, null, { bodyDir });
         if (autoSpecs.length === 1) {
-          specs.push({
-            chapterNo: autoSpecs[0].chapterNo,
-            reqStart: Number(bareRange[1]),
-            reqEnd: Number(bareRange[2]),
-          });
+          const singleCh = autoSpecs[0].chapterNo;
+          const chAbs = bodyDir ? path.join(bodyDir, `Ch${String(singleCh).padStart(3, '0')}.md`) : null;
+          let crossesOutOfSingleChapter = false;
+          if (chAbs && fs.existsSync(chAbs)) {
+            try {
+              const bounds = readChapterLineBounds(chAbs);
+              if (bStart >= bounds.startLine && bEnd > bounds.endLine) crossesOutOfSingleChapter = true;
+            } catch { /* fallback to single chapter */ }
+          }
+          if (!crossesOutOfSingleChapter) {
+            specs.push({ chapterNo: singleCh, reqStart: bStart, reqEnd: bEnd });
+            continue;
+          }
+        }
+        const mapped = resolveGlobalLineSpecsFromChapters(bodyDir, [{ reqStart: bStart, reqEnd: bEnd }]);
+        if (mapped.length > 0) {
+          specs.push(...mapped);
+          continue;
+        }
+        if (autoSpecs.length === 1) {
+          specs.push({ chapterNo: autoSpecs[0].chapterNo, reqStart: bStart, reqEnd: bEnd });
           continue;
         }
       }
@@ -516,7 +595,26 @@ function parseLineRangeSpecs(scriptText, explicitSpec) {
   }
   if (specs.length > 0) return specs;
 
-  // 模式 2：纯提及 Ch004.md 或 原著第 4–5 章 / 第十五—十六章
+  // 模式 2：题头声明原著起止行号（如「> 原著起止行号：L2292–L2577」，含与纯章号分行书写时优先按精确行号切片防整章剧透）
+  const globalRanges = [];
+  for (const line of headUnlinked.split('\n')) {
+    const hm = line.match(/(?:原著(?:(?:章段|对应|范围|区间)?(?:起止)?行号?)|起止行号)\s*[：:=]\s*([^\n]+)/u);
+    if (!hm) continue;
+    const lineField = hm[1].split(/[｜|;；]/u)[0];
+    for (const rm of lineField.matchAll(/L?(\d+)\s*[—\-–~～至]\s*L?(\d+)(?!\s*(?:s|秒)\b)/giu)) {
+      const s = Number(rm[1]);
+      const e = Number(rm[2]);
+      if (Number.isSafeInteger(s) && Number.isSafeInteger(e) && s >= 1 && e >= s) {
+        globalRanges.push({ reqStart: s, reqEnd: e });
+      }
+    }
+  }
+  if (globalRanges.length > 0 && bodyDir) {
+    const mapped = resolveGlobalLineSpecsFromChapters(bodyDir, globalRanges);
+    if (mapped.length > 0) return mapped;
+  }
+
+  // 模式 3：纯提及 Ch004.md 或 原著第 4–5 章 / 第十五—十六章（无精确行号时整章兜底）
   for (const m of headText.matchAll(/Ch0*(\d+)\.md/giu)) {
     pushSpec(Number(m[1]), null, null);
   }
@@ -554,14 +652,14 @@ export function sanitizeNovelSliceText(text, worldPairs = [], extraReplacements 
  * 精确截取本集对应的原著原文切片（严格按章号与起止行号，自动内存脱敏，末尾触及章尾时附带下章开头跨章钩子核对区）。
  */
 export function extractOriginalSlices(projectDir, scriptText, explicitLineSpec = null, sanitizationPairs = [], extraReplacements = []) {
-  const specs = parseLineRangeSpecs(scriptText, explicitLineSpec);
+  const bodyDir = path.join(projectDir, '制作资料', '原著分章', '正文');
+  const specs = parseLineRangeSpecs(scriptText, explicitLineSpec, { bodyDir });
   const warnings = [];
   if (!specs.length) {
     warnings.push('未能从剧本头部自动识别原著章号/行号，已跳过原著切片（可通过 --行号 显式指定，如 4:550-733,5:734-937）。');
     return { specs: [], slices: [], totalChars: 0, warnings };
   }
 
-  const bodyDir = path.join(projectDir, '制作资料', '原著分章', '正文');
   const slices = [];
   let totalChars = 0;
   let lastMatchedMeta = null;
@@ -1079,8 +1177,8 @@ export function 导出剧本盲审包(ctx, r = {}) {
       '',
       '> 请以从未看过原著的普通观众视角直接盲读正文，优先回答 5 个硬问题：',
       '> 1. 前 5 秒有没有一眼看懂「什么变了、谁马上要付代价」？',
-      '> 2. 哪一拍让你想划走或觉得拖沓？',
-      '> 3. 哪处因果跳步或人物动机突兀？',
+      '> 2. 哪一拍让你想划走，或演播室/场外切入把刚拉紧的危机泄了气、干坐重复刚演过的事？',
+      '> 3. 删简过渡后，主角换地图/行动的目标死线是否清晰、有无因果跳步？',
       '> 4. 遮住说话人名字，不同角色的语气能否区分开（有没有全员电报腔/AI 嘴替）？',
       '> 5. 结尾有没有让你立刻想点下一集？',
       '',
@@ -1338,9 +1436,15 @@ export function applyTolerantSearchReplace(sourceLF, searchLF, replaceLF, contex
 function resolveScriptPatchTargetSpan(scriptLF, sceneTag, syncPolicy = {}) {
   const parsed = parseScreenplayMarkdown(scriptLF, { syncPolicy });
   const cleanTag = String(sceneTag || '').trim();
-  if (isEndStateTag(cleanTag)) {
+  if (isEndStateTag(cleanTag) || isDanmakuFooterTag(cleanTag)) {
+    const isDanmaku = !isEndStateTag(cleanTag);
     const lines = scriptLF.split('\n');
-    const idx = lines.findIndex(l => /^##\s+(?:[一二三四五六七八九十\d]+[、.．]\s*)?集末状态/u.test(l.trim()));
+    const idx = lines.findIndex(l => {
+      const t = l.trim();
+      if (!/^##\s+/u.test(t)) return false;
+      const title = t.replace(/^##\s+/u, '').trim();
+      return isDanmaku ? DANMAKU_H2_RE.test(title) : /^(?:[一二三四五六七八九十\d]+[、.．]\s*)?集末状态/u.test(title);
+    });
     if (idx === -1) throw Error(`找不到目标区块 "${cleanTag}"`);
     let endIdx = lines.length;
     for (let i = idx + 1; i < lines.length; i++) {
@@ -1349,7 +1453,7 @@ function resolveScriptPatchTargetSpan(scriptLF, sceneTag, syncPolicy = {}) {
         break;
       }
     }
-    return { kind: 'end_state', startLineNo: idx + 1, endLineNo: endIdx };
+    return { kind: isDanmaku ? 'danmaku_footer' : 'end_state', startLineNo: idx + 1, endLineNo: endIdx };
   }
   const targetScene = resolveCanonicalSceneTarget(parsed.scenes, cleanTag);
   return { kind: 'scene', scene: targetScene, startLineNo: targetScene.startLineNo, endLineNo: targetScene.endLineNo };
@@ -1357,15 +1461,23 @@ function resolveScriptPatchTargetSpan(scriptLF, sceneTag, syncPolicy = {}) {
 
 function replaceScriptSceneBlock(scriptLF, sceneName, newSceneContent, syncPolicy = {}) {
   const lines = scriptLF.split('\n');
-  const parsed = parseScreenplayMarkdown(scriptLF, { syncPolicy });
-  const targetScene = resolveCanonicalSceneTarget(parsed.scenes, sceneName);
-  const startIdx = targetScene.startLineNo - 1;
+  const isFooterTarget = isEndStateTag(sceneName) || isDanmakuFooterTag(sceneName);
+  let startIdx;
   let endIdx = lines.length;
-  for (let i = startIdx + 1; i < lines.length; i++) {
-    const t = lines[i].trim();
-    if (/^##\s+/u.test(t) || H3_SCENE_RE.test(t)) {
-      endIdx = i;
-      break;
+  if (isFooterTarget) {
+    const span = resolveScriptPatchTargetSpan(scriptLF, sceneName, syncPolicy);
+    startIdx = span.startLineNo - 1;
+    endIdx = span.endLineNo;
+  } else {
+    const parsed = parseScreenplayMarkdown(scriptLF, { syncPolicy });
+    const targetScene = resolveCanonicalSceneTarget(parsed.scenes, sceneName);
+    startIdx = targetScene.startLineNo - 1;
+    for (let i = startIdx + 1; i < lines.length; i++) {
+      const t = lines[i].trim();
+      if (/^##\s+/u.test(t) || H3_SCENE_RE.test(t)) {
+        endIdx = i;
+        break;
+      }
     }
   }
 
@@ -1467,6 +1579,10 @@ function validateScriptPatchSafety(origLF, nextLF, appliedDiffs, redactions = {}
   const endStateRe = /^##\s+(?:[一二三四五六七八九十\d]+[、.．]\s*)?集末状态/mu;
   if (endStateRe.test(origLF) && !endStateRe.test(nextLF)) {
     errors.push('结构破坏拦截：回填后丢失了「## 集末状态、数值与道具结余」章节。');
+  }
+  const hasDanmakuH2 = lf => lf.split('\n').some(l => /^##\s+/u.test(l.trim()) && isDanmakuFooterTag(l));
+  if (hasDanmakuH2(origLF) && !hasDanmakuH2(nextLF)) {
+    errors.push('结构破坏拦截：回填后丢失了「## 后期公播弹幕层」章节。');
   }
   if (SOURCE_MAP_H2_RE.test(origLF) && !SOURCE_MAP_H2_RE.test(nextLF)) {
     errors.push('结构破坏拦截：回填后丢失了「## 原著逐段对照与删改清单」章节。');

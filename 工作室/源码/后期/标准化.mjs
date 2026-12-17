@@ -85,7 +85,7 @@ export function buildColorConversionFilter(probe) {
  * 统一判定是否为原生真 1080p 或软假 1080p（须同时满足 1080p 分辨率门限 + 非原生高画质引擎 + 低码率启发式，杜绝误标 720p 原片）。
  */
 export function detectFake1080p(probe, srcPath = '') {
-  const isNativeTrue1080p = /(?:^|[\\/._-])(?:magi[-_]?2?|veo[-_]?3?)(?:[\\/._-]|$)|magi(?![cgn])|veo/iu.test(String(srcPath || ''));
+  const isNativeTrue1080p = /(?:^|[\\/._-])(?:magi[-_]?2?|veo[-_]?3?|happywan(?:[-_]?prime)?)(?:[\\/._-]|$)|magi(?![cgn])|veo|happywan/iu.test(String(srcPath || ''));
   const maxDim = Math.max(Number(probe?.width || 0), Number(probe?.height || 0));
   const minDim = Math.min(Number(probe?.width || 0), Number(probe?.height || 0));
   const is1080pDim = maxDim >= 1900 && minDim >= 1060;
@@ -282,7 +282,11 @@ async function normalizeSingleVideo({
     });
     if (reused) {
       if (Boolean(reused.muted) === Boolean(v.muted)) {
-        return { skipped: true, processed: false, didTopaz: false, cacheKey: reused.cacheKey, entry: reused };
+        return {
+          skipped: true, processed: false, didTopaz: false,
+          isLowRes, srcDims: `${probe.width}x${probe.height}`,
+          cacheKey: reused.cacheKey, entry: reused,
+        };
       }
       reusableTopazMutedDiff = reused;
     }
@@ -312,7 +316,11 @@ async function normalizeSingleVideo({
   const cacheKey = SHA(JSON.stringify(keyPayload)).slice(0, 24);
   const existing = manifest.entries[cacheKey];
   if (hasUsableCache(projDir, existing)) {
-    return { skipped: true, processed: false, didTopaz: false, cacheKey, entry: existing };
+    return {
+      skipped: true, processed: false, didTopaz: false,
+      isLowRes, srcDims: `${probe.width}x${probe.height}`,
+      cacheKey, entry: existing,
+    };
   }
 
   const outRel = `.pipeline-cache/media/v_${cacheKey}.mp4`;
@@ -389,7 +397,11 @@ async function normalizeSingleVideo({
       upscaledFrom: reusableTopazMutedDiff.upscaledFrom ?? null,
     };
     manifest.entries[cacheKey] = entry;
-    return { skipped: false, processed: true, didTopaz: false, cacheKey, entry };
+    return {
+      skipped: false, processed: true, didTopaz: false,
+      isLowRes, srcDims: `${probe.width}x${probe.height}`,
+      cacheKey, entry,
+    };
   }
 
   let sourceForNorm = srcAbs;
@@ -578,7 +590,11 @@ async function normalizeSingleVideo({
     upscaledFrom: usedTopaz ? `${probe.width}x${probe.height}${shouldForceUpscale ? '(soft->2/3)' : ''}` : null,
   };
   manifest.entries[cacheKey] = entry;
-  return { skipped: false, processed: true, didTopaz: usedTopaz, cacheKey, entry };
+  return {
+    skipped: false, processed: true, didTopaz: usedTopaz,
+    isLowRes, srcDims: `${probe.width}x${probe.height}`,
+    cacheKey, entry,
+  };
 }
 
 async function normalizeSingleAudio({ projDir, manifest, item, role, bins }) {
@@ -723,6 +739,7 @@ async function normalizeProjectMedia(ctx, req, projDir) {
     音频跳过数: 0,
     缺失文件数: 0,
     超分片段数: 0,
+    低分720p片段: [],
   };
   const resolvedRefs = { videos: {}, audios: {}, cutaways: {} };
 
@@ -748,6 +765,9 @@ async function normalizeProjectMedia(ctx, req, projDir) {
         if (res.processed) {
           stats.视频处理数++;
           if (res.didTopaz) stats.超分片段数++;
+        }
+        if (res.isLowRes) {
+          stats.低分720p片段.push(`${shot.id} (${res.srcDims})`);
         }
         resolvedRefs.videos[shot.id] = res.entry;
       }
@@ -800,6 +820,9 @@ async function normalizeProjectMedia(ctx, req, projDir) {
       if (res.processed) {
         stats.视频处理数++;
         if (res.didTopaz) stats.超分片段数++;
+      }
+      if (res.isLowRes) {
+        stats.低分720p片段.push(`${cwKey} (${res.srcDims})`);
       }
       resolvedRefs.cutaways[cwKey] = res.entry;
     }

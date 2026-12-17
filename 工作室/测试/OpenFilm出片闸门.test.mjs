@@ -10,6 +10,14 @@ import { applyVerifiedUsableBands, auditUsableBands } from '../源码/后期/可
 import { parseOpenFilmCards, syncOpenFilmProjectSkill, OPENFILM_CARD_SOURCE } from '../源码/后期/工程技能.mjs';
 import { hasPendingPublish, publishRenderBatch, recoverRenderBatch } from '../源码/后期/发布批次.mjs';
 import { auditContextGovernance } from '../源码/上下文审计.mjs';
+import { auditTimelineFilterAndSpeedHazards } from '../源码/OpenFilm体检.mjs';
+import { auditOpenFilmReleaseEvidence } from '../源码/后期/剪辑交接.mjs';
+import { detectFake1080p } from '../源码/后期/标准化.mjs';
+import { resolveMediaBinaries } from '../源码/后期/环境与锁.mjs';
+import { applyOpenFilmRuntimeEdits } from '../源码/后期/原生工程.mjs';
+import { 编译时间线 } from '../源码/后期/编译与分流.mjs';
+import { 送审工作台, verifyWorkbenchApproval, writeWorkbenchHandoff, 渲染时间线 } from '../源码/后期/渲染.mjs';
+import { execFileSync } from 'node:child_process';
 
 const PREAMBLE = 'film  320×180 · 6s · 2 sounds\n♪ mix     -14.1 LUFS integrated · true peak -2.0 dBTP\n';
 const VERIFIED = '✓ 12 frames drawn twice, in two shuffled orders: same t, same picture\n';
@@ -320,4 +328,138 @@ test('知识卡 54–58 自动投影但保留工程手改，正文卡守卫阻�
   fs.writeFileSync(path.join(root, OPENFILM_CARD_SOURCE), '### 卡 54｜超限\n' + '字'.repeat(301));
   assert.throws(() => syncOpenFilmProjectSkill(path.join(root, 'new'), root), /300/);
   assert.ok(auditContextGovernance(root, { includeProjects: false }).issues.some(issue => /301 字符/u.test(issue)));
+});
+
+test('工作台先行门禁、HappyWan 原生1080p白名单、仅720p超分识别、exports误放回执提示与高增益预警', async t => {
+  // 1) HappyWan 原生 1080p 纳入白名单保护
+  const hwProbe = { width: 1920, height: 1080, videoBitRate: 3_000_000 };
+  const hwCheck = detectFake1080p(hwProbe, '02_回片/EP10-S01_happywan_1080p.mp4');
+  assert.equal(hwCheck.isNativeTrue1080p, true);
+  assert.equal(hwCheck.isLikelyFake1080p, false);
+
+  // 2) exports/final_review.json 误放精准提示
+  const misDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openfilm-misplaced-review-'));
+  t.after(() => fs.rmSync(misDir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(misDir, 'exports'), { recursive: true });
+  fs.writeFileSync(path.join(misDir, 'exports', 'final_review.json'), '{}', 'utf8');
+  const misAudit = auditOpenFilmReleaseEvidence({ projDir: misDir, handoff: { status: 'passed', digest: 'x' }, outputs: {} });
+  assert.equal(misAudit.status, 'pending');
+  assert.match(misAudit.errors[0], /误放在 exports\/final_review\.json/u);
+
+  // 3) 高增益削波风险提醒与 gainOk 豁免
+  const gainWarns = auditTimelineFilterAndSpeedHazards({
+    shots: [
+      { id: 'S01', video: { src: 'a.mp4', muted: false, volume: 1.35 } },
+      { id: 'S02', video: { src: 'b.mp4', muted: false, volume: 1.35, gainOk: true } },
+    ],
+    audioTracks: { sfx: [{ id: 'hit', src: 'hit.wav', volume: 1.4 }] },
+  });
+  assert.ok(gainWarns.some(w => w.includes('[高增益削波风险提醒]') && w.includes('S01')), gainWarns.join('\n'));
+  assert.ok(!gainWarns.some(w => w.includes('S02')), gainWarns.join('\n'));
+  assert.ok(gainWarns.some(w => w.includes('[高增益削波风险提醒]') && w.includes('hit')), gainWarns.join('\n'));
+
+  // 4) 送审工作台（1080p 零超分 vs 混入 720p 仅标出低分片段）与 master 正式渲染前工作台硬门禁
+  const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'openfilm-workbench-gate-'));
+  t.after(() => fs.rmSync(workRoot, { recursive: true, force: true }));
+  const projDir = path.join(workRoot, '交付', 'OpenFilm工程', 'EP10_工作副本');
+  fs.mkdirSync(path.join(projDir, 'raw_video'), { recursive: true });
+  const bins = resolveMediaBinaries();
+  const makeClip = (outFile, size) => {
+    execFileSync(bins.ffmpeg, [
+      '-y', '-hide_banner', '-loglevel', 'error',
+      '-f', 'lavfi', '-i', `color=c=#223344:s=${size}:r=24:d=1.0`,
+      '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=1.0',
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '128k',
+      outFile,
+    ], { env: bins.env, windowsHide: true });
+  };
+  const clip1080 = path.join(projDir, 'raw_video', 'S01_happywan.mp4');
+  const clip720 = path.join(projDir, 'raw_video', 'S02_seedance720.mp4');
+  makeClip(clip1080, '1920x1080');
+  makeClip(clip720, '1280x720');
+
+  const argvLog = path.join(projDir, 'mock-openfilm-argv.jsonl');
+  const fakeOpenfilm = path.join(workRoot, 'fake-openfilm.mjs');
+  fs.writeFileSync(fakeOpenfilm, [
+    "import fs from 'node:fs';",
+    `fs.appendFileSync(${JSON.stringify(argvLog)}, JSON.stringify(process.argv.slice(2)) + '\\n');`,
+    "console.log('project  ' + (process.argv[3] || ''));",
+    "console.log('Studio   http://127.0.0.1:4747');",
+  ].join('\n'), 'utf8');
+  const mockBins = { ...bins, openfilmCmd: process.execPath, openfilmArgsPrefix: [fakeOpenfilm] };
+  const ctx = { id: 'PJWB01', dir: workRoot };
+
+  // 4a) 全 1080p 集：未送审前拦截 master 渲染 -> 送审台推工作台且明示 0 超分
+  const voWav = path.join(projDir, 'raw_video', 'vo_os1.wav');
+  execFileSync(bins.ffmpeg, [
+    '-y', '-hide_banner', '-loglevel', 'error',
+    '-f', 'lavfi', '-i', 'sine=frequency=440:duration=0.4:sample_rate=48000',
+    '-ac', '2', '-c:a', 'pcm_s16le', voWav,
+  ], { env: bins.env, windowsHide: true });
+  const tlPath = path.join(projDir, 'timeline.json');
+  const tl1080 = {
+    episodeId: 'EP10',
+    title: '全1080p测试',
+    fps: 24,
+    width: 1920,
+    height: 1080,
+    shots: [{ id: 'S01', duration: 1.0, video: { src: 'raw_video/S01_happywan.mp4', in: 0, out: 1.0, muted: true } }],
+    audioTracks: {
+      vo_main: [{ id: 'os_1', src: 'raw_video/vo_os1.wav', at: 0.1, in: 0, out: 0.4, volume: 1.0 }],
+    },
+  };
+  fs.writeFileSync(tlPath, JSON.stringify(tl1080, null, 2), 'utf8');
+
+  const blockedPre = await 渲染时间线(ctx, { 工程: projDir, 档位: 'master', 需工作台确认: true, _bins: mockBins });
+  assert.equal(blockedPre.状态, 'blocked');
+  assert.equal(blockedPre.工作台门禁, 'awaiting_workbench_approval');
+  assert.match(blockedPre.错误[0], /后期 送审台/u);
+
+  const wb1 = await 送审工作台(ctx, { 工程: projDir, _bins: mockBins });
+  assert.equal(wb1.状态, 'ready_for_workbench_review');
+  assert.deepEqual(wb1.待超分720p片段, []);
+  assert.match(wb1.超分策略说明, /无需超分/u);
+  assert.equal(wb1.工作台推送.opened, true);
+  assert.equal(wb1.工作台地址, 'http://127.0.0.1:4747');
+  const openCalls = fs.readFileSync(argvLog, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  assert.deepEqual(openCalls[0], ['open', path.resolve(projDir)]);
+
+  // 4b) 旧版残留 final_review.json 不得在主创确认前绕过门禁；主创在 Studio 手调音轨 at/volume 后升级编译 master 完整保留手改
+  const curSha = 文件摘要(tlPath).sha256;
+  assert.equal(verifyWorkbenchApproval(projDir, { timelineSha256: curSha, confirmed: false }).ok, false);
+  assert.equal(verifyWorkbenchApproval(projDir, { timelineSha256: curSha, confirmed: false, hasFinalReview: true }).ok, false, '未确认前旧回执不得绕过门禁');
+  const filmPath = path.join(projDir, 'film.html');
+  const origHtml = fs.readFileSync(filmPath, 'utf8');
+  const studioEditedHtml = origHtml.replace(
+    /(<audio\b[^>]*\bid="os_1"[^>]*)\bat="0\.100"\s+volume="1"/u,
+    '$1at="0.350" volume="0.75"',
+  );
+  assert.notEqual(studioEditedHtml, origHtml, '应成功模拟 Studio 拖动 OS 起点与音量');
+  fs.writeFileSync(filmPath, studioEditedHtml, 'utf8');
+  assert.equal(verifyWorkbenchApproval(projDir, { timelineSha256: curSha, confirmed: true }).ok, true);
+  assert.equal(verifyWorkbenchApproval(projDir, { timelineSha256: curSha, confirmed: false, hasFinalReview: true }).ok, true, '确认后晋级阶段可免复传开关');
+  await 编译时间线(ctx, { 工程: projDir, 档位: 'preview', 跳过体检: true, _bins: mockBins });
+  const masterPlan = JSON.parse(fs.readFileSync(path.join(projDir, '.pipeline-cache', 'compiled_plan.json'), 'utf8'));
+  const runtimePlan = applyOpenFilmRuntimeEdits({ projDir, plan: masterPlan, bins: mockBins, tier: 'master' });
+  const osEv = runtimePlan.audioEvents.find(e => e.id === 'os_1');
+  assert.ok(osEv, '升级重编译后应保留 os_1 音频事件');
+  assert.ok(Math.abs(osEv.at - 0.35) < 1e-4, `Studio 挪动的 at=0.35 不应被 preview->master 升级重编译洗掉，实际=${osEv.at}`);
+  assert.ok(Math.abs(osEv.volume - 0.75) < 1e-4, `Studio 调整的 volume=0.75 不应被升级重编译洗掉，实际=${osEv.volume}`);
+
+  // 4c) 混入 720p 片段改动 timeline.json -> 旧送审凭据自动失效拦截 -> 重跑送审台精准报出仅 S02 为 720p 待超分且不触碰 Topaz
+  const tlMixed = {
+    ...tl1080,
+    shots: [
+      ...tl1080.shots,
+      { id: 'S02', duration: 1.0, video: { src: 'raw_video/S02_seedance720.mp4', in: 0, out: 1.0, muted: false } },
+    ],
+  };
+  fs.writeFileSync(tlPath, JSON.stringify(tlMixed, null, 2), 'utf8');
+  const nextSha = 文件摘要(tlPath).sha256;
+  assert.equal(verifyWorkbenchApproval(projDir, { timelineSha256: nextSha, confirmed: true }).ok, false);
+  const wb2 = await 送审工作台(ctx, { 工程: projDir, _bins: mockBins });
+  assert.equal(wb2.状态, 'ready_for_workbench_review');
+  assert.deepEqual(wb2.待超分720p片段, ['S02 (1280x720)']);
+  assert.equal(wb2.标准化.超分片段数, 0);
+  assert.match(wb2.超分策略说明, /仅对这些低分片段定向超分/u);
 });

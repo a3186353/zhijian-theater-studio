@@ -184,6 +184,21 @@ function projectFiles(dir, prefix = '') {
   });
 }
 
+function hasOpaqueDynamicAssetRef(content) {
+  // 豁免清透公播内置反射层解码内存 base64 采样条的固定语句，避免自产 HUD 页误吸进无关 assets
+  const cleaned = String(content || '').replace(/this\.im\.src\s*=\s*src\s*;\s*await\s+this\.im\.decode\(\)/gu, '');
+  if (/(?:\b(?:fetch|import)\s*\(\s*(?!["'])|\.(?:src|href)\s*=\s*(?!["'])|\bnew\s+URL\s*\(\s*(?!["']))/u.test(cleaned)) {
+    return true;
+  }
+  for (const m of cleaned.matchAll(/[\x60]([^\x60]*\$\{[\s\S]*?)[\x60]/gu)) {
+    const body = m[1];
+    if (/(?:^|[\s"'(=:])(?:assets|pages|fonts|scenes|\.\.?)\/|\.(?:png|jpe?g|webp|svg|gif|bmp|mp4|mov|webm|wav|mp3|m4a|ogg|html?|css|m?js|ttf|otf|ttc|woff2?)\b/iu.test(body)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function collectOpenFilmDependencies(projDir, html, { fromRel = 'film.html', readFile = null, conservative = false } = {}) {
   const result = new Set();
   const missing = new Set();
@@ -211,7 +226,7 @@ export function collectOpenFilmDependencies(projDir, html, { fromRel = 'film.htm
     const refs = /\.css$/iu.test(target.rel) ? cssReferences(content)
       : /\.(?:html?|svg)$/iu.test(target.rel) ? pathsInHtml(content) : scriptReferences(content);
     pending.push(...refs.map(next => [next, target.rel]));
-    if (conservative && /(?:\b(?:fetch|import)\s*\(\s*(?!["'])|\.(?:src|href)\s*=\s*(?!["'])|\bnew\s+URL\s*\(\s*(?!["'])|[\x60][^$\x60]*\$\{)/u.test(content)) opaque = true;
+    if (conservative && hasOpaqueDynamicAssetRef(content)) opaque = true;
   }
   const references = opaque ? new Set(result) : result;
   if (opaque) {
@@ -315,12 +330,13 @@ export function withOpenFilmWriteLock(projDir, label, action) {
 
 const OWNED_DATA = /^data-(?:silent-ok|ambient-only|transition-in|replace-windows|cutaway|impact-.+|pipeline-.+|generated-fade|jl-(?:source(?:-sha)?|anchor|split))$/u;
 
-function clipWithAttributes(clip, old, report, { manualAudioBinding, previousBaseline }) {
+function clipWithAttributes(clip, old, report, { manualAudioBinding, previousBaseline, sameTimeline, protectedPaths }) {
   if (!old) return clip.raw;
   const attrs = new Map(clip.entries);
   const owned = new Set(['id', 'src', 'at', 'speed', 'volume', 'muted']);
-  const hasStudioOverrides = has(old, 'overrides') && (previousBaseline?.[old.id]
-    ? previousBaseline[old.id].attrs.overrides !== old.attrs.overrides
+  const base = previousBaseline?.[old.id];
+  const hasStudioOverrides = has(old, 'overrides') && (base
+    ? base.attrs.overrides !== old.attrs.overrides
     : !has(old, 'data-generated-fade'));
   for (const [key, value] of old.entries) {
     const manual = !owned.has(key) && !OWNED_DATA.test(key) && (!key.startsWith('data-') || !attrs.has(key));
@@ -337,6 +353,28 @@ function clipWithAttributes(clip, old, report, { manualAudioBinding, previousBas
     }
   }
   if (hasStudioOverrides && clip.attrs['data-pipeline-overrides'] !== 'explicit') report.retainedOverrides.push(clip.id);
+  const isImpactSlice = has(clip, 'data-impact-group') || Boolean(clip.id?.startsWith('fx_impact_'));
+  if (sameTimeline && base && !isImpactSlice && !(clip.tag === 'audio' && has(old, 'data-jl-manual'))) {
+    for (const key of ['at', 'speed', 'volume', 'muted']) {
+      const oldHas = has(old, key);
+      const baseHas = Object.hasOwn(base.attrs ?? {}, key);
+      if (oldHas !== baseHas || (oldHas && old.attrs[key] !== base.attrs[key])) {
+        if (old.entries.has(key)) attrs.set(key, old.entries.get(key));
+        else attrs.delete(key);
+      }
+    }
+    if ((old.attrs.src ?? null) !== (base.attrs?.src ?? null) && old.attrs.src) {
+      const [oldRel, ...oldFrags] = String(old.attrs.src).split('#');
+      const [baseRel] = String(base.attrs?.src ?? '').split('#');
+      const [newRel] = String(clip.attrs.src ?? '').split('#');
+      if (oldRel === baseRel && newRel) {
+        const nextSrc = oldFrags.length ? `${newRel}#${oldFrags.join('#')}` : newRel;
+        attrs.set('src', { value: nextSrc, raw: 'src="' + escapeFilmAttr(nextSrc) + '"' });
+      } else if (protectedPaths?.has(oldRel) && old.entries.has('src')) {
+        attrs.set('src', old.entries.get('src'));
+      }
+    }
+  }
   if (clip.tag === 'audio' && has(old, 'data-jl-manual')) {
     const bindingMatches = old.attrs['data-jl-source-sha'] && old.attrs['data-jl-anchor']
       && old.attrs['data-jl-source-sha'] === clip.attrs['data-jl-source-sha']
@@ -984,4 +1022,23 @@ export function applyOpenFilmRuntimeEdits({ projDir, plan, bins, tier = 'preview
     solvedCutaways: collectedCutaways.reverse(), overlayPages: collectedPages, overlayRenderSpecs: collectedWindows,
     nativeState,
   };
+}
+
+export const WORKBENCH_HANDOFF_REL = '.pipeline-cache/workbench_handoff.json';
+
+export function writeWorkbenchHandoff(projDir, { timelineSha256, filmSha256, compileTier = 'preview', studioOpened = false } = {}) {
+  const handoffPath = path.join(projDir, WORKBENCH_HANDOFF_REL);
+  fs.mkdirSync(path.dirname(handoffPath), { recursive: true });
+  const payload = {
+    schemaVersion: 1,
+    submittedAt: new Date().toISOString(),
+    timelineSha256,
+    filmSha256: filmSha256 || null,
+    compileTier,
+    studioOpened: Boolean(studioOpened),
+    approvedTimelineSha256: null,
+    approvedAt: null,
+  };
+  fs.writeFileSync(handoffPath, JSON.stringify(payload, null, 2) + '\n', 'utf8');
+  return { handoffPath, payload };
 }

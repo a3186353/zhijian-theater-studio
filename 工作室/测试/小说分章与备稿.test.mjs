@@ -1256,3 +1256,34 @@ test('备稿 CLI 跨进程更新自动快照，保留已有同标题手工批注
   assert.match(res.stderr+res.stdout,/覆盖/u);
   assert.equal(read(),edited);
 });
+
+test('并行连写时 编剧 备稿包 --上集剧本 只读直取上集集末状态且不改写 STATE-001', t => 运行伏笔项目(t, (ctx, adopt) => {
+  adopt('STATE', '制作资料/剧情与设定/STATE-001_分集状态.md', [
+    '# 分集状态台账',
+    '| 集 | 剧本版本 | 入 | 出 | 知情 | 数值 | 集末外观 |',
+    '| --- | --- | --- | --- | --- | --- | --- |',
+    '| EP01 | 1.0.0 | 开局 | 进村 | 未知 | 100 | 皮甲 |',
+  ].join('\n'), '分集状态');
+  const prevRel = '制作资料/剧本/第2集/EP02_定稿.md';
+  const prevAbs = path.join(ctx.dir, prevRel);
+  fs.mkdirSync(path.dirname(prevAbs), { recursive: true });
+  fs.writeFileSync(prevAbs, [
+    '# 第 2 集',
+    '## 场 1｜林间 · 夜',
+    '他收紧绳结。',
+    '**小汐〔开口〕**　出发。',
+    '## 集末状态',
+    '- 积分结余：250 分；手持石标枪与完整渔网。',
+  ].join('\n'), 'utf8');
+  // 不传 --上集剧本 时，STATE 缺 EP02 仍严格阻断防串集
+  assert.throws(() => 生成备稿包(ctx, { 章: '3', 上集: 'EP02' }), /未在 STATE 台账中精确匹配/);
+  // 显式传 --上集剧本 时，只读抽取上集集末状态并成功出包
+  const res = 生成备稿包(ctx, { 章: '3', 上集: 'EP02', 上集剧本: prevRel });
+  assert.ok(typeof res.备稿正文 === 'string' && res.备稿正文.length > 0);
+  assert.match(res.备稿正文, /积分结余：250 分；手持石标枪与完整渔网/u);
+  assert.match(res.备稿正文, /并行连写只读直取上集锁定剧本末态/u);
+  // 缺少集末状态区块的草稿剧本拒绝作为 --上集剧本
+  const badRel = '制作资料/剧本/第2集/EP02_缺末态.md';
+  fs.writeFileSync(path.join(ctx.dir, badRel), '# 第 2 集\n## 场 1｜林间 · 夜\n**小汐〔开口〕**　走。\n', 'utf8');
+  assert.throws(() => 生成备稿包(ctx, { 章: '3', 上集剧本: badRel }), /缺少「## 集末状态」/);
+}));

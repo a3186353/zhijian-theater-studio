@@ -1,12 +1,14 @@
 import { MASTER_ENCODE_ARGS } from './交付编码.mjs';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { isDeepStrictEqual } from 'node:util';
-import { 文件摘要, 读JSON, SHA } from '../存储.mjs';
+import { 文件摘要, 读JSON, SHA, 本地路径, 读取项目同步规则 } from '../存储.mjs';
 import {
   OPENFILM_BOLD_FONT_REL,
   escapeFfmpegFilterPath,
+  findStaticNotoBoldFont,
   getDefaultGpuLockPath,
   measureLoudnessAsync,
   probeMedia,
@@ -18,15 +20,16 @@ import {
 import { 标准化媒体 } from './标准化.mjs';
 import { computeTimelineMediaDigest, 编译时间线 } from './编译与分流.mjs';
 import { auditMasterDigitalSilence, auditOpenFilmProjectDir } from '../OpenFilm体检.mjs';
-import { HUD_OPTICAL_TUNING } from './HUD模板.mjs';
+import { HUD_OPTICAL_TUNING, renderCharBadgePage } from './HUD模板.mjs';
 import { LIGHT_VERSION, attachGlassLight, hasClearGlassMarker, sampleGlassWindow } from './清透采光.mjs';
-import { applyOpenFilmRuntimeEdits, withOpenFilmWriteLock } from './原生工程.mjs';
+import { WORKBENCH_HANDOFF_REL, applyOpenFilmRuntimeEdits, withOpenFilmWriteLock, writeWorkbenchHandoff } from './原生工程.mjs';
+export { WORKBENCH_HANDOFF_REL, writeWorkbenchHandoff };
 import { auditOpenFilmHandoff, auditOpenFilmReleaseEvidence } from './剪辑交接.mjs';
 import { auditUsableBands } from './可用带.mjs';
 import { checkMasterLoudness, collectOpenFilmQualityWindows, runOpenFilmLookGate } from './Look质检.mjs';
-import { runOpenfilmFilmCli } from './原生CLI.mjs';
+import { openOpenFilmStudio, runOpenfilmFilmCli } from './原生CLI.mjs';
 import { findPreviousManagedRenderFiles, fingerprintRenderOutputs, publishRenderBatch, recoverRenderBatch } from './发布批次.mjs';
-export { runOpenfilmFilmCli } from './原生CLI.mjs';
+export { openOpenFilmStudio, runOpenfilmFilmCli } from './原生CLI.mjs';
 import {
   buildMasterAudioFilterGraph,
   buildShotSegmentFilterPlan,
@@ -1019,13 +1022,16 @@ async function buildMixedAudioMaster({ projDir, plan, bins, activeEvents }) {
       && loudness.integratedLufs > -50
     ) {
       const delta = targetLufs - loudness.integratedLufs;
-      if (Math.abs(delta) > 0.3) {
-        const clampedGain = Math.max(-18, Math.min(18, delta));
+      const peakHot = loudness.truePeakDb !== null && Number.isFinite(loudness.truePeakDb) && loudness.truePeakDb > -1.5;
+      if (Math.abs(delta) > 0.3 || peakHot) {
+        const clampedGain = Math.abs(delta) > 0.3 ? Math.max(-18, Math.min(18, delta)) : 0;
         appliedMasterGainDb = Number(clampedGain.toFixed(2));
+        const gainPrefix = Math.abs(clampedGain) > 0.01 ? `volume=${clampedGain.toFixed(2)}dB,` : '';
+        // 限幅阈值压至 0.75 (-2.5 dBTP) + 5ms attack，即使原片含高瞬态正增益也能稳守成片 AAC 192k 真峰 <= -1.0 dBTP
         await runExec(bins.ffmpeg, [
           '-y', '-hide_banner',
           '-i', tmpAudioWav,
-          '-af', `volume=${clampedGain.toFixed(2)}dB,aresample=192000,alimiter=limit=0.794:attack=3:release=40:level=disabled,aresample=48000`,
+          '-af', `${gainPrefix}aresample=192000,alimiter=limit=0.75:attack=5:release=50:level=disabled,aresample=48000`,
           '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s24le',
           leveledWav,
         ], { env: bins.env });
@@ -1249,6 +1255,48 @@ function writeRenderProvenanceManifest({
 }
 
 /**
+ * 正式 master 渲染前的工作台确认门禁：
+ * - 校验当前 timeline.json 已通过「后期 送审台」提交到 OpenFilm Studio（主创在 Studio 中手改 film.html 不改 timeline.json，天然放行）；
+ * - 校验已获主创确认开关（--工作台已确认）；仅当本版 timeline.json 此前已获主创确认渲染过且终审回执 final_review.json 已就绪（晋级阶段）时，允许免复传开关直接晋级，杜绝旧版残留回执绕过主创审台。
+ */
+export function verifyWorkbenchApproval(projDir, { timelineSha256, confirmed = false, hasFinalReview = false } = {}) {
+  const handoffPath = path.join(projDir, WORKBENCH_HANDOFF_REL);
+  let handoff = null;
+  if (fs.existsSync(handoffPath)) {
+    try { handoff = 读JSON(handoffPath); } catch { handoff = null; }
+  }
+  const matchedHandoff = Boolean(handoff && handoff.timelineSha256 === timelineSha256);
+  const previouslyApproved = Boolean(matchedHandoff && handoff.approvedTimelineSha256 === timelineSha256);
+  if (hasFinalReview && previouslyApproved) {
+    return { ok: true, handoff, promoted: true };
+  }
+  if (!matchedHandoff) {
+    const reason = handoff
+      ? 'timeline.json 在上次送审台后发生变更，请先重跑「后期 送审台」同步进 OpenFilm Studio，待主创预览满意后再带 --工作台已确认 渲染正式母版。'
+      : '尚未将本工程提交至 OpenFilm 工作台：请先运行「后期 送审台 --项目 <编号> --工程 <工程>」推送进 OpenFilm Studio，待主创满意后再带 --工作台已确认 运行正式渲染。';
+    return { ok: false, handoff, error: reason };
+  }
+  if (!confirmed) {
+    return {
+      ok: false,
+      handoff,
+      error: '工程已推送 OpenFilm 工作台但尚未获主创确认满意：请等主创在工作台确认满意后，显式加 --工作台已确认 再触发正式母版渲染。',
+    };
+  }
+  if (!previouslyApproved) {
+    handoff = {
+      ...handoff,
+      approvedTimelineSha256: timelineSha256,
+      approvedAt: new Date().toISOString(),
+    };
+    try {
+      fs.writeFileSync(handoffPath, JSON.stringify(handoff, null, 2) + '\n', 'utf8');
+    } catch { /* ignore best-effort persistence */ }
+  }
+  return { ok: true, handoff, promoted: false };
+}
+
+/**
  * Render final 1080p clean master & mobile hard-subbed release from compiled `timeline.json`.
  */
 export async function 渲染时间线(ctx, req = {}) {
@@ -1275,26 +1323,51 @@ async function renderUnderLock(ctx, projDir, req) {
   const manifestPath = path.join(projDir, '.pipeline-cache', 'manifest.json');
   const curTimelineSha = 文件摘要(timelinePath).sha256;
   const curTimelineObj = 读JSON(timelinePath);
-  const curMediaDigest = computeTimelineMediaDigest(projDir, curTimelineObj, ctx?.dir);
+  if (tier === 'master' && req.需工作台确认 === true) {
+    const hasFinalReview = fs.existsSync(path.join(projDir, 'final_review.json'));
+    const wbGate = verifyWorkbenchApproval(projDir, {
+      timelineSha256: curTimelineSha,
+      confirmed: Boolean(req.工作台已确认),
+      hasFinalReview,
+    });
+    if (!wbGate.ok) {
+      return {
+        状态: 'blocked',
+        项目编号: ctx.id,
+        工程目录: projDir,
+        档位: tier,
+        工作台门禁: 'awaiting_workbench_approval',
+        错误: [wbGate.error],
+      };
+    }
+  }
+  const preCompiled = req._preCompiled && req._preCompiled._timelineSha256 === curTimelineSha ? req._preCompiled : null;
+  const curMediaDigest = preCompiled?._mediaDigest ?? computeTimelineMediaDigest(projDir, curTimelineObj, ctx?.dir);
 
   // Auto-run standardize & compile if timeline or referenced media files changed, or tier upgraded to master
-  const existingPlan = fs.existsSync(compiledPlanPath) ? 读JSON(compiledPlanPath) : null;
-  const existingManifest = fs.existsSync(manifestPath) ? 读JSON(manifestPath) : null;
-  const knownMediaDigest = existingPlan?.mediaDigest ?? existingManifest?.lastMediaDigest ?? null;
-  const mediaChanged = knownMediaDigest === null || knownMediaDigest !== curMediaDigest;
-  const needStandardize = !existingManifest
-    || existingManifest.lastTimelineSha256 !== curTimelineSha
-    || mediaChanged
-    || (Object.hasOwn(existingManifest, 'lastMediaDigest') && existingManifest.lastMediaDigest !== curMediaDigest)
-    || (mediaTier === 'master' && existingManifest.lastTier !== 'master')
-    || Boolean(req.强制超分 || req.强制超分镜头);
-  if (needStandardize) {
-    await 标准化媒体(ctx, { ...req, 工程: projDir, 档位: mediaTier });
+  let autoCompRes = null;
+  if (!preCompiled || (tier === 'master' && preCompiled._tier !== 'master')) {
+    const existingPlan = fs.existsSync(compiledPlanPath) ? 读JSON(compiledPlanPath) : null;
+    const existingManifest = fs.existsSync(manifestPath) ? 读JSON(manifestPath) : null;
+    const knownMediaDigest = existingPlan?.mediaDigest ?? existingManifest?.lastMediaDigest ?? null;
+    const mediaChanged = knownMediaDigest === null || knownMediaDigest !== curMediaDigest;
+    const needStandardize = !req._preStandardized && (
+      !existingManifest
+      || existingManifest.lastTimelineSha256 !== curTimelineSha
+      || mediaChanged
+      || (Object.hasOwn(existingManifest, 'lastMediaDigest') && existingManifest.lastMediaDigest !== curMediaDigest)
+      || (mediaTier === 'master' && existingManifest.lastTier !== 'master')
+      || Boolean(req.强制超分 || req.强制超分镜头)
+    );
+    if (needStandardize) {
+      await 标准化媒体(ctx, { ...req, 工程: projDir, 档位: mediaTier });
+    }
+    if (needStandardize || !existingPlan?.nativeClipBaseline || existingPlan.timelineSha256 !== curTimelineSha || mediaChanged
+      || (tier === 'master' && (existingPlan.schemaVersion === '1.0' || existingPlan.compileTier !== 'master'))) {
+      autoCompRes = await 编译时间线(ctx, { ...req, 工程: projDir, 档位: tier });
+    }
   }
-  if (needStandardize || !existingPlan?.nativeClipBaseline || existingPlan.timelineSha256 !== curTimelineSha || mediaChanged
-    || (tier === 'master' && (existingPlan.schemaVersion === '1.0' || existingPlan.compileTier !== 'master'))) {
-    await 编译时间线(ctx, { ...req, 工程: projDir, 档位: tier });
-  }
+  const freshComp = autoCompRes ?? preCompiled;
   const cachedPlan = 读JSON(compiledPlanPath);
   const plan = applyOpenFilmRuntimeEdits({ projDir, plan: cachedPlan, bins, tier });
   const gpuLockPath = getDefaultGpuLockPath();
@@ -1318,7 +1391,16 @@ async function renderUnderLock(ctx, projDir, req) {
   let finalReview;
   let technicalReceipt;
   if (formal) {
-    const masterQc = auditOpenFilmProjectDir(projDir, { tier, ctx, bins, effectivePlan: plan });
+    const canReuseCompileQc = Boolean(
+      freshComp?._qcReport?.状态 === 'passed'
+      && freshComp._tier === 'master'
+      && freshComp._timelineSha256 === curTimelineSha
+      && freshComp._filmSha256
+      && plan.nativeState?.filmSha256 === freshComp._filmSha256,
+    );
+    const masterQc = canReuseCompileQc
+      ? freshComp._qcReport
+      : auditOpenFilmProjectDir(projDir, { tier, ctx, bins, effectivePlan: plan });
     if (masterQc.状态 !== 'passed') {
       throw new Error('母版交付合规体检未通过：' + masterQc.错误.join('；'));
     }
@@ -1506,7 +1588,8 @@ async function renderUnderLock(ctx, projDir, req) {
     if (evidence.errors.length) {
       return {
         状态: evidence.status === 'pending' ? 'pending_review' : 'blocked', 项目编号: ctx.id, 工程目录: projDir,
-        档位: tier, 证据目录: reviewDir, 待审母版: candidateOutputs, 待审分轨: stagedStems, 错误: evidence.errors,
+        档位: tier, 证据目录: reviewDir, 期望终审回执路径: path.join(projDir, 'final_review.json'),
+        待审母版: candidateOutputs, 待审分轨: stagedStems, 错误: evidence.errors,
       };
     }
     finalReview = evidence.review;
@@ -1625,6 +1708,50 @@ async function renderUnderLock(ctx, projDir, req) {
 }
 
 /**
+ * Submit an edited timeline to OpenFilm Studio workbench (standardize -> compile -> QC -> `openfilm open`) without rendering MP4 masters.
+ * Defaults to `preview` tier so 1080p clips reuse `passthrough_norm` cache with zero upscaling, while any 720p clips defer Topaz upscaling until final master render.
+ */
+export async function 送审工作台(ctx, req = {}) {
+  const projDir = resolveTargetDir(ctx, req.工程, path.join('交付', 'OpenFilm工程', '新建后期工程'), { writable: true });
+  return withOpenFilmWriteLock(projDir, 'workbench-handoff', async () => {
+    const bins = resolveMediaBinaries(req._bins);
+    const tier = req.档位 === 'master' ? 'master' : 'preview';
+    const stdRes = await 标准化媒体(ctx, { ...req, 工程: projDir, 档位: tier });
+    const compRes = await 编译时间线(ctx, { ...req, 工程: projDir, 档位: tier, 打开工作台: false });
+    const studioOpen = await openOpenFilmStudio(bins, projDir);
+    const timelineSha256 = compRes._timelineSha256 || 文件摘要(path.join(projDir, 'timeline.json')).sha256;
+    const { handoffPath } = writeWorkbenchHandoff(projDir, {
+      timelineSha256,
+      filmSha256: compRes._filmSha256,
+      compileTier: tier,
+      studioOpened: studioOpen.opened,
+    });
+    const lowResClips = Array.isArray(stdRes.统计?.低分720p片段) ? stdRes.统计.低分720p片段 : [];
+    const upscaleHint = lowResClips.length
+      ? `本集含 ${lowResClips.length} 段 720p 及以下片段（${lowResClips.join('、')}），待主创满意进入 master 渲染时仅对这些低分片段定向超分，其余 1080p 零超分。`
+      : '本集全为原生 1080p 及以上底片，终渲染全程无需超分（0 次 Topaz 调用）。';
+    return {
+      状态: 'ready_for_workbench_review',
+      项目编号: ctx.id,
+      工程目录: projDir,
+      档位: tier,
+      总时长秒: compRes.总时长秒,
+      总帧数: compRes.总帧数,
+      标准化: stdRes.统计,
+      待超分720p片段: lowResClips,
+      超分策略说明: upscaleHint,
+      分流统计: compRes.分流统计,
+      交接包目录: compRes.交接包目录,
+      ...(studioOpen.studioUrl ? { 工作台地址: studioOpen.studioUrl } : {}),
+      工作台推送: studioOpen,
+      送审凭据: handoffPath,
+      体检警告: compRes.体检警告,
+      下一步: `请在 OpenFilm Studio 预览或微调；主创确认满意后，运行：node 工作室/入口/工作室.mjs 后期 渲染 --项目 ${ctx.id} --工程 "${toProjRelSlash(ctx.dir, projDir)}" --档位 master --工作台已确认`,
+    };
+  });
+}
+
+/**
  * End-to-end single-command pipeline: standardize -> compile -> render.
  */
 export async function 一键出片(ctx, req = {}) {
@@ -1632,10 +1759,221 @@ export async function 一键出片(ctx, req = {}) {
   return withOpenFilmWriteLock(projDir, 'one-click', async () => {
     recoverProjectBatches(projDir);
     const tier = req.档位 === 'master' && !req.跳过验收 && !req.跳过体检 ? 'master' : 'preview';
+    if (tier === 'master' && req.需工作台确认 === true) {
+      const timelinePath = path.join(projDir, 'timeline.json');
+      if (!fs.existsSync(timelinePath)) throw new Error(`找不到 timeline.json: ${timelinePath}`);
+      const wbGate = verifyWorkbenchApproval(projDir, {
+        timelineSha256: 文件摘要(timelinePath).sha256,
+        confirmed: Boolean(req.工作台已确认),
+        hasFinalReview: fs.existsSync(path.join(projDir, 'final_review.json')),
+      });
+      if (!wbGate.ok) {
+        return {
+          状态: 'blocked',
+          项目编号: ctx.id,
+          工程目录: projDir,
+          档位: tier,
+          工作台门禁: 'awaiting_workbench_approval',
+          错误: [wbGate.error],
+        };
+      }
+    }
     const request = { ...req, 工程: projDir, 档位: tier };
     const stdRes = await 标准化媒体(ctx, { ...request, 档位: req.档位 });
     const compRes = await 编译时间线(ctx, request);
-    const renderRes = await renderUnderLock(ctx, projDir, { ...req, 工程: projDir, 强制超分: false, 强制超分镜头: '' });
+    const renderRes = await renderUnderLock(ctx, projDir, {
+      ...req,
+      工程: projDir,
+      强制超分: false,
+      强制超分镜头: '',
+      _preStandardized: stdRes,
+      _preCompiled: compRes,
+    });
     return { ...renderRes, 标准化: stdRes.统计, 分流统计: compRes.分流统计, 交接包目录: compRes.交接包目录 };
   });
+}
+
+/**
+ * 基于既有 `1080p_纯净母版.mp4` (+ 可选 `.ass`) 的局部无损补贴人物介绍标签（`char_badge`）能力：
+ * 仅对角色首秀的 2.5s 短窗口采样真实底片磨砂并叠加双通道清透玻璃铭牌，音轨 `100% -c:a copy` 无损直拷（-14 LUFS 零变化）。
+ */
+export async function 补齐母版人物标签(ctx, req = {}) {
+  const resolveProjPath = (raw, label) => {
+    const s = String(raw || '').trim();
+    if (!s) throw new Error(`缺少必填参数：${label}`);
+    return path.isAbsolute(s) ? path.resolve(s) : 本地路径(ctx.dir, s);
+  };
+  const masterIn = resolveProjPath(req.纯净母版, '--纯净母版');
+  if (!fs.existsSync(masterIn)) throw new Error(`找不到待补标纯净母版：${masterIn}`);
+  const masterOut = resolveProjPath(req.输出母版, '--输出母版');
+  const assIn = req.字幕 ? resolveProjPath(req.字幕, '--字幕') : null;
+  if (assIn && !fs.existsSync(assIn)) throw new Error(`找不到字幕文件：${assIn}`);
+  const subOut = req.输出成片 ? resolveProjPath(req.输出成片, '--输出成片') : null;
+  if (subOut && !assIn) throw new Error('指定 --输出成片 时须同时提供 --字幕 <.ass>');
+
+  const sameCanon = (a, b) => a && b && (process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b);
+  if (sameCanon(masterIn, masterOut)) throw new Error('输出母版禁止与输入纯净母版同路径，防止直接覆写归档母版');
+  if (subOut && (sameCanon(masterIn, subOut) || sameCanon(masterOut, subOut))) {
+    throw new Error('输出成片路径禁止与输入纯净母版或输出母版重合');
+  }
+  if (!req.允许覆盖) {
+    if (fs.existsSync(masterOut)) throw new Error(`输出母版已存在（保护归档文件不覆盖，如需覆盖请显式传 --允许覆盖）：${masterOut}`);
+    if (subOut && fs.existsSync(subOut)) throw new Error(`输出成片已存在（如需覆盖请显式传 --允许覆盖）：${subOut}`);
+  }
+
+  let rawCues = req.标签;
+  if (typeof rawCues === 'string') {
+    const trimmed = rawCues.trim();
+    rawCues = trimmed.startsWith('[') ? JSON.parse(trimmed) : 读JSON(resolveProjPath(trimmed, '--标签'));
+  }
+  if (!Array.isArray(rawCues) || rawCues.length === 0) {
+    throw new Error('--标签 须为非空人物标签数组 [{ start, end?, duration?, name, role, side? }]');
+  }
+
+  const bins = req._bins || resolveMediaBinaries();
+  const probe = probeMedia(bins.ffprobe, masterIn, bins.env);
+  const fps = Math.round(probe.fps || 24) || 24;
+  const width = probe.width || 1920;
+  const height = probe.height || 1080;
+  const totalDuration = Number(probe.duration || probe.videoDuration || 0);
+  const totalFrames = Number.isInteger(probe.videoFrames) && probe.videoFrames > 0
+    ? probe.videoFrames
+    : Math.max(1, Math.round(totalDuration * fps));
+
+  const hudDefaults = 读取项目同步规则(ctx?.dir)?.hudDefaults || {};
+  const hudStyle = req.样式 || hudDefaults.hudStyle || 'ip004-clear';
+  const cues = rawCues.map((c, idx) => {
+    const start = Number(c.start);
+    const dur = Number.isFinite(Number(c.duration)) && Number(c.duration) > 0 ? Number(c.duration) : 2.5;
+    const end = Number.isFinite(Number(c.end)) ? Number(c.end) : Number((start + dur).toFixed(3));
+    if (!Number.isFinite(start) || start < 0 || !Number.isFinite(end) || end <= start || end > totalDuration + 0.1) {
+      throw new Error(`第 ${idx + 1} 条人物标签时窗 [${c.start}, ${end}] 超出母版时长 ${totalDuration.toFixed(3)}s`);
+    }
+    const name = String(c.name || c.text || '').trim();
+    if (!name) throw new Error(`第 ${idx + 1} 条人物标签缺少 name`);
+    return {
+      ...c,
+      id: c.id || `char_patch_${idx + 1}`,
+      name,
+      role: String(c.role ?? c.title ?? '').trim(),
+      side: String(c.side || 'left').trim().toLowerCase() === 'right' ? 'right' : 'left',
+      start,
+      end: Math.min(totalDuration, end),
+    };
+  });
+
+  const stageProj = fs.mkdtempSync(path.join(os.tmpdir(), 'of-char-patch-'));
+  try {
+    fs.mkdirSync(path.join(stageProj, 'pages'), { recursive: true });
+    fs.mkdirSync(path.join(stageProj, 'fonts'), { recursive: true });
+    const boldFont = findStaticNotoBoldFont(null, ctx?.dir, stageProj);
+    if (boldFont && fs.existsSync(boldFont)) {
+      fs.copyFileSync(boldFont, path.join(stageProj, OPENFILM_BOLD_FONT_REL));
+    }
+    const pageHtml = renderCharBadgePage({
+      ...hudDefaults,
+      hudStyle,
+      duration: totalDuration,
+      fps,
+      width,
+      height,
+      cues,
+    });
+    const pageRel = 'pages/ov_char_patch.html';
+    fs.writeFileSync(path.join(stageProj, pageRel), pageHtml, 'utf8');
+    if (assIn) fs.copyFileSync(assIn, path.join(stageProj, 'patch_subs.ass'));
+
+    const plan = {
+      fps,
+      width,
+      height,
+      totalFrames,
+      totalDuration,
+      overlayPages: [{ id: 'ov_char_patch', src: pageRel, at: 0, pageHash: SHA(pageHtml) }],
+      overlayRenderSpecs: cues.map(c => ({
+        pageId: 'ov_char_patch',
+        start: c.start,
+        end: c.end,
+        backdropBlurPx: 6.5,
+        windowHash: SHA(JSON.stringify(c)),
+      })),
+    };
+    const gpuLockPath = req._gpuLockPath || getDefaultGpuLockPath();
+    const overlayRes = await renderOverlayAlphaWindows({
+      projDir: stageProj,
+      plan,
+      bins,
+      gpuLockPath,
+      baseVideoMp4: masterIn,
+    });
+
+    const compArgs = ['-y', '-hide_banner', '-i', masterIn];
+    const ovInputMap = [];
+    let nextInputIdx = 1;
+    for (const ov of overlayRes.renderedMovs) {
+      const baseIdx = nextInputIdx++;
+      compArgs.push('-i', ov.movPath);
+      let glowIdx = null;
+      if (ov.glowMovPath && fs.existsSync(ov.glowMovPath)) {
+        glowIdx = nextInputIdx++;
+        compArgs.push('-i', ov.glowMovPath);
+      }
+      ovInputMap.push({ ov, baseIdx, glowIdx });
+    }
+
+    const filters = buildOverlayCompositeFilterGraph({ ovInputMap, fps, totalFrames });
+    fs.mkdirSync(path.dirname(masterOut), { recursive: true });
+    if (subOut) fs.mkdirSync(path.dirname(subOut), { recursive: true });
+    const tmpMasterOut = `${masterOut}.${process.pid}.tmp.mp4`;
+    const tmpSubOut = subOut ? `${subOut}.${process.pid}.tmp.mp4` : null;
+    const graphScript = path.join(stageProj, 'patch_comp.ffscript');
+    const fcFlag = resolveFilterComplexFileFlag(bins.ffmpeg, bins.env);
+    const hasFont = fs.existsSync(path.join(stageProj, OPENFILM_BOLD_FONT_REL));
+    const videoOnlyEncodeArgs = MASTER_ENCODE_ARGS.slice(0, MASTER_ENCODE_ARGS.indexOf('-c:a'));
+
+    if (subOut && tmpSubOut) {
+      const subAssFilter = hasFont ? 'ass=filename=patch_subs.ass:fontsdir=fonts' : 'ass=filename=patch_subs.ass';
+      filters.push('[vfinal]split=2[vclean][vsub_in]');
+      filters.push(`[vsub_in]${subAssFilter},format=yuv420p[vsub]`);
+      fs.writeFileSync(graphScript, filters.join(';\n') + '\n', 'utf8');
+      compArgs.push(
+        fcFlag, graphScript,
+        '-map', '[vclean]', ...(probe.hasAudio ? ['-map', '0:a:0'] : []),
+        ...videoOnlyEncodeArgs, ...(probe.hasAudio ? ['-c:a', 'copy'] : ['-an']),
+        tmpMasterOut,
+        '-map', '[vsub]', ...(probe.hasAudio ? ['-map', '0:a:0'] : []),
+        ...videoOnlyEncodeArgs, ...(probe.hasAudio ? ['-c:a', 'copy'] : ['-an']),
+        tmpSubOut,
+      );
+    } else {
+      fs.writeFileSync(graphScript, filters.join(';\n') + '\n', 'utf8');
+      compArgs.push(
+        fcFlag, graphScript,
+        '-map', '[vfinal]', ...(probe.hasAudio ? ['-map', '0:a:0'] : []),
+        ...videoOnlyEncodeArgs, ...(probe.hasAudio ? ['-c:a', 'copy'] : ['-an']),
+        tmpMasterOut,
+      );
+    }
+
+    try {
+      await runExec(bins.ffmpeg, compArgs, { cwd: stageProj, env: bins.env });
+      fs.renameSync(tmpMasterOut, masterOut);
+      if (subOut && tmpSubOut) fs.renameSync(tmpSubOut, subOut);
+    } finally {
+      rmSafe(tmpMasterOut);
+      if (tmpSubOut) rmSafe(tmpSubOut);
+    }
+
+    return {
+      状态: 'patched',
+      项目编号: ctx?.id || null,
+      补贴标签数: cues.length,
+      音轨模式: probe.hasAudio ? 'copy_lossless' : 'no_audio',
+      输出母版: masterOut,
+      ...(subOut ? { 输出成片: subOut } : {}),
+      标签明细: cues.map(c => ({ id: c.id, name: c.name, role: c.role, side: c.side, start: c.start, end: c.end })),
+    };
+  } finally {
+    rmSafe(stageProj);
+  }
 }

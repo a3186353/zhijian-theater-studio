@@ -455,7 +455,17 @@ export function auditOpenFilmReleaseEvidence({ projDir, handoff, outputs, receip
       receipt = JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/u, ''));
       receiptSha256 = SHA(bytes);
     } catch (error) {
-      return { errors: [`缺少可读的独立终审回执 ${receiptFile}`], status: error.code === 'ENOENT' ? 'pending' : 'blocked', review: null };
+      if (error.code === 'ENOENT' && !receiptFile.includes('/') && !receiptFile.includes('\\')) {
+        const misplaced = path.join(projDir, 'exports', receiptFile);
+        if (fs.existsSync(misplaced)) {
+          return {
+            errors: [`缺少工程根目录的独立终审回执 ${receiptFile}（检测到误放在 exports/${receiptFile}，请移至工程根目录后再重跑母版渲染）`],
+            status: 'pending',
+            review: null,
+          };
+        }
+      }
+      return { errors: [`缺少可读的独立终审回执 ${receiptFile}（请放置在工程根目录，勿放 exports/）`], status: error.code === 'ENOENT' ? 'pending' : 'blocked', review: null };
     }
   }
   if (receipt && Object.hasOwn(receipt, 'modelRoute')) errors.push(...auditModelRoute(receipt.modelRoute, '成片终审').errors);

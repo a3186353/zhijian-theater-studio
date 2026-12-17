@@ -84,7 +84,7 @@ test('四视图：预览、拆图和中性灰输出不得覆盖母版或相互�
     { previewPath: outputPath },
     { previewPath: alias },
     { ...split, neutralBg: true },
-    { ...split, previewPath: path.join(root, '甲_正面全身.png') },
+    { ...split, previewPath: path.join(root, '甲_正面全身_面部模糊.png') },
     { ...split, outputPath: path.join(root, '甲_脸部特写.png') },
   ]) {
     assert.throws(() => makeVideoSafeFourView({ inputPath, outputPath, ...options }), /冲突|重合|禁止/);
@@ -121,7 +121,7 @@ test('四视图：新建多层目录前识别目录别名导致的输出重合',
   assert.deepEqual(fs.readdirSync(path.join(root, '实际')), []);
 });
 
-test('四视图：CLI 默认不拆，显式 --split 拆出四张清晰图，重复导出不改母版', t => {
+test('四视图：CLI 默认不拆，显式 --split 默认拆出打码正侧单图，--keep-clear-split 拆出清晰图且不改母版', t => {
   const root = sandbox(t);
   const input = path.join(root, '甲_清晰四视图.png');
   board(input);
@@ -134,7 +134,10 @@ test('四视图：CLI 默认不拆，显式 --split 拆出四张清晰图，重�
   assert.deepEqual(fs.readdirSync(root).sort(), [path.basename(input), path.basename(basic.output)].sort());
   const { split } = run('--split');
   assert.deepEqual(Object.keys(split.files), ['face', 'front', 'side', 'back']);
-  assert.deepEqual(fs.readdirSync(split.dir).sort(), ['甲_脸部特写.png', '甲_正面全身.png', '甲_侧面全身.png', '甲_背面全身.png'].sort());
+  assert.deepEqual(fs.readdirSync(split.dir).sort(), ['甲_脸部特写.png', '甲_正面全身_面部模糊.png', '甲_侧面全身_面部模糊.png', '甲_背面全身.png'].sort());
+  const clearDir = path.join(root, 'clear_split');
+  const clearRes = run('--split', '--keep-clear-split', '--split-dir', clearDir);
+  assert.deepEqual(fs.readdirSync(clearRes.split.dir).sort(), ['甲_脸部特写.png', '甲_正面全身.png', '甲_侧面全身.png', '甲_背面全身.png'].sort());
   assert.deepEqual(fs.readFileSync(input), before);
 });
 

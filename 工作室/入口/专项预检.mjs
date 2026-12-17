@@ -7,13 +7,13 @@ import { fileURLToPath } from 'node:url';
 import { buildSlotMappings } from '../源码/分集派生与核验.mjs';
 import { parseScreenplayMarkdown } from '../源码/剧本解析.mjs';
 import { auditScreenplayQuality, draftScreenplayHandoff } from '../源码/剧本体检.mjs';
-import { auditBoundImageRefs, checkArtPrompt, checkArtBoard, imageReadiness, imageTooLarge } from '../源码/制作送模四视图.mjs';
+import { auditBoundImageRefs, auditKeyframeImageGenNodes, checkArtPrompt, checkArtBoard, imageReadiness, imageTooLarge } from '../源码/制作送模四视图.mjs';
 import { imageHeader, mimeFromPath } from '../源码/同步检查.mjs';
 import { analyzeShotDirectingRisks, auditSequenceDirecting, reconcileScriptWithStoryboard } from '../源码/导演体检.mjs';
 import { REVIEW_PASSES } from '../源码/后期/剪辑交接.mjs';
 import { mediaReviewContract, parseMediaAuditReply } from '../源码/盲审打包与回填.mjs';
 import { handoffFields, handoffNotes } from '../源码/审片交接核验.mjs';
-import { auditTimelineFilterAndSpeedHazards, collectSubtitleWarnings } from '../源码/OpenFilm体检.mjs';
+import { auditTimelineFilterAndSpeedHazards, collectFakeMontageWarnings, collectSubtitleWarnings } from '../源码/OpenFilm体检.mjs';
 import { auditDirectorSheet } from '../源码/导演表核验.mjs';
 import { auditVoiceTable } from '../源码/声线核验.mjs';
 import { auditProductionCost } from '../源码/制片成本核验.mjs';
@@ -136,7 +136,7 @@ export function inspectDraft(r, imageDir = null) {
       const shots = r.items.map(item => analyzeShotDirectingRisks(item, {
         syncPolicy: r.syncPolicy, explicitEmptyRefs: Array.isArray(item.refs) && item.refs.length === 0,
       }));
-      const seq = auditSequenceDirecting(shots, r.items);
+      const seq = auditSequenceDirecting(shots, r.items, { syncPolicy: r.syncPolicy });
       for (const result of [...shots, seq, auditBoundImageRefs(r.items)]) {
         errors.push(...result.errors);
         warnings.push(...result.warnings);
@@ -166,6 +166,34 @@ export function inspectDraft(r, imageDir = null) {
       const uniqueCuts = validCuts && cueById.size === cuts.length;
       if (!uniqueCuts) warnings.push('切点无效或重复，未核成片锚点秒数');
       warnings.push(...auditTimelineFilterAndSpeedHazards(tl, { cueById: uniqueCuts ? cueById : undefined }));
+      const shotDurById = new Map();
+      const shotMetaById = new Map();
+      for (const sh of tl.shots) {
+        const vin = Number(sh.video?.in);
+        const vout = Number(sh.video?.out);
+        const vspd = Number(sh.video?.speed ?? 1);
+        const calcDur = Number.isFinite(vin) && Number.isFinite(vout) && vout > vin
+          ? (vout - vin) / (Number.isFinite(vspd) && vspd > 0 ? vspd : 1)
+          : (Number.isFinite(Number(sh.duration)) && Number(sh.duration) > 0 ? Number(sh.duration) : 0);
+        shotDurById.set(sh.id, calcDur);
+        shotMetaById.set(sh.id, {
+          pictureDomain: String(sh.pictureDomain || '').trim().toLowerCase(),
+          montageSplitOk: Boolean(sh.montageSplitOk),
+          videoMuted: Boolean(sh.video?.muted),
+          silentOk: sh.silentOk === true || sh.silentOk === 1 || sh.silentOk === 'true',
+          ambientOnly: Boolean(sh.video?.ambientOnly || sh.danmakuOverlapOk),
+          transitionIn: sh.transitionIn || null,
+          audioLeadSec: Math.max(0, Number(sh.video?.audioLeadSec || 0)),
+          audioTailSec: Math.max(0, Number(sh.video?.audioTailSec || 0)),
+        });
+      }
+      const voiceItems = (Array.isArray(r.voiceItems) ? r.voiceItems : [])
+        .map(v => {
+          const start = Number(v?.start ?? v?.at);
+          const end = Number.isFinite(Number(v?.end)) ? Number(v.end) : start + Number(v?.duration);
+          return { start, end, jlSource: v?.jlSource ?? null };
+        })
+        .filter(v => Number.isFinite(v.start) && Number.isFinite(v.end) && v.end > v.start);
       const subs = tl.subtitles ?? [];
       requireInput(Array.isArray(subs), 'subtitles 须为数组');
       if (subs.length) {
@@ -173,8 +201,26 @@ export function inspectDraft(r, imageDir = null) {
         requireInput(subs.every((s, i) => finiteTime(s.start) && Number.isFinite(s.end) && s.end > s.start
           && hasText(s.text) && (!i || s.start >= subs[i - 1].start)), '字幕起止时间、顺序或内容无效');
         requireInput(validCuts, 'videoTimeline 切点无效');
-        warnings.push(...collectSubtitleWarnings(subs, { videoTimeline: cuts, transitionShotIds: new Set(r.transitionShotIds), fps: tl.fps }));
+        warnings.push(...collectSubtitleWarnings(subs, {
+          videoTimeline: cuts,
+          transitionShotIds: new Set(r.transitionShotIds),
+          shotMetaById,
+          voiceItems,
+          fps: tl.fps,
+        }));
         if (!cuts.length && tl.shots.length > 1) warnings.push('未提供 videoTimeline，未核跨镜字幕');
+      }
+      if (uniqueCuts && cuts.length >= 2) {
+        const sortedCuts = [...cuts].sort((a, b) => a.start - b.start);
+        const enrichedCuts = sortedCuts.map((c, idx) => {
+          const explicitDur = Number.isFinite(Number(c.dur)) && Number(c.dur) > 0
+            ? Number(c.dur)
+            : (Number.isFinite(Number(c.end)) && Number(c.end) > c.start ? Number(c.end) - c.start : null);
+          const nextStart = idx + 1 < sortedCuts.length ? sortedCuts[idx + 1].start : null;
+          const dur = explicitDur ?? (nextStart !== null && nextStart > c.start ? nextStart - c.start : (shotDurById.get(c.id) ?? 0));
+          return { ...c, dur, end: c.start + dur };
+        });
+        warnings.push(...collectFakeMontageWarnings({ videoTimeline: enrichedCuts, shotMetaById, projectSubs: subs, voiceItems }));
       }
       metrics = { shots: tl.shots.length, subtitles: subs.length };
       break;
@@ -197,8 +243,25 @@ export function inspectDraft(r, imageDir = null) {
       if (parsed.verdict === 'REVISE' || parsed.verdict === 'REJECT') warnings.push('原回执要求返修或退回');
       break;
     }
+    case '关键帧': {
+      requireInput(
+        nonempty(r.items) || hasText(r.markdown) || (r.canvas && typeof r.canvas === 'object'),
+        '关键帧专项需要 items、markdown 或 canvas',
+      );
+      const rep = auditKeyframeImageGenNodes({
+        items: Array.isArray(r.items) ? r.items : null,
+        text: hasText(r.markdown) ? r.markdown : null,
+        canvasObj: r.canvas && typeof r.canvas === 'object' ? r.canvas : null,
+        catalog: r.catalog || null,
+        onlyPending: Boolean(r.onlyPending),
+      });
+      errors.push(...rep.errors);
+      warnings.push(...rep.warnings);
+      metrics = { keyframes: rep.auditedCount };
+      break;
+    }
     default: {
-      requireInput(hasText(r.专项) && Object.hasOwn(cardChecks,r.专项), '专项须为编剧、美术、导演、剪辑、审片或已登记卡片');
+      requireInput(hasText(r.专项) && Object.hasOwn(cardChecks,r.专项), '专项须为编剧、美术、关键帧、导演、剪辑、审片或已登记卡片');
       requireInput(hasText(r.markdown), '缺少卡片 markdown 正文');
       const report = cardChecks[r.专项](r);
       errors.push(...report.errors);
@@ -237,6 +300,19 @@ const samples = {
   美术: () => ({
     images: [{ name: '蓝鲸船票.png' }],
     argv: ['--图片目录', '工作室/示例/留一点海/参考/PJ901-PROP-001/1.0.0'],
+  }),
+  关键帧: () => ({
+    catalog: { characters: ['小汐'], props: [{ key: 'PROP-001', label: 'PROP-001（蓝鲸船票）', patterns: ['蓝鲸船票'] }] },
+    items: [{
+      id: 'KF_E1_01',
+      label: 'KF_E1_01 渡口接票首帧',
+      prompt: '16:9 2K。中近景，身穿 @图片1 风衣的 @图片2 小汐露出专注眼神，右手稳稳接住 @图片3 蓝鲸船票。',
+      refs: [
+        { file: '小汐_正面全身_面部模糊.png', tag: '@图片1' },
+        { file: '小汐_脸部特写.png', tag: '@图片2' },
+        { file: 'PROP-001_蓝鲸船票.png', tag: '@图片3' },
+      ],
+    }],
   }),
   导演: () => ({
     script: '## 场 1\n**小汐〔开口〕**　等等。',
@@ -343,7 +419,9 @@ async function run() {
   const imageDir = args.length === 2 && args[0] === '--图片目录' && args[1] ? resolve(args[1]) : null;
   const drafting = args.length === 1 && args[0] === '--起草';
   if ((args.length && !imageDir && !drafting) || process.stdin.isTTY) {
-    const usage = { 输入: '标准输入，每行一个 JSON 对象', '--格式': Object.keys(samples),
+    const usage = { 输入: '标准输入，每行一个 JSON 对象',
+      适用边界: '仅用于未落盘内存草稿与8类设定卡片快速预检；已落盘正式稿直跑 质检 剧本/分镜/OpenFilm工程，已入库分集直跑 sync --check，勿重复双跑',
+      '--格式': Object.keys(samples),
       '--起草': { 编剧: ['script'], 审片: [['sha256', 'clips[{clipId,videoDurationSec}]', 'baseVersion?'], ['manifest', 'batch?']] },
       字段: { 导演表: ['markdown','script?','complex?'], 声线表: ['markdown','samples[{file,durationSec,source?,integratedLufs?,group?}]?'], 制片成本: ['markdown'],
       角色卡: ['markdown'], 世界观: ['markdown'], 道具台账: ['markdown','items[{seg,props,refs?}]?'],
@@ -352,6 +430,7 @@ async function run() {
       美术: ['images[{name,base64,mime?,role?,asset_id?}]', 'prompt?', 'ownerTag?',
         '有 prompt 与 CHAR/GRP ownerTag 时按人物静态生图查同剧锚点，顶层 role 可标立项首图、双参考换装',
         '图 role 可标常驻空景、清晰四视图、服装正背图或画风锚点纯图', '--图片目录 <本地目录> 时可省略 base64，指定画风基准目录时省略 images 核全目录'],
+      关键帧: ['items[{id,label?,prompt,refs[{file,label?,tag?}],pending?}] | markdown | canvas', 'catalog?{characters,props}', 'onlyPending?:boolean'],
       导演: ['items[{seg,prompt,duration,refs?,hud?}]', 'script?'], 剪辑: ['timeline', 'videoTimeline?', 'transitionShotIds?'],
       审片: ['reply', 'sha256', 'clips[{clipId,videoDurationSec}]', 'inspectedCapabilities?', 'baseVersion?'] },
       示例: { id: 'EP01', 专项: '编剧', script: '## 场 1\n她接过船票。', targetSec: 5 } };

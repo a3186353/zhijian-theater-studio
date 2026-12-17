@@ -27,6 +27,8 @@ const MIME_MAP = {
 
 /**
  * 判断 Toonflow 相对子目录是否应跳过 00 预览画布检查与自动生成。
+ * 整集剪辑定稿成片（01_成片/）只保留在 OpenFilm 剪辑工作台与交付目录预览，不再挂载进 Toonflow 画布；
+ * AI 生成的单镜回片（02_回片/）与声音资产（04_声音/）继续正常挂载。
  * @param {string} relDirInTf 相对 Toonflow 根目录的正斜杠路径
  */
 export function isIgnoredPreviewSubdir(relDirInTf) {
@@ -34,6 +36,7 @@ export function isIgnoredPreviewSubdir(relDirInTf) {
   if (!rel || rel === '.') return true;
   if (rel === 'assets' || rel.startsWith('assets/')) return true;
   if (rel === '已完结画布' || rel.startsWith('已完结画布/')) return true;
+  if (rel === '01_成片' || rel.startsWith('01_成片/')) return true;
   return rel.split('/').some(seg => /备份|废片|淘汰/u.test(seg));
 }
 
@@ -159,8 +162,11 @@ export function 刷新画布预览(ctx, req = {}) {
     if (!isNewFile && (!Array.isArray(primaryCanvas?.nodes) || !Array.isArray(primaryCanvas?.edges))) {
       throw Error('不能把已有的非画布文件改为预览画布：' + primaryPath);
     }
-    const canvas = primaryCanvas || { toonflowCanvas: true, nodes: [], edges: [] };
+    const canvas = primaryCanvas || { toonflowCanvas: true, nodes: [], edges: [], viewport: { x: 0, y: 0, zoom: 1 } };
     canvas.toonflowCanvas = true;
+    if (!canvas.viewport || ![canvas.viewport.x, canvas.viewport.y, canvas.viewport.zoom].every(Number.isFinite) || canvas.viewport.zoom <= 0) {
+      canvas.viewport = { x: 0, y: 0, zoom: 1 };
+    }
 
     const startIdx = canvas.nodes.length;
     for (let i = 0; i < missing.length; i++) {

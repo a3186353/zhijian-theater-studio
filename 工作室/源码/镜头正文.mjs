@@ -172,7 +172,7 @@ export function 格式化分段超限明细(report, 前缀 = '正文') {
 const DIR_ANTISLOP_RE = /史诗级|电影感|氛围感|高级感|大片感|唯美|动感十足|震撼人心|视觉盛宴|(?<![A-Za-z0-9])8K(?![A-Za-z0-9])|4K超清|大师作品|杰作|阴森恐怖|诡异莫测|精致绝伦|美轮美奂|栩栩如生|超逼真|超写实大片/giu;
 const DIR_RESULT_ACT_RE = /眼神闪过一丝|眼中闪过一丝|眼里闪过|眸中闪过|心中暗想|心里暗想|内心无比|心里想着|露出愤怒的表情|露出悲伤的表情|露出震惊的表情|露出得意的表情|显得十分愤怒|显得非常悲伤|十分愤怒地|非常悲伤地|霸气侧漏|气场全开|散发着强大气场|满脸写着|充满绝望的眼神/gu;
 const DIR_RED_TEAR_RE = /血泪|红泪|红色眼泪|猩红(?:眼泪|泪水|眼眸|双眸|双目)|眼(?:部|睛|眸|瞳)(?:自)?发(?:红|蓝|绿|紫|彩)?光|双(?:眼|眸|目)冒(?:红|蓝|绿|紫|彩)?光/gu;
-const DIR_LIGHT_EYE_RE = /(?:(?:蓝|红|青|紫|绿|彩|冰青|冷蓝|幽蓝|猩红|荧光|全息|霓虹|激光)(?:色)?(?:微光|光芒|光晕|辉光|冷光|反光|光影|光斑)|(?:辉光|冷光|荧光|激光|电光|幽光))[^，。；\n]{0,12}(?:映亮|映入|泛入|照亮|漫过|扫过|落入)[^，。；\n]{0,8}(?:眼眸|眼瞳|瞳孔|双眸|眼底)|(?:眼眸|眼瞳|瞳孔|双眸|眼底)[^，。；\n]{0,8}(?:泛起|亮起|闪烁|流转|燃起)(?:一道|一抹|阵阵)?(?:蓝|红|冰青|青|紫|绿|荧光|冷|电|幽|激光|全息)(?:色)?(?:光|芒|辉|晕)/gu;
+const DIR_LIGHT_EYE_RE = /(?:(?:蓝|红|青|紫|绿|彩|冰青|冷蓝|幽蓝|猩红|荧光|全息|霓虹|激光)(?:色)?(?:微光|光芒|光晕|辉光|冷光|反光|光影|光斑)|(?:辉光|冷光|荧光|激光|电光|幽光))[^，。；\n]{0,12}(?:映亮|映入|泛入|照亮|漫过|扫过|落入)[^，。；\n]{0,8}(?:眼眸|眼瞳|瞳孔|双眸|眼底)|(?:眼眸|眼瞳|瞳孔|双眸|眼底)[^，。；\n]{0,8}(?:泛起|亮起|闪烁|流转|燃起)(?:一道|一抹|阵阵)?(?:蓝|红|冰青|青|紫|绿|荧光|冷|电|幽|激光|全息)(?:色)?(?:光|芒|辉|晕)|(?:双眸|双眼|双目|眼神|眼眸|眼底|眸光)[^，。；\n]{0,4}(?:骤然|猛地|突然|忽然|瞬间)?(?:骤亮|发亮|一亮|大亮|放光|泛亮|亮起)/gu;
 const DIR_WORLD_COORD_RE = /(?:(?:朝|向|往)(?:正)?(?:东南方|东北方|西南方|西北方|正东|正西|正南|正北|东方|西方|南方|北方|[东西南北](?=[快急猛慢缓疾轻]?[步身头眼手]?[走跑看望冲退飞掠移去来行奔撤转盯]))(?=[快急猛慢缓疾轻]?[步身头眼手]?[走跑看望冲退飞掠移去来行奔撤转盯]|[，。；\s]|$))/gu;
 const DIR_NEG_ACT_RE = /不要说话|别说话|不要动|别动|不要张嘴|不流血|无血腥|没有血|不见血|无伤口|防穿模|不要穿模|不要蓄力/gu;
 const DIR_FREEZE_ACT_RE = /画面(?:极短)?骤停|画面定格/gu;
@@ -450,6 +450,17 @@ export function 扫描镜头导演信号({
     tags.push('[⚠️强喜悦闭唇]');
   }
 
+  const hasYanYiCue = /颜艺|翻白眼|石化|瞳孔地震|下巴脱臼|风火轮|崩颜|破功|五官变形|夸张变形|舌头伸长|凸眼/u.test(bodyNoDlg);
+  if (hasYanYiCue) {
+    const hasHardCutBack = /硬切回写实|秒切(?:回)?写实|瞬间切回写实|直接硬切回/u.test(bodyNoDlg);
+    const hasFakeOcclusion = /(?:树叶|草叶|手掌|双手|衣袖|手臂)[^。；\n]{0,14}(?:挡脸|捂脸|埋进|遮住脸|掩面)[^。；\n]{0,22}(?:抬头|放下|移开|切回|变回|恢复)/u.test(bodyNoDlg);
+    const hasElasticReset = /重眨|闭眼\s*[2-5二三四五]\s*帧|抿唇|清嗓|轻咳|咽口水|呼(?:出)?(?:一口)?白气|五官肌肉[^。；\n]{0,12}(?:收紧|回弹|松弛|复位)|双锚帧|弹性回弹/u.test(bodyNoDlg);
+    if (hasHardCutBack || (hasFakeOcclusion && !hasElasticReset)) {
+      warnings.push(`[颜艺硬切或刻意挡脸提醒] ${seg} 颜艺收尾采用生硬硬切或刻意拿物挡脸变脸 → 建议改走无遮挡「收放自如」：常规颜艺同镜写实起拍借「重眨眼+抿唇轻咳清嗓/呼白气沉肩」0.6–0.9s 露脸弹性回正；极限变形用同构图原位双锚帧连续回弹`);
+      tags.push('[⚠️颜艺收功生硬]');
+    }
+  }
+
   const uiRefs = refList.filter(r => r.mediaType === 'image' && DIR_UI_FILE_RE.test(r.file || '') && !/净底母版|空台|底板|空框|母版|空景|背景/u.test(r.file || ''));
   if (uiRefs.length >= 2) {
     warnings.push(`[单镜多UI串字风险] ${seg} 同镜绑定 ${uiRefs.length} 张带字 UI 图（${uiRefs.map(x => x.file).join(' + ')}）→ 极易变形串字，建议拆为单卡稳镜逐张直出`);
@@ -484,17 +495,25 @@ export function 扫描镜头导演信号({
     tags.push('[⚠️大侧脸吃重口型]');
   }
 
+  const isMagi = /magi/iu.test(channel) || /magi/iu.test(modelLabel);
+  const isHappyWan = /happywan|\bwan\b/iu.test(channel) || /happywan/iu.test(modelLabel);
   const shortSweetMax = Number(DEFAULT_PROMPT_POLICY.短镜推荐甜区?.[1]) || 800;
   const shortWarnMax = Math.round(shortSweetMax * 1.1875);
   if (dur !== null && dur >= 20) {
     const longRedlines = [];
-    if (DIR_CROSS_LOC_LONG_RE.test(noDlg)) longRedlines.push('①跨异地切场');
+    const isHappyWanScreenOrHolo = isHappyWan && (
+      /(?:演播室|曲面屏|三联屏|主屏|大屏)[\s\S]{0,140}(?:硬切|切至|切入|推入|快切)/u.test(noDlg)
+      || /全息(?:光幕|虚屏|视讯|连线)|跨界.*连线|视讯光窗/u.test(noDlg)
+    );
+    const isHappyWanHoloCall = isHappyWan && /全息(?:光幕|虚屏|视讯|连线)|跨界.*连线|视讯光窗/u.test(noDlg);
+    if (DIR_CROSS_LOC_LONG_RE.test(noDlg) && !isHappyWanScreenOrHolo) longRedlines.push('①跨异地切场');
     if (DIR_LONG_FINE_HAND_RE.test(bodyNoDlg)) longRedlines.push('②精细手部小道具');
     const bodyRawForUi = 剥离参考职责头(raw);
-    const hasUiOrPlaqueText = uiRefs.length > 0
-      || /(?:牌匾|大匾|烫金匾|中文标牌|鉴别卡|结算卡|全息(?:面板|光幕|界面|字卡|提示框)|抽奖(?:面板|轮盘|界面))(?:[：:\s]*[“"「『]|[^。！？\n]{0,14}(?:大字|字样|文字|中文|汉字))/u.test(bodyRawForUi);
+    const hasHardPlaqueOrCardText = /(?:牌匾|大匾|烫金匾|中文标牌|鉴别卡|结算卡|全息(?:面板|界面|字卡|提示框)|抽奖(?:面板|轮盘|界面))(?:[：:\s]*[“"「『]|[^。！？\n]{0,14}(?:大字|字样|文字|中文|汉字))/u.test(bodyRawForUi);
+    const hasHoloScreenText = !isHappyWanHoloCall && /全息光幕(?:[：:\s]*[“"「『]|[^。！？\n]{0,14}(?:大字|字样|文字|中文|汉字))/u.test(bodyRawForUi);
+    const hasUiOrPlaqueText = uiRefs.length > 0 || hasHardPlaqueOrCardText || hasHoloScreenText;
     if (hasUiOrPlaqueText) longRedlines.push('③汉字牌匾/带字3D UI');
-    if (onCamSpeakers.size >= 3 || onCamTurns >= 4) {
+    if ((onCamSpeakers.size >= 3 || onCamTurns >= 4) && !isHappyWanHoloCall) {
       longRedlines.push(`④高频多角交替口型(${onCamSpeakers.size >= 3 ? `${onCamSpeakers.size}角` : `${onCamTurns}切`})`);
     }
     if (DIR_RIGID_COMBAT_LONG_RE.test(bodyNoDlg)) {
@@ -534,8 +553,6 @@ export function 扫描镜头导演信号({
     }
   }
 
-  const isMagi = /magi/iu.test(channel) || /magi/iu.test(modelLabel);
-  const isHappyWan = /happywan|\bwan\b/iu.test(channel) || /happywan/iu.test(modelLabel);
   if (channel === 'toonflow_seedance25') {
     const hasDuties = DIR_REF_SECTION_RE.test(raw) || DIR_REF_LABEL_RE.test(raw)
       || /\{\{\s*ref\s+\d+\s*\}\}[^。；\n]{0,16}(?:用于|用作|锚定|提供|为准)/u.test(raw);
@@ -575,7 +592,7 @@ export function 扫描镜头导演信号({
       );
       tags.push('[⚠️首行24fps]');
     }
-    const intentionalCut = /硬切|反打|切至|骤切|切镜|同场.*切/u.test(noDlg);
+    const intentionalCut = hasIntentionalInternalCut(noDlg);
     const isLongMultiShot = isHappyWan && dur !== null && dur >= 15;
     if (!intentionalCut && !isLongMultiShot && !/no cuts|一镜到底|单一长镜头/iu.test(raw)) {
       warnings.push(`[缺防乱切尾签] ${seg} 为 ${labelName} 单空间短镜但未附 no cuts 声明 → 建议末附 One continuous camera move, no cuts. 或 Locked-off tripod shot, no cuts.`);
@@ -584,4 +601,14 @@ export function 扫描镜头导演信号({
   }
 
   return { warnings, tags, uiRefCount: uiRefs.length, isMagi };
+}
+
+const INTERNAL_CUT_TOKEN_PATTERN =
+  '硬切|反打|切至|切入|骤切|切镜|穿屏|推入(?:大屏|主屏|屏幕|光幕)|匹配转场|Match\\s*Cut|快切|多镜头?|分拍|第一镜|第二镜|两拍|三拍|同场[^。！？\\n]{0,12}切';
+const NEGATED_INTERNAL_CUT_RE = new RegExp(`(?:禁止|严禁|不要|避免|不可|不得|不|无|零)\\s*(?:${INTERNAL_CUT_TOKEN_PATTERN})`, 'giu');
+export const INTERNAL_MULTI_SHOT_CUT_RE = new RegExp(INTERNAL_CUT_TOKEN_PATTERN, 'iu');
+
+export function hasIntentionalInternalCut(text) {
+  const cleaned = String(text || '').replace(NEGATED_INTERNAL_CUT_RE, '');
+  return INTERNAL_MULTI_SHOT_CUT_RE.test(cleaned);
 }

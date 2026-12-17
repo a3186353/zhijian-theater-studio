@@ -1461,12 +1461,78 @@ export function 派生采用分集产物(ctx, r = {}) {
   // 2a. 构建 Toonflow 画布（原地保留已有非视频节点、自定义连线、节点 UUID/promptModel/mode，并清理已移除分段的孤立自动 ref-* 节点）
   let derivedCanvasRel = null;
   if (toonflowShots.length > 0 || canvasExisted) {
+    const inferRefMimeType = (relUrl, handleId) => {
+      const ext = path.posix.extname(String(relUrl || '')).toLowerCase();
+      const map = {
+        '.png': 'image/png',
+        '.jpg': 'image/jpeg',
+        '.jpeg': 'image/jpeg',
+        '.webp': 'image/webp',
+        '.wav': 'audio/wav',
+        '.mp3': 'audio/mpeg',
+        '.m4a': 'audio/mp4',
+        '.flac': 'audio/flac',
+        '.ogg': 'audio/ogg',
+        '.mp4': 'video/mp4',
+        '.mov': 'video/quicktime',
+        '.mkv': 'video/x-matroska',
+        '.webm': 'video/webm',
+      };
+      return map[ext] || (handleId === 'audio' ? 'audio/wav' : (handleId === 'video' ? 'video/mp4' : 'image/png'));
+    };
+    const buildRefHandles = (handleId) => (
+      handleId === 'image'
+        ? [
+            { id: 'in', type: 'target', dataType: 'IMAGE', label: '来源图片' },
+            { id: 'image', type: 'source', dataType: 'IMAGE', label: '图片输出' },
+          ]
+        : [
+            {
+              id: handleId,
+              type: 'source',
+              dataType: handleId.toUpperCase(),
+              label: handleId === 'audio' ? '音频输出' : '视频输出',
+            },
+          ]
+    );
+    const DEFAULT_VG_HANDLES = [
+      {
+        id: 'in',
+        type: 'target',
+        dataType: ['IMAGE', 'VIDEO', 'AUDIO', 'STRING'],
+        label: '图片、视频、音频、文本输入',
+      },
+      {
+        id: 'video',
+        type: 'source',
+        dataType: 'VIDEO',
+        label: '视频输出',
+      },
+    ];
+
     const AUTO_REF_ID_RE = /^ref-\d+$/u;
     const AUTO_REF_NODE_TYPES = new Set(['remote-imageNode', 'remote-audioNode', 'remote-videoNode']);
     const preservedNonVgNodes = canvasExisted
       ? (existingCanvas?.nodes || [])
         .filter(n => n?.type !== 'remote-videoGenerationNode')
-        .map(n => structuredClone(n))
+        .map((n) => {
+          const cloned = structuredClone(n);
+          if (AUTO_REF_ID_RE.test(String(cloned?.id || '')) && AUTO_REF_NODE_TYPES.has(cloned?.type)) {
+            cloned.initialized ??= false;
+            const outs = cloned?.data?.outputs;
+            if (outs && typeof outs === 'object') {
+              for (const [hid, outObj] of Object.entries(outs)) {
+                if (outObj?.value && typeof outObj.value === 'object' && outObj.value.url && !outObj.value.mimeType) {
+                  outObj.value.mimeType = inferRefMimeType(outObj.value.url, hid);
+                }
+                if (cloned.data && (!Array.isArray(cloned.data.handles) || cloned.data.handles.every(h => !h?.label))) {
+                  cloned.data.handles = buildRefHandles(hid);
+                }
+              }
+            }
+          }
+          return cloned;
+        })
       : [];
     const preservedNonVgIds = new Set(preservedNonVgNodes.map(n => n.id));
     const nodes = [...preservedNonVgNodes];
@@ -1531,7 +1597,7 @@ export function 派生采用分集产物(ctx, r = {}) {
 
     let refY = preservedNonVgNodes.reduce((maxY, n) => {
       const y = Number(n?.position?.y);
-      return Number.isFinite(y) ? Math.max(maxY, y + 180) : maxY;
+      return Number.isFinite(y) ? Math.max(maxY, y + 420) : maxY;
     }, 0);
 
     const keptGenVgIds = new Set(
@@ -1573,19 +1639,29 @@ export function 派生采用分集产物(ctx, r = {}) {
           nodes.push({
             id: nid,
             type: nodeType,
+            initialized: false,
             position: { x: 0, y: refY },
             data: {
               label: path.posix.basename(ref.rel),
-              handles: [{ id: handleId, type: 'source', dataType: handleId.toUpperCase() }],
-              outputs: { [handleId]: { dataType: handleId.toUpperCase(), value: { url: ref.rel } } },
+              handles: buildRefHandles(handleId),
+              outputs: {
+                [handleId]: {
+                  dataType: handleId.toUpperCase(),
+                  value: {
+                    url: ref.rel,
+                    mimeType: inferRefMimeType(ref.rel, handleId),
+                  },
+                },
+              },
             },
           });
-          refY += 180;
+          refY += handleId === 'audio' ? 220 : 420;
           refNodeIdByRel.set(ref.rel, { id: nid, handleId });
         }
         const srcInfo = refNodeIdByRel.get(ref.rel);
         edges.push({
           id: allocEdgeId(`e-${srcInfo.id}-${vgId}-${ref.slot}`),
+          type: 'simplebezier',
           source: srcInfo.id,
           target: vgId,
           sourceHandle: srcInfo.handleId,
@@ -1621,7 +1697,8 @@ export function 派生采用分集产物(ctx, r = {}) {
         ...(oldVg ? structuredClone(oldVg) : {}),
         id: vgId,
         type: 'remote-videoGenerationNode',
-        position: oldVg?.position ? structuredClone(oldVg.position) : { x: 480, y: sIdx * 260 },
+        initialized: oldVg?.initialized ?? false,
+        position: oldVg?.position ? structuredClone(oldVg.position) : { x: 680, y: sIdx * 620 },
         data: {
           ...oldData,
           label: keepPrefixedLabel ? oldVg.data.label : `${sh.seg}｜${sh.title}`,
@@ -1634,6 +1711,8 @@ export function 派生采用分集产物(ctx, r = {}) {
             : (isHappyWanOiioiiPolicy(syncPolicy) && canonicalizeVideoModelFamily(oldData.model) !== 'seedance25'
               ? defaultTfModel : oldData.model || defaultTfModel),
           prompt: sh.toonflowPrompt,
+          handles: Array.isArray(oldData.handles) && oldData.handles.length > 0 ? oldData.handles : DEFAULT_VG_HANDLES,
+          other: oldData.other && typeof oldData.other === 'object' ? oldData.other : { resumeTaskId: '' },
           referenceOrder: { in: refOrderIn },
           ...(sh.targetChannel ? { targetChannel: sh.targetChannel } : {}),
           ...(sh.allowShortInToonflow ? { allowShortSeedance: true } : {}),
@@ -1657,7 +1736,20 @@ export function 派生采用分集产物(ctx, r = {}) {
       && AUTO_REF_NODE_TYPES.has(n?.type)
       && !connectedNodeIds.has(n.id)
     ));
-    const { nodes: _oldCanvasNodes, edges: _oldCanvasEdges, ...preservedCanvasTop } = existingCanvas || {};
+    const {
+      nodes: _oldCanvasNodes,
+      edges: _oldCanvasEdges,
+      viewport: oldViewport,
+      name: _legacyTopName,
+      ...preservedCanvasTop
+    } = existingCanvas || {};
+    const validViewport = (
+      oldViewport
+      && [oldViewport.x, oldViewport.y, oldViewport.zoom].every(Number.isFinite)
+      && oldViewport.zoom > 0
+    )
+      ? oldViewport
+      : { x: 0, y: 0, zoom: 0.75 };
 
     stagedWrites.push({
       targetPath: canvasAbs,
@@ -1665,9 +1757,9 @@ export function 派生采用分集产物(ctx, r = {}) {
       content: JSON.stringify({
         ...preservedCanvasTop,
         toonflowCanvas: true,
-        name: existingCanvas?.name || path.basename(canvasRel, '.json'),
         nodes: finalNodes,
         edges,
+        viewport: validViewport,
       }, null, 2) + '\n',
     });
     if (toonflowShots.length > 0) {

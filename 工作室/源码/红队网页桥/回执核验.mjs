@@ -1,12 +1,16 @@
-import { resolveCanonicalSceneTarget } from '../剧本解析.mjs';
+import { DANMAKU_H2_RE, resolveCanonicalSceneTarget } from '../剧本解析.mjs';
 
 export const isEndStateTag = value => /^(?:##\s*)?(?:[一二三四五六七八九十\d]+[、.．]\s*)?集末状态/u.test(String(value ?? '').trim());
+export const isDanmakuFooterTag = value => DANMAKU_H2_RE.test(String(value ?? '').trim().replace(/^##\s*/u, ''));
 
 // 清单内的分隔符也可能属于完整标题，只保护底稿中实际存在的原文。
 function scriptTargets(list, scenes, original) {
-  const ledger = original.split('\n').map(s => s.trim()).find(s => /^##\s+/u.test(s) && isEndStateTag(s));
+  const originalLines = original.split('\n').map(s => s.trim());
+  const ledger = originalLines.find(s => /^##\s+/u.test(s) && isEndStateTag(s));
+  const danmakuFooter = originalLines.find(s => /^##\s+/u.test(s) && isDanmakuFooterTag(s));
   const titles = scenes.map(s => s.heading.trim());
   if (ledger) titles.push(ledger.replace(/^##\s+/u, ''), ledger.slice(ledger.indexOf('集末状态')));
+  if (danmakuFooter) titles.push(danmakuFooter.replace(/^##\s+/u, ''));
   const candidates = titles.filter(s => /[、,，;；]/u.test(s)).sort((a,b) => b.length - a.length);
   const names = [];
   let rest = list.trim();
@@ -79,7 +83,13 @@ export function auditReviewReply(lf, blockRe, patches, kind, baseSha256, scenes,
     const expected = shot
       ? /^回复“继续下一批分镜Patch”输出剩余段号[：:](.+)】(?:\*\*|\x60)?$/u
       : /^回复“继续下一批剧本Patch”输出剩余场次[：:](.+)】(?:\*\*|\x60)?$/u;
-    const target = name => shot ? name : isEndStateTag(name) ? 'end_state' : resolveCanonicalSceneTarget(scenes, name).sceneId;
+    const target = name => shot
+      ? name
+      : isEndStateTag(name)
+        ? 'end_state'
+        : isDanmakuFooterTag(name)
+          ? 'danmaku_footer'
+          : resolveCanonicalSceneTarget(scenes, name).sceneId;
     const ordered = patches.map(p => target(p.seg || p.scene));
     let start = 0;
     for (const marker of markers) {

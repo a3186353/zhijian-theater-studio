@@ -588,7 +588,7 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
   const workflowRel = '工作室/制作工作流.md';
   const workflowPath = join(rootDir, workflowRel);
   const workflowText = existsSync(workflowPath) ? readFileSync(workflowPath, 'utf8') : '';
-  for (const kw of ['99 总台', '.openfilm/cache']) {
+  for (const kw of ['OpenFilm 剪辑工作台', '.openfilm/cache']) {
     if (!workflowText.includes(kw)) issues.push(`${workflowRel} 缺少收尾要求: ${kw}`);
   }
   const openfilmOpsRel = 'docs/工具与声画运维手册.md';

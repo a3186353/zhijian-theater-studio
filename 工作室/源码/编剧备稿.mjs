@@ -3,7 +3,7 @@ import { rawTableCells, ledgerLines } from './卡片表格.mjs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { 本地路径, SHA, 写入派生文稿, 安全输出路径 } from './存储.mjs';
+import { 本地路径, SHA, 写入派生文稿, 安全输出路径, 解析项目输入路径 } from './存储.mjs';
 import { 登记, 保存, 精确版本, 采用版本 } from './资产.mjs';
 import {
   analyzeLedgerRowLifecycle,
@@ -24,7 +24,7 @@ import {
   validateStateLedgerSchema,
   ZH_OR_ARABIC_NUM_PATTERN,
 } from './连戏与批处理门禁.mjs';
-
+import { parseScreenplayMarkdown } from './剧本解析.mjs';
 const REPO_ROOT = fileURLToPath(new URL('../../', import.meta.url));
 
 function 解析知识卡编号列表(spec) {
@@ -1197,6 +1197,27 @@ export function 解析主源设定文件列表(ctxOrDir, settingDirAbs, assetTyp
   }
 }
 
+export function 提取上集剧本末态(ctxDir, prevScriptRel) {
+  const prevAbs = 解析项目输入路径(ctxDir, prevScriptRel, '请通过 --上集剧本 指定上集已锁定剧本路径。');
+  if (!fs.existsSync(prevAbs) || !fs.statSync(prevAbs).isFile()) {
+    throw Error(`找不到 --上集剧本 指定文件：${prevScriptRel}`);
+  }
+  const raw = fs.readFileSync(prevAbs, 'utf8');
+  const parsed = parseScreenplayMarkdown(raw);
+  const endLines = (parsed.endStateLines || []).filter(line => line.trim() && !/^-{3,}$/u.test(line.trim()));
+  if (!endLines.length) {
+    throw Error(`上集剧本缺少「## 集末状态」区块，无法作为并行连写连续性锚点：${prevScriptRel}`);
+  }
+  const rel = path.relative(ctxDir, prevAbs).replace(/\\/g, '/');
+  return {
+    rel,
+    abs: prevAbs,
+    title: parsed.title || path.basename(prevAbs, '.md'),
+    sha256: parsed.baseSha256,
+    markdown: endLines.join('\n').trim(),
+  };
+}
+
 export function 生成备稿包(ctx, r) {
   const chapters = 解析目标章列表(r.章);
   const minCh = chapters[0];
@@ -1260,21 +1281,29 @@ export function 生成备稿包(ctx, r) {
     }
   }
 
-  const stateBundle = loadAdoptedStateLedger(ctx, { allowLegacyCompact: true });
-  const prevStateResolved = resolvePrevEpisodeFromLedger(stateBundle, {
-    prevEpHint: inferredPrevEpHint,
-    currentEpNum: null,
-    minCh,
-  });
   const stateSnippets = [];
-  if (prevStateResolved.hasLedger) {
-    if (prevStateResolved.isFirstEpisode) {
-      stateSnippets.push(`### 来源：${prevStateResolved.entry.name}\n\n> 本备稿从第 1 章开篇起步，无上集状态。`);
-    } else if (prevStateResolved.matchedRow) {
-      const formatted = 格式化已校验上集状态表(prevStateResolved.entry.parsed, prevStateResolved.matchedRow, { forScreenwriter: true });
-      stateSnippets.push(
-        `### 来源：${prevStateResolved.entry.name}\n\n${重写嵌入相对链接(formatted, prevStateResolved.entry.sourceDirAbs, outDirAbs)}`,
-      );
+  let prevScriptFallback = null;
+  if (r.上集剧本) {
+    prevScriptFallback = 提取上集剧本末态(ctx.dir, r.上集剧本);
+    stateSnippets.push(
+      `### 来源：${prevScriptFallback.rel}（并行连写只读直取上集锁定剧本末态，未改写 STATE-001）\n\n> 上集标题：${prevScriptFallback.title} ｜ SHA-256：\`${prevScriptFallback.sha256.slice(0, 12)}\`\n\n${重写嵌入相对链接(prevScriptFallback.markdown, path.dirname(prevScriptFallback.abs), outDirAbs)}`,
+    );
+  } else {
+    const stateBundle = loadAdoptedStateLedger(ctx, { allowLegacyCompact: true });
+    const prevStateResolved = resolvePrevEpisodeFromLedger(stateBundle, {
+      prevEpHint: inferredPrevEpHint,
+      currentEpNum: null,
+      minCh,
+    });
+    if (prevStateResolved.hasLedger) {
+      if (prevStateResolved.isFirstEpisode) {
+        stateSnippets.push(`### 来源：${prevStateResolved.entry.name}\n\n> 本备稿从第 1 章开篇起步，无上集状态。`);
+      } else if (prevStateResolved.matchedRow) {
+        const formatted = 格式化已校验上集状态表(prevStateResolved.entry.parsed, prevStateResolved.matchedRow, { forScreenwriter: true });
+        stateSnippets.push(
+          `### 来源：${prevStateResolved.entry.name}\n\n${重写嵌入相对链接(formatted, prevStateResolved.entry.sourceDirAbs, outDirAbs)}`,
+        );
+      }
     }
   }
 
@@ -1292,7 +1321,7 @@ export function 生成备稿包(ctx, r) {
     `# ${ctx.id} 编剧精准备稿包｜第 ${chapters.join('、')} 章`,
     '',
     `- **目标章节**：第 ${chapters.join('、')} 章（共 ${chapters.length} 章）`,
-    `- **衔接上集**：${r.上集 ?? '最新现行状态'}`,
+    `- **衔接上集**：${prevScriptFallback ? `${r.上集 || prevScriptFallback.title}（只读直取 \`${prevScriptFallback.rel}\` 集末状态）` : (r.上集 ?? '最新现行状态')}`,
     `- **命中角色卡（${roleCards.length}）**：${roleCards.length ? roleCards.map(c => c.aliases[0]).join('、') : '未自动命中'}`,
     `- **防剧透屏蔽（>${maxCh}章规则）**：${blockedWorldChapters.length ? blockedWorldChapters.join('、') : '无'}`,
     '',

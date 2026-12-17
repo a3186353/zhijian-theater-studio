@@ -787,3 +787,209 @@ test('提示词分段预算：15 槽位超限定位、8 段权重配额与自然
   const longRep = 统计提示词分段预算('长镜单段无分段连续动作描写。'.repeat(130), { durationSec: 22 });
   assert.match(longRep.优化建议[0], /建议拆为/);
 });
+
+test('前沿规则对齐：HappyWan 全息多角/大屏直推快切免强拆、双拍短镜免no cuts、多拍复合镜断缓推、小屏85%中近景与波浪高峰反应镜零误报', () => {
+  // 1) HappyWan 29s 全息跨屏五人连线 -> 零长段拆短红线误报
+  const holoSig = 扫描镜头导演信号({
+    seg: 'EP07-S02',
+    duration: 29,
+    channel: 'oiioii_happywan',
+    prompt: '29 秒，16:9，1080p。河滩风雪与三维立体全息光幕跨界连线。0-10s：@图片1 小悦 [画内开口]：“哥！” @图片2 田啸 [画内开口]：“爸妈！” 10-20s：@图片3 田母 [画内开口]：“冷不冷？” @图片4 田父 [画内开口]：“活着比啥都强！” 20-29s：全息光幕切换至演播室 @图片5 高菁菁 [画内开口]：“眼下最缺什么？”',
+  });
+  assert.equal(holoSig.warnings.some(w => w.includes('长段触发拆短红线')), false, holoSig.warnings.join('\n'));
+
+  // 2) HappyWan 12s 双拍演播室向大屏直推+快切（未写“硬切”也未附 no cuts.）-> 零缺防乱切尾签误报
+  const pushCutSig = 扫描镜头导演信号({
+    seg: 'EP09-S03',
+    duration: 12,
+    channel: 'oiioii_happywan',
+    prompt: '12 秒，16:9，1080p。第一镜（0-3.5s）：国运演播室双人中景向背后曲面大屏线性推入。第二镜（3.5-12s）：大湖岸边田啸搭起木窝棚与烤鱼快切。',
+  });
+  assert.equal(pushCutSig.warnings.some(w => w.includes('缺防乱切尾签')), false, pushCutSig.warnings.join('\n'));
+
+  // 3) 6镜中5镜中近景(83.3%)+1镜远景（小屏高留存合理区间）、中间夹两拍复合镜断缓推、波浪高峰集4处反应镜 -> 0 误报
+  const seqItems = [
+    { seg: 'EP06-S01', duration: 8, channel: 'oiioii_happywan', prompt: '8 秒，16:9，1080p。远景建立冷库肉山，平稳微推。One continuous camera move, no cuts.', rawData: { ep: 'EP06', directing: { wavePulseHigh: true, reactionSec: 3 } } },
+    { seg: 'EP06-S02', duration: 10, channel: 'oiioii_happywan', prompt: '10 秒，16:9，1080p。两拍多镜：0-4s 中近景平稳微推；4-10s 硬切近景欢呼。', rawData: { ep: 'EP06', directing: { reactionSec: 3 } } },
+    { seg: 'EP06-S03', duration: 8, channel: 'oiioii_happywan', prompt: '8 秒，16:9，1080p。中近景平稳微推。One continuous camera move, no cuts.', rawData: { ep: 'EP06', directing: { reactionSec: 3 } } },
+    { seg: 'EP06-S04', duration: 7, channel: 'oiioii_happywan', prompt: '7 秒，16:9，1080p。近景三脚架固定。Locked-off tripod shot, no cuts.', rawData: { ep: 'EP06', directing: { reactionSec: 2.5 } } },
+    { seg: 'EP06-S05', duration: 7, channel: 'oiioii_happywan', prompt: '7 秒，16:9，1080p。特写三脚架固定。Locked-off tripod shot, no cuts.', rawData: { ep: 'EP06' } },
+    { seg: 'EP06-S06', duration: 8, channel: 'oiioii_happywan', prompt: '8 秒，16:9，1080p。中近景三脚架固定。Locked-off tripod shot, no cuts.', rawData: { ep: 'EP06' } },
+  ];
+  const seqRep = auditStoryboardDirecting({ preloadedItems: seqItems });
+  assert.equal(seqRep.警告.some(w => w.includes('缓推复读预警')), false, seqRep.警告.join('\n'));
+  assert.equal(seqRep.警告.some(w => w.includes('景别偏挤预警')), false, seqRep.警告.join('\n'));
+  assert.equal(seqRep.警告.some(w => w.includes('反应镜处数待核')), false, seqRep.警告.join('\n'));
+
+  // 4) 全息连线长镜若同时混塞烫金大匾汉字，仍须触发 ③汉字牌匾/带字3D UI 提醒
+  const holoWithPlaqueSig = 扫描镜头导演信号({
+    seg: 'EP07-S02B',
+    duration: 24,
+    channel: 'oiioii_happywan',
+    prompt: '24 秒，16:9，1080p。三维全息光幕跨界连线，客厅墙上挂着烫金大匾“功臣之家”大字，小悦 [画内开口]：“哥你看！”',
+  });
+  assert.ok(holoWithPlaqueSig.warnings.some(w => w.includes('③汉字牌匾/带字3D UI')), holoWithPlaqueSig.warnings.join('\n'));
+
+  // 5) 否定词“全程无硬切”不得误判为有意内切而漏检 no cuts 尾签
+  const negatedCutSig = 扫描镜头导演信号({
+    seg: 'EP08-S01',
+    duration: 8,
+    channel: 'oiioii_happywan',
+    prompt: '8 秒，16:9，1080p。中景固定跟拍田啸踏雪前行，全程无硬切、不切镜。',
+  });
+  assert.ok(negatedCutSig.warnings.some(w => w.includes('缺防乱切尾签')), negatedCutSig.warnings.join('\n'));
+});
+
+test('防多轮复盘自动检测：无颜色词激光眼、HappyWan全集偏碎与同集道具生物参考漏挂', () => {
+  // 1) 无颜色词发光眼（「双眸骤亮」「眼神骤然发亮」）必须触发激光眼预警；否定表述零误报
+  const glow1 = 扫描镜头导演信号({
+    seg: 'EP08-S05B',
+    duration: 6,
+    channel: 'oiioii_happywan',
+    prompt: '6 秒，16:9，1080p。近景，田啸抬头双眸骤亮，锁定猎物。Locked-off tripod shot, no cuts.',
+  });
+  assert.ok(glow1.warnings.some(w => w.includes('[激光眼/红眼泪风险]')), glow1.warnings.join('\n'));
+  const glow2 = 扫描镜头导演信号({
+    seg: 'EP08-S08',
+    duration: 6,
+    channel: 'oiioii_happywan',
+    prompt: '6 秒，16:9，1080p。近景，他眼神骤然发亮，缓缓握紧刀柄。Locked-off tripod shot, no cuts.',
+  });
+  assert.ok(glow2.warnings.some(w => w.includes('[激光眼/红眼泪风险]')), glow2.warnings.join('\n'));
+  const cleanEye = 扫描镜头导演信号({
+    seg: 'EP08-S08C',
+    duration: 6,
+    channel: 'oiioii_happywan',
+    prompt: '6 秒，16:9，1080p。近景，他眉骨微压眼神凝定，双眸无发光，缓缓握紧刀柄。Locked-off tripod shot, no cuts.',
+  });
+  assert.equal(cleanEye.warnings.some(w => w.includes('[激光眼/红眼泪风险]')), false, cleanEye.warnings.join('\n'));
+
+  // 2) HappyWan 全集 22 镜均长 7s（无 ≥12s 长段）-> 触发 [全集分镜偏碎预警]
+  const fragmented = Array.from({ length: 22 }, (_, idx) => ({
+    seg: `EP10-S${String(idx + 1).padStart(2, '0')}`,
+    duration: idx % 2 === 0 ? 6 : 8,
+    channel: 'oiioii_happywan',
+    prompt: `${idx % 2 === 0 ? 6 : 8} 秒，16:9，1080p。${idx === 0 ? '全景' : '中近景'}，三脚架固定跟拍人物动作。Locked-off tripod shot, no cuts.`,
+  }));
+  const fragRep = auditStoryboardDirecting({ preloadedItems: fragmented });
+  assert.ok(fragRep.警告.some(w => w.includes('[全集分镜偏碎预警]')), fragRep.警告.join('\n'));
+
+  // 3) 同集其他镜已绑定怪物/道具母版，本镜画面提及却漏挂参考图 -> 触发 [疑似漏挂道具/生物参考]
+  const entityItems = [
+    {
+      seg: 'EP08-S03',
+      duration: 8,
+      channel: 'oiioii_happywan',
+      prompt: '8 秒，16:9，1080p。中景，@图片1 银眼狼 伏低身姿，@图片2 角色 握紧长刀。Locked-off tripod shot, no cuts.',
+      refs: [
+        { mediaType: 'image', tag: '@图片1', file: '怪物_银眼狼_三视图.png', rel: '03_资产/怪物/怪物_银眼狼_三视图.png' },
+        { mediaType: 'image', tag: '@图片2', file: '田啸_正面全身.png', rel: '03_资产/角色/田啸_正面全身.png' },
+      ],
+    },
+    {
+      seg: 'EP08-S08',
+      duration: 8,
+      channel: 'oiioii_happywan',
+      prompt: '8 秒，16:9，1080p。中景，@图片1 角色 俯身拖起雪地里双目紧闭的银眼狼尸体。Locked-off tripod shot, no cuts.',
+      refs: [
+        { mediaType: 'image', tag: '@图片1', file: '田啸_正面全身.png', rel: '03_资产/角色/田啸_正面全身.png' },
+      ],
+    },
+    {
+      seg: 'EP08-S09',
+      duration: 8,
+      channel: 'oiioii_happywan',
+      prompt: '8 秒，16:9，1080p。近景，本镜不拍银眼狼，@图片1 角色 独自拢柴生火。Locked-off tripod shot, no cuts.',
+      refs: [
+        { mediaType: 'image', tag: '@图片1', file: '田啸_正面全身.png', rel: '03_资产/角色/田啸_正面全身.png' },
+      ],
+    },
+  ];
+  const entityRep = auditStoryboardDirecting({ preloadedItems: entityItems });
+  assert.ok(entityRep.警告.some(w => w.includes('[疑似漏挂道具/生物参考]') && w.includes('EP08-S08') && w.includes('银眼狼')), entityRep.警告.join('\n'));
+  assert.equal(entityRep.警告.some(w => w.includes('[疑似漏挂道具/生物参考]') && w.includes('EP08-S09')), false, entityRep.警告.join('\n'));
+
+  // 4) 场景净底/UI鉴别卡/角色人名不误判为道具，长制式前缀（PROP-020_异星巨型树袋熊_无獠牙三视图定版_2K）能抽准“树袋熊”
+  const realNamingItems = [
+    {
+      seg: 'EP07-S01',
+      duration: 8,
+      channel: 'oiioii_happywan',
+      prompt: '8 秒，16:9，1080p。中景，@图片1 田啸 在 @图片2 旧巴熊洞 盯紧 @图片3 树袋熊 与 @图片4 鉴别卡。Locked-off tripod shot, no cuts.',
+      refs: [
+        { mediaType: 'image', tag: '@图片1', file: 'CHAR-001_田啸_送模四视图.png', rel: '资产/角色/CHAR-001_田啸_送模四视图.png' },
+        { mediaType: 'image', tag: '@图片2', file: 'A07_旧巴熊洞内景_净底母版_C5.png', rel: '资产/场景/A07_旧巴熊洞内景_净底母版_C5.png' },
+        { mediaType: 'image', tag: '@图片3', file: 'PROP-020_异星巨型树袋熊_无獠牙三视图定版_2K.png', rel: '资产/怪物/PROP-020_异星巨型树袋熊_无獠牙三视图定版_2K.png', role: '参考图3固定巨兽体型与毛色' },
+        { mediaType: 'image', tag: '@图片4', file: 'UI45_树袋熊私域全息鉴别卡_1K.png', rel: '资产/UI/UI45_树袋熊私域全息鉴别卡_1K.png' },
+      ],
+    },
+    {
+      seg: 'EP07-S02',
+      duration: 8,
+      channel: 'oiioii_happywan',
+      prompt: '8 秒，16:9，1080p。近景，@图片1 田啸 走出旧巴熊洞，回头看倒地双目紧闭的树袋熊。Locked-off tripod shot, no cuts.',
+      refs: [
+        { mediaType: 'image', tag: '@图片1', file: 'CHAR-001_田啸_送模四视图.png', rel: '资产/角色/CHAR-001_田啸_送模四视图.png' },
+      ],
+    },
+  ];
+  const realNamingRep = auditStoryboardDirecting({ preloadedItems: realNamingItems });
+  const missingWarns = realNamingRep.警告.filter(w => w.includes('[疑似漏挂道具/生物参考]'));
+  assert.equal(missingWarns.length, 1, missingWarns.join('\n'));
+  assert.match(missingWarns[0], /EP07-S02 画面提及「树袋熊」/u);
+});
+
+test('二轮升级：长视频合拍范式分流、无遮挡收放自如颜艺体检与全身参考打码提醒', () => {
+  // 1) 导演备镜包：单卡 HUD 与演播室跨场不再一刀切劝拆，而推荐 HappyWan 12–25s 长镜范式
+  const longFitScript = [
+    '# 第 11 集《长视频合拍引导测试》',
+    '## 场 1｜异星密林 · 白昼',
+    '田啸蹲身观察腐叶，半透明全息鉴别卡浮现 3 秒后柔收，田啸果断握刀转身 [动作默演约 4s]。',
+    '## 场 2｜异星湖畔 × 龙国演播室 · 白昼',
+    '演播室曲面大屏跟拍画面，主持人与专家快速交锋。',
+    '**高菁菁〔开口〕**　大家看大屏右侧那道波纹！',
+    '**李冰儿〔开口〕**　那是水下巨兽高速转向的尾流！',
+    '## 集末状态',
+    '- 警戒大湖。',
+  ].join('\n');
+  const parsedDir = parseScriptForDirector(longFitScript);
+  assert.equal(parsedDir.scenes[0].hardSplitPoints.length, 0);
+  assert.ok(parsedDir.scenes[0].longShotFit.some(x => x.includes('单卡HUD')));
+  assert.equal(parsedDir.scenes[1].hardSplitPoints.length, 0);
+  assert.ok(parsedDir.scenes[1].longShotFit.some(x => x.includes('演播室') || x.includes('≤2角')));
+
+  // 2) 颜艺硬切 / 刻意埋树叶挡脸触发提醒；无遮挡重眨眼+抿唇清嗓弹性回正零误报
+  const badHardCut = 扫描镜头导演信号({
+    seg: 'EP10-S11X',
+    duration: 7,
+    channel: 'oiioii_happywan',
+    prompt: '7 秒，16:9，1080p。近景，田啸夸张颜艺凸眼伸舌，把脸埋进树叶挡脸再抬头变回冷峻正经脸。Locked-off tripod shot, no cuts.',
+  });
+  assert.ok(badHardCut.warnings.some(w => w.includes('[颜艺硬切或刻意挡脸提醒]')), badHardCut.warnings.join('\n'));
+
+  const goodOpenElastic = 扫描镜头导演信号({
+    seg: 'EP10-S02',
+    duration: 8,
+    channel: 'oiioii_happywan',
+    prompt: '8 秒，16:9，1080p。近景，田啸闻声翻白眼石化破功 0.4s，随即全程无遮挡重眨眼一次、抿唇轻咳清嗓呼出一口白气，五官肌肉在 0.8s 内自然收紧回正为冷峻神色拔刀。Locked-off tripod shot, no cuts.',
+  });
+  assert.equal(goodOpenElastic.warnings.some(w => w.includes('[颜艺硬切或刻意挡脸提醒]')), false, goodOpenElastic.warnings.join('\n'));
+
+  // 3) 全身参考未打码提醒（正面未打码提醒，_面部模糊 与 背面全身 静默）& 17 镜均长 7.5s 触发分镜偏碎预警
+  const sixteenFrag = Array.from({ length: 17 }, (_, idx) => ({
+    seg: `EP11-S${String(idx + 1).padStart(2, '0')}`,
+    duration: idx % 2 === 0 ? 7 : 8,
+    channel: 'oiioii_happywan',
+    prompt: `${idx % 2 === 0 ? 7 : 8} 秒，16:9，1080p。${idx === 0 ? '全景' : '中近景'}，@图片1 角色 稳步观察。Locked-off tripod shot, no cuts.`,
+    refs: [{
+      mediaType: 'image',
+      tag: '@图片1',
+      file: idx === 0 ? '胡帆_战略部指挥服_正面全身.png' : (idx === 1 ? '胡帆_战略部指挥服_正面全身_面部模糊.png' : '胡帆_战略部指挥服_背面全身.png'),
+    }],
+  }));
+  const rep17 = auditStoryboardDirecting({ preloadedItems: sixteenFrag });
+  assert.ok(rep17.警告.some(w => w.includes('[全集分镜偏碎预警]')), rep17.警告.join('\n'));
+  const unblurredWarns = rep17.逐镜明细.flatMap(s => s.warnings).filter(w => w.includes('[全身参考未打码提醒]'));
+  assert.equal(unblurredWarns.length, 1, unblurredWarns.join('\n'));
+  assert.match(unblurredWarns[0], /EP11-S01/u);
+});

@@ -10,6 +10,7 @@ import { OPENFILM_BOLD_FONT_REL, escapeFfmpegFilterPath, findStaticNotoBoldFont,
 import {
   deriveHudUiSfx,
   ensureDefaultUiSfxWav,
+  renderCharBadgePage,
   renderLiveHudPage,
   renderLocBadgePage,
   renderParallax25dPage,
@@ -18,11 +19,12 @@ import {
 import { auditOpenFilmProjectDir } from '../OpenFilm体检.mjs';
 import { collectOpenFilmInlineOverlays, resolveOpenFilmCueWindow } from './字幕与叠层时窗.mjs';
 import { auditOpenFilmHandoff } from './剪辑交接.mjs';
+import { openOpenFilmStudio } from './原生CLI.mjs';
 import { syncOpenFilmProjectSkill } from './工程技能.mjs';
 import { buildNativeShotTracks } from './原生剪辑计划.mjs';
 import {
   applyDeclaredOpenFilmOverrides, beginOpenFilmCompile, cleanUnusedOpenFilmFiles, collectOpenFilmDependencies, escapeFilmAttr,
-  mergeOpenFilmDocument, nativeClipBaseline, openFilmClipSpan, openFilmDependencyHash, withOpenFilmWriteLock,
+  mergeOpenFilmDocument, nativeClipBaseline, openFilmClipSpan, openFilmDependencyHash, withOpenFilmWriteLock, writeWorkbenchHandoff,
 } from './原生工程.mjs';
 import {
   collectMandatoryChineseSubtitleCues,
@@ -139,7 +141,7 @@ export function computeTimelineMediaDigest(projDir, timeline, ctxDir = null, pro
   const helpers = ['./HUD模板.mjs', './剪辑精修.mjs'];
   const defaults = 读取项目同步规则(ctxDir)?.hudDefaults;
   if ([...(timeline?.overlays || []), ...collectOpenFilmInlineOverlays(timeline)].some(o =>
-    (o?.type === 'live_hud' || o?.type === 'loc_badge') && isClearGlassStyle(o.hudStyle ?? defaults?.hudStyle))) {
+    (o?.type === 'live_hud' || o?.type === 'loc_badge' || o?.type === 'char_badge') && isClearGlassStyle(o.hudStyle ?? defaults?.hudStyle))) {
     helpers.push('./弹幕声纹.mjs', './清透采光.mjs');
     for (const file of fs.readdirSync(new URL('./清透公播/', import.meta.url)).sort()) {
       if (/\.(?:m?js|css|glsl)$/iu.test(file)) helpers.push('./清透公播/' + file);
@@ -1206,7 +1208,7 @@ async function compileProject(ctx, req, projDir, timelinePath, tx) {
 
   const rawOverlays = [...(timeline.overlays || []), ...collectOpenFilmInlineOverlays(timeline)];
   const overlaysInput = rawOverlays.map((raw, index) => {
-    const ov = !raw.id && (raw.type === 'live_hud' || raw.type === 'loc_badge')
+    const ov = !raw.id && (raw.type === 'live_hud' || raw.type === 'loc_badge' || raw.type === 'char_badge')
       ? { ...raw, id: `ov_${raw.type}_${index + 1}` }
       : raw;
     const ovFallbackId = ov.anchorShotId ?? ov._boundShotId ?? null;
@@ -1242,7 +1244,7 @@ async function compileProject(ctx, req, projDir, timelinePath, tx) {
         }),
       };
     }
-    if (ov.type === 'sys_bar' || ov.type === 'loc_badge') {
+    if (ov.type === 'sys_bar' || ov.type === 'loc_badge' || ov.type === 'char_badge') {
       return {
         ...ov,
         cues: (ov.cues || []).map(c => resolveCueWindow(c, ovFallbackId, ov.type, ovUsesAnchor, ovLabel)),
@@ -1256,23 +1258,49 @@ async function compileProject(ctx, req, projDir, timelinePath, tx) {
   });
 
   const locBadgeCues = [];
+  const charBadgeCues = [];
   for (const ov of overlaysInput) {
-    if (ov.type !== 'loc_badge') continue;
-    for (let cIdx = 0; cIdx < (ov.cues || []).length; cIdx++) {
-      const c = ov.cues[cIdx];
-      const sVal = toFiniteOpt(c.start);
-      const eVal = toFiniteOpt(c.end);
-      if (!Number.isFinite(sVal) || !Number.isFinite(eVal)) continue;
-      locBadgeCues.push({
-        overlayId: ov.id || 'loc_badge',
-        id: c.id || `${ov.id || 'loc'}_${cIdx + 1}`,
-        text: String(c.text || ''),
-        start: sVal,
-        end: eVal,
-        anchorShotId: c.anchorShotId ?? c.startShot ?? c.shotId ?? ov.anchorShotId ?? ov._boundShotId ?? null,
-        endAnchorShotId: c.endAnchorShotId ?? c.endShot ?? null,
-        allowCrossShot: Boolean(c.allowCrossShot),
-      });
+    if (ov.type === 'loc_badge') {
+      for (let cIdx = 0; cIdx < (ov.cues || []).length; cIdx++) {
+        const c = ov.cues[cIdx];
+        const sVal = toFiniteOpt(c.start);
+        const eVal = toFiniteOpt(c.end);
+        if (!Number.isFinite(sVal) || !Number.isFinite(eVal)) continue;
+        locBadgeCues.push({
+          overlayId: ov.id || 'loc_badge',
+          id: c.id || `${ov.id || 'loc'}_${cIdx + 1}`,
+          text: String(c.text || ''),
+          start: sVal,
+          end: eVal,
+          anchorShotId: c.anchorShotId ?? c.startShot ?? c.shotId ?? ov.anchorShotId ?? ov._boundShotId ?? null,
+          endAnchorShotId: c.endAnchorShotId ?? c.endShot ?? null,
+          allowCrossShot: Boolean(c.allowCrossShot),
+        });
+      }
+    } else if (ov.type === 'char_badge') {
+      const defSide = String(ov.side || 'left').trim().toLowerCase() === 'right' ? 'right' : 'left';
+      for (let cIdx = 0; cIdx < (ov.cues || []).length; cIdx++) {
+        const c = ov.cues[cIdx];
+        const sVal = toFiniteOpt(c.start);
+        const eVal = toFiniteOpt(c.end);
+        if (!Number.isFinite(sVal) || !Number.isFinite(eVal)) continue;
+        const name = String(c.name || c.text || '').trim();
+        const role = String(c.role ?? c.title ?? c.subLabel ?? '').trim();
+        charBadgeCues.push({
+          overlayId: ov.id || 'char_badge',
+          id: c.id || `${ov.id || 'char'}_${cIdx + 1}`,
+          name,
+          role,
+          text: role ? `${name} · ${role}` : name,
+          side: String(c.side || defSide).trim().toLowerCase() === 'right' ? 'right' : 'left',
+          y: Number.isFinite(Number(c.y ?? ov.y)) ? Number(c.y ?? ov.y) : 684,
+          start: sVal,
+          end: eVal,
+          anchorShotId: c.anchorShotId ?? c.startShot ?? c.shotId ?? ov.anchorShotId ?? ov._boundShotId ?? null,
+          endAnchorShotId: c.endAnchorShotId ?? c.endShot ?? null,
+          allowCrossShot: Boolean(c.allowCrossShot),
+        });
+      }
     }
   }
 
@@ -1336,7 +1364,7 @@ async function compileProject(ctx, req, projDir, timelinePath, tx) {
     let windows = [];
     const hudStyle = ov.hudStyle ?? hudDefaults.hudStyle;
     const clearHud = isClearGlassStyle(hudStyle) && width === 1920 && height === 1080
-      && (ov.type === 'live_hud' || ov.type === 'loc_badge');
+      && (ov.type === 'live_hud' || ov.type === 'loc_badge' || ov.type === 'char_badge');
     const glassBlur = ov.tuning?.backdropBlurPx ?? (clearHud ? 6.5 : undefined);
     let hudVoices;
     if (ov.type === 'live_hud') {
@@ -1364,6 +1392,13 @@ async function compileProject(ctx, req, projDir, timelinePath, tx) {
       }));
     } else if (ov.type === 'loc_badge') {
       htmlStr = renderLocBadgePage({ ...ov, hudStyle, duration: totalDuration, fps, width, height });
+      windows = (ov.cues || []).map(c => ({
+        start: Number(c.start),
+        end: Number(c.end),
+        backdropBlurPx: c.tuning?.backdropBlurPx ?? glassBlur,
+      }));
+    } else if (ov.type === 'char_badge') {
+      htmlStr = renderCharBadgePage({ ...hudDefaults, ...ov, hudStyle, duration: totalDuration, fps, width, height });
       windows = (ov.cues || []).map(c => ({
         start: Number(c.start),
         end: Number(c.end),
@@ -1662,11 +1697,17 @@ ${nativeTracks.audioHtml}${audioSectionsHtml}
 `, declaredOverrides);
   const oldPlanText = tx.read('.pipeline-cache/compiled_plan.json');
   let previousBaseline;
-  try { previousBaseline = oldPlanText ? JSON.parse(oldPlanText).nativeClipBaseline : undefined; }
-  catch { compileWarnings.push('旧编译计划无法读取，保留可识别的 Studio 手工属性'); }
+  let sameTimeline = false;
+  try {
+    const oldPlan = oldPlanText ? JSON.parse(oldPlanText) : null;
+    previousBaseline = oldPlan?.nativeClipBaseline;
+    sameTimeline = Boolean(oldPlan?.timelineSha256 && oldPlan.timelineSha256 === tx.timelineHash);
+  } catch { compileWarnings.push('旧编译计划无法读取，保留可识别的 Studio 手工属性'); }
   const nativeById = new Map(nativeTracks.nativeAudioEvents.map(event => [event.id, event]));
   const mergedFilm = mergeOpenFilmDocument(tx.previous, filmHtml, {
     previousBaseline,
+    sameTimeline,
+    protectedPaths: tx.protectedPaths,
     readPage: rel => tx.read(decodeURIComponent(rel)),
     manualAudioBinding: (old, next) => {
       const event = nativeById.get(next.id);
@@ -1898,6 +1939,7 @@ ${nativeTracks.audioHtml}${audioSectionsHtml}
     overlayPages,
     overlayRenderSpecs,
     locBadgeCues,
+    charBadgeCues,
     subtitleCount: finalSubs.length,
     subtitles: finalSubs,
     editorialOverlays: overlaysInput.filter(overlay => overlay.type === 'live_hud'),
@@ -1923,10 +1965,11 @@ ${nativeTracks.audioHtml}${audioSectionsHtml}
   }
 
   let qcWarnings = [];
+  let qcReport = null;
   let skill;
   tx.commit({ validate: () => {
     if (!req.跳过体检) {
-      const qcReport = auditOpenFilmProjectDir(projDir, { tier: req.档位, ctx, bins });
+      qcReport = auditOpenFilmProjectDir(projDir, { tier: req.档位, ctx, bins });
       if (qcReport.状态 !== 'passed') throw new Error(`编译后 OpenFilm 体检未通过: ${qcReport.错误.join('；')}`);
       qcWarnings = qcReport.警告;
     }
@@ -1936,7 +1979,19 @@ ${nativeTracks.audioHtml}${audioSectionsHtml}
     compileWarnings.push('Studio 在提交后保存了新版本，暂停清理旧素材。');
   }
 
-  return {
+  let studioOpen = null;
+  let handoffPath = null;
+  if (req.打开工作台) {
+    studioOpen = await openOpenFilmStudio(bins, projDir);
+    ({ handoffPath } = writeWorkbenchHandoff(projDir, {
+      timelineSha256: tx.timelineHash,
+      filmSha256: compiledPlan.nativeCompile.filmSha256,
+      compileTier: formal ? 'master' : 'preview',
+      studioOpened: studioOpen.opened,
+    }));
+  }
+
+  const compileResult = {
     状态: 'passed',
     项目编号: ctx.id,
     工程目录: projDir,
@@ -1952,6 +2007,17 @@ ${nativeTracks.audioHtml}${audioSectionsHtml}
     交接包目录: defectDir,
     OpenFilm合并: compiledPlan.nativeCompile,
     工程技能: skill,
+    ...(studioOpen?.studioUrl ? { 工作台地址: studioOpen.studioUrl } : {}),
+    ...(studioOpen ? { 工作台推送: studioOpen } : {}),
+    ...(handoffPath ? { 送审凭据: handoffPath } : {}),
     体检警告: [...compileWarnings, ...uiWarnings, ...qcWarnings],
   };
+  Object.defineProperties(compileResult, {
+    _qcReport: { value: qcReport, enumerable: false },
+    _filmSha256: { value: compiledPlan.nativeCompile.filmSha256, enumerable: false },
+    _timelineSha256: { value: tx.timelineHash, enumerable: false },
+    _mediaDigest: { value: compiledPlan.mediaDigest, enumerable: false },
+    _tier: { value: formal ? 'master' : 'preview', enumerable: false },
+  });
+  return compileResult;
 }

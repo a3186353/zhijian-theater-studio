@@ -941,15 +941,21 @@ test('画布 刷新预览 支持 --演练 0写盘、跳过备份淘汰与幂等�
     fs.mkdirSync(path.join(tfDir, '回片审看_EP6'), { recursive: true });
     fs.mkdirSync(path.join(tfDir, '回片审看_EP6_备份'), { recursive: true });
     fs.mkdirSync(path.join(tfDir, '已完结画布'), { recursive: true });
+    fs.mkdirSync(path.join(tfDir, '01_成片', '定稿成片'), { recursive: true });
     fs.writeFileSync(path.join(tfDir, '回片审看_EP6', 'seg01.mp4'), 'stub');
     fs.writeFileSync(path.join(tfDir, '回片审看_EP6', 'vo01.wav'), 'stub');
     fs.writeFileSync(path.join(tfDir, '回片审看_EP6_备份', 'old.mp4'), 'stub');
+    fs.writeFileSync(path.join(tfDir, '01_成片', '定稿成片', 'EP06_master.mp4'), 'stub');
 
     assert.equal(isIgnoredPreviewSubdir(''), true);
     assert.equal(isIgnoredPreviewSubdir('assets/123'), true);
     assert.equal(isIgnoredPreviewSubdir('已完结画布'), true);
+    assert.equal(isIgnoredPreviewSubdir('01_成片'), true);
+    assert.equal(isIgnoredPreviewSubdir('01_成片/定稿成片'), true);
+    assert.equal(isIgnoredPreviewSubdir('01_成片/成片母版'), true);
     assert.equal(isIgnoredPreviewSubdir('回片审看_EP6_备份'), true);
     assert.equal(isIgnoredPreviewSubdir('回片/OiiOii'), false);
+    assert.equal(isIgnoredPreviewSubdir('02_回片/第10集'), false);
 
     const ctx = { id: 'PREV01', dir: temp };
     const dry = 刷新画布预览(ctx, { 演练: true });
@@ -960,6 +966,7 @@ test('画布 刷新预览 支持 --演练 0写盘、跳过备份淘汰与幂等�
     const real = 刷新画布预览(ctx, {});
     assert.equal(real.新建画布数, 1);
     assert.equal(real.新增挂载节点数, 2);
+    assert.equal(fs.existsSync(path.join(tfDir, '01_成片', '定稿成片', '00 预览.json')), false);
     const prevJson = 读JSON(path.join(tfDir, '回片审看_EP6', '00 预览.json'));
     assert.equal(prevJson.toonflowCanvas, true);
     assert.equal(prevJson.nodes.length, 2);
@@ -2252,7 +2259,10 @@ test('起稿唯一定版配对、同期声替换窗保护、四分轨+谱系落�
   fs.writeFileSync(d3.时间线文件, JSON.stringify(tl3, null, 2), 'utf8');
 
   await 标准化媒体(ctx, { 工程: p3, 档位: 'preview' });
-  await 编译时间线(ctx, { 工程: p3, 档位: 'preview' });
+  const comp3 = await 编译时间线(ctx, { 工程: p3, 档位: 'preview' });
+  assert.equal(Object.keys(comp3).some(k => k.startsWith('_')), false, '内部同锁复用字段不得污染对外 JSON 输出');
+  assert.equal(comp3._qcReport?.状态, 'passed');
+  assert.equal(typeof comp3._filmSha256, 'string');
   const r3 = await 渲染时间线(ctx, { 工程: p3, 档位: 'preview', 跳过验收: true });
   assert.equal(r3.状态, 'passed');
   assert.ok(r3.交付分轨 && fs.existsSync(path.join(p3, r3.交付分轨.dialogue)));

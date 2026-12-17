@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { renderLiveHudPage, renderLocBadgePage, renderSysBarPage } from '../源码/后期/HUD模板.mjs';
+import { renderCharBadgePage, renderLiveHudPage, renderLocBadgePage, renderSysBarPage } from '../源码/后期/HUD模板.mjs';
 import {
   attachGlassLight,
   hasClearGlassMarker,
@@ -19,8 +19,8 @@ import { resolveMediaBinaries } from '../源码/后期/环境与锁.mjs';
 const options = { hudStyle: 'clear-glass', width: 1920, height: 1080, fps: 24, duration: 3 };
 const config = html => JSON.parse(html.match(/const TIMELINE_CFG = (\{[\s\S]+?\});\s*const T =/u)[1]);
 
-test('清透版只选用横屏公播页和定位页，保留其他规格与系统栏', () => {
-  for (const render of [renderLiveHudPage, renderLocBadgePage]) {
+test('清透版只选用横屏公播页、定位页和人物介绍牌页，保留其他规格与系统栏', () => {
+  for (const render of [renderLiveHudPage, renderLocBadgePage, renderCharBadgePage]) {
     const plain = render({});
     const clear = render(options);
     assert.ok(!plain.includes(CLEAR_GLASS_MARKER));
@@ -104,4 +104,15 @@ test('清透测光在请求窗口超出底片末尾超 2 帧时自动补齐末�
   const light = sampleGlassWindow({ video, dir, fps: 24, start: 0.25, end: 0.75, bins });
   assert.equal(light.levels.length, 12);
   assert.equal(light.strips.length, 12);
+});
+
+test('清透人物介绍标签 char_badge 支持左右镜像光轨与下三分之一防顶边误投影遮罩', () => {
+  const html = renderCharBadgePage({
+    ...options,
+    side: 'right',
+    cues: [{ start: 0.4, end: 2.8, name: '李冰儿', role: '材料研究员', side: 'right' }],
+  });
+  assert.ok(html.includes(CLEAR_GLASS_MARKER));
+  assert.match(html, /syncBroadcastFrame\(badge,\s*frameSvg,\s*\{[\s\S]*?slantSide:\s*isRight\s*\?\s*'left'\s*:\s*'right'/u);
+  assert.match(html, /\.char-badge\s+\.plate-bg\s+canvas\.lens\s*\{\s*display:\s*none\s*!important;/u);
 });

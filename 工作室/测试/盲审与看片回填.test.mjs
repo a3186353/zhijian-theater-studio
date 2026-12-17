@@ -1427,6 +1427,124 @@ test('盲审穿透门禁：四端解析一致、截断/空回执/REJECT禁写/�
   assert.equal(analyzePromptSpeechRate('6 秒，16:9。0-6s：陆凛默念“千万别出岔子”。', 6).totalSpokenChars, 0);
 });
 
+test('盲审导出自动反查裸全书行号跨章切片，盲审回填放行文末 ## 后期公播弹幕层', t => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-blind-danmaku-lines-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const chDir = path.join(tmpDir, '制作资料', '原著分章', '正文');
+  fs.mkdirSync(chDir, { recursive: true });
+  fs.writeFileSync(path.join(chDir, 'Ch015.md'), [
+    '---',
+    'chapter_no: 15',
+    'title: "第十五章 雪原猎影"',
+    'start_line: 2290',
+    'end_line: 2294',
+    '---',
+    '<!-- ORIGINAL_BODY_START -->',
+    '第十五章 雪原猎影',
+    '暴雪掠过松林。',
+    '猎人弯弓搭箭。',
+    '银光劈开寒风。',
+    '巨兽重重栽倒。',
+  ].join('\n'), 'utf8');
+  fs.writeFileSync(path.join(chDir, 'Ch016.md'), [
+    '---',
+    'chapter_no: 16',
+    'title: "第十六章 余温未散"',
+    'start_line: 2295',
+    'end_line: 2298',
+    '---',
+    '<!-- ORIGINAL_BODY_START -->',
+    '第十六章 余温未散',
+    '他拔出长箭擦净。',
+    '光柱冲天而起。',
+    '远方传来低吼。',
+  ].join('\n'), 'utf8');
+
+  const scriptFile = path.join(tmpDir, '制作资料', '剧本', '第11集', 'EP11.md');
+  fs.mkdirSync(path.dirname(scriptFile), { recursive: true });
+  fs.writeFileSync(scriptFile, [
+    '# 第 11 集《雪原猎影》',
+    '> 原著起止行号：L2292–L2297 ｜ 目标时长：120s ｜ 版次：1.0.0',
+    '',
+    '## 场 1｜雪原松林 · 午后',
+    '> **戏眼**：一箭封喉。',
+    '猎人松弦放箭，巨兽轰然倒地。',
+    '**陆凛〔开口〕**　拔箭走人。',
+    '',
+    '## 后期公播弹幕层',
+    '- 有声：网友甲「这箭太稳了！」',
+    '- 无声滚动：网友乙「离谱！」',
+    '',
+    '## 集末状态',
+    '- 长箭已收回箭壶。',
+  ].join('\n'), 'utf8');
+
+  const exp = 导出剧本盲审包({ id: 'PJLINE', dir: tmpDir }, {
+    剧本: '制作资料/剧本/第11集/EP11.md',
+    集: 'EP11',
+    目标时长: '120',
+  });
+  assert.equal(exp.状态, 'ready');
+  assert.equal(exp.原著切片章数, 2, '应自动反查跨 Ch015 + Ch016 两章切片');
+  assert.match(exp.盲审包正文, /\[L2292\] 猎人弯弓搭箭/u);
+  assert.match(exp.盲审包正文, /\[L2297\] 光柱冲天而起/u);
+
+  // 1) mode="replace" 回填文末 ## 后期公播弹幕层
+  const replyReplace = path.join(tmpDir, 'reply_dm_replace.md');
+  fs.writeFileSync(replyReplace, [
+    `<<<SCRIPT_PATCH mode="replace" scene="后期公播弹幕层" base_sha256="${exp.底稿哈希}">>>`,
+    '<<<SEARCH>>>',
+    '- 有声：网友甲「这箭太稳了！」',
+    '<<<REPLACE>>>',
+    '- 有声：网友甲「好家伙，一箭直接锁喉！」',
+    '<<<END_SCRIPT_PATCH>>>',
+  ].join('\n'), 'utf8');
+  const res1 = 回填剧本Patch({ id: 'PJLINE', dir: tmpDir }, { 剧本: scriptFile, 回执: replyReplace });
+  assert.equal(res1.状态, 'checked', JSON.stringify(res1));
+  assert.match(fs.readFileSync(scriptFile, 'utf8'), /好家伙，一箭直接锁喉/u);
+
+  // 2) mode="scene" 整段重写文末 ## 后期公播弹幕层
+  const nextSha = 导出剧本盲审包({ id: 'PJLINE', dir: tmpDir }, { 剧本: '制作资料/剧本/第11集/EP11.md', 集: 'EP11' }).底稿哈希;
+  const replyWhole = path.join(tmpDir, 'reply_dm_scene.md');
+  fs.writeFileSync(replyWhole, [
+    `<<<SCRIPT_PATCH mode="scene" scene="## 后期公播弹幕层" base_sha256="${nextSha}">>>`,
+    '## 后期公播弹幕层',
+    '- 有声：网友甲「百步穿杨！」',
+    '- 无声滚动：网友丙「封神！」',
+    '<<<END_SCRIPT_PATCH>>>',
+  ].join('\n'), 'utf8');
+  const res2 = 回填剧本Patch({ id: 'PJLINE', dir: tmpDir }, { 剧本: scriptFile, 回执: replyWhole });
+  assert.equal(res2.状态, 'checked', JSON.stringify(res2));
+  const afterWhole = fs.readFileSync(scriptFile, 'utf8');
+  assert.match(afterWhole, /百步穿杨/u);
+  assert.match(afterWhole, /## 集末状态/u);
+
+  // 3) 题头同时写“原著章节：第15–16章”与独立行“原著起止行号：L2292–L2297｜目标时长区间：115–140s”时优先按行号精确切片（不退化整章，不误吃 115–140s）
+  const splitHeaderScript = afterWhole.replace(
+    '> 原著起止行号：L2292–L2297',
+    '> 原著章节：第 15–16 章\n> 原著起止行号：L2292–L2297｜目标时长区间：115–140s',
+  );
+  fs.writeFileSync(scriptFile, splitHeaderScript, 'utf8');
+  const expSplit = 导出剧本盲审包({ id: 'PJLINE', dir: tmpDir }, { 剧本: '制作资料/剧本/第11集/EP11.md', 集: 'EP11' });
+  assert.equal(expSplit.状态, 'ready');
+  assert.ok(!expSplit.盲审包正文.includes('[L2290]'), '应精确按 L2292 起切而非退化为整章从 L2290 切入');
+  assert.ok(expSplit.盲审包正文.includes('[L2292] 猎人弯弓搭箭'));
+
+  // 4) Patch 若误删 ## 后期公播弹幕层 标题须触发结构破坏拦截
+  const replyDropHeading = path.join(tmpDir, 'reply_drop_dm_h2.md');
+  fs.writeFileSync(replyDropHeading, [
+    `<<<SCRIPT_PATCH mode="replace" scene="后期公播弹幕层" base_sha256="${expSplit.底稿哈希}">>>`,
+    '<<<SEARCH>>>',
+    '## 后期公播弹幕层',
+    '<<<REPLACE>>>',
+    '后期公播弹幕备注：',
+    '<<<END_SCRIPT_PATCH>>>',
+  ].join('\n'), 'utf8');
+  const blockedDrop = 回填剧本Patch({ id: 'PJLINE', dir: tmpDir }, { 剧本: scriptFile, 回执: replyDropHeading });
+  assert.equal(blockedDrop.状态, 'blocked');
+  assert.ok(blockedDrop.错误.some(e => e.includes('后期公播弹幕层')));
+});
+
 test('剧本拆附件五种交付都能重跑，五种同名手工批注均不覆盖',t=>{
   const { temp, ctx, projDir, scriptPath } = makeFixtureProject();
   t.after(()=>fs.rmSync(temp,{recursive:true,force:true}));
