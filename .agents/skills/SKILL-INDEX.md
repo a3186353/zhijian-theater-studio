@@ -1,6 +1,6 @@
 ---
 name: skill-index
-version: "4.2.0"
+version: "4.2.10"
 description: 5 个渐进式披露核心制作 Skill 路由索引、强制分支触发与上下文治理。
 ---
 
@@ -11,8 +11,8 @@ description: 5 个渐进式披露核心制作 Skill 路由索引、强制分支�
 | Skill | 版本 | 职责 | 触发词 | 排除与转交 |
 | --- | --- | --- | --- | --- |
 | [comic-studio](comic-studio/SKILL.md) | 4.1.4 | 小说改编、单集因果链卡、删必补桥、对白脱水与纯戏剧分场 | 分集改编、分场写作、对白改稿 | 禁写镜号与焦距→`jimeng-video-prompts`；不出定妆图→`comic-image-assets` |
-| [comic-image-assets](comic-image-assets/SKILL.md) | 4.1.5 | 以图锁风、四视图定妆、场景道具与搏杀首尾帧对 | 定妆出图、换装修图、片内 UI 设计、首尾帧制图 | 不排视频运镜→`jimeng-video-prompts`；不签收成片→`comic-media-review` |
-| [jimeng-video-prompts](jimeng-video-prompts/SKILL.md) | 4.2.0 | 文戏视点与反应、攻防调度、景别运镜、动作接续与奇观 | 导演分镜、视频出词、`HappyWan`/`Seedance` 镜头编排 | 不做后期混音导出→`openfilm`；不画静态母版→`comic-image-assets` |
+| [comic-image-assets](comic-image-assets/SKILL.md) | 4.1.10 | 定妆、场景道具、镜间构图与首尾帧 | 出图、换装、片内 UI、同框站位与遮挡 | 运镜归导演，签收归审片 |
+| [jimeng-video-prompts](jimeng-video-prompts/SKILL.md) | 4.2.10 | 场景镜头组合、声画接力、攻守与受力 | 导演分镜、视频出词、`HappyWan`/`Seedance` 分流 | 静帧归美术，混音归剪辑 |
 | [openfilm](openfilm/SKILL.md) | 4.1.1 | 原声保护、`BreezeBlue` 补音、搏杀缝合精剪与母版导出 | 剪辑补音、混音、修改 `timeline.json`、导出成片 | 不伪造片内 3D 交互；不替代独立终审→`comic-media-review` |
 | [comic-media-review](comic-media-review/SKILL.md) | 4.1.4 | 三遍隔离盲审、多模态一票否决与六档最小代价返修 | 静帧复审、媒体盲审、回片验收、成片返修定级 | 不直接改剪辑轨→`openfilm`；不直接改剧本→`comic-studio` |
 
