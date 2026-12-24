@@ -287,7 +287,13 @@ test('成片初筛提示里的示例须能实际回读，七项与当前回执�
   }};
   const result=parseMediaAuditReply(raw,known);
   for (const item of result.items) assert.deepEqual(Object.keys(item.checks).sort(),[...MEDIA_CHECKS].sort());
-  assert.throws(()=>parseMediaAuditReply(raw,{...known,inspectedCapabilities:{...known.inspectedCapabilities,sentAudioStream:false}}),/口型|越权/u);
+  const muted={...known, inspectedCapabilities:{...known.inspectedCapabilities, sentAudioStream:false}};
+  assert.equal(parseMediaAuditReply(raw,muted).items[0].checks.lip_sync_os,'warn');
+  const signed=JSON.parse(matches[0][1].replace('<微封指纹>',sha));
+  signed.items[0].checks.lip_sync_os='pass';
+  const claim='<<<MEDIA_AUDIT_JSON>>>'+JSON.stringify(signed)+'<<<END_MEDIA_AUDIT_JSON>>>';
+  assert.equal(parseMediaAuditReply(claim,known).items[0].checks.lip_sync_os,'pass');
+  assert.throws(()=>parseMediaAuditReply(claim,muted),/lip_sync_os/u);
   const missing=JSON.parse(matches[0][1].replace('<微封指纹>',sha));
   delete missing.items[0].checks[MEDIA_CHECKS[1]];
   assert.throws(()=>parseMediaAuditReply('<<<MEDIA_AUDIT_JSON>>>'+JSON.stringify(missing)+'<<<END_MEDIA_AUDIT_JSON>>>',known),/检查项缺失/u);

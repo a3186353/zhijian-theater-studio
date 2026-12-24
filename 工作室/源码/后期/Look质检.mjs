@@ -10,6 +10,7 @@ const WHITE_LIST = {
   black_card: ['black', 'still picture', 'gap', 'flat'],
   fade_to_black: ['black', 'flat'],
   intentional_hold: ['still picture', 'flat'],
+  bright_cut: ['white flash'],
 };
 
 function frameWindow(start, end, fps, { exclusiveEnd = false, pointSample = false } = {}) {
@@ -53,7 +54,7 @@ export function collectOpenFilmQualityWindows(plan, timeline = {}, projDir) {
     if (impact.shakeFrames > 0) windows.push({ type: 'impact', startFrame: shake, endFrame: shake + impact.shakeFrames });
   }
   for (const entry of timeline.pictureQualityWindows || []) {
-    if (!['black_card', 'fade_to_black', 'intentional_hold'].includes(entry?.type) || !entry.approvedBy?.trim?.() || !entry.reason?.trim?.()) continue;
+    if (!['black_card', 'fade_to_black', 'intentional_hold', 'bright_cut'].includes(entry?.type) || !entry.approvedBy?.trim?.() || !entry.reason?.trim?.()) continue;
     if (!Number.isInteger(entry.startFrame) || !Number.isInteger(entry.endFrame) || entry.endFrame > Number(plan?.totalFrames || 0)) continue;
     if (!entry.evidenceRel || !projDir || path.isAbsolute(entry.evidenceRel)) continue;
     const evidence = path.resolve(projDir, entry.evidenceRel);

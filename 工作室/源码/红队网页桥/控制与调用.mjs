@@ -36,27 +36,18 @@ const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 export const DEFAULT_REDTEAM_PROMPT =
   '帮我当个挑刺的普通观众，盲审一下下面这份快节奏漫剧稿子。直接说人话把你觉得别扭、慢热、像 AI 写、偏离原著或者拍不出来的地方挑出来，顺便说说怎么改更好看就行。';
-export const DEFAULT_REDTEAM_SYSTEM = DEFAULT_REDTEAM_PROMPT;
-export const DEFAULT_REVIEW_MODEL = '';
 export const DEFAULT_THINKING_LEVEL = 'high';
 
 const MCP_MODEL_MAP = Object.freeze({
   carbon: '4 Carbon',
   '4 carbon': '4 Carbon',
+  'gemini-4-carbon': '4 Carbon',
   neon: '4 Neon',
   '4 neon': '4 Neon',
-  hydrogen: '4 Hydrogen',
-  '4 hydrogen': '4 Hydrogen',
-  auto: 'Auto',
-  argon: '4 Argon',
-  '4 argon': '4 Argon',
-  pro: '3.1 Pro',
-  '3.1 pro': '3.1 Pro',
-  flash: '3.8 Flash',
-  '3.8 flash': '3.8 Flash',
-  'flash-lite': '3.5 Flash-Lite',
-  '3.5 flash-lite': '3.5 Flash-Lite',
+  'gemini-4-neon': '4 Neon',
 });
+
+const RETIRED_OR_WEAK_ALIAS_RE = /^(?:(?:4\s*)?argon|gemini-4-argon|gemini-pro-orchestrator(?:-argon|-neon)?|(?:3\.1\s*)?pro|(?:3\.8\s*)?flash|gemini-3\.8-flash|(?:3\.5\s*)?flash-?lite|(?:4\s*)?hydrogen|gemini-4-hydrogen|auto|fast|快速|日常)$/iu;
 
 const MCP_THINKING_MAP = Object.freeze({
   low: 'low',
@@ -66,27 +57,29 @@ const MCP_THINKING_MAP = Object.freeze({
 
 /**
  * 解析命令行传入的模型名：
- * - 支持新版 Gemini 4（4 Carbon / 4 Neon / 4 Hydrogen / Auto）与旧版（4 Argon / 3.1 Pro / 3.8 Flash / 3.5 Flash-Lite）；
- * - 留空或传 keep/保持/默认 时返回 mcpModel: null，默认直接沿用浏览器当前已选模型（不点菜单探测，降风控）；
- * - 显式传 quality-first/择强 时返回 autoSelect: true，才触发一次 gemini_status 自动择强；
- * - 解析与授权分离，实际发送前再核验型号和推理档位。
+ * - 仅允许现役高配 Gemini 4（4 Carbon / 4 Neon）；已淘汰型号（4 Argon / 3.1 Pro / 3.8 Flash / 3.5 Flash-Lite）与轻量档（4 Hydrogen / Auto）标记为 retired 拒绝；
+ * - 留空或传 keep/保持/默认 时返回 mcpModel: null，默认沿用浏览器已选模型并在有 status 快照或回执时强制核验 active_model；
+ * - 显式传 quality-first/择强 时返回 autoSelect: true，触发一次 gemini_status 自动择强（仅选 4 Neon / 4 Carbon）。
  */
 export function resolveReviewModelMode(raw) {
   if (raw === undefined || raw === null) {
-    return { mcpModel: null, requestedLabel: '', useProfileDefault: true, autoSelect: false, unknown: false };
+    return { mcpModel: null, requestedLabel: '', useProfileDefault: true, autoSelect: false, retired: false, unknown: false };
   }
   const val = String(raw).trim();
   if (!val || /^(keep|none|current|保持|默认)$/i.test(val)) {
-    return { mcpModel: null, requestedLabel: val, useProfileDefault: true, autoSelect: false, unknown: false };
+    return { mcpModel: null, requestedLabel: val, useProfileDefault: true, autoSelect: false, retired: false, unknown: false };
   }
   if (/^(quality-?first|best|择强)$/i.test(val)) {
-    return { mcpModel: null, requestedLabel: val, useProfileDefault: false, autoSelect: true, unknown: false };
+    return { mcpModel: null, requestedLabel: val, useProfileDefault: false, autoSelect: true, retired: false, unknown: false };
   }
   const low = val.toLowerCase();
   if (Object.hasOwn(MCP_MODEL_MAP, low)) {
-    return { mcpModel: MCP_MODEL_MAP[low], requestedLabel: val, useProfileDefault: false, autoSelect: false, unknown: false };
+    return { mcpModel: MCP_MODEL_MAP[low], requestedLabel: val, useProfileDefault: false, autoSelect: false, retired: false, unknown: false };
   }
-  return { mcpModel: null, requestedLabel: val, useProfileDefault: true, autoSelect: false, unknown: true };
+  if (RETIRED_OR_WEAK_ALIAS_RE.test(low)) {
+    return { mcpModel: null, requestedLabel: val, useProfileDefault: false, autoSelect: false, retired: true, unknown: false };
+  }
+  return { mcpModel: null, requestedLabel: val, useProfileDefault: false, autoSelect: false, retired: false, unknown: true };
 }
 
 export function resolveThinkingLevel(raw, { defaultLevel = DEFAULT_THINKING_LEVEL } = {}) {
@@ -99,61 +92,76 @@ export function resolveThinkingLevel(raw, { defaultLevel = DEFAULT_THINKING_LEVE
 }
 
 const WEAK_MODEL_RE = /(flash-?lite|flash|hydrogen|\bfast\b|快速|日常)/i;
+const RETIRED_MODEL_RE = /(\b4\s*argon\b|\bargon\b|\b3\.1\s*pro\b|(?<!gemini-)pro\b|orchestrator|^auto$)/iu;
+// 允许匹配 high/xhigh 标签以放行非淘汰型号，再由下游 verifiedWebReviewModel 严格核验档位一致性并保留原始回执
 const HIGH_REVIEW_MODEL = /^(?:gemini[ -])?4[ -](?:neon|carbon)(?:[ -](?:high|xhigh))?$/iu;
 
+function normalizeWebModelLabel(raw) {
+  return String(raw || '').trim().replace(/^.*\s+-\s+/u, '').trim();
+}
+
 function checkReviewMode(model, level) {
-  if (model && (WEAK_MODEL_RE.test(model) || /argon|orchestrator|^auto$/iu.test(model))) {
-    throw new Error('盲审模型档位不符，请核对实际模型后转高配复审。');
+  if (model) {
+    const cleaned = normalizeWebModelLabel(model);
+    if (WEAK_MODEL_RE.test(cleaned) || RETIRED_MODEL_RE.test(cleaned) || !HIGH_REVIEW_MODEL.test(cleaned)) {
+      throw new Error(`盲审模型档位不符或已淘汰（${cleaned}），仅允许高配 4 Neon / 4 Carbon。`);
+    }
   }
   if (level && !/^high$/iu.test(level)) throw new Error('盲审思考深度必须为 high。');
 }
 
 /**
  * 效果优先模型选择：
- * 1) 显式传 keep/保持：尊重网页当前模型；
- * 2) 显式传 MCP 支持的具体型号：按指定切换；
- * 3) 默认/工作室高配别名（如 carbon/neon）：按网页端可见最强高配档自动择强（4 Argon -> 3.1 Pro），
- *    若网页端已使用新版命名（如 4 Carbon / 4 Neon），则沿用独立浏览器锁定的高配主模型；
- *    若检测到当前停留在轻量模型（Flash / Fast / Hydrogen）且无更强可选项，发出醒目预警。
+ * 1) 显式传淘汰/弱档或未知型号：直接抛错拒绝，严禁静默降档；
+ * 2) 留空或传 keep/保持：强制核验 status.active_model，若当前停留在弱档或已淘汰型号（如 Hydrogen / Flash / 4 Argon / 3.1 Pro）立即拦截报错；
+ * 3) 自动择强：仅在 4 Neon -> 4 Carbon 之间择优，严禁回退 4 Argon 或 3.1 Pro。
  */
 export function selectQualityFirstModel(status, rawModel) {
   const val = String(rawModel ?? '').trim();
-  if (/^(keep|none|current|保持)$/i.test(val)) {
-    return { mcpModel: null, warning: '', source: 'keep' };
-  }
   const explicit = resolveReviewModelMode(rawModel);
+  if (explicit.retired) {
+    throw new Error(`盲审模型 "${val}" 已淘汰或属禁用的弱档型号，请改用 4 Neon / 4 Carbon。`);
+  }
+  if (explicit.unknown) {
+    throw new Error(`盲审模型名 "${val}" 无法识别，仅支持 4 Neon / 4 Carbon。`);
+  }
   if (explicit.mcpModel) {
+    checkReviewMode(explicit.mcpModel, null);
     return { mcpModel: explicit.mcpModel, warning: '', source: 'explicit' };
+  }
+
+  const active = String(status?.active_model || '').trim();
+  if (/^(keep|none|current|保持|默认)$/i.test(val)) {
+    if (active) checkReviewMode(active, null);
+    return { mcpModel: null, warning: '', source: 'keep' };
   }
 
   const available = Array.isArray(status?.models_available)
     ? status.models_available.filter(m => typeof m === 'string').map(m => m.trim()) : [];
-  const active = String(status?.active_model || '').trim();
-  const names = available.filter(m => !WEAK_MODEL_RE.test(m) && !/argon|orchestrator/iu.test(m))
-    .map(m => m.replace(/^.*\s+-\s+/u, '')).filter(m => HIGH_REVIEW_MODEL.test(m));
+  const names = available
+    .filter(m => !WEAK_MODEL_RE.test(m) && !RETIRED_MODEL_RE.test(normalizeWebModelLabel(m)))
+    .map(normalizeWebModelLabel)
+    .filter(m => HIGH_REVIEW_MODEL.test(m));
   const hasNeon = names.some(m => /neon/iu.test(m));
   const hasCarbon = names.some(m => /carbon/iu.test(m));
-  const hasArgon = available.some(m => /\b4\s*argon\b|\bargon\b/i.test(m));
-  const hasPro = available.some(m => /\b3\.1\s*pro\b|\bpro\b/i.test(m) && !/flash/i.test(m));
 
-  // 文稿/分镜盲审默认优先 4 Neon（Deeper analysis，速度与文感审美最优，避免代码向 4 Carbon 高推理超时）
+  // 文稿/分镜盲审默认优先 4 Neon（速度与文感审美最优），其次 4 Carbon；严禁回退已淘汰的 4 Argon / 3.1 Pro
   if (hasNeon) {
     return { mcpModel: '4 Neon', warning: '', source: 'quality-first-auto' };
   }
   if (hasCarbon) {
     return { mcpModel: '4 Carbon', warning: '', source: 'quality-first-auto' };
   }
-  if (hasArgon) {
-    return { mcpModel: '4 Argon', warning: '', source: 'quality-first-auto' };
-  }
-  if (hasPro) {
-    return { mcpModel: '3.1 Pro', warning: '', source: 'quality-first-auto' };
-  }
 
-  const warning = active && WEAK_MODEL_RE.test(active)
-    ? `当前网页端模型为轻量档（${active}），效果优先建议在独立浏览器里手动切到最强高配模型（如 4 Carbon / 4 Argon / Pro）后再审。`
-    : '';
-  return { mcpModel: null, warning, source: 'profile-active' };
+  if (active) {
+    checkReviewMode(active, null);
+    return { mcpModel: null, warning: '', source: 'profile-active' };
+  }
+  return {
+    mcpModel: null,
+    warning: '未检测到可用的高配盲审模型，建议在独立浏览器里手动切到最强高配模型（4 Neon / 4 Carbon）后再审。',
+    source: 'profile-active',
+  };
 }
 
 /**
@@ -809,10 +817,16 @@ export async function requestReviewViaMcp(
   const filePaths = Array.isArray(payload?.filePaths) ? payload.filePaths.filter(Boolean) : [];
 
   const explicitModel = resolveReviewModelMode(payload?.modelMode);
+  if (explicitModel.retired) {
+    throw new Error(`盲审模型档位已淘汰或禁用（${explicitModel.requestedLabel}），仅允许 4 Neon / 4 Carbon。`);
+  }
   if (explicitModel.unknown) throw new Error('盲审模型名无法识别，请检查参数。');
   checkReviewMode(explicitModel.mcpModel, thinkingLevel);
+  if (!explicitModel.mcpModel && payload?.status?.active_model) {
+    checkReviewMode(String(payload.status.active_model), thinkingLevel);
+  }
   let selectedModel = explicitModel.mcpModel;
-  let statusSnapshot = null;
+  let statusSnapshot = payload?.status || null;
 
   if (!selectedModel && explicitModel.autoSelect) {
     try {
@@ -828,8 +842,16 @@ export async function requestReviewViaMcp(
     if (statusSnapshot && Object.hasOwn(statusSnapshot,'logged_in') && statusSnapshot.logged_in !== true) {
       throw new Error('网页登录状态无效，未发送正文。');
     }
-    const picked = selectQualityFirstModel(statusSnapshot, payload?.modelMode);
-    const qualityModel = [picked.mcpModel, statusSnapshot?.active_model].find(v => typeof v === 'string' && HIGH_REVIEW_MODEL.test(v));
+    let picked;
+    try {
+      picked = selectQualityFirstModel(statusSnapshot, payload?.modelMode);
+    } catch (err) {
+      throw new Error(`未探测到可用的高配盲审模型（${err.message}），未发送正文。`, { cause: err });
+    }
+    const activeCandidate = typeof statusSnapshot?.active_model === 'string'
+      ? normalizeWebModelLabel(statusSnapshot.active_model)
+      : '';
+    const qualityModel = [picked.mcpModel, activeCandidate].find(v => typeof v === 'string' && HIGH_REVIEW_MODEL.test(v));
     if (!qualityModel) throw new Error('未探测到可用的高配盲审模型，未发送正文。');
     selectedModel = /neon/iu.test(qualityModel) ? '4 Neon' : '4 Carbon';
   }
@@ -871,8 +893,12 @@ export async function requestReviewViaMcp(
   let modeError;
   const extractReply = r => {
     try {
-      checkReviewMode(typeof r?.model === 'string' ? r.model.trim() : null,
-        typeof r?.thinking_level === 'string' ? r.thinking_level.trim() : null);
+      const observedModel = typeof r?.model === 'string' && r.model.trim()
+        ? r.model.trim()
+        : (typeof r?.active_model === 'string' && r.active_model.trim()
+          ? r.active_model.trim()
+          : (typeof statusSnapshot?.active_model === 'string' ? statusSnapshot.active_model.trim() : null));
+      checkReviewMode(observedModel, typeof r?.thinking_level === 'string' ? r.thinking_level.trim() : null);
     } catch (e) { modeError = e; }
     const text = typeof r === 'string' ? r : (r?.response ?? r?.reply);
     return typeof text === 'string' ? text : '';

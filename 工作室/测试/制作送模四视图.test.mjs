@@ -5,10 +5,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import {
+  auditBoundImageRefs,
   auditKeyframeImageGenNodes,
   cleanSplitPrefix,
   computeSplitCrops,
   decodeRgb24,
+  isUnblurredFrontOrSideBodyName,
   makeVideoSafeFourView,
   makeVideoSafeSingleView,
   resolveMediaTools,
@@ -375,4 +377,177 @@ test('关键帧生图防漏门禁 auditKeyframeImageGenNodes：拦截漏脸特�
   });
   assert.equal(r3.ok, true, JSON.stringify(r3.errors));
   assert.deepEqual(r3.warnings, [], JSON.stringify(r3.warnings));
+});
+
+test('关键帧从出图单依据读取项目内导演表，独立拦截提示词和参考图同时漏人', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kf-director-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(dir, '美术'));
+  const sourceAbs = path.join(dir, '美术', '出图单.md');
+  const board = [
+    '| 段号 | 观众看谁 | 机位·声源·参考取舍（核心图件） |',
+    '| --- | --- | --- |',
+    '| `E09-S02` | 河面 | **必见：小汐；**画外：阿朔；高角度 |',
+    '| E09-S03 | 小汐 | 静物 |',
+  ].join('\n');
+  fs.writeFileSync(path.join(dir, '导演 分镜.md'), board);
+  function run(link) {
+    fs.writeFileSync(sourceAbs, [
+      '# 第 9 集', '- ' + link,
+      '## KF_E09_S02 河面', '```text', '只有河面，严禁出现小汐。', '```',
+      '## KF_E09_S03 空镜', '```text', '水波。', '```',
+    ].join('\n'));
+    return auditKeyframeImageGenNodes({ projectDir: dir, sourceAbs, catalog: { characters: ['小汐', '阿朔'] } });
+  }
+  for (const link of ['依据：[剧本](剧本.md) · [导演分镜表](<../导演 分镜.md>)',
+    '依据：[导演表](旧表.md)\n- 导演分镜：[见表](../导演%20分镜.md#镜头)']) {
+    const r = run(link);
+    assert.equal(r.errors.length, 1, r.errors.join());
+    assert.match(r.errors[0], /KF必见角色遗漏.*KF_E09_S02.*L3.*小汐/u);
+    assert.deepEqual(r.audited[0].必见, ['小汐']);
+    assert.deepEqual(r.audited[0].画外, ['阿朔']);
+    assert.equal(r.audited[1].必见, undefined);
+  }
+  assert.deepEqual(run('依据：[剧本](剧本.md)').errors, []);
+  for (const bad of ['../../越界.md', 'https://example.com/表.md', '缺档.md']) {
+    assert.match(run('导演分镜：[见表](' + bad + ')').errors.join(), /KF导演依据/u);
+  }
+});
+
+test('关键帧按图号优先、完整集镜号兜底，区分首尾、别名、背影、画外、分层和仅待生成', () => {
+  const catalog = { characters: [{ name: '陆小汐', aliases: ['小汐'] }, '阿朔', '宁夏'] };
+  const directorMarkdown = [
+    '# 第 9 集',
+    '| 镜号 | 参考取舍 |',
+    '| --- | --- |',
+    '| S12 | **KF_E09_S07_START_首帧.png**<br>必见：小汐、阿朔；画外：宁夏 |',
+    '| S03 | 必见：陆小汐 |',
+    '| S04 | 画外：宁夏；主观镜 |',
+    '| S05 | 必见：小汐；画外：陆小汐 |',
+    '| S06 | 必见：未建卡 |',
+  ].join('\n');
+  const run = (id, fields, onlyPending = false) => auditKeyframeImageGenNodes({
+    directorMarkdown, catalog, onlyPending, items: [{ id, prompt: '河面', ...fields }],
+  });
+  const key = 'KF_E09_S07_START';
+  const missing = run(key);
+  assert.equal(missing.errors.length, 2);
+  assert.match(missing.errors.join(), /小汐.*阿朔/u);
+  for (const id of ['KF_E09_S12', 'KF_E09_S07_END', 'IF_E09_S07_START', 'KF_E10_S03', 'KF_E09_S030']) {
+    assert.deepEqual(run(id).errors, []);
+  }
+  assert.match(run('IF_E09_03').errors.join(), /KF必见角色遗漏/u);
+  assert.match(run('KF_E09_S05').errors.join(), /KF角色冲突/u);
+  assert.match(run('KF_E09_S06').warnings.join(), /KF必见角色待核/u);
+  assert.deepEqual(run('KF_E09_S04', { prompt: '宁夏的主观视角，只有河面' }).errors, []);
+  assert.deepEqual(run(key, { mode: '分层' }).errors, []);
+  assert.deepEqual(run(key, { pending: false }, true).errors, []);
+  const refs = [{ file: '小汐_背面全身.png' }, { file: '阿朔_背面全身.png' }];
+  assert.deepEqual(run(key, { prompt: '陆小汐和阿朔同时背向镜头。宁夏在画外。', refs }).errors, []);
+  assert.match(run(key, { prompt: '阿朔背向镜头。', refs }).errors.join(), /KF必见角色遗漏.*小汐/u);
+  assert.match(run(key, { prompt: '小汐和阿朔背向镜头。' }).errors.join(), /KF角色参考不全.*背面全身/u);
+  const bare = directorMarkdown.slice(directorMarkdown.indexOf('| 镜号'));
+  const items = [{ id: 'KF_E09_S03', prompt: '河面' }];
+  assert.match(auditKeyframeImageGenNodes({ items, catalog, directorMarkdown: bare }).errors.join(), /KF必见角色遗漏/u);
+  const reused = bare + '\n| S07 | KF_E09_S03；必见：小汐 |\n| S08 | KF_E09_S03；画外：陆小汐 |';
+  assert.match(auditKeyframeImageGenNodes({ items, catalog, directorMarkdown: reused }).errors.join(), /KF角色冲突/u);
+});
+
+test('导演画外声明不能绕过正向人物参考核对，必见角色也不能用排除句或主观视角充数', () => {
+  const refs = [{ file: '宁夏_脸部特写.png' }, { file: '宁夏_侧面全身_面部模糊.png' }];
+  const run = (role, prompt, images = []) => auditKeyframeImageGenNodes({
+    catalog: { characters: [{ name: '宁夏', aliases: ['小夏'] }] },
+    directorMarkdown: '| 段号 | 参考取舍 |\n|---|---|\n| E09-S06 | ' + role + '：宁夏 |',
+    items: [{ id: 'KF_E09_S06', prompt, refs: images }],
+  });
+  const conflict = run('画外', '宁夏正脸在画面中央。').errors.join();
+  assert.match(conflict, /KF角色冲突.*宁夏/u);
+  assert.match(conflict, /漏绑独立脸部特写/u);
+  assert.match(conflict, /漏绑匹配朝向全身/u);
+  assert.match(run('画外', '宁夏只在画外。镜头中央小夏正脸清晰。', refs).errors.join(), /KF角色冲突/u);
+  for (const prompt of ['宁夏只在画外，无人空景。', '全景，只有动物，没有宁夏。', '宁夏〔画外〕喊话。', '小夏不入画。', '宁夏的主观视角，只见弓梢。']) {
+    assert.match(run('必见', prompt, refs).errors.join(), /KF必见角色遗漏/u, prompt);
+    assert.deepEqual(run('画外', prompt).errors, [], prompt);
+  }
+  assert.deepEqual(run('必见', '宁夏的正脸清晰。', refs).errors, []);
+  assert.match(run('画外', '桌上放着宁夏的信。').warnings.join(), /待核/u);
+});
+
+test('一致性新规对齐：>=3人拆挂面特+消权全身放行、中全景单挂小脸全身预警、KF防命名绕过未打码检测', () => {
+  const c1 = { assetId: 'PJ901-CHAR-001' };
+  const c2 = { assetId: 'PJ901-CHAR-002' };
+  const c3 = { assetId: 'PJ901-CHAR-003' };
+
+  // 1a) >=3 人同框：HappyWan 宽槽下拆挂「独立脸部特写 + 消权全身」（或混合送模四视图 / 背影角色）合规绿灯放行
+  const wideGroupOk = auditBoundImageRefs([{
+    seg: 'EP11-S03',
+    onScreenCast: [c1, c2, { ...c3, closeUpFace: false }],
+    refs: [
+      { mediaType: 'image', asset_id: c1.assetId, file: '甲_脸部特写.png' },
+      { mediaType: 'image', asset_id: c1.assetId, file: '甲_正面全身_面部模糊.png' },
+      { mediaType: 'image', asset_id: c2.assetId, file: '乙_送模四视图.png' },
+      { mediaType: 'image', asset_id: c3.assetId, file: '丙_背面全身.png' },
+    ],
+  }]);
+  assert.deepEqual(wideGroupOk, { errors: [], warnings: [] });
+
+  // 1b) >=3 人同框：既无送模四视图、也未凑齐「脸部特写+全身」（仅挂单张无全身大头照且未标 closeUpFace:true）仍报错拦下
+  const groupMissingBody = auditBoundImageRefs([{
+    seg: 'EP11-S04',
+    onScreenCast: [c1, c2, c3],
+    refs: [
+      { mediaType: 'image', asset_id: c1.assetId, role: '送模四视图' },
+      { mediaType: 'image', asset_id: c2.assetId, role: '送模四视图' },
+      { mediaType: 'image', asset_id: c3.assetId, role: '脸部特写' },
+    ],
+  }]);
+  assert.match(groupMissingBody.errors.join('\n'), /EP11-S04.*PJ901-CHAR-003.*送模四视图/u);
+
+  // 2) <3 人同框中全景：单挂正/侧全身图而漏挂脸部特写触发 [小脸混淆风险] 警告；同绑脸特或纯背面全身不误报
+  const midSingleBodyWarn = auditBoundImageRefs([{
+    seg: 'EP10-S04',
+    onScreenCast: [{ assetId: c1.assetId }],
+    refs: [{ mediaType: 'image', asset_id: c1.assetId, file: '田啸_正面全身.png' }],
+  }]);
+  assert.deepEqual(midSingleBodyWarn.errors, []);
+  assert.match(midSingleBodyWarn.warnings.join('\n'), /\[小脸混淆风险\].*EP10-S04|EP10-S04.*\[小脸混淆风险\]/u);
+
+  const midDualClean = auditBoundImageRefs([{
+    seg: 'EP10-S04B',
+    onScreenCast: [{ assetId: c1.assetId }],
+    refs: [
+      { mediaType: 'image', asset_id: c1.assetId, file: '田啸_脸部特写.png' },
+      { mediaType: 'image', asset_id: c1.assetId, file: '田啸_正面全身_面部模糊.png' },
+    ],
+  }]);
+  assert.deepEqual(midDualClean, { errors: [], warnings: [] });
+
+  const backOnlyClean = auditBoundImageRefs([{
+    seg: 'EP10-S04C',
+    onScreenCast: [{ assetId: c1.assetId }],
+    refs: [{ mediaType: 'image', asset_id: c1.assetId, file: '田啸_背面全身.png' }],
+  }]);
+  assert.deepEqual(backOnlyClean, { errors: [], warnings: [] });
+
+  // 3) 堵住未消权正/侧全身命名绕过（全身立绘 / 单人全身 / 全身净底 / 后期妆造 / 战损派生）
+  for (const hit of ['李冰儿_全身立绘.png', '韩专家_单人全身.png', '刘部长_全身净底.png', '田啸_后期妆造_鞋带局部修正_候选v3.png', '田啸_战损派生_v2.png']) {
+    assert.equal(isUnblurredFrontOrSideBodyName(hit), true, `应识别未消权全身命名: ${hit}`);
+  }
+  for (const safe of ['李冰儿_全身立绘_面部模糊.png', '田啸_战损派生_无五官素面.png', '田啸_背面全身.png', '田啸_后期妆造_背影.png', '田啸_脸部特写.png', '田啸_送模四视图.png', '新款_空气人台.png', 'LOC_雪林空景.png']) {
+    assert.equal(isUnblurredFrontOrSideBodyName(safe), false, `不得误伤合规图: ${safe}`);
+  }
+  const kfBypassAudit = auditKeyframeImageGenNodes({
+    catalog: { characters: ['田啸'], props: [] },
+    items: [{
+      id: 'KF_E11_01',
+      prompt: '雪林中，@图片1 田啸身穿 @图片2 战损冬装握拳凝视前方。',
+      refs: [
+        { file: '田啸_脸部特写.png', tag: '@图片1' },
+        { file: '田啸_后期妆造_鞋带局部修正_候选v3.png', tag: '@图片2' },
+      ],
+      tagStyle: 'oiioii',
+    }],
+  });
+  assert.equal(kfBypassAudit.ok, true);
+  assert.match(kfBypassAudit.warnings.join('\n'), /\[KF全身参考未打码提醒\].*候选v3/u);
 });

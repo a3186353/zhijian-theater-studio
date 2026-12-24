@@ -16,7 +16,7 @@ import {
   SCRIPT_ENGINEERING_LEAK_RE,
 } from './盲审打包与回填.mjs';
 import { DEFAULT_PROMPT_POLICY } from './镜头正文.mjs';
-import { isPrivateVoiceMode } from './连戏与批处理门禁.mjs';
+import { isPrivateVoiceMode, parseEpisodeNumber } from './连戏与批处理门禁.mjs';
 import { scanConcreteTextDeadlines } from './合规刻度2026.mjs';
 
 // AI 书面翻译腔、公文红头文件腔与网文空泛心理总结词（不挂 /g 标志，防 .test() 有状态 lastIndex 跨调用污染）
@@ -231,20 +231,21 @@ export function draftScreenplayHandoff(script, syncPolicy = {}) {
   return { 草稿: { 戏眼, 处理, 可选处理: [...SOURCE_ACTIONS] }, 警告 };
 }
 
-function auditSourceTable(text, warnings, sourceRange, unresolved = null, rows = null) {
+function auditSourceTable(text, warnings, sourceRange, unresolved = null, rows = null, finalDraft = false) {
   const lines = text.split('\n');
   const i = lines.findIndex(line => SOURCE_MAP_H2_RE.test(line.trim()));
   if (i < 0) {
     warnings.push('[交接待补] 缺原著对照');
     return;
   }
-  let columns = null, count = 0, content = false, table = false, sawPipe = false;
+  let columns = null, bridgeCol = -1, count = 0, content = false, table = false, sawPipe = false, hasNonKeepWithoutBridgeCol = false;
   for (let j = i + 1; j < lines.length; j++) {
     const line = lines[j].trim();
     if (/^##\s/u.test(line)) break;
     if (line) content = true;
     if (!line.includes('|')) {
       columns = null;
+      bridgeCol = -1;
       continue;
     }
     const parts = tableCells(line);
@@ -264,6 +265,7 @@ function auditSourceTable(text, warnings, sourceRange, unresolved = null, rows =
         if (missing.length) warnings.push('[原著对照] L' + (j + 1) + ' 缺列 ' + missing.join('、'));
         if (duplicate.length) warnings.push('[原著对照] L' + (j + 1) + ' 重复列 ' + duplicate.join('、'));
         columns = missing.length || duplicate.length ? null : indices;
+        bridgeCol = columns ? parts.findIndex(name => /补桥落点/u.test(name)) : -1;
         table = true;
       }
       continue;
@@ -271,6 +273,7 @@ function auditSourceTable(text, warnings, sourceRange, unresolved = null, rows =
     if (parts.every(x => /^:?-+:?$/u.test(x))) continue;
     count++;
     const [range, point, action, reason] = columns.map(n => parts[n] ?? '');
+    const bridge = bridgeCol >= 0 ? (parts[bridgeCol] ?? '') : null;
     const issues = [];
     const m = range.match(sourceSpan);
     if (rows && rangeKey(m)) {
@@ -287,9 +290,15 @@ function auditSourceTable(text, warnings, sourceRange, unresolved = null, rows =
     if (!validSourceAction(action)) {
       issues.push('处理方式需核对');
       unresolved?.push({ 行: j + 1, 列: columns[2] + 1, 理由列: columns[3] + 1, 原处理: action, 原理由: reason });
+    } else if (!/^保留$/u.test(action.trim())) {
+      if (bridge === null) hasNonKeepWithoutBridgeCol = true;
+      else if (unfilled(bridge) || /^无$/u.test(plainField(bridge))) issues.push('缺补桥落点');
     }
     if (!reason) issues.push('缺理由');
     if (issues.length) warnings.push('[原著对照] L' + (j + 1) + ' ' + issues.join('、'));
+  }
+  if (finalDraft && table && hasNonKeepWithoutBridgeCol) {
+    warnings.push('[原著对照] 含删改行但未设「补桥落点」列 → 正式定稿建议升级为 5 列表写明承接落点');
   }
   if (!content || (table && !count)) warnings.push('[原著对照] 对照表为空');
   if (sawPipe && !table) warnings.push('[原著对照] 未识别表头');
@@ -350,7 +359,7 @@ function auditEndBalance(lines, warnings) {
 /**
  * 基于唯一剧本解析器确定性检查纯戏剧工程隔离、合规死线与可计算的台词净窗（零磁盘写操作；不含首屏关键词考分与脱水率评分）。
  */
-export function auditScreenplayQuality(scriptText, { syncPolicy = {}, targetSec = null, finalDraft = false, adaptations } = {}) {
+export function auditScreenplayQuality(scriptText, { syncPolicy = {}, targetSec = null, finalDraft = false, adaptations, scriptPath = null } = {}) {
   const lf = normalizeLF(scriptText);
   const parsed = parseScreenplayMarkdown(lf, { syncPolicy });
   const redactions = resolveBlindReviewRedactions(syncPolicy);
@@ -400,9 +409,13 @@ export function auditScreenplayQuality(scriptText, { syncPolicy = {}, targetSec 
   auditSceneHeads(parsed.scenes, warnings);
   if (adaptations !== undefined) {
     const rows = new Map();
-    auditSourceTable(lf, warnings, sourceRange, null, rows);
+    auditSourceTable(lf, warnings, sourceRange, null, rows, finalDraft === true);
     auditAdaptations(adaptations, rows, finalDraft === true, errors, warnings, sourceRange);
-  } else if (syncPolicy.requireSourceMap === true) auditSourceTable(lf, warnings, sourceRange);
+  } else if (syncPolicy.requireSourceMap === true || finalDraft === true) {
+    if (syncPolicy.requireSourceMap === true || SOURCE_MAP_H2_RE.test(lf)) {
+      auditSourceTable(lf, warnings, sourceRange, null, null, finalDraft === true);
+    }
+  }
   const endStateLines = parsed.endStateLines.join('\n').replace(/<!--[\s\S]*?-->/gu, '')
     .split('\n').map(line => line.trim()).filter(Boolean);
   auditEndFields(endStateLines, warnings);
@@ -502,9 +515,6 @@ export function auditScreenplayQuality(scriptText, { syncPolicy = {}, targetSec 
     if (dmConcrete.length > 0) {
       errors.push(`[极简真违法底线P0] L${dmRec.lineNo}（${dmRec.sceneLabel}）公播弹幕触碰硬底线：${dmConcrete.join('、')}`);
     }
-    if (syncPolicy.hasPublicLivestreamShell === true && dmRec.isVoiced && dmRec.isForeign && dmRec.pureChars > 20) {
-      warnings.push(`[涉外有声弹幕超长] L${dmRec.lineNo}（${dmRec.sceneLabel}）涉外有声弹幕 ${dmRec.pureChars} 字 > 20 字，易拖慢快剪反应节奏`);
-    }
   }
 
   if (supplied && !explicitTarget) errors.push('[目标时长P0] 目标时长必须为大于零的秒数');
@@ -531,7 +541,18 @@ export function auditScreenplayQuality(scriptText, { syncPolicy = {}, targetSec 
   }
   const estMin = parsed.totals.estEpisodeSecRange?.[0] ?? 0;
   const estMax = parsed.totals.estEpisodeSecRange?.[1] ?? 0;
-  const approvedMaxSec = Number(syncPolicy?.approvedMaxDurationSec) || null;
+  const baseApprovedMaxSec = Number(syncPolicy?.approvedMaxDurationSec) || null;
+  let approvedMaxSec = baseApprovedMaxSec;
+  if (baseApprovedMaxSec && syncPolicy?.durationWaivers && typeof syncPolicy.durationWaivers === 'object') {
+    const epNum = parseEpisodeNumber(parsed.title || '') ?? parseEpisodeNumber(scriptPath || '');
+    if (epNum !== null) {
+      const waiver = syncPolicy.durationWaivers[String(epNum)]
+        ?? syncPolicy.durationWaivers[`EP${String(epNum).padStart(2, '0')}`]
+        ?? syncPolicy.durationWaivers[`EP${epNum}`];
+      const wMax = Number(typeof waiver === 'number' ? waiver : waiver?.maxSec);
+      if (Number.isFinite(wMax) && wMax > 0) approvedMaxSec = wMax;
+    }
+  }
   if (approvedMaxSec && estMin > approvedMaxSec) {
     warnings.push(`[集长超单剧上限预警] 预估成片时长 ${estMin}–${estMax}s 超出单剧设定上限 ${approvedMaxSec}s → 建议压实过场前置`);
   } else if (explicitTarget && explicitTarget > 0 && estMin > explicitTarget * 1.15) {
@@ -548,7 +569,7 @@ export function auditScreenplayQuality(scriptText, { syncPolicy = {}, targetSec 
   const openBodyWindow = [firstActionText, firstDlg?.spoken || ''].join('\n');
 
   if (TABLE_MEETING_OPEN_RE.test(firstActionText) && !/撞开|扫翻|掀翻|破门|坍塌|炸裂|炸弹|暴毙|枪|血|毒/u.test(openBodyWindow)) {
-    warnings.push('[首屏坐桌开会提醒] 场 1 开局落于长桌/会议桌围坐，请确认前 5 秒已呈现明确危机变局或代价');
+    warnings.push('[首屏坐桌开会提醒] 场 1 开局落于长桌/会议桌围坐，请核对前 15 秒是否在静态开会');
   }
   const firstDlgIdx = sc1BodyEvents.findIndex(e => e.kind === 'dialogue');
   if (firstDlgIdx >= 0 && firstDlgIdx <= 2) {
@@ -557,12 +578,12 @@ export function auditScreenplayQuality(scriptText, { syncPolicy = {}, targetSec 
       .reduce((sum, mark) => sum + mark.sec, 0);
     const d0 = sc1BodyEvents[firstDlgIdx].dlg;
     if (
-      preSilentSec < 8
+      preSilentSec < 15
       && preDlgText.replace(/\[[^\]]*\]/gu, '').trim().length < 80
       && (/^(?:旁白|解说|字幕卡?)$/u.test(d0.speaker) || /旁白|解说/u.test(d0.mode))
       && countPureSpokenChars(d0.spoken) > 28
     ) {
-      warnings.push(`[首屏长旁白提醒] L${sc1BodyEvents[firstDlgIdx].lineNo} 开场首段即为 ${countPureSpokenChars(d0.spoken)} 字长旁白/解说，请确认画面本身已抓人`);
+      warnings.push(`[首屏长旁白提醒] L${sc1BodyEvents[firstDlgIdx].lineNo} 前 15 秒首段即为 ${countPureSpokenChars(d0.spoken)} 字长旁白/解说，请核对前 5 秒是否可见物理险境、反常物证或代价抉择`);
     }
   }
 
@@ -725,15 +746,16 @@ export function auditScreenplayQuality(scriptText, { syncPolicy = {}, targetSec 
             }
           }
         }
-        // 演播室/解说跨拍复读前段已演明的现场动作/心声，或在当波危机未落定前提前报平安泄气
+        // 演播室/解说跨拍复读前段已演明的现场动作/心声，或在当波危机未落定前提前报平安泄气（放行带今昔对比/认知落差的情绪放大器）
         if (isStudioSpeaker) {
           const fieldPool = curSceneFieldTexts.length > 0 ? curSceneFieldTexts.slice(-4) : prevSceneFieldTail;
-          if (fieldPool.length > 0) {
+          const isEmotionAmplifier = /(?:以前|当初|上次|之前|早先)[^。！？\n]{0,24}(?:现在|如今|直接|正面|居然|一箭|一招|秒)|(?:远超|翻倍|头一回|第一次|破防|全球|全民|全网)/u.test(cur.text);
+          if (fieldPool.length > 0 && !isEmotionAmplifier) {
             const normField = normalizeForEcho(fieldPool.join(''));
             const normCur = normalizeForEcho(cur.text);
             if (normCur.length >= 8 && normField.length >= 10 && directionalBigramCoverage(normCur, normField) >= 0.58) {
               echoHitCount++;
-              warnings.push(`[演播室复读已知动作] L${cur.lineNo} ${sp}切回演播室重复前段已演明的现场动作/心声 → 演播室禁当复读机，仅限补主角未知新隐患或科普反差`);
+              warnings.push(`[演播室复读已知动作] L${cur.lineNo} ${sp}切回演播室重复前段已演明的现场动作/心声 → 演播室禁当复读机，仅限补主角未知新隐患或今昔对比情绪放大器`);
             }
           }
           if (PREMATURE_RELIEF_RE.test(cur.text)) {
@@ -812,7 +834,7 @@ export function auditScreenplayQuality(scriptText, { syncPolicy = {}, targetSec 
   for (const sc of parsed.scenes) {
     const scSpeakers = new Set(sc.dialogues.filter(d => d.category === '画内开口').map(d => d.speaker));
     if (scSpeakers.size >= 4) {
-      warnings.push(`[可拍性预提醒] 场 ${sc.index}（${sc.shortName}）含 ${scSpeakers.size} 名画内开口角色，下游分镜须按红线④拆为 ≤2 人短镜防口型互串`);
+      warnings.push(`[可拍性预提醒] 场 ${sc.index}（${sc.shortName}）含 ${scSpeakers.size} 名画内开口角色，下游分镜须按 3 类真拆短点（拆短③）拆为 ≤2 人镜防口型互串`);
     }
   }
 
@@ -984,11 +1006,12 @@ export function auditScreenplayQuality(scriptText, { syncPolicy = {}, targetSec 
     if (!voicedBySceneIdx.has(scIdx)) voicedBySceneIdx.set(scIdx, []);
     voicedBySceneIdx.get(scIdx).push(dm);
   }
+  const normalUpperCps = Number(DEFAULT_PROMPT_POLICY.语速档位字每秒?.常态?.[1]) || 5.5;
   for (const sc of parsed.scenes) {
     const group = voicedBySceneIdx.get(sc.index) || [];
     if (group.length < 2) continue;
     const totalChars = group.reduce((sum, item) => sum + (item.pureChars || 0), 0);
-    const minNeededSec = Number((totalChars / 5.5 + (group.length - 1) * 0.45).toFixed(1));
+    const minNeededSec = Number((totalChars / normalUpperCps + (group.length - 1) * 0.45).toFixed(1));
     if (sc.silentActionSec > 0 && sc.silentActionSec + 0.2 < minNeededSec) {
       warnings.push(
         `[有声弹幕连播净窗偏紧] 场 ${sc.index} 共 ${group.length} 条有声弹幕（${totalChars} 字），至少需 ${minNeededSec}s 连播净窗，当前场内默演仅 ${sc.silentActionSec}s → 建议扩宽空窗或转纯字防后期爆窗`,
@@ -1028,7 +1051,7 @@ function formatScreenplayAuditMarkdown(report, scriptRel) {
     '',
     `- **结论**：\`${report.状态}\` ｜ 场次 **${m.场次数}** 场 ｜ 正场台词 **${m.台词总句数}** 句 / **${m.纯汉字总数}** 字 ｜ 有声弹幕 **${m.有声弹幕句数}** 句 / **${m.有声弹幕字数}** 字`,
     `- **可计算台词净窗**：说话最低净窗 **${m.说话最低净窗秒}s** ＋ 默演 **${m.默演累计秒}s** ➔ 预估总长 **${m.预估成片时长秒?.[0] ?? 0}–${m.预估成片时长秒?.[1] ?? 0}s**（超气口 **${m.超气口句数}** 句 ｜ AI 腔 **${m.AI书面腔命中数}** ｜ 复读嘴替 **${m.复读嘴替命中数}**）`,
-    '- **前 3 秒人工审视锚点**：只审观众能不能一眼看懂「**什么变了、谁马上要付代价**」（已取消关键词考分与脱水率评分）',
+    '- **前 5 秒人工审视锚点**：只审观众能不能一眼看懂「**什么变了、谁马上要付代价**」，且前 15 秒无世界观百科旁白或静态坐桌开会（已取消关键词考分与脱水率评分）',
     '',
   ];
   if (m.定稿目标秒) lines.push('- 正式定稿目标 '+m.定稿目标秒+' 秒','');
@@ -1063,6 +1086,7 @@ export function 检查剧本工程(ctx, r = {}) {
     targetSec: r.目标时长 ?? null,
     finalDraft: r.正式定稿,
     adaptations: r.改编清单 === undefined ? undefined : 读JSON(本地路径(ctx.dir,r.改编清单)),
+    scriptPath: scriptRel,
   });
 
   let outRel = null;

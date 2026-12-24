@@ -5,7 +5,11 @@ import path from 'node:path';
 import os from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { cleanEpisodeProjectResidue as clean } from '../源码/后期/收尾清理.mjs';
+import {
+  cleanAllEpisodeProjects,
+  cleanEpisodeProjectResidue as clean,
+  inventoryMultiRoundResidue,
+} from '../源码/后期/收尾清理.mjs';
 import { syncOpenFilmProjectSkill } from '../源码/后期/工程技能.mjs';
 import { 一键出片, 渲染时间线 } from '../源码/后期/渲染.mjs';
 
@@ -260,4 +264,166 @@ test('手工说明、工程元数据、脚本和未知格式不进入废媒体�
   exec(dry.planSha256);
   for(const file of keep)assert.equal(fs.readFileSync(file,'utf8'),'keep');
   assert.ok(!fs.existsSync(old));
+});
+
+test('管线工程含 opaque 动态脚本页 (!live) 时安全清理 .openfilm/cache 与 .pipeline-cache 临时媒体且 100% 保护 assets/ 与 pages/', t => {
+  const { put, options, exec } = fixture(t);
+  const hudPage = put('工程/pages/hud.html', '<script>window.film = { duration: 5, frame(t) { return t; } };</script>');
+  put('工程/film.html', '<film><section id="layer_overlays"><iframe src="pages/hud.html"></iframe></section></film>');
+  put('工程/timeline.json', JSON.stringify({ episodeId: 'EP08', fps: 24, shots: [] }));
+  const keepMeta = put('工程/.pipeline-cache/compiled_plan.json', JSON.stringify({ ok: true }));
+  const keepRefCache = put('工程/.pipeline-cache/explicit_ref.wav', 'ref-wav');
+  put('工程/timeline.json', JSON.stringify({ episodeId: 'EP08', fps: 24, audioRef: 'explicit_ref.wav', shots: [] }));
+  const keepUnusedAsset = put('工程/assets/unreferenced_in_opaque.mp4', 'must-keep-asset');
+  const dropPipeMedia = put('工程/.pipeline-cache/norm_temp.mp4', 'temp-pipe-media');
+  const dropOfCache = put('工程/.openfilm/cache/thumb.bin', 'of-cache');
+  const dropOfChat = put('工程/.openfilm/chat/session.png', 'of-chat');
+
+  const dry = clean(options);
+  assert.equal(dry.episodeCleanupSkipped, 'unresolved_references');
+  assert.deepEqual(dry.unreferencedAssets, []);
+  assert.equal(dry.pipelineCacheMedia.length, 1);
+  assert.equal(dry.openfilmCacheDirs.length, 2);
+
+  exec(dry.planSha256);
+  assert.equal(fs.readFileSync(keepUnusedAsset, 'utf8'), 'must-keep-asset');
+  assert.ok(fs.existsSync(hudPage));
+  assert.ok(fs.existsSync(keepMeta));
+  assert.equal(fs.readFileSync(keepRefCache, 'utf8'), 'ref-wav');
+  assert.ok(!fs.existsSync(dropPipeMedia));
+  assert.ok(!fs.existsSync(dropOfCache));
+  assert.ok(!fs.existsSync(dropOfChat));
+});
+
+test('--全部工程 批量清理、持久化 SHA-256 缓存命中失效、跳过只读定稿工程与 final_review 误放提示', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'batch-cleanup-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const cacheFile = path.join(dir, '.test-sha-cache.json');
+  const put = (rel, text) => {
+    const abs = path.join(dir, rel);
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    fs.writeFileSync(abs, text);
+    return abs;
+  };
+
+  put('交付/OpenFilm工程/EP08_精剪工作区/film.html', '<video src="assets/used8.mp4"></video>');
+  put('交付/OpenFilm工程/EP08_精剪工作区/timeline.json', '{}');
+  const keep8 = put('交付/OpenFilm工程/EP08_精剪工作区/assets/used8.mp4', 'used-8');
+  const drop8 = put('交付/OpenFilm工程/EP08_精剪工作区/assets/orphan8.mp4', 'drop-8');
+  put('交付/OpenFilm工程/EP08_精剪工作区/exports/final_review.json', '{"verdict":"PASS"}');
+
+  put('交付/OpenFilm工程/EP09_精剪工作区/film.html', '<iframe src="pages/dyn.html"></iframe>');
+  put('交付/OpenFilm工程/EP09_精剪工作区/pages/dyn.html', '<script>window.film={frame(t){}};</script>');
+  put('交付/OpenFilm工程/EP09_精剪工作区/timeline.json', '{}');
+  const keep9Asset = put('交付/OpenFilm工程/EP09_精剪工作区/assets/opaque9.mp4', 'keep-9-opaque');
+  const drop9Cache = put('交付/OpenFilm工程/EP09_精剪工作区/.openfilm/cache/c9.bin', 'drop-9');
+
+  put('交付/OpenFilm工程/EP01_1080p定稿工程/film.html', '<p>readonly</p>');
+  const keepReadonly = put('交付/OpenFilm工程/EP01_1080p定稿工程/assets/readonly.mp4', 'keep-readonly');
+
+  const dropTransfer = put('生产过程/回片素材/批次A/shot1.mp4', 'same-video-payload');
+  put('生产过程/制作准备/Toonflow工作区/02_回片/EP08/shot1.mp4', 'same-video-payload');
+
+  const stats1 = { hits: 0, misses: 0 };
+  const dry1 = cleanAllEpisodeProjects({ projDir: dir, dryRun: true, shaCachePath: cacheFile, shaCacheStats: stats1 });
+  assert.equal(dry1.batchMode, true);
+  assert.equal(dry1.skippedReadOnlyProjects.length, 1);
+  assert.match(dry1.skippedReadOnlyProjects[0].dir, /EP01_1080p定稿工程/u);
+  assert.ok(stats1.misses > 0);
+  const ep8Rep = dry1.projectReports.find(r => r.dir.includes('EP08_精剪工作区'));
+  assert.ok(ep8Rep?.warnings?.some(w => w.includes('唯一工作真源')));
+
+  const stats2 = { hits: 0, misses: 0 };
+  const dry2 = cleanAllEpisodeProjects({ projDir: dir, dryRun: true, shaCachePath: cacheFile, shaCacheStats: stats2 });
+  assert.equal(dry2.planSha256, dry1.planSha256);
+  assert.equal(stats2.misses, 0);
+  assert.ok(stats2.hits > 0);
+
+  // 修改中转文件内容后缓存自动失效重算并拒绝旧摘要
+  put('生产过程/回片素材/批次A/shot1.mp4', 'same-video-payload-mutated');
+  assert.throws(
+    () => cleanAllEpisodeProjects({ projDir: dir, dryRun: false, planSha256: dry1.planSha256, shaCachePath: cacheFile }),
+    /演练/u,
+  );
+  put('生产过程/回片素材/批次A/shot1.mp4', 'same-video-payload');
+
+  const cliDry = spawnSync(process.execPath, [cli, '--项目目录', dir, '--全部工程', '--哈希缓存', cacheFile, '--演练'], {
+    encoding: 'utf8',
+    windowsHide: true,
+  });
+  assert.equal(cliDry.status, 0, cliDry.stderr);
+  const planSha = JSON.parse(cliDry.stdout).planSha256;
+  const cliExec = spawnSync(process.execPath, [cli, '--项目目录', dir, '--全部工程', '--哈希缓存', cacheFile, '--执行', '--演练摘要', planSha], {
+    encoding: 'utf8',
+    windowsHide: true,
+  });
+  assert.equal(cliExec.status, 0, cliExec.stderr);
+
+  assert.ok(fs.existsSync(keep8));
+  assert.ok(!fs.existsSync(drop8));
+  assert.ok(fs.existsSync(keep9Asset));
+  assert.ok(!fs.existsSync(drop9Cache));
+  assert.ok(fs.existsSync(keepReadonly));
+  assert.ok(!fs.existsSync(dropTransfer));
+});
+
+test('--盘点多轮残留 纯只读扫描 preview 孤本风险、多版旧字幕与历史审片批次且零文件删除', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'inventory-residue-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const cacheFile = path.join(dir, '.inv-sha.json');
+  const put = (rel, text) => {
+    const abs = path.join(dir, rel);
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    fs.writeFileSync(abs, text);
+    return abs;
+  };
+
+  put('交付/定稿成片/EP07_正式定稿_纯净母版.mp4', 'archived-master-bytes');
+  const epDir = '交付/OpenFilm工程/EP07_精剪工程';
+  put(`${epDir}/timeline.json`, '{}');
+  put(`${epDir}/exports/render_provenance.json`, JSON.stringify({
+    batchKey: 'batch_active_r14',
+    outputs: {
+      subtitles: { ass: { file: 'exports/EP07_R14.ass' } },
+    },
+  }));
+  const fArchivedPreview = put(`${epDir}/exports/preview/EP07_R14_archived_dup.mp4`, 'archived-master-bytes');
+  const fUnarchivedPreview = put(`${epDir}/exports/preview/EP07_R14_only_copy.mp4`, 'unique-unarchived-master');
+  const fActiveSub = put(`${epDir}/exports/EP07_R14.ass`, '[Script Info] active');
+  const fOldSub = put(`${epDir}/exports/EP07_R12.ass`, '[Script Info] old-r12');
+  const fActiveBatch = put(`${epDir}/render_reviews/batch_active_r14/report.json`, '{"ok":true}');
+  const fOldBatch = put(`${epDir}/render_reviews/batch_old_r10/frame.png`, 'old-frame');
+  put(`${epDir}/exports/final_review.json`, '{"verdict":"PASS"}');
+
+  const badCli = spawnSync(process.execPath, [cli, '--项目目录', dir, '--盘点多轮残留', '--执行'], {
+    encoding: 'utf8',
+    windowsHide: true,
+  });
+  assert.equal(badCli.status, 1);
+
+  const okCli = spawnSync(process.execPath, [cli, '--项目目录', dir, '--全部工程', '--哈希缓存', cacheFile, '--盘点多轮残留'], {
+    encoding: 'utf8',
+    windowsHide: true,
+  });
+  assert.equal(okCli.status, 0, okCli.stderr);
+  const inv = JSON.parse(okCli.stdout);
+  assert.equal(inv.readOnly, true);
+  assert.equal(inv.projectCount, 1);
+  const proj = inv.projects[0];
+  assert.equal(proj.misplacedFinalReview, true);
+  assert.equal(proj.activeSubtitles.length, 1);
+  assert.equal(proj.historicalSubtitles.length, 1);
+  assert.equal(proj.historicalSubtitles[0].file, 'exports/EP07_R12.ass');
+  const dupPrev = proj.previewFiles.find(x => x.file.endsWith('archived_dup.mp4'));
+  const riskPrev = proj.previewFiles.find(x => x.file.endsWith('only_copy.mp4'));
+  assert.equal(dupPrev.unarchivedMasterRisk, false);
+  assert.equal(dupPrev.matchedFinalDeliverables.length, 1);
+  assert.equal(riskPrev.unarchivedMasterRisk, true);
+  assert.equal(proj.renderReviewBatches.find(b => b.batchKey === 'batch_active_r14').isActiveBatch, true);
+  assert.equal(proj.renderReviewBatches.find(b => b.batchKey === 'batch_old_r10').isActiveBatch, false);
+
+  for (const f of [fArchivedPreview, fUnarchivedPreview, fActiveSub, fOldSub, fActiveBatch, fOldBatch]) {
+    assert.ok(fs.existsSync(f), `只读盘点不得删除任何文件: ${f}`);
+  }
+  assert.ok(inventoryMultiRoundResidue({ projDir: dir, shaCachePath: cacheFile }).readOnly);
 });

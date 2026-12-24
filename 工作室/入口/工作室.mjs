@@ -25,6 +25,29 @@ import { collectOpenFilmQualityWindows, runOpenFilmLookGate } from '../源码/�
 import { resolveMediaBinaries } from '../源码/后期/环境与锁.mjs';
 import { applyOpenFilmRuntimeEdits, withOpenFilmWriteLock } from '../源码/后期/原生工程.mjs';
 import { 导出剧本盲审包, 回填剧本Patch, 导出分镜盲审包, 回填分镜Patch, 导出看片盲审包, 解析看片回执 } from '../源码/盲审打包与回填.mjs';
+import { 环境自检 } from '../源码/环境自检.mjs';
+
+const jsonMode = process.argv.includes('--json');
+process.removeAllListeners('warning');
+process.on('warning', warning => {
+  if (warning?.name === 'ExperimentalWarning') return;
+  process.stderr.write(`[NodeWarning] ${warning?.name || 'Warning'}: ${warning?.message || warning}\n`);
+});
+if (jsonMode) {
+  const toStderr = (...items) => process.stderr.write(items.map(x => (typeof x === 'string' ? x : JSON.stringify(x))).join(' ') + '\n');
+  console.log = toStderr;
+  console.info = toStderr;
+}
+
+function assertSupportedNodeVersion() {
+  const ver = String(process.env.STUDIO_SIMULATE_NODE_VERSION || process.versions.node || '');
+  const major = Number(ver.split('.')[0]) || 0;
+  if (major < 24) {
+    const err = new Error(`运行环境版本不足：当前 Node.js v${ver}，本项目要求 Node.js >= 24（请切换至 Node.js 24+ 后重试）`);
+    err.code = 'ERR_UNSUPPORTED_NODE_VERSION';
+    throw err;
+  }
+}
 
 const root = process.env.STUDIO_ROOT ? path.resolve(process.env.STUDIO_ROOT) : fileURLToPath(new URL('../../', import.meta.url));
 const actions = {
@@ -113,6 +136,7 @@ const builtins = {
   '接入 状态': ['资产'],
   '接入 读取版本': ['资产','版本'],
   '质检 章节正文': ['资产','版本'],
+  '环境自检': [],
   sync: ['check','offline','工作区','OiiOii目录','集','豁免清单'],
 };
 const jsonOnly = new Set(['接入 原文预演','接入 导入原文','接入 核验原文','接入 建立章节','接入 登记资产','接入 保存版本','质检 采用']);
@@ -152,6 +176,7 @@ async function command() {
   for (const k of Object.keys(values)) {
     if (!globalKeys.includes(k) && !spec.keys.includes(k)) throw Error((action === 'sync' ? 'sync ' : '该动作') + '不接受 --' + k);
   }
+  if (action === '环境自检') return 环境自检();
   if (action === 'sync') {
     if (!values.check) throw Error('手点前校验请显式使用：studio sync --check [--项目 <编号>]');
     const id = resolveProjectForSync(values.项目);
@@ -240,12 +265,15 @@ async function command() {
   });
 }
 try {
+  assertSupportedNodeVersion();
   const result = await command();
   const statusStr = String(result?.状态 ?? result?.回执?.状态 ?? '').toLowerCase();
   const ok = !['blocked', 'pending_review', 'failed', 'error', 'manual_check_safety_blocked'].includes(statusStr) && result?.安全拦截 !== true;
-  process.stdout.write(JSON.stringify({ 成功: ok, 结果: result }, null, process.argv.includes('--json') ? 0 : 2) + '\n');
+  process.stdout.write(JSON.stringify({ 成功: ok, 结果: result }, null, jsonMode ? 0 : 2) + '\n');
   if (!ok) process.exitCode = 1;
 } catch (e) {
-  process.stderr.write(JSON.stringify({ 成功: false, 错误: e.message, 错误代码: e.代码 ?? e.code }) + '\n');
+  const errPayload = JSON.stringify({ 成功: false, 错误: e.message, 错误代码: e.代码 ?? e.code });
+  if (jsonMode) process.stdout.write(errPayload + '\n');
+  process.stderr.write(errPayload + '\n');
   process.exitCode = 1;
 }

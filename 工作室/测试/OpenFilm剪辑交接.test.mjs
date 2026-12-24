@@ -8,8 +8,8 @@ import test from 'node:test';
 import { 保存, 采用版本, 登记 } from '../源码/资产.mjs';
 import { 初始化, 运行项目 } from '../源码/项目.mjs';
 import { auditOpenFilmProjectDir, 核验平台发布包 } from '../源码/OpenFilm体检.mjs';
-import { auditOpenFilmHandoff, auditOpenFilmReleaseEvidence } from '../源码/后期/剪辑交接.mjs';
-import { readAdoptedEditorialHandoff } from '../源码/后期/采用版剪辑交接.mjs';
+import { auditOpenFilmHandoff, auditOpenFilmReleaseEvidence, collectSkippedPictureWarnings } from '../源码/后期/剪辑交接.mjs';
+import { directorPictureWindows, readAdoptedEditorialHandoff } from '../源码/后期/采用版剪辑交接.mjs';
 import { applyOpenFilmRuntimeEdits, nativeClipBaseline } from '../源码/后期/原生工程.mjs';
 import { resolveMediaBinaries } from '../源码/后期/环境与锁.mjs';
 import { snapshotRenderEffects } from '../源码/后期/剪辑精修.mjs';
@@ -31,7 +31,7 @@ const approvedAlternative = [
   ['hunt-response', 'EP05-S05', '猎猪触发演播室反应', 'sound'],
 ];
 
-function fixture(t, makeClip = (name, id) => fs.writeFileSync(name, id)) {
+function fixture(t, makeClip = (name, id) => fs.writeFileSync(name, id), prompt = '2s 单镜') {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'openfilm-handoff-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const { 项目目录: dir } = 初始化(root, { 项目: projectId, 名称: '剪辑交接夹具' });
@@ -63,7 +63,7 @@ function fixture(t, makeClip = (name, id) => fs.writeFileSync(name, id)) {
       保存(ctx, { 资产编号: assetId, 版本号: version, 资产正文对象: {
         project_id: projectId, asset_id: assetId, version, type: 'EP',
         refs: [{ asset_id: scriptId, version: '1.0.0' }], data: {
-          epNum: 5, episode: 'EP05', shots: rows.map(([, id]) => ({ seg: id, duration: 2, prompt: '2s 单镜' })),
+          epNum: 5, episode: 'EP05', shots: rows.map(([, id]) => ({ seg: id, duration: 2, prompt })),
           editorialHandoff: { approvedBy: '导演夹具', script: frozenScript(), publicOverlayDomains: ['live'], beats: beats(rows) },
         },
       } });
@@ -100,6 +100,54 @@ function usableBands(timeline, clipHashes) {
       safeIn: 0, safeOut: 2, durationSec: 2, fps: 24, srcSha256: clipHashes.get(shot.id) },
   ])) };
 }
+
+test('留戏待核按原片秒段查情绪拍和整镜，拆段、切镜可补回，声音和相邻帧不能顶替画面', () => {
+  const seg = 'EP12-S13';
+  const pictureWindows = directorPictureWindows([
+    { seg, prompt: '【画面与声音】\n0–2.2s 手指停在裂口。\n2.2–10s 切进演播室。' },
+    { seg: 'EP12-S08B', 提示词: '0秒至1秒 主击。\n【声音】\n1–2s 鼓响。' },
+  ]);
+  const timeline = {
+    shots: [{ id: 'S13', video: { src: 'night.mp4', in: 2.3333333, out: 9.5 } }],
+    beatBindings: [{ clipId: 'S13', adoptedShotId: seg, channel: 'picture', sourceWindowSec: [2.333333, 8.916667] }],
+    audioTracks: { sfx: [{ id: 'wind', src: 'night.mp4', in: 0, out: 2.2 }] },
+  };
+  const check = (beats = []) => collectSkippedPictureWarnings({ pictureWindows, timeline, beats });
+  assert.equal(check().length, 1);
+  assert.match(check()[0], /EP12-S13 0–2\.2（实取 2\.333–9\.5）.*EP12-S08B 0–1（整镜未取）/u);
+  const short = { shots: [{ id: 'S08B', video: { src: 'hit.mp4', in: 0, out: 1 } }] };
+  const audit = extra => collectSkippedPictureWarnings({ pictureWindows: pictureWindows.slice(1), timeline: short, ...extra });
+  assert.deepEqual(audit({}), []);
+  assert.match(audit({ plan: { solvedShots: [{ id: 'S08B', assetRel: 'hit.mp4' }] },
+    clips: [{ id: 'S08B', src: 'other.mp4', tag: 'video', visible: true, visual: true, in: 0, out: 1 }] })[0], /整镜未取/u);
+  short.shots[0].id = 'EP11-S08B';
+  assert.match(audit({})[0], /整镜未取/u);
+  timeline.shots[0].video.in = 2.2;
+  assert.match(check()[0], /EP12-S13 0–2\.2/u);
+  timeline.cutaways = [{ id: 'insert', adoptedShotId: seg, src: 'night.mp4', in: 1.2, out: 1.7 }];
+  assert.doesNotMatch(check()[0], /EP12-S13/u);
+  for (const kind of ['optional', 'migrated']) assert.deepEqual(check([{ kind, shotIds: ['EP12-S08B'] }]), []);
+  const choice = { kind: 'replaceable', shotIds: ['EP12-S08B'], channels: ['picture'] };
+  assert.deepEqual(check([choice]), []);
+  assert.match(check([choice, { ...choice, kind: 'required' }])[0], /EP12-S08B/u);
+});
+
+test('留戏待核回读冻结稿和工作台裁点，保护窗仍满足时只提醒，不改签发摘要', t => {
+  const f = fixture(t, undefined, '0–1s 动作。\n1–2s 受力回身。');
+  const { timeline, html, plan } = cut(oldRows);
+  f.read(ctx => {
+    timeline.editorialIdentity = readAdoptedEditorialHandoff(ctx, f.assetId).adopted;
+    const assess = film => auditOpenFilmHandoff({ ctx, projDir: f.projDir, timeline, plan, html: film, formal: true });
+    const full = assess(html());
+    assert.deepEqual(full.warnings, []); // 绑定只含前一秒，完整镜头仍保留后一拍。
+    const cutBack = assess(html().replace('#t=0,2"', '#t=0,1"'));
+    assert.equal(cutBack.status, 'passed', cutBack.errors.join());
+    assert.match(cutBack.warnings.join(), /留戏待核.*EP05-S00R 1–2/u);
+    assert.doesNotMatch(cutBack.warnings.join(), /受力回身/u);
+    assert.equal(cutBack.digest, full.digest);
+    assert.equal(assess(html().replace('#t=0,2"', '#t=0,0.5"')).status, 'blocked');
+  });
+});
 
 test('EP05 采用版锁到 3.0.0 时挡漏鉴水/编笼，采用后才接受果饵、起笼、鉴鱼', t => {
   const f = fixture(t);

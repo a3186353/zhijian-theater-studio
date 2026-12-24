@@ -1,10 +1,10 @@
-import { imageTooLarge } from './制作送模四视图.mjs';
+import { imageTooLarge, isUnblurredFrontOrSideBodyName } from './制作送模四视图.mjs';
 import { checkRequiredRefs } from './声明参考核验.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { 精确版本 } from './资产.mjs';
-import { inspectDeclaredContact } from './视频内容路由.mjs';
+import { frameRole, inspectDeclaredContact } from './视频内容路由.mjs';
 import { collectUniqueMatches, 写入派生文稿, 安全输出路径, 文件摘要, 解析项目输入路径 } from './存储.mjs';
 import {
   buildLeakedMetaRegex,
@@ -22,6 +22,7 @@ import {
   HAPPYWAN_MAX_DURATION_SEC,
   HAPPYWAN_MIN_DURATION_SEC,
   isHappyWanOiioiiPolicy,
+  isLegacyMagi2OiioiiPolicy,
   loadAdoptedEpisodeManifests,
   MAX_SHOT_DURATION_SEC,
   MIN_SHOT_DURATION_SEC,
@@ -29,7 +30,7 @@ import {
   resolveShotAssetMediaRefs,
   resolveOiioiiConfigModelFamily,
 } from './分集派生与核验.mjs';
-import { DEFAULT_PROMPT_POLICY, hasIntentionalInternalCut, 统计提示词分段预算, 剥离参考职责头, 扫描镜头导演信号 } from './镜头正文.mjs';
+import { DEFAULT_PROMPT_POLICY, hasIntentionalInternalCut, visualText, 统计提示词分段预算, 剥离参考职责头, 扫描镜头导演信号 } from './镜头正文.mjs';
 import {
   analyzePromptSpeechRate,
   arabicNumberToChineseReading,
@@ -39,6 +40,7 @@ import {
   resolveBlindReviewRedactions,
 } from './盲审打包与回填.mjs';
 import { parseScreenplayMarkdown } from './剧本解析.mjs';
+import { reviewScriptBeats } from './剧本节拍核验.mjs';
 import {
   evaluateStageAssetRules,
   extractCanonicalShotKey,
@@ -74,10 +76,10 @@ const CAMERA_MOVE_PATTERNS = [
   ['RACK_FOCUS', /移焦|拉焦/u],
   ['PUSH', /缓缓推(?:进|近|向|至)|微幅缓推|极缓微推|(?<!缓)缓推(?!过|开|出|回|倒)|慢推|微推|推近|稳步推进|(?:镜头|机位)推进|急推|推镜头/u],
   ['PULL', /缓拉|后拉|拉远|拉成全景|拉镜头/u],
-  ['TRACK', /跟拍|横移|侧跟|跟冲|平稳跟|带移/u],
+  ['TRACK', /跟拍|横移|侧跟|跟冲|平稳跟|带移|(?:镜头|机位)[^，。；\n]{0,8}跟(?:随|着|住|下去|上去|进)/u],
   ['PAN_TILT', /上摇|下摇|横摇|摇镜|摇臂|仰扫|俯扫|(?:镜头|机位|画面)(?:微抬|微仰|下俯)/u],
   ['ORBIT', /环绕/u],
-  ['WHIP', /甩镜|急甩/u],
+  ['WHIP', /甩镜|急甩|(?:镜头|机位)[^，。；\n]{0,10}甩(?:向|至|到|平)/u],
   ['STATIC', EXPLICIT_STATIC_CAM_RE],
 ];
 
@@ -103,23 +105,27 @@ function findEarliestShotSizeInSlice(slice) {
   return bestCode;
 }
 
-function detectShotSize(promptNoDlg) {
-  const body = 剥离参考职责头(promptNoDlg);
+function detectShotSize(body) {
   // 优先识别开场建立段（前 180 字）的主景别，避免多拍长镜末尾局部特写覆盖建立全景/中景
   const leadHit = findEarliestShotSizeInSlice(body.slice(0, 180));
   if (leadHit) return leadHit;
   return findEarliestShotSizeInSlice(body);
 }
 
-function detectCameraMove(promptNoDlg) {
-  const body = 剥离参考职责头(promptNoDlg);
-  if (EXPLICIT_STATIC_CAM_RE.test(body) && !EXPLICIT_CAM_MOVE_RE.test(body)) {
-    return 'STATIC';
-  }
-  for (const [code, re] of CAMERA_MOVE_PATTERNS) {
-    if (re.test(body)) return code;
-  }
-  return null;
+function detectCameraMoves(visual) {
+  const moves = CAMERA_MOVE_PATTERNS.filter(([code, re]) => code !== 'STATIC' && re.test(visual));
+  const fixed = EXPLICIT_STATIC_CAM_RE.test(visual) && (!moves.length || !EXPLICIT_CAM_MOVE_RE.test(visual));
+  // 横移、后拉和环绕也可能在说人物或环境。只对明确的运镜指令累计负载。
+  const camera = visual.split(/[,。;!?\n、]/u).filter(part =>
+    /镜头|摄影机|机位|运镜|甩镜|摇镜|移焦|拉焦|跟拍/u.test(part)
+      || EXPLICIT_CAM_MOVE_RE.exec(part.replace(/^\s*(?:再|随后|接着|然后|最后)?(?:快速|高速|大幅)?/u, ''))?.index === 0).join('\n');
+  const count = moves.filter(([, re]) => re.test(camera)).length;
+  return { main: fixed ? 'STATIC' : (moves[0]?.[0] ?? null), count: fixed ? 0 : count };
+}
+
+function shotMode(item) {
+  const raw = item.rawData;
+  return String(item.mode || raw?.generation_mode || raw?.generation_config?.generation_mode || raw?.mode || '').trim();
 }
 
 function normalizeSpokenForMatch(text) {
@@ -193,13 +199,16 @@ function checkContinuousTail(body, seg, dur, warnings) {
     : range && Number(range[2]) === dur ? dur - Number(range[1])
     : end ? dur - Number(end[1]) : null;
   if (seconds !== null && seconds >= 0 && seconds < 0.5 - 1e-9) {
-    warnings.push('[连续镜余势不足] ' + seg + ' 标注余势仅 ' + Number(seconds.toFixed(6)) + 's，建议留足 0.5s');
+    warnings.push('[连续镜余势不足] ' + seg + ' 标注余势仅 ' + Number(seconds.toFixed(6)) + 's，若需收势可留约 0.5s，动作中切则核下镜接点');
   }
 }
 
 // directing 仅供体检。时长是镜内秒数，每个 reactionSec 代表一处已标明的实景反应。
-function checkDeclaredShot(d, seg, duration, warnings) {
+function checkDeclaredShot(d, seg, duration, editSec, warnings, syncPolicy) {
   if (!d) return;
+  if (d.spaceChange === true && d.spaceEstablished !== true) {
+    warnings.push(`[空间回位待核] ${seg} 标明空间关系改变，请核对同框参照、视线或跟镜是否交代新位置`);
+  }
   if (d.foregroundCheers !== undefined) {
     const lines = d.foregroundCheers;
     if (!Array.isArray(lines) || lines.some(s => typeof s !== 'string' || !s.trim())) {
@@ -213,79 +222,98 @@ function checkDeclaredShot(d, seg, duration, warnings) {
       warnings.push('[' + name + '时长待核] ' + seg + ' 标注为 ' + n + ' 秒，建议 ' + lo + '–' + hi + ' 秒');
     }
   };
-  seconds('关键前置', d.setupSec, 3, 6);
-  seconds('反应镜', d.reactionSec, 2, 4);
+  for (const [label, sec] of [['关键前置', d.setupSec], ['反应镜', d.reactionSec]]) {
+    if (Number.isFinite(sec) && (sec < 0 || (duration > 0 && sec > duration))) {
+      warnings.push('[' + label + '时长待核] ' + seg + ' 标注超出本镜时窗');
+    }
+  }
   if (d.kind === '高危短镜') seconds(d.kind, duration, 3, 7);
-  if (d.kind === '长走位') seconds(d.kind, duration, 15, 30);
+  const range = syncPolicy?.longWalkSecRange;
+  if (d.kind === '长走位' && Array.isArray(range) && range.length === 2 &&
+      range.every(Number.isFinite) && range[0] > 0 && range[1] >= range[0]) {
+    seconds(d.kind, duration, range[0], range[1]);
+  }
   if (Number.isSafeInteger(d.denseUiCards) && d.denseUiCards > 1) {
     warnings.push('[密字UI卡数待核] ' + seg + ' 标注 ' + d.denseUiCards + ' 张，建议单镜至多一卡');
   }
-  if (Number.isSafeInteger(d.primaryHits) && d.primaryHits > 1) {
-    warnings.push('[主命中次数待核] ' + seg + ' 标注 ' + d.primaryHits + ' 次，建议单镜至多一次');
+}
+
+// 正文只给下界，旧稿若标出更多仍提醒一次，避免漏核或重复报数。
+function checkShotLoad(d, observed, seg, duration, editSec, warnings) {
+  const count = key => Math.max(observed[key] || 0, Number.isSafeInteger(d?.[key]) ? d[key] : 0);
+  const hits = count('primaryHits');
+  if (hits > 1) {
+    const source = hits === observed.primaryHits ? '正文疑有 ' : '标注 ';
+    warnings.push('[主命中次数待核] ' + seg + ' ' + source + hits + ' 次，核对前一击如何逼出下一招、落点和收势是否看清，同一股劲可连拍');
   }
-  if (duration >= 5 && duration <= 8) {
-    const counts = [['主体', d.subjectCount, 1], ['核心变化', d.changeCount, 2], ['运镜种类', d.moveCount, 1]];
-    for (const [name, n, max] of counts) {
-      if (Number.isSafeInteger(n) && n >= 0 && (n < 1 || n > max)) {
-        warnings.push('[短镜调度待核] ' + seg + ' 标注' + name + '数为 ' + n + '，建议 ' + (max === 1 ? '1' : '1–2'));
-      }
-    }
+  // 生成与计划取用的短窗均需可读。两人同框、跟拍后收稳或短暂静止本身不代表过载。
+  const window = Math.min(duration > 0 ? duration : Infinity, editSec ?? Infinity);
+  if (window <= 8) {
+    const pressure = [['主体', 'subjectCount', '人'], ['核心变化', 'changeCount', '处'], ['运镜', 'moveCount', '种']]
+      .filter(([, key]) => count(key) > 2)
+      .map(([name, key, unit]) => name + (count(key) === observed[key] ? '疑有 ' : '标注 ') + count(key) + ' ' + unit);
+    if (pressure.length) warnings.push('[短镜调度待核] ' + seg + ' ' + window + ' 秒内' + pressure.join('、')
+      + '，核对视线转移、腾手或换支撑等串行动作。同框反应和同一动作的余势可并行');
   }
 }
 
 const SIZE_STEPS = ['W', 'M', 'MS', 'CU', 'ECU'];
 const DECLARED_MOVES = new Set([...CAMERA_MOVE_PATTERNS.map(([code]) => code), 'DOLLY_ZOOM']);
 const declaredShot = item => item?.directing ?? item?.rawData?.directing;
+function plannedSeconds(item) {
+  const value = item?.editSec ?? item?.rawData?.editSec ?? declaredShot(item)?.editSec;
+  return Number.isFinite(value) && value > 0 ? value : null;
+}
 function declaredEpisode(item) {
   const ep = parseEpisodeNumber(item.rawData?.ep ?? item.ep);
-  const segEp = /^EP\d+[-_]/iu.test(item.seg) ? parseEpisodeNumber(item.seg) : null;
+  const prefix = /^EP?(\d+)[-_]/iu.exec(item.seg);
+  const segEp = prefix ? Number(prefix[1]) : null;
   if (ep !== null && segEp !== null && ep !== segEp) return null;
   return ep ?? segEp;
 }
 const validDeg = n => Number.isFinite(n) && n >= 0 && n <= 360;
 const sameId = (a, b) => typeof a === 'string' && a.trim() && a === b;
 
-function checkDeclaredSequence(items, warnings, syncPolicy = {}) {
+function checkDeclaredSequence(items, warnings, syncPolicy, adjacent) {
   const episodes = new Map();
   let previous, run = 0;
-  const policyMaxReactions = Number(syncPolicy?.maxReactionShotsPerEp);
-  for (const item of items) {
+  const limit = Number(syncPolicy?.maxReactionShotsPerEp);
+  for (const [idx, item] of items.entries()) {
     const d = declaredShot(item);
     const { seg } = item;
     const ep = d && declaredEpisode(item);
     if (!d || ep === null) { previous = null; run = 0; continue; }
-    if (!episodes.has(ep)) episodes.set(ep, { reactions: [], zooms: [], wavePulseHigh: false });
-    const epBucket = episodes.get(ep);
-    const { reactions, zooms } = epBucket;
-    if (d.wavePulseHigh) epBucket.wavePulseHigh = true;
-    if (Number.isFinite(d.reactionSec) && d.reactionSec >= 0) reactions.push(seg);
+    if (!episodes.has(ep)) episodes.set(ep, { reactions: [], zooms: [] });
+    const { reactions, zooms } = episodes.get(ep);
+    if (Number.isFinite(d.reactionSec) && d.reactionSec > 0) reactions.push(seg);
     if (d.cameraMove === 'DOLLY_ZOOM') zooms.push(seg);
 
-    const p = previous?.ep === ep && previous.d.scene === d.scene ? previous.d : null;
+    const scene = extractExplicitShotSceneCode(item)?.code ?? d.scene;
+    const p = adjacent(idx) && previous?.ep === ep && previous.scene === scene ? previous.d : null;
     const pair = previous?.seg + ' → ' + seg;
     const size = SIZE_STEPS.indexOf(d.shotSize);
     const move = DECLARED_MOVES.has(d.cameraMove);
-    run = p && move && size >= 0 && p.shotSize === d.shotSize && p.cameraMove === d.cameraMove ? run + 1 : 1;
-    if (run === 3) warnings.push('[景别运镜复读待核] 至 ' + seg + ' 连续三镜同为 ' + d.shotSize + ' / ' + d.cameraMove);
-    previous = { ep, seg, d };
-    if (!p || size < 0 || !SIZE_STEPS.includes(p.shotSize) || !validDeg(p.angleDeg) || !validDeg(d.angleDeg)) continue;
-    const diff = Math.abs(p.angleDeg - d.angleDeg);
-    const angle = Math.min(diff, 360 - diff);
-    const steps = Math.abs(size - SIZE_STEPS.indexOf(p.shotSize));
-    if (sameId(p.subjectId, d.subjectId) && angle < 30 - 1e-9 && steps < 2) {
-      warnings.push('[同主体跳切待核] ' + pair + ' 机位角差不足 30° 且景别相差不足两档');
+    const multi = hasIntentionalInternalCut(剥离参考职责头(stripDialogueQuotes(item.prompt || '')));
+    previous = multi ? null : { ep, scene, seg, d };
+    // 同侧正反打、不同叙事任务和内部切镜都可以延续相同景别。
+    if (multi || !p || !sameId(p.subjectId, d.subjectId) || p.shotFunc !== d.shotFunc) {
+      run = multi ? 0 : 1;
+      continue;
     }
-    if (!sameId(p.axisId, d.axisId) || !['left', 'right'].includes(d.axisSide) || p.axisSide !== d.axisSide
-      || ![p.height, d.height].every(h => ['low', 'eye', 'high'].includes(h))
-      || !move || !DECLARED_MOVES.has(p.cameraMove)) continue;
-    const changes = [p.height !== d.height, steps > 0, angle > 0, p.cameraMove !== d.cameraMove].filter(Boolean).length;
-    if (changes < 2) warnings.push('[同侧机位待核] ' + pair + ' 高度、景别、角度和运动只变化 ' + changes + ' 项，建议至少两项');
+    const angleDiff = validDeg(p.angleDeg) && validDeg(d.angleDeg) ? Math.abs(p.angleDeg - d.angleDeg) : null;
+    const angle = angleDiff === null ? null : Math.min(angleDiff, 360 - angleDiff);
+    const sameView = p.axisId === d.axisId && p.axisSide === d.axisSide && p.height === d.height && (angle === null || angle < 30);
+    run = sameView && move && size >= 0 && p.shotSize === d.shotSize && p.cameraMove === d.cameraMove ? run + 1 : 1;
+    if (run === 3) warnings.push('[景别运镜复读待核] 至 ' + seg + ' 同主体连续三镜同为 ' + d.shotSize + ' / ' + d.cameraMove + '，核对人物态度、距离或受力是否有新变化');
+    if (!sameView || angle === null || size < 0 || !SIZE_STEPS.includes(p.shotSize)) continue;
+    if (Math.abs(size - SIZE_STEPS.indexOf(p.shotSize)) < 2) {
+      warnings.push('[同主体跳切待核] ' + pair + ' 视点相近，核对动作或视线是否顺接。若位置、情绪变化清楚可沿用原机位');
+    }
   }
-  for (const { reactions, zooms, wavePulseHigh } of episodes.values()) {
-    const maxReactions = Number.isFinite(policyMaxReactions) && policyMaxReactions > 0
-      ? policyMaxReactions
-      : (wavePulseHigh ? 5 : 2);
-    if (reactions.length > maxReactions) warnings.push('[反应镜处数待核] ' + reactions.join('、') + ` 同集超过${maxReactions === 2 ? '两' : ` ${maxReactions} `}处`);
+  for (const { reactions, zooms } of episodes.values()) {
+    if (Number.isSafeInteger(limit) && limit > 0 && reactions.length > limit) {
+      warnings.push('[反应镜处数待核] ' + reactions.join('、') + ' 超过本项目提示值 ' + limit + ' 处，复核有无重复反馈');
+    }
     if (zooms.length > 1) warnings.push('[眩晕变焦待核] ' + zooms.join('、') + ' 同集超过一次，请复核设计依据');
   }
 }
@@ -388,7 +416,8 @@ export function analyzeShotDirectingRisks(item, { syncPolicy = {}, explicitEmpty
   const speech = analyzePromptSpeechRate(performance, dur);
   const audioPlan = String(item.audioPlan || item.rawData?.audio_plan || item.rawData?.audioPlan || '').trim();
   const directing = declaredShot(item);
-  checkDeclaredShot(directing, seg, dur, warnings);
+  const editSec = plannedSeconds(item);
+  checkDeclaredShot(directing, seg, dur, editSec, warnings, syncPolicy);
   checkRequiredRefs(directing?.requiredRefs, item.refs, seg + ' 必要参考', errors, warnings);
   checkTextPanels(refs, seg, errors, warnings);
   checkHudWindows(item.hud ?? item.rawData?.hud, seg, errors, warnings);
@@ -399,8 +428,10 @@ export function analyzeShotDirectingRisks(item, { syncPolicy = {}, explicitEmpty
   const budget = 统计提示词分段预算(prompt, { ...DEFAULT_PROMPT_POLICY, durationSec: dur ?? undefined });
   const maxLen = Math.max(budget.长度.正文UTF16, budget.长度.JSON字段UTF16);
   const audioSumSec = Number(refs.reduce((s, r) => s + (r.audioSec || 0), 0).toFixed(3));
-  const shotSize = detectShotSize(promptNoDlg);
-  const cameraMove = detectCameraMove(promptNoDlg);
+  const visual = visualText(promptNoDlg);
+  const moves = detectCameraMoves(visual);
+  const shotSize = SIZE_STEPS.includes(directing?.shotSize) ? directing.shotSize : detectShotSize(visual);
+  const cameraMove = DECLARED_MOVES.has(directing?.cameraMove) ? directing.cameraMove : moves.main;
   const oiConfig = item.sourceKind === 'oiioii_composition' ? item.rawData?.generation_config : null;
   const oiModel = oiConfig && resolveOiioiiConfigModelFamily(oiConfig.mcp_method_name, oiConfig.model_version);
   const happyWanInComposition = /^happywan/iu.test(oiModel || '');
@@ -410,11 +441,12 @@ export function analyzeShotDirectingRisks(item, { syncPolicy = {}, explicitEmpty
     : item.modelLabel;
 
   // === A. P0 硬阻断项 ===
-  const contact = inspectDeclaredContact({
-    seg, duration: dur, refs: item.refs,
-    contentProfile: [item.contentProfile, item.拍摄重点, item.rawData?.contentProfile, item.rawData?.拍摄重点]
-      .find(value => typeof value === 'string' && value.trim()),
-  });
+  const contentProfile = [item.contentProfile, item.拍摄重点, item.rawData?.contentProfile, item.rawData?.拍摄重点]
+    .find(value => typeof value === 'string' && value.trim())?.trim();
+  const contact = inspectDeclaredContact({ seg, duration: dur, refs: item.refs, contentProfile });
+  const frameRoles = new Set(refs.map((ref, i) => ref.mediaType === 'image' && frameRole(ref.role || item.rawData?.references?.[i]?.role)));
+  const doubleLock = shotMode(item) === 'frame2Video' || contentProfile === '刚体接触'
+    || (frameRoles.has('首帧') && frameRoles.has('尾帧'));
   errors.push(...contact.errors);
   warnings.push(...contact.warnings);
   const resErr = validateModelResolution(seg, modelLabel || channel, item.resolution);
@@ -423,9 +455,15 @@ export function analyzeShotDirectingRisks(item, { syncPolicy = {}, explicitEmpty
     tags.push(`[分辨率违例:${item.resolution}]`);
   }
   const isToonflow = /^toonflow/iu.test(channel || '');
-  const happyWanMode = !isToonflow && (
-    /happywan|\bwan\b/iu.test(`${modelLabel || ''} ${channel || ''} ${path.basename(item.filePath || '')}`)
-    || (channel === 'standalone_txt' && isHappyWanOiioiiPolicy(syncPolicy))
+  const shotChannelHint = `${modelLabel || ''} ${channel || ''} ${path.basename(item.filePath || '')}`;
+  const isExplicitLegacyMagi2 = !isToonflow && isLegacyMagi2OiioiiPolicy(syncPolicy, shotChannelHint);
+  const isExplicitSeedanceOrVeo = /seedance|即梦|veo/iu.test(shotChannelHint);
+  const hasProjectHwConfig = Boolean(String(syncPolicy?.oiioiiPrimaryModel || '').trim())
+    || Number(syncPolicy?.oiioiiMaxDurationSec) > 20;
+  const happyWanMode = !isToonflow && !isExplicitLegacyMagi2 && !isExplicitSeedanceOrVeo && (
+    /happywan|\bwan\b/iu.test(shotChannelHint)
+    || /oiioii/iu.test(shotChannelHint)
+    || (channel === 'standalone_txt' && hasProjectHwConfig && isHappyWanOiioiiPolicy(syncPolicy, shotChannelHint))
   );
   const minDur = happyWanMode
     ? Math.max(HAPPYWAN_MIN_DURATION_SEC, Number(syncPolicy.oiioiiMinDurationSec) || HAPPYWAN_MIN_DURATION_SEC)
@@ -438,8 +476,8 @@ export function analyzeShotDirectingRisks(item, { syncPolicy = {}, explicitEmpty
   } else if (item.routePlatform === 'invalid_duration') {
     errors.push(`[模型分流越界] ${seg} 的时长或采用通道与模型能力不匹配`);
   }
-  if (/oiioii/iu.test(channel || '') && !happyWanMode && dur !== null && dur >= 20) {
-    errors.push(`[双端分流违例] ${seg} 走 OiiOii 通道但时长 ${dur}s >= 20s（≥20s 须走 Toonflow Seedance 2.5，或切 HappyWan 45s 主力通道）`);
+  if (/oiioii/iu.test(channel || '') && isExplicitLegacyMagi2 && dur !== null && dur >= 20) {
+    errors.push(`[双端分流违例] ${seg} 显式走历史 Magi-2 通道但时长 ${dur}s >= 20s（≥20s 须切 HappyWan 2–45s 主力通道或走 Toonflow Seedance 2.5）`);
   }
   const allowShortSeedance = Boolean(
     item.allowShortSeedance
@@ -524,9 +562,10 @@ const bannedHudBases = (syncPolicy.bannedHudBasenames || []).map(s => String(s |
       errors.push(`[禁用公播壳层送模P0] ${seg} 实绑禁送模公播壳层「${r.file || r.rel}」（公播壳层仅交 OpenFilm 渲染，严禁送视频模型）`);
     }
     if (r.mediaType === 'image' && !r.isKeyFrame) {
-      const rawBase = path.basename(String(r.rel || r.file || ''));
-      if (/_(?:正面全身|侧面全身)(?:_中性灰送模)?\.(?:png|jpe?g|webp)$/iu.test(rawBase) && !/(?:面部模糊|无五官|无脸|打码)/u.test(rawBase)) {
-        warnings.push(`[全身参考未打码提醒] ${seg} 实绑未打码正/侧全身图「${r.file || rawBase}」→ 建议优先使用 *_面部模糊.png 或无五官素面全身图，防小脸抢脸部特写权重`);
+      const rawBase = path.basename(String(r.rel || r.file || ''), path.extname(String(r.rel || r.file || '')));
+      const rawNameWithExt = path.basename(String(r.rel || r.file || ''));
+      if (/\.(?:png|jpe?g|webp)$/iu.test(rawNameWithExt) && isUnblurredFrontOrSideBodyName(rawBase)) {
+        warnings.push(`[全身参考未打码提醒] ${seg} 实绑未打码正/侧全身图「${r.file || rawNameWithExt}」→ 建议优先使用 *_面部模糊.png 或无五官素面全身图，防小脸抢脸部特写权重`);
       }
     }
     if (r.mediaType === 'image' && Number.isFinite(r.bytes) && imageTooLarge(r.bytes)) {
@@ -550,7 +589,7 @@ const bannedHudBases = (syncPolicy.bannedHudBasenames || []).map(s => String(s |
     /(\d)[ \t]*(?:s|秒钟?)?[ \t]*[—\-–~至][ \t]*(?=\d+(?:\.\d+)?[ \t]*(?:s(?![a-z])|秒))/giu, '$1–',
   ));
   if (fragHits.length >= 3) {
-    warnings.push(`[碎秒拍提醒] ${seg} 动作段包含 ${fragHits.length} 处 < 0.8s 碎秒时间段：${fragHits.join('、')}（建议合并为连贯动作节拍）`);
+    warnings.push(`[碎秒拍提醒] ${seg} 动作段包含 ${fragHits.length} 处 < 0.8s 碎秒时间段：${fragHits.join('、')}（核对动作路径与反应能否看清，再决定是否合并）`);
     tags.push(`[碎秒拍:${fragHits.length}]`);
   }
   // 仅剥离单行/双行闭合角色发声引文，保留非发声引号（如“LIVE角标”“字幕安全区”）及异常跨段引号以防绕过黑名单元词检测
@@ -596,6 +635,38 @@ const bannedHudBases = (syncPolicy.bannedHudBasenames || []).map(s => String(s |
     errors.push(`[画幅错配P0] ${seg} 首行声明 9:16 竖屏，与当前剧目主画幅 16:9 冲突`);
   } else if (expectedRatio === '9:16' && /\b16\s*:\s*9\b/u.test(firstPromptLine)) {
     errors.push(`[画幅错配P0] ${seg} 首行声明 16:9 横屏，与当前剧目主画幅 9:16 冲突`);
+  }
+  // 横屏单屏结构化 HUD 项数（≤4 项）与单次持续时长（≤6s）轻量软预警（与 checkHudWindows 互补，跳过公播壳层）
+  const isHorizontalHudCtx = expectedRatio === '16:9'
+    || /\b16\s*:\s*9\b/u.test(firstPromptLine)
+    || (!expectedRatio && !/\b9\s*:\s*16\b/u.test(firstPromptLine));
+  if (isHorizontalHudCtx && !(item.hud ?? item.rawData?.hud)) {
+    const rawOverlays = item.overlays ?? item.rawData?.overlays ?? null;
+    const hudEntries = (Array.isArray(rawOverlays) ? rawOverlays : [])
+      .filter(h => h && typeof h === 'object' && !['live_hud', 'loc_badge', 'char_badge', 'sys_bar'].includes(h.type));
+    let hudItemCount = 0;
+    let maxHudDurSec = 0;
+    for (const h of hudEntries) {
+      if (Array.isArray(h.items) && h.items.length > hudItemCount) hudItemCount = h.items.length;
+      if (Array.isArray(h.fields) && h.fields.length > hudItemCount) hudItemCount = h.fields.length;
+      const hDur = Number(h.duration ?? h.durationSec ?? (Number.isFinite(Number(h.out)) && Number.isFinite(Number(h.in)) ? Number(h.out) - Number(h.in) : 0));
+      if (Number.isFinite(hDur) && hDur > maxHudDurSec) maxHudDurSec = hDur;
+    }
+    for (const hm of promptNoSpokenDlgOnly.matchAll(/(?:HUD|全息(?:鉴别|提示|结算|扫描)?(?:面板|卡|框|界面))(?:[^。！？\n]{0,24}?(?:显示|列出|含|包含|浮现)[：:\s]*|[：:\s]*)[「『“"\[【]([^」』”"\]】\n]{6,160})[」』”"\]】]/giu)) {
+      const fields = hm[1].split(/[｜|；;、\n]+/u).map(s => s.trim()).filter(Boolean);
+      if (fields.length > hudItemCount) hudItemCount = fields.length;
+    }
+    for (const dm of promptNoSpokenDlgOnly.matchAll(/(?:HUD|全息(?:鉴别|提示|结算|扫描)?(?:面板|卡|框|界面))[^。！？\n]{0,36}?(?:持续|停留|悬停|常驻|保持显示)\s*(\d+(?:\.\d+)?)\s*(?:s(?![a-z])|秒)/giu)) {
+      const dSec = Number(dm[1]);
+      if (Number.isFinite(dSec) && dSec > maxHudDurSec) maxHudDurSec = dSec;
+    }
+    if (hudItemCount > 4 || maxHudDurSec > 6) {
+      const detailParts = [];
+      if (hudItemCount > 4) detailParts.push(`单屏项数 ${hudItemCount} 项 > 4 项`);
+      if (maxHudDurSec > 6) detailParts.push(`单次停留 ${Number(maxHudDurSec.toFixed(2))}s > 6s`);
+      warnings.push(`[横屏HUD超载提醒] ${seg} 检测到横屏结构化 HUD ${detailParts.join('、')} → 横屏单屏 HUD 须控 ≤4 项、≤6s 且不挡五官`);
+      tags.push('[⚠️HUD超载]');
+    }
   }
   // 分镜画内开口私域词公播泄密核查
   const redactions = resolveBlindReviewRedactions(syncPolicy);
@@ -711,10 +782,35 @@ const bannedHudBases = (syncPolicy.bannedHudBasenames || []).map(s => String(s |
   const speechNormHigh = Number(DEFAULT_PROMPT_POLICY.语速档位字每秒?.常态?.[1]) || 5.5;
   const speechWarnLimit = Number(DEFAULT_PROMPT_POLICY.语速档位字每秒?.偏快提醒) || 6.0;
   const speechBurstLimit = Number(DEFAULT_PROMPT_POLICY.语速档位字每秒?.爆窗阻断) || 7.5;
-  if (speech.overallRate !== null && speech.totalSpokenChars >= 10 && speech.overallRate > speechBurstLimit) {
+  const tailGuard = DEFAULT_PROMPT_POLICY.单镜发声护尾 || {};
+  const tailLeadInSec = Number(tailGuard.前摇秒) || 0.4;
+  const tailCloseMarginSec = Number(tailGuard.闭口余量秒) || 0.6;
+  const onCamNetLimit = Number(tailGuard.画内有效语速提醒) || 6.5;
+  const hitBurstP0 = speech.overallRate !== null && speech.totalSpokenChars >= 10 && speech.overallRate > speechBurstLimit;
+  const hitOnCamTail = !hitBurstP0 && speech.effectiveOnCamRate !== null && speech.effectiveOnCamRate > onCamNetLimit;
+  if (hitBurstP0) {
     errors.push(`[全镜物理爆窗P0] ${seg} 开口净字数 ${speech.totalSpokenChars} 字 / ${dur}s = ${speech.overallRate} 字/秒 > ${speechBurstLimit} 字/秒（须加秒或拆镜，禁砍金句）`);
+  } else if (hitOnCamTail) {
+    const pauseNote = speech.pauseSec > 0 ? `+停顿${speech.pauseSec}s` : '';
+    const netRateText = Number.isFinite(speech.effectiveOnCamRate) ? `${speech.effectiveOnCamRate} 字/秒` : '净窗≤0s';
+    warnings.push(`[画内净窗吞尾提醒] ${seg} 含画内开口 ${speech.totalSpokenChars} 字 / 扣前摇${tailLeadInSec}s+闭口${tailCloseMarginSec}s${pauseNote}后净窗 ${speech.effectiveWindowSec}s = ${netRateText}（表观 ${speech.overallRate} 字/秒，净窗 > ${onCamNetLimit} 字/秒易吞尾或崩口型 → 建议加秒、压词或转画外/OS）`);
+    tags.push('[⚠️画内吞尾风险]');
   } else if (speech.overallRate !== null && speech.overallRate > speechWarnLimit) {
     warnings.push(`[全镜语速偏快提醒] ${seg} 开口净字数 ${speech.totalSpokenChars} 字 / ${dur}s = ${speech.overallRate} 字/秒（> ${speechWarnLimit} 字/秒，请核听节奏）`);
+  }
+  if (editSec !== null && editSec < dur) {
+    if (speech.effectiveOnCamRate !== null && !hitBurstP0 && !hitOnCamTail &&
+        speech.totalSpokenChars > onCamNetLimit * (editSec - tailLeadInSec - tailCloseMarginSec - (speech.pauseSec || 0))) {
+      warnings.push('[计划取用台词待核] ' + seg + ' 计划保留 ' + editSec + 's，若整句保留请核对口型和跨镜延音');
+    }
+    if (directing?.reactionSec > editSec && directing.reactionSec <= dur) {
+      warnings.push('[计划取用反应待核] ' + seg + ' 取用窗短于反应，确认情绪转折仍可见');
+    }
+  }
+  if (speech.endsWithCommaCut) {
+    const lastLine = speech.spokenItems.at(-1)?.text || '';
+    warnings.push(`[跨镜悬空断句提醒] ${seg} 末句台词以逗号/顿号收尾（「${lastLine.slice(-14)}」），独立生成跨镜极易语调断层或吞尾 → 建议用句号/问号完整收束，或改原生多镜打包/后期 L-Cut 延音`);
+    tags.push('[⚠️跨镜逗号断句]');
   }
   if (speech.peakSubWindow && speech.peakSubWindow.rate > speechWarnLimit) {
     warnings.push(`[局部子窗偏快提醒] ${seg} 子窗 ${speech.peakSubWindow.range} 达 ${speech.peakSubWindow.chars}字/${speech.peakSubWindow.windowSec}s = ${speech.peakSubWindow.rate} 字/秒（若时间戳为起音点可忽略）`);
@@ -734,9 +830,9 @@ const bannedHudBases = (syncPolicy.bannedHudBasenames || []).map(s => String(s |
     warnings.push(`[长段信息偏载预警] ${seg} (${dur}s) 正文 ${rawChars} 字超出长段推荐甜区上限 ${longSweetMax} 字，易导致后半拍动作退化或切拍过密`);
   }
 
-  // B1–B4. 复用共享单镜导演信号扫描（视听虚词、结果表演词、激光眼/坐标/否定词、多UI、男女声、4红线、Magi-2 规范）
+  // B1–B4. 复用共享单镜导演信号扫描（视听虚词、结果表演词、激光眼/坐标/否定词、多UI、男女声、3类真拆短点、双端规范）
   const signals = 扫描镜头导演信号({
-    seg,
+    seg, visual, doubleLock,
     prompt,
     promptNoDlg,
     refs,
@@ -744,7 +840,9 @@ const bannedHudBases = (syncPolicy.bannedHudBasenames || []).map(s => String(s |
     channel: channel || '',
     modelLabel: happyWanMode && !/magi|seedance/iu.test(modelLabel || '') ? 'HappyWan' : (modelLabel || ''),
     spokenChars: speech.totalSpokenChars,
+    resolution: item.resolution || syncPolicy?.oiioiiResolution || '',
   });
+  checkShotLoad(directing, { ...signals, moveCount: moves.count }, seg, dur, editSec, warnings);
   warnings.push(...signals.warnings);
   tags.push(...signals.tags);
   if (!isToonflow && !/seedance/iu.test(modelLabel || '') && (happyWanMode || signals.isMagi)) {
@@ -765,6 +863,9 @@ const bannedHudBases = (syncPolicy.bannedHudBasenames || []).map(s => String(s |
     audioSumSec,
     shotSize,
     cameraMove,
+    changeCount: signals.changeCount || null,
+    primaryHits: signals.primaryHits || null,
+    editSec,
     uiRefCount: signals.uiRefCount,
     isMagi: signals.isMagi,
     errors,
@@ -779,11 +880,17 @@ const bannedHudBases = (syncPolicy.bannedHudBasenames || []).map(s => String(s |
 export function auditSequenceDirecting(shotReports, items, { retainedShotSet = null, syncPolicy = {} } = {}) {
   const errors = [];
   const warnings = [];
-  const active = [], activeItems = [];
+  const active = [], activeItems = [], positions = [];
   for (const [idx, report] of shotReports.entries()) {
     if (report.collapsed || items[idx]?.collapsed) continue;
     active.push(report);
-    activeItems.push(items[idx] ?? { seg: report.seg });
+    positions.push(idx);
+    const item = items[idx] ?? { seg: report.seg };
+    const d = declaredShot(item);
+    // 同主体比对可借用单镜已读出的镜语；主体、轴侧和角度仍由实际记录给出。
+    activeItems.push(d?.subjectId
+      ? { ...item, directing: { shotSize: report.shotSize, cameraMove: report.cameraMove, ...d } }
+      : item);
   }
   const sizeCounts = { W: 0, M: 0, MS: 0, CU: 0, ECU: 0 };
   let sizedTotal = 0;
@@ -793,20 +900,34 @@ export function auditSequenceDirecting(shotReports, items, { retainedShotSet = n
       sizedTotal++;
     }
   }
+  const coverage = {
+    planned: activeItems.filter(item => plannedSeconds(item) !== null).length,
+    subject: activeItems.filter(item => typeof declaredShot(item)?.subjectId === 'string' && declaredShot(item).subjectId.trim()).length,
+    shotSize: sizedTotal,
+    cameraMove: active.filter(s => DECLARED_MOVES.has(s.cameraMove)).length,
+    load: activeItems.filter((item, i) => active[i].changeCount > 0
+      || (Number.isSafeInteger(declaredShot(item)?.changeCount) && declaredShot(item).changeCount >= 0)).length,
+    reactions: activeItems.filter(item => Number.isFinite(declaredShot(item)?.reactionSec) && declaredShot(item).reactionSec > 0).length,
+  };
   const baseMetrics = {
+    coverage,
     activeCount: active.length,
     totalDurationSec: Number(active.reduce((s, x) => s + (x.duration || 0), 0).toFixed(2)),
     shotSizeDistribution: sizeCounts,
   };
   if (active.length < 2) return { errors, warnings, metrics: baseMetrics };
 
-  checkDeclaredSequence(activeItems, warnings, syncPolicy);
+  // 仅待生成筛选会折叠已拍段。过滤后的前后两行可能隔着一整段戏。
+  const episodes = activeItems.map(declaredEpisode);
+  const adjacent = i => i > 0 && positions[i] === positions[i - 1] + 1 &&
+    (episodes[i] == null || episodes[i - 1] == null || episodes[i] === episodes[i - 1]);
+  checkDeclaredSequence(activeItems, warnings, syncPolicy, adjacent);
 
   // 1. 未完整标注的三连缓推保留原文本预警（内部已含切镜/反打/穿屏的多拍复合镜不计入单一死板缓推连击）。
-  let pushStreak = [], lastEp = null, needsLegacyCheck = false;
+  let pushStreak = [], lastEp = null, lastScene, needsLegacyCheck = false;
   const finishPush = () => {
     if (pushStreak.length >= 3 && needsLegacyCheck) {
-      warnings.push(`[缓推复读预警] 连续 ${pushStreak.length} 镜采用缓推（${pushStreak.join(' → ')}）→ 建议穿插固定三脚架、横移或切景别，打破 AI 缓推套路`);
+      warnings.push(`[缓推复读预警] 连续 ${pushStreak.length} 镜采用推镜（${pushStreak.join(' → ')}），复核靠近后看到了什么。视点或关系有变化可保留`);
     }
     pushStreak = [];
     needsLegacyCheck = false;
@@ -816,42 +937,37 @@ export function auditSequenceDirecting(shotReports, items, { retainedShotSet = n
     const ep = declaredEpisode(item);
     const cleanPrompt = 剥离参考职责头(stripDialogueQuotes(item?.prompt || ''));
     const hasInternalMultiShot = hasIntentionalInternalCut(cleanPrompt);
-    if (s.cameraMove !== 'PUSH' || hasInternalMultiShot || (ep !== null && lastEp !== null && ep !== lastEp)) finishPush();
+    const scene = extractExplicitShotSceneCode(item)?.code ?? declaredShot(item)?.scene;
+    if (!adjacent(idx) || s.cameraMove !== 'PUSH' || hasInternalMultiShot || scene !== lastScene || ep !== lastEp) finishPush();
+    lastScene = scene;
     lastEp = ep;
     if (s.cameraMove !== 'PUSH' || hasInternalMultiShot) continue;
     const d = declaredShot(item);
+    const prev = declaredShot(activeItems[idx - 1]);
+    if (prev?.subjectId && d?.subjectId && !sameId(prev.subjectId, d.subjectId)) finishPush();
     if (ep === null || !DECLARED_MOVES.has(d?.cameraMove) || !SIZE_STEPS.includes(d?.shotSize)) needsLegacyCheck = true;
     pushStreak.push(s.seg);
   }
   finishPush();
 
-  // 2. 时长均分平推检测（连续 ≥5 镜完全等时长）
-  let durStreak = [];
-  let lastDur = null;
-  for (const s of active) {
-    if (s.duration !== null && s.duration === lastDur) {
-      durStreak.push(s.seg);
-    } else {
-      if (durStreak.length >= 5) {
-        warnings.push(`[节奏均分平推预警] 连续 ${durStreak.length} 镜均为 ${lastDur}s（${durStreak.join('、')}）→ 建议建立镜拉长、逼近缩短、收势放缓，构建非均分剪辑密度曲线`);
-      }
-      durStreak = s.duration !== null ? [s.seg] : [];
-      lastDur = s.duration;
-    }
+  // 2. 只对连续、同场、单拍且明确给出取用秒数的镜头比较计划节拍。
+  let durStreak = [], lastDur = null, boundary = null;
+  const finishDuration = () => {
+    if (durStreak.length >= 5) warnings.push(`[节奏均分平推预警] 连续 ${durStreak.length} 镜计划取用均为 ${lastDur}s（${durStreak.join('、')}），复核重音、停顿和行动转折。刻意等拍可保留`);
+    durStreak = [];
+  };
+  for (const [idx, item] of activeItems.entries()) {
+    const scene = extractExplicitShotSceneCode(item)?.code ?? declaredShot(item)?.scene;
+    const key = JSON.stringify([declaredEpisode(item), scene]);
+    const seconds = hasIntentionalInternalCut(剥离参考职责头(stripDialogueQuotes(item.prompt || ''))) ? null : plannedSeconds(item);
+    if (!adjacent(idx) || seconds === null || seconds !== lastDur || key !== boundary) finishDuration();
+    if (seconds !== null) durStreak.push(item.seg);
+    lastDur = seconds;
+    boundary = key;
   }
-  if (durStreak.length >= 5) {
-    warnings.push(`[节奏均分平推预警] 连续 ${durStreak.length} 镜均为 ${lastDur}s（${durStreak.join('、')}）→ 建议建立镜拉长、逼近缩短、收势放缓，构建非均分剪辑密度曲线`);
-  }
+  finishDuration();
 
-  // 3. 景别分布失衡（红果短剧小屏高留存本身依赖 80%–90% 中近景抓表情，仅在 ≥6 镜且 >92% 极端贴脸无空间呼吸时提醒）
-  if (sizedTotal >= 5) {
-    if (sizeCounts.W === 0 && sizeCounts.M === 0) {
-      warnings.push(`[缺乏建立空间镜] 本批 ${sizedTotal} 条已识别景别镜头中无全景/中景建立镜（全为中近景/特写），易导致观众空间迷失与大头贴疲劳`);
-    } else if (sizedTotal >= 6 && (sizeCounts.MS + sizeCounts.CU + sizeCounts.ECU) / sizedTotal > 0.92) {
-      warnings.push(`[景别偏挤预警] 中近景/特写占比 ${Math.round(((sizeCounts.MS + sizeCounts.CU + sizeCounts.ECU) / sizedTotal) * 100)}%（${sizedTotal} 镜中仅 ${sizeCounts.W + sizeCounts.M} 镜远/中景），建议补全空间呼吸镜`);
-    }
-  }
-
+  // 3. 景别分布供参考。空间换位单独按实填标注检查。
   // 4. 首镜 0–3s 慢热黑屏淡入预警 & 跨镜微表演套话高频复读检测
   const firstPromptBody = 剥离参考职责头(stripDialogueQuotes(activeItems[0]?.prompt || ''));
   if (/黑屏渐显|从黑屏(?:缓缓)?淡入|缓慢淡入|画面(?:慢慢|渐渐)亮起/u.test(firstPromptBody.slice(0, 120))) {
@@ -873,7 +989,7 @@ export function auditSequenceDirecting(shotReports, items, { retainedShotSet = n
       if (re.test(body)) hitSegs.push(active[idx].seg);
     }
     if (hitSegs.length >= 3) {
-      warnings.push(`[微表演套话复读预警] 本批共有 ${hitSegs.length} 条镜头重复「${label}」（${hitSegs.join('、')}）→ 建议查《02_微表演信号与声气词典》替换差异化躯体动作`);
+      warnings.push(`[微表演套话复读预警] 本批共有 ${hitSegs.length} 条镜头重复「${label}」（${hitSegs.join('、')}）→ 核对每次反应由什么触发，关系变化清楚可保留，重复填充可改为停顿或删去`);
     }
   }
 
@@ -895,10 +1011,23 @@ export function auditSequenceDirecting(shotReports, items, { retainedShotSet = n
     return digest;
   };
   const extractPrimaryKfIdentity = (it) => {
-    for (const img of (it?.refs || []).filter(r => r.mediaType === 'image')) {
-      const refKey = img?.rel || img?.file || '';
-      if (!refKey && !img?.isKeyFrame && !img?.assetId && !img?.asset_id && !img?.sha256 && !img?.uri) continue;
-      if (img.isKeyFrame || isKfFilename(refKey)) {
+    const raw = it.rawData;
+    const mode = shotMode(it);
+    if (['omni2Video', 'text2Video', 'endframe2Video'].includes(mode)) return null;
+    const images = (it.refs || []).map((ref, i) => ({
+      ref, role: String(ref.role ?? '').trim() || String(raw?.references?.[i]?.role ?? '').trim(),
+    }))
+      .filter(({ref}) => ref.mediaType === 'image');
+    // 先核真实槽位。过程、尾幅、定妆等显式职责优先于文件名和历史 isKeyFrame 推断。
+    const start = images.find(({role}) => frameRole(role) === '首帧')
+      ?? images.find(({role}) => /^(?:剧情|关键|镜头|视频)(?:首帧|起始帧)$/u.test(role));
+    const locked = mode === 'firstframe2Video' || mode === 'frame2Video';
+    const candidate = start ?? (locked ? (images[0]?.role ? null : images[0])
+      : !mode && images.find(({ref, role}) => !role && (ref.isKeyFrame || isKfFilename(ref.rel || ref.file))));
+    if (candidate) {
+      const img = candidate.ref;
+      const refKey = img.rel || img.file || '';
+      if (refKey || img.assetId || img.asset_id || img.sha256 || img.uri || img.absPath) {
         const label = path.basename(refKey || img?.assetId || img?.asset_id || img?.uri || 'KF');
         const declaredSha = (typeof img.sha256 === 'string' && /^[a-f0-9]{16,64}$/iu.test(img.sha256.trim()))
           ? img.sha256.trim().toLowerCase()
@@ -916,6 +1045,7 @@ export function auditSequenceDirecting(shotReports, items, { retainedShotSet = n
         return { sha, assetKey, uri, normPath, label, refKey, fromRef: true };
       }
     }
+    if (images.length && !candidate) return null;
     const pm = String(it?.prompt || '').match(/(?:^|[\s(（【"'/\\])((?:(?:KF|IF)\d*[_.-]?|[^\s)）】"'，。；,;]*?(?:首帧|起始帧))[^\s)）】"'，。；,;]*?\.(?:png|jpe?g|webp))/iu);
     if (pm) {
       const base = path.basename(pm[1]);
@@ -942,6 +1072,7 @@ export function auditSequenceDirecting(shotReports, items, { retainedShotSet = n
     return { matched: false, tag: null };
   };
   for (let i = 1; i < activeItems.length; i++) {
+    if (!adjacent(i)) continue;
     const prevIt = activeItems[i - 1];
     const curIt = activeItems[i];
     const prevKf = extractPrimaryKfIdentity(prevIt);
@@ -956,7 +1087,7 @@ export function auditSequenceDirecting(shotReports, items, { retainedShotSet = n
         const displayRef = prevKf.label === curKf.label
           ? `「${curKf.label}」`
           : `「${prevKf.label}」与「${curKf.label}」（同一资产/源图指纹 ${cmp.tag}）`;
-        const kfMsg = `${prevIt.seg} → ${curIt.seg} 实绑完全相同的首帧参考${displayRef}，切镜时人物姿态与火光/环境必硬复位跳切 → 须改抽前镜实末帧续接或换 ≥30° 异角新首帧`;
+        const kfMsg = `${prevIt.seg} → ${curIt.seg} 实绑完全相同的首帧参考${displayRef}，请核实起幅与前镜结果，按真实接点选择首帧`;
         if (bothExempt) {
           warnings.push(`[相邻镜复用相同首帧豁免留档] ${kfMsg}`);
         } else {
@@ -991,6 +1122,7 @@ export function auditSequenceDirecting(shotReports, items, { retainedShotSet = n
   };
   const SCENE_JUMP_RE = /切至|切回|转场|室内外切换|演播室|演播厅|指挥室|会议室|教室|医院|餐桌|夜幕降临|破晓|次日|翌日|数日后|断电|停电|熄灭|爆炸|警报红光|点燃火把/u;
   for (let i = 1; i < activeItems.length; i++) {
+    if (!adjacent(i)) continue;
     const prevSc = extractExplicitShotSceneCode(activeItems[i - 1]);
     const curSc = extractExplicitShotSceneCode(activeItems[i]);
     if (prevSc && curSc && prevSc.code !== curSc.code) continue;
@@ -1021,15 +1153,26 @@ export function auditSequenceDirecting(shotReports, items, { retainedShotSet = n
     );
   }
 
-  // 9. HappyWan 全集过度碎拆预警（防常规连戏全切 5–9s 短镜放弃 12–25s 整场多镜优势；小批补拍不误报）
-  const hwShots = active.filter(s => /happywan|\bwan\b/iu.test(`${s.channel || ''} ${s.modelLabel || ''}`) && Number.isFinite(s.duration) && s.duration > 0);
-  if (hwShots.length >= 16) {
-    const avgDur = hwShots.reduce((sum, s) => sum + s.duration, 0) / hwShots.length;
-    const longCount = hwShots.filter(s => s.duration >= 12).length;
-    if (avgDur < 9.5 && longCount / hwShots.length < 0.25) {
-      warnings.push(
-        `[全集分镜偏碎预警] 本批 HappyWan 共 ${hwShots.length} 镜、均长 ${avgDur.toFixed(1)}s（≥12s 长段仅 ${longCount} 镜）→ 常规同场景连戏宜合并为 12–45s 整场多镜（主力甜区 12–25s，单集建议 15–20 镜），仅高危接触/密字 UI/极端颜艺拆短`,
-      );
+  // 9. 只用生成秒数检查是否切成过多生产单元。成片节拍由 editSec 单独判断。
+  const fragPolicy = DEFAULT_PROMPT_POLICY.分集镜数与碎度 || {};
+  const fragMinShots = Number(fragPolicy.偏碎最少镜数) || 28;
+  const fragMinAvgDur = Number(fragPolicy.偏碎均长下限秒) || 4.2;
+  const fragLongSec = Number(fragPolicy.长段基准秒) || 12;
+  const fragMinLongRatio = Number(fragPolicy.长段最低占比) || 0.08;
+  const byEpisode = new Map();
+  for (const [i, s] of active.entries()) {
+    const item = activeItems[i];
+    if (/magi/iu.test(`${s.channel || ''} ${s.modelLabel || ''}`) || !(Number.isFinite(s.duration) && s.duration > 0)) continue;
+    const ep = declaredEpisode(item);
+    if (!byEpisode.has(ep)) byEpisode.set(ep, []);
+    byEpisode.get(ep).push(s);
+  }
+  for (const shots of byEpisode.values()) {
+    if (shots.length < fragMinShots) continue;
+    const avgDur = shots.reduce((sum, s) => sum + s.duration, 0) / shots.length;
+    const longCount = shots.filter(s => s.duration >= fragLongSec).length;
+    if (avgDur < fragMinAvgDur && longCount / shots.length < fragMinLongRatio) {
+      warnings.push(`[全集分镜偏碎预警] 从 ${shots[0].seg} 起共 ${shots.length} 个生成单元，均长 ${avgDur.toFixed(1)}s，≥${fragLongSec}s 仅 ${longCount} 个。复核分段是否截断同一次表演、取物或借力，避免按生成时长推断成片节奏`);
     }
   }
 
@@ -1741,6 +1884,8 @@ export function reconcileScriptWithStoryboard(scriptText, items, syncPolicy = {}
     missingCount: missing.length,
     coveragePct,
     missingDialogues: missing,
+    actionReview: reviewScriptBeats(parsed, items, (i, scene) =>
+      isShotSceneCompatible(shotIndex[i].explicitScene, { sceneIndex: scene.index, sceneCode: scene.sceneCode, sceneNum: scene.sceneNum }), matched),
     bodyOnlyHints,
     speakerMismatchHints,
     ...auditVoiceBindings(items, shotIndex, aliasMapBySpeaker),
@@ -1871,10 +2016,10 @@ export function loadAdoptedEpStoryboardItems(ctx, { assetId, version = null, syn
     }
     const unpackedModel = Array.isArray(modelTuple) ? (modelTuple[1] || modelTuple[0] || '') : String(modelTuple || '');
     const modelFamily = canonicalizeVideoModelFamily(unpackedModel);
-    const isHappyWan = isOi && /^happywan/iu.test(modelFamily);
+    const isHappyWan = isOi && (/^happywan/iu.test(modelFamily) || (!unpackedModel && isHappyWanOiioiiPolicy(syncPolicy)));
     const displayModel = isHappyWan
       ? (route.modelId === 91 || modelFamily === 'happywanprime' ? 'HappyWan Prime' : 'HappyWan')
-      : (modelFamily === 'magi2' ? 'Magi-2' : (modelFamily === 'seedance25' || !unpackedModel ? 'Seedance 2.5' : unpackedModel));
+      : (modelFamily === 'magi2' ? 'Magi-2' : (isOi && !unpackedModel ? 'HappyWan' : (modelFamily === 'seedance25' || !unpackedModel ? 'Seedance 2.5' : unpackedModel)));
     const counts = { image: 0, audio: 0, video: 0 };
     const refs = (sh.refs || []).map((ref, idx) => {
       const mt = ref.mediaType || 'image';
@@ -1916,7 +2061,7 @@ export function loadAdoptedEpStoryboardItems(ctx, { assetId, version = null, syn
       sourceKind: isOi ? 'oiioii_composition' : 'toonflow_canvas',
       seg: sh.seg,
       title: sh.title ? `${sh.seg}｜${sh.title}` : sh.seg,
-      channel: isOi ? (isHappyWan ? 'oiioii_happywan' : `oiioii_${modelFamily}`) : 'toonflow_seedance25',
+      channel: isOi ? (isHappyWan ? 'oiioii_happywan' : `oiioii_${modelFamily || 'happywan'}`) : 'toonflow_seedance25',
       modelLabel: `${isOi ? 'OiiOii' : 'Toonflow'} ${displayModel}`,
       routePlatform: route.platform,
       routeReason: route.reason,
@@ -1934,6 +2079,8 @@ export function loadAdoptedEpStoryboardItems(ctx, { assetId, version = null, syn
         ep: ep.episode,
         ownerTag: ep.ownerTag,
         targetChannel: sh.targetChannel,
+        ...(sh.mode != null ? { mode: sh.mode } : {}),
+        ...(source?.editSec != null ? { editSec: source.editSec } : {}),
         ...(sh.contentProfile ? { contentProfile: sh.contentProfile } : {}),
         ...(hud !== undefined ? { hud } : {}),
         ...(directing !== undefined ? { directing } : {}),
@@ -2125,7 +2272,7 @@ export function auditStoryboardDirecting({
     };
     scriptReconcile = reconcileScriptWithStoryboard(scriptText, items, enrichedSyncPolicy, parsedScriptForScenes);
     errors.push(...scriptReconcile.secrecyErrors, ...scriptReconcile.voiceBindingErrors);
-    warnings.push(...scriptReconcile.voiceBindingWarnings);
+    warnings.push(...scriptReconcile.voiceBindingWarnings, ...scriptReconcile.actionReview.warnings);
     if (Array.isArray(scriptReconcile.modeSwitchWarnings) && scriptReconcile.modeSwitchWarnings.length > 0) {
       warnings.push(...scriptReconcile.modeSwitchWarnings);
     }
@@ -2216,6 +2363,7 @@ export function auditStoryboardDirecting({
       总时长秒: seq.metrics.totalDurationSec ?? 0,
       通道分布: { HappyWan: happyWanCount, Magi2短镜: magiCount, Seedance长段或其他: seedanceCount },
       景别分布: seq.metrics.shotSizeDistribution || {},
+      调度覆盖: seq.metrics.coverage,
       P0硬阻断数: errors.length,
       P1导演预警数: warnings.length,
     },
@@ -2233,8 +2381,11 @@ export function auditStoryboardDirecting({
       spokenChars: r.spokenChars,
       overallRate: r.overallRate,
       peakSubWindow: r.peakSubWindow,
+      editSec: r.editSec,
       shotSize: r.shotSize,
       cameraMove: r.cameraMove,
+      changeCount: r.changeCount,
+      primaryHits: r.primaryHits,
       uiRefCount: r.uiRefCount,
       errors: r.errors,
       warnings: r.warnings,
@@ -2250,6 +2401,8 @@ function formatDirectorAuditMarkdown(report) {
     `- **模型分布**：HappyWan ${report.统计.通道分布.HappyWan} 条 ｜ Magi-2 ${report.统计.通道分布.Magi2短镜} 条 ｜ Seedance/其他 ${report.统计.通道分布.Seedance长段或其他} 条`,
     '',
   ];
+  const c = report.统计.调度覆盖;
+  if (c) lines.push(`- 共 ${report.统计.待检镜数} 镜，计划用时 ${c.planned} 镜、主体标注 ${c.subject} 镜、景别 ${c.shotSize} 镜、运镜 ${c.cameraMove} 镜、核心变化 ${c.load} 镜有正文线索或标注，正时长反应 ${c.reactions} 处。缺项未核，生成秒数只用于制作预算。`, '');
   if (report.错误.length) {
     lines.push('## P0 硬阻断（必改，否则禁止送模）', '');
     for (const e of report.错误) lines.push(`- ❌ ${e}`);
@@ -2263,6 +2416,15 @@ function formatDirectorAuditMarkdown(report) {
   if (report.剧本对账) {
     const sr = report.剧本对账;
     lines.push(`## 剧本 ⇄ 分镜台词对账（覆盖率 ${sr.coveragePct}%｜${sr.matchedCount}/${sr.totalScriptDialogues}）`, '');
+    const review = sr.actionReview;
+    if (review?.silentLines.length || review?.markedLines.length) {
+      const refs = lines => lines.map(n => 'L' + n).join('、') || '无';
+      lines.push('### 默演和表演接点（独立于台词覆盖率）', '',
+        '- 剧本默演共 ' + review.silentLines.length + ' 行。分镜标注明确且找到画面词的正文行 ' + refs(review.markedLines),
+        '- 仅发现相似画面词的默演行 ' + refs(review.candidateLines),
+        '- 暂未定位的默演行 ' + refs(review.unlocatedLines),
+        '同义改写、跨镜接续和有意省略由导演核实。词序相符不能证明表演已完成。', '');
+    }
     if (sr.missingDialogues.length) {
       lines.push('| 行号 | 场次 | 说话人 | 声域 | 未匹配台词原文 |', '| :-: | :-: | :--- | :---: | :--- |');
       for (const m of sr.missingDialogues) {
@@ -2271,11 +2433,11 @@ function formatDirectorAuditMarkdown(report) {
       lines.push('');
     }
   }
-  lines.push('## 逐镜指标速览', '', '| 段号 | 模型与分流依据 | 时长 | 字数 | 台词/均速 | 子窗峰值 | 景别/运镜 | P0/P1 |', '| :--- | :--- | :-: | :-: | :-: | :-: | :---: | :-: |');
+  lines.push('## 逐镜指标速览', '', '| 段号 | 模型与分流依据 | 生成 / 计划取用 | 字数 | 台词/均速 | 子窗峰值 | 景别/运镜 | P0/P1 |', '| :--- | :--- | :-: | :-: | :-: | :-: | :---: | :-: |');
   for (const s of report.逐镜明细) {
     const pk = s.peakSubWindow ? `${s.peakSubWindow.range} (${s.peakSubWindow.rate})` : '—';
     const routeLabel = [s.modelLabel, s.routeReason].filter(Boolean).join(' · ').replace(/\|/g, '｜') || '—';
-    lines.push(`| ${s.seg} | ${routeLabel} | ${s.duration ?? '?'}s | ${s.promptChars} | ${s.spokenChars}字 / ${s.overallRate ?? '—'} | ${pk} | ${s.shotSize || '—'} / ${s.cameraMove || '—'} | ${s.errors.length} / ${s.warnings.length} |`);
+    lines.push(`| ${s.seg} | ${routeLabel} | ${s.duration ?? '?'}s / ${s.editSec ? s.editSec + 's' : '未核'} | ${s.promptChars} | ${s.spokenChars}字 / ${s.overallRate ?? '—'} | ${pk} | ${s.shotSize || '—'} / ${s.cameraMove || '—'} | ${s.errors.length} / ${s.warnings.length} |`);
   }
   return lines.join('\n').trimEnd() + '\n';
 }

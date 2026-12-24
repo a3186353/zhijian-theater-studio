@@ -1,6 +1,6 @@
 # 1080p 后期超分定版规范（720p 视频本体超分 + 1080p UI/字幕重渲染）
 
-- **状态**：已定版（实测通过，全工作室后续 1080p 成片母版通用规范；实测对比数据基于 `IP004` 第 1 集样本，已完结早期 720p 成片保持不动）
+- **状态与现役分工**：已定版（实测对比基准与手工应急命令参考；**现役自动化管线**见[工具与声画运维手册](工具与声画运维手册.md)与 `后期 渲染 --档位 master`——全 `1080p` 原生集走 `passthrough_norm` 全程零超分，仅当本集存在 `720p` 及以下低分片段时才由管线自动触发本规范中的 Topaz `prob-4` 定向超分；已完结早期 720p 成片保持不动）。
 - **核心原则**：**只超分 720p 纯净视频本体到短边 `1080p`（横屏 `1920×1080` 或竖屏 `1080×1920`，1.5×），严禁携带 OpenFilm HUD 叠加层或硬字幕直接喂给超分模型；超分结束后再在对应 `1080p` 画布下重新渲染矢量 UI/HUD 与静态黑体字幕。**
 
 ---
@@ -61,9 +61,11 @@
 > **注意**：`tvai_up` 只按离散整数倍执行内部模型推理；实测只写 `scale=0:w=1920:h=1080` 仍会输出 `2560×1440`（2×）。**必须**显式串联 `,scale=1920:1080:flags=lanczos` 完成 `2× → 1.5×` 超采样。
 
 ```powershell
+# 环境变量可按本机安装路径覆盖（自动化管线支持 TOPAZ_FFMPEG / TOPAZ_MODELS_DIR / OPENFILM_FFMPEG_DIR）
 $env:TVAI_MODEL_DIR = "C:\ProgramData\Topaz Labs LLC\Topaz Video AI BETA\models"
 $env:TVAI_MODEL_DATA_DIR = "C:\ProgramData\Topaz Labs LLC\Topaz Video AI BETA\models"
 
+# 以下为 16:9 横屏示例；9:16 竖屏项目请把末尾 scale 改为 1080:1920:flags=lanczos（详见 §3.3 末段）
 & "C:\Program Files\Topaz Labs LLC\Topaz Video AI BETA\ffmpeg.exe" -y -hide_banner `
   -i <clean_720p.mp4> `
   -vf "tvai_up=model=prob-4:scale=2:device=0:vram=0.9:download=0:estimate=0,scale=1920:1080:flags=lanczos" `
@@ -72,7 +74,7 @@ $env:TVAI_MODEL_DATA_DIR = "C:\ProgramData\Topaz Labs LLC\Topaz Video AI BETA\mo
 
 - **模型**：`prob-4`（Proteus v4，全参数默认 `0`）。
 - **倍数**：`720p → 2× AI → 1080p (1.5×)`。
-- **吞吐预期**：`RX 7900 XTX` 实测约 `1.4s 算力 / 1s 24fps 视频`，单集 `70–95s` 纯净母带约 `1.6–2.3 分钟` 完成。
+- **吞吐预期**：`RX 7900 XTX` 实测约 `1.4s 算力 / 1s 24fps 视频`（以早期 `70–95s` 样本单集计约 `1.6–2.3 分钟` 完成，其余时长线性推算）。
 
 ### 3.2 步骤二：1080p OpenFilm UI 重渲染（Alpha 透明叠加）
 

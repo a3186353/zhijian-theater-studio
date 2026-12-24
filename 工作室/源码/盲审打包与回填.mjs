@@ -10,8 +10,11 @@ import { evidenceContract, reviewEvidence, evidenceHandoff, reviewHandoff, hando
 import {
   describeEffectiveEpisodeRouting,
   inspectToonflowNodeLifecycle,
+  isHappyWanOiioiiPolicy,
+  isLegacyMagi2OiioiiPolicy,
   isOiioiiActiveTaskStatus,
   isOiioiiRetiredStatus,
+  resolveEpisodeShotVideoRoute,
 } from './分集派生与核验.mjs';
 import { 解析主源设定文件列表 } from './编剧备稿.mjs';
 import {
@@ -46,11 +49,13 @@ import {
   findFragmentRun,
   isClear4ViewPath,
   MAX_REF_AUDIO_SECONDS,
+  PROMPT_LENGTH_LIMITS,
   probeAudioDurationSeconds,
   resolveOiioiiConfigModelFamily,
   sha256Text,
   stripDialogueQuotes,
   validateModelResolution,
+  validatePromptLength,
   wavDurationSeconds,
 } from './同步检查.mjs';
 import { extractSegFromLabel, orderIncomingEdges, resolveSourceOutput } from './分集派生与核验.mjs';
@@ -414,7 +419,7 @@ export function analyzeScriptCapacity(scriptText, redactions = {}, syncPolicy = 
   const foreignDanmakuWarnings = [];
 
   for (const dm of voicedDanmakuLines) {
-    if (dm.isForeign && dm.pureLen > 10) {
+    if (dm.isForeign && dm.pureLen > 16) {
       foreignDanmakuWarnings.push(dm);
     } else if (!dm.isForeign && dm.pureLen > 30) {
       const dmItem = { ...dm, speaker: '有声弹幕', mode: '弹幕', isOffScreen: true };
@@ -1044,9 +1049,17 @@ export function 导出剧本盲审包(ctx, r = {}) {
   const maxSliceCh = specs.length ? Math.max(...specs.map(s => s.chapterNo)) : Infinity;
   const roleAnchors = extractRoleVoiceAnchors(ctx, blindScriptBody, capacity.dialogueLines, maxSliceCh, redactions);
 
+  const regRange = Array.isArray(syncPolicy?.episodeDurationGuide?.singleChapterSec) && syncPolicy.episodeDurationGuide.singleChapterSec.length === 2
+    ? syncPolicy.episodeDurationGuide.singleChapterSec
+    : [90, 135];
+  const climaxMaxSec = Number(syncPolicy?.approvedMaxDurationSec)
+    || (Array.isArray(syncPolicy?.episodeDurationGuide?.mergedOrClimaxSec) ? syncPolicy.episodeDurationGuide.mergedOrClimaxSec[1] : null)
+    || 165;
+  const regMidSec = Math.round((regRange[0] + regRange[1]) / 2);
+
   const avgRateStr = targetSec && targetSec > 0
     ? `${(capacity.spokenTotal / targetSec).toFixed(2)} 字/秒（目标 ${targetSec}s）`
-    : `常规 90–140s 参考均值 ${(capacity.spokenTotal / 120).toFixed(2)} 字/秒`;
+    : `常规 ${regRange[0]}–${regRange[1]}s 参考均值 ${(capacity.spokenTotal / regMidSec).toFixed(2)} 字/秒`;
 
   const estSpeakMin = (capacity.spokenTotal / 5.5).toFixed(0);
   const estSpeakMax = (capacity.spokenTotal / 4.5).toFixed(0);
@@ -1063,15 +1076,15 @@ export function 导出剧本盲审包(ctx, r = {}) {
 
   const approvedEpRange = syncPolicy?.episodeApprovedDurations?.[epLabel]
     || syncPolicy?.approvedDurationRangeText
-    || (targetSec ? `本集已批准目标时长约 ${targetSec} 秒（盲审不得套用 150s 常规红线强砍已拍板戏份）` : null);
+    || (targetSec ? `本集已批准目标时长约 ${targetSec} 秒（盲审不得套用 ${climaxMaxSec}s 常规上限强砍已拍板戏份）` : null);
   const sceneIdSummary = capacity.scenes.map(sc => `${sc.sceneId}=场 ${sc.sceneNum}`).join('、');
   const microEnvelopeLines = [
     '## 一、【剧集微封】（本地代码确定性统计，请优先采信本区数字）',
-    `- **集数与定位**：${epLabel}（${epType}）｜ 画幅：**${aspectRatio}** ｜ 目标时长：${targetSec ? `**${targetSec} 秒**` : '按剧本估时（常规 90–140s / 高潮上限 150s）'}`,
+    `- **集数与定位**：${epLabel}（${epType}）｜ 画幅：**${aspectRatio}** ｜ 目标时长：${targetSec ? `**${targetSec} 秒**` : `按剧本估时（常规 ${regRange[0]}–${regRange[1]}s / 高潮上限 ${climaxMaxSec}s）`}`,
     ...(approvedEpRange ? [`- **本集已批准时长与结构特例（高于通用阈值）**：${approvedEpRange}`] : []),
     `- **底稿核验锚点**：\`base_sha256=${baseSha256}\`${baseVersion ? ` ｜ \`base_version=${baseVersion}\`` : ''}${sceneIdSummary ? ` ｜ 送审场次ID：${sceneIdSummary}` : ''}`,
     `- **本地实测容量**：全集纯有声净字数 **${capacity.spokenTotal} 字**（已折算数字读音；正场台词 ${capacity.dialogueChars} 字 / ${capacity.dialogueLines.length} 句 ＋ 有声弹幕 ${capacity.danmakuChars} 字 / ${capacity.voicedDanmakuLines.length} 条；另有无声滚动弹幕 ${capacity.silentDanmakuLines} 条）｜ 仅纯念词约 ${estSpeakMin}–${estSpeakMax}s（按 4.5–5.5 字/秒）｜ 全集均速：${avgRateStr}`,
-    `- **气口参考提示（仅作换气参考，自然顺口即过）**：镜头前〔开口〕超 24 字：${formatLineList(capacity.onCamLongLines)} ｜ 画外/系统/闭口 OS 超 30 字：${formatLineList(capacity.offScreenLongLines)} ｜ 涉外有声弹幕超 10 字：${foreignWarnBrief}`,
+    `- **气口参考提示（仅作换气参考，自然顺口即过）**：镜头前〔开口〕超 24 字：${formatLineList(capacity.onCamLongLines)} ｜ 画外/系统/闭口 OS 超 30 字：${formatLineList(capacity.offScreenLongLines)} ｜ 涉外有声弹幕超 16 字：${foreignWarnBrief}`,
     `- **前情末态与衔接**：${prevEpSummary}`,
   ];
 
@@ -1239,7 +1252,7 @@ export function 导出剧本盲审包(ctx, r = {}) {
     画内超24字长句数: capacity.onCamLongLines.length,
     画外超30字长句数: capacity.offScreenLongLines.length,
     超28字长句数: capacity.longLines.length,
-    涉外弹幕超10字预警数: capacity.foreignDanmakuWarnings.length,
+    涉外弹幕超16字预警数: capacity.foreignDanmakuWarnings.length,
     原著切片章数: slices.filter(s => !s.isHookLookahead).length,
     含跨章钩子核对窗: slices.some(s => s.isHookLookahead),
     原著切片总字数: origChars,
@@ -2074,10 +2087,27 @@ export function analyzePromptSpeechRate(promptText, durationSec) {
       }
     }
 
+    const lastQuoteClose = Math.max(
+      scanArea.lastIndexOf('”', qm.index - 1),
+      scanArea.lastIndexOf('」', qm.index - 1),
+      scanArea.lastIndexOf('』', qm.index - 1),
+      scanArea.lastIndexOf('"', qm.index - 1),
+    );
+    const tailPrefix = scanArea.slice(Math.max(lineStart, qm.index - 56, lastQuoteClose + 1), qm.index);
+    const isExplicitOnCam = /[\[〔](?:画内开口|开口)[\]〕]/u.test(tailPrefix);
+    const isOffCamOrOs = !isExplicitOnCam && /[\[〔](?:闭口心声|闭口\s*OS|\bOS\b|画外[^\]〕]*)[\]〕]|(?:闭口心声|闭口\s*OS|内心独白|心声|\bOS\b|画外(?:系统|公告|声源|广播|无线电|通话)?|旁白|系统播报|系统提示|无线电|广播)/iu.test(tailPrefix);
+    const isOnCam = !isOffCamOrOs;
+    const innerForPause = inner.replace(/^(?:……|\.{3,}|——|—{2,})+/u, '').replace(/(?:……|\.{3,}|——|—{2,})+$/u, '');
+    const pauseMarks = (innerForPause.match(/(?:……|\.{3,}|——|—{2,})/gu) || []).length;
+    const endsWithCommaCut = /[，,、]\s*$/u.test(inner);
+
     totalSpokenChars += pureLen;
     spokenItems.push({
       text: inner,
       pureLen,
+      isOnCam,
+      pauseMarks,
+      endsWithCommaCut,
       window: matchedWin ? `${matchedWin.start}-${matchedWin.end}s` : null,
     });
 
@@ -2114,9 +2144,38 @@ export function analyzePromptSpeechRate(promptText, durationSec) {
   const speechNormalHigh = Number(DEFAULT_PROMPT_POLICY.语速档位字每秒?.常态?.[1]) || 5.5;
   const speechWarnLimit = Number(DEFAULT_PROMPT_POLICY.语速档位字每秒?.偏快提醒) || 6.0;
   const speechBurstLimit = Number(DEFAULT_PROMPT_POLICY.语速档位字每秒?.爆窗阻断) || 7.5;
+  const tailGuard = DEFAULT_PROMPT_POLICY.单镜发声护尾 || {};
+  const leadInSec = Number(tailGuard.前摇秒) || 0.4;
+  const closeMarginSec = Number(tailGuard.闭口余量秒) || 0.6;
+  const pausePerMarkSec = Number(tailGuard.停顿标点折算秒) || 0.35;
+  const onCamRateLimit = Number(tailGuard.画内有效语速提醒) || 6.5;
+
+  const hasOnCam = spokenItems.some(x => x.isOnCam);
+  const onCamSpokenChars = spokenItems.reduce((s, x) => s + (x.isOnCam ? x.pureLen : 0), 0);
+  const pauseMarksCount = spokenItems.reduce((s, x) => s + (x.pauseMarks || 0), 0);
+  const pauseSec = Number((pauseMarksCount * pausePerMarkSec).toFixed(2));
+  const reserveSec = hasOnCam ? Number((leadInSec + closeMarginSec).toFixed(2)) : 0;
+  const effectiveWindowSec = Number.isFinite(dur) && dur > 0 && hasOnCam
+    ? Number((dur - reserveSec - pauseSec).toFixed(2))
+    : null;
+  const effectiveOnCamRate = hasOnCam && totalSpokenChars >= 10 && Number.isFinite(dur) && dur > 0
+    ? (effectiveWindowSec > 0 ? Number((totalSpokenChars / effectiveWindowSec).toFixed(2)) : Infinity)
+    : null;
+  const endsWithCommaCut = Boolean(spokenItems.length > 0 && spokenItems.at(-1).endsWithCommaCut);
+
   const warnings = [];
-  if (overallRate !== null && totalSpokenChars >= 10 && overallRate > speechBurstLimit) warnings.push(`[全镜物理爆窗P0 ${overallRate}字/秒]`);
-  else if (overallRate !== null && overallRate > speechNormalHigh) warnings.push(`[全镜偏快提醒 ${overallRate}字/秒]`);
+  const hitBurstP0 = overallRate !== null && totalSpokenChars >= 10 && overallRate > speechBurstLimit;
+  const hitOnCamTail = !hitBurstP0 && effectiveOnCamRate !== null && effectiveOnCamRate > onCamRateLimit;
+  if (hitBurstP0) warnings.push(`[全镜物理爆窗P0 ${overallRate}字/秒]`);
+  else if (hitOnCamTail) {
+    const rateLabel = Number.isFinite(effectiveOnCamRate) ? `${effectiveOnCamRate}字/秒` : '净窗≤0s';
+    warnings.push(`[画内净窗吞尾提醒 有效${effectiveWindowSec}s=${rateLabel}]`);
+  } else if (overallRate !== null && overallRate > speechNormalHigh) {
+    warnings.push(`[全镜偏快提醒 ${overallRate}字/秒]`);
+  }
+  if (endsWithCommaCut) {
+    warnings.push('[跨镜悬空断句提醒]');
+  }
 
   if (peakSubWindow && peakSubWindow.rate > speechWarnLimit) {
     warnings.push(`[局部子窗偏快提醒 ${peakSubWindow.range} ${peakSubWindow.chars}字/${peakSubWindow.windowSec}s=${peakSubWindow.rate}字/秒]`);
@@ -2126,7 +2185,13 @@ export function analyzePromptSpeechRate(promptText, durationSec) {
 
   return {
     totalSpokenChars,
+    onCamSpokenChars,
     overallRate,
+    pauseMarksCount,
+    pauseSec,
+    effectiveWindowSec,
+    effectiveOnCamRate,
+    endsWithCommaCut,
     spokenItems,
     timedWindows,
     peakSubWindow,
@@ -2240,12 +2305,23 @@ export function loadStoryboardItems(projectDir, sourceAbs, options = {}) {
       const isSeedanceName = /seedance|即梦/iu.test(name);
       const isHappyWanName = /happywan/iu.test(name) || /happywan/iu.test(firstLine);
       const isHappyWanPrime = /happywan[-_\s]?prime/iu.test(name) || /happywan[-_\s]?prime/iu.test(firstLine);
-      const resolution = resM ? resM[1].toLowerCase() : (isSeedanceName && duration && duration >= 20 ? '720p' : '1080p');
       const isMagi = /magi[-_]?2/iu.test(name) || /magi[-_]?2/iu.test(firstLine);
+      const slotSyntax = /\{\{ref\s+\d+\}\}/u.test(prompt) ? '{{ref k}}' : '@图片k/@音频m';
+      const inferredRoute = resolveEpisodeShotVideoRoute({
+        duration: duration || 8,
+        prompt,
+        title: name,
+        model: isMagi ? 'magi-2' : (isSeedanceName ? 'seedance2.5' : (isHappyWanPrime ? 'happywan-prime' : (isHappyWanName ? 'happywan' : undefined))),
+        targetChannel: slotSyntax === '{{ref k}}' || isSeedanceName ? 'toonflow' : undefined,
+      }, syncPolicy);
+      const resolution = resM ? resM[1].toLowerCase() : (inferredRoute.resolution || '1080p');
       const modelLabel = isHappyWanName
         ? (isHappyWanPrime ? 'OiiOii HappyWan Prime' : 'OiiOii HappyWan')
-        : (isMagi ? 'OiiOii Magi-2' : (isSeedanceName || (duration && duration >= 20) ? 'Toonflow Seedance 2.5' : 'OiiOii 短段'));
-      const slotSyntax = /\{\{ref\s+\d+\}\}/u.test(prompt) ? '{{ref k}}' : '@图片k/@音频m';
+        : (isMagi
+          ? 'OiiOii Magi-2'
+          : (inferredRoute.platform === 'toonflow'
+            ? 'Toonflow Seedance 2.5'
+            : (/prime/iu.test(String(inferredRoute.model || '')) ? 'OiiOii HappyWan Prime' : (isHappyWanOiioiiPolicy(syncPolicy) ? 'OiiOii HappyWan' : 'OiiOii Magi-2'))));
       const boundRefs = (handoffRefs.get(seg) || []).map(ref => {
         let audioSec = null;
         let bytes = null;
@@ -2395,10 +2471,29 @@ export function loadStoryboardItems(projectDir, sourceAbs, options = {}) {
       const cfg = node.generation_config || {};
       const duration = Number(cfg.duration ?? m?.duration ?? 0) || null;
       const resolution = String(cfg.resolution || m?.resolution || '1080p');
-      const modelVer = String(cfg.model_version || cfg.mcp_method_name || m?.model || '');
-      const oiFamily = resolveOiioiiConfigModelFamily(cfg.mcp_method_name, cfg.model_version || m?.model);
-      const isHappyWan = oiFamily === 'happywan' || oiFamily === 'happywanprime' || /happywan|generate_video_wan/iu.test(modelVer);
-      const isMagi = !isHappyWan && (oiFamily === 'magi2' || /magi|generate_video_magi2|^2(?:\.0)?$/iu.test(modelVer));
+      const modelVer = String(
+        cfg.model_version
+        || cfg.mcp_method_name
+        || cfg.model
+        || node.expected_model
+        || node.expectedModel
+        || parsed.expectedModel
+        || m?.model
+        || '',
+      ).trim();
+      const oiFamily = resolveOiioiiConfigModelFamily(cfg.mcp_method_name, modelVer);
+      const isExplicitSeedance = oiFamily === 'seedance25' || /seedance/iu.test(modelVer);
+      const isMagi = !isExplicitSeedance && (
+        oiFamily === 'magi2'
+        || /magi|generate_video_magi2|^2(?:\.0)?$/iu.test(modelVer)
+        || (!modelVer && !oiFamily && isLegacyMagi2OiioiiPolicy(syncPolicy))
+      );
+      const isHappyWan = !isExplicitSeedance && !isMagi && (
+        oiFamily === 'happywan'
+        || oiFamily === 'happywanprime'
+        || /happywan|generate_video_wan/iu.test(modelVer)
+        || (!modelVer && !oiFamily && isHappyWanOiioiiPolicy(syncPolicy))
+      );
       const refs = [];
       const counts = { image: 0, audio: 0, video: 0 };
       const localPaths = Array.isArray(m?.refLocalPaths) ? m.refLocalPaths : [];
@@ -2437,10 +2532,10 @@ export function loadStoryboardItems(projectDir, sourceAbs, options = {}) {
         clientId: node.client_id,
         seg,
         title: node.title || seg,
-        channel: isHappyWan ? 'oiioii_happywan' : (isMagi ? 'oiioii_magi2' : 'oiioii_seedance25'),
+        channel: isHappyWan ? 'oiioii_happywan' : (isMagi ? 'oiioii_magi2' : (isExplicitSeedance ? 'oiioii_seedance25' : 'oiioii_happywan')),
         modelLabel: isHappyWan
-          ? (oiFamily === 'happywanprime' ? 'OiiOii HappyWan Prime' : 'OiiOii HappyWan')
-          : (isMagi ? 'OiiOii Magi-2' : `OiiOii ${modelVer || 'Seedance 2.5'}`),
+          ? ((oiFamily === 'happywanprime' || /prime/iu.test(`${modelVer} ${syncPolicy?.oiioiiPrimaryModel || ''}`)) ? 'OiiOii HappyWan Prime' : 'OiiOii HappyWan')
+          : (isMagi ? 'OiiOii Magi-2' : (isExplicitSeedance ? 'OiiOii Seedance 2.5' : `OiiOii ${modelVer || 'HappyWan'}`)),
         duration,
         resolution,
         slotSyntax: '@图片k/@音频m',
@@ -2554,6 +2649,7 @@ export function 导出分镜盲审包(ctx, r = {}) {
       channel: it.channel,
       modelLabel: it.modelLabel,
       spokenChars: speech.totalSpokenChars,
+      resolution: it.resolution || '',
     });
     for (const tag of dirSig.tags) {
       if (!preAlerts.includes(tag)) preAlerts.push(tag);
@@ -2766,17 +2862,16 @@ function validateShotPromptGuardrails({
     warnings.push(`${seg} 提示词动作段含 ${fragHits.length} 处 < 0.8s 碎秒拍（建议按连贯动作合并）：${fragHits.join('、')}`);
   }
 
-  // 2. 长度预算核查（4000 预警 / 5000 阻断）
-  const budget = 统计提示词分段预算(nextPrompt, { ...DEFAULT_PROMPT_POLICY, durationSec: duration ?? undefined });
-  const maxLen = Math.max(budget.长度.正文UTF16, budget.长度.JSON字段UTF16);
-  if (budget.状态 === 'blocked') {
-    errors.push(`${seg} 提示词超本地硬限 5000 字（当前 ${maxLen} 字）。`);
-  } else if (maxLen > (DEFAULT_PROMPT_POLICY.创作硬顶 ?? 4000)) {
-    warnings.push(`${seg} 提示词超创作硬顶 4000 字（当前 ${maxLen} 字）。`);
-  }
+  // 2. 长度预算核查（复用单源 validatePromptLength：4000 创作硬顶 / 4500 展开预警 / 5000 本地硬阻断）
+  validatePromptLength(seg, nextPrompt, errors, warnings, { ...PROMPT_LENGTH_LIMITS, durationSec: duration ?? undefined });
 
   // 3. 模型分辨率与时长门禁（原生支持 OiiOii HappyWan 2–45s，兼容旧 Magi-2 <20s 与 Seedance 4–30s）
-  const isHappyWanPatch = /happywan|\bwan\b/i.test(`${channel || ''} ${seg || ''}`);
+  const isToonflowPatch = /toonflow|seedance|veo/i.test(`${channel || ''}`);
+  const isExplicitLegacyMagi2Patch = !isToonflowPatch && isLegacyMagi2OiioiiPolicy(syncPolicy, `${channel || ''} ${seg || ''}`);
+  const isHappyWanPatch = !isToonflowPatch && !isExplicitLegacyMagi2Patch && (
+    /happywan|\bwan\b/i.test(`${channel || ''} ${seg || ''}`)
+    || (/oiioii/i.test(channel || '') && isHappyWanOiioiiPolicy(syncPolicy, `${channel || ''} ${seg || ''}`))
+  );
   if (duration !== null && duration !== undefined) {
     const minD = isHappyWanPatch ? 2 : 4;
     const maxD = isHappyWanPatch ? 45 : 30;
@@ -3088,7 +3183,7 @@ export function 回填分镜Patch(ctx, r = {}) {
           slotSyntax: /\{\{ref\s+\d+\}\}/u.test(part.prompt) ? '{{ref k}}' : '@图片k/@音频m',
           duration: part.duration,
           resolution: part.resolution,
-          channel: part.channel || item.channel || (syncPolicy?.oiioiiPrimaryModel && /happywan/iu.test(syncPolicy.oiioiiPrimaryModel) ? 'oiioii_happywan' : 'oiioii_magi2'),
+          channel: part.channel || item.channel || (isHappyWanOiioiiPolicy(syncPolicy) ? 'oiioii_happywan' : 'oiioii_magi2'),
           refChange: 'split',
           syncPolicy,
         });

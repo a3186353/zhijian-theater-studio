@@ -7,6 +7,7 @@ import { SHA, 写入派生文稿, 安全输出路径, 本地路径, 读JSON, 文
 import { wavDurationSeconds } from './同步检查.mjs';
 import { loadAdoptedEpisodeManifests } from './分集派生与核验.mjs';
 import { parseEpisodeNumber } from './连戏与批处理门禁.mjs';
+import { characterDebutIndex, debutEpisode, isDebutDeclaration } from './人物首秀.mjs';
 import { auditReleaseEncoding, classifyReleaseMaster, MASTER_ENCODE_ARGS } from './后期/交付编码.mjs';
 import { auditAudioReviewWindows } from './后期/声画动态.mjs';
 import { measureLoudnessAsync, probeMedia, resolveMediaBinaries } from './后期/环境与锁.mjs';
@@ -30,22 +31,6 @@ const MASTER_AMB_RE = /(?:^|\/|_)amb_[^/]*master/i;
 const SILENT_EXEMPT_VIDEO_RE = /^(?:black(?:_card)?|end_card|title_card|slate)(?:[_-]?\d+)?$/iu;
 const SUBDIR_ASSET_RE = /(?:src|href)\s*=\s*["']([^"'#?]+(?:#[^"']*)?)["']/giu;
 const PAGE_SUBREF_RE = /(?:src|href|url)\s*\(\s*["']?([^"')#?]+)["']?\s*\)|(?:src|href)\s*=\s*["']([^"'#?]+)["']/giu;
-
-/** Parse HTML tag attributes including single/double quotes and valueless boolean flags (e.g., `muted`). */
-export function parseAttrs(raw) {
-  const attrs = {};
-  const text = String(raw || '');
-  const kvRe = /([a-zA-Z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/gu;
-  for (const m of text.matchAll(kvRe)) {
-    attrs[m[1].toLowerCase()] = m[2] ?? m[3] ?? '';
-  }
-  const stripped = text.replace(kvRe, ' ');
-  for (const m of stripped.matchAll(/\b(muted|loop|controls)\b/giu)) {
-    const key = m[1].toLowerCase();
-    if (!(key in attrs)) attrs[key] = 'true';
-  }
-  return attrs;
-}
 
 /** Split `src#t=in,out` fragment into `{ rel, start, end }`. */
 export function splitSrcFragment(rawSrc) {
@@ -2019,12 +2004,16 @@ export function auditOpenFilmProjectDir(
         }
       }
       for (const cue of charCues) {
-        if (cue.side === 'right' || Number(cue.y) < 520) continue;
+        const cueX = Number(cue.x);
+        const cueBottom = Number.isFinite(Number(cue.y)) && Number.isFinite(Number(cue.h))
+          ? Number(cue.y) + Number(cue.h)
+          : Number(cue.y);
+        if (cue.side === 'right' || (Number.isFinite(cueX) && cueX >= 1040) || (Number.isFinite(cueBottom) && cueBottom < 520)) continue;
         for (const w of danmakuWins) {
           const ovSec = Math.min(cue.end, w.end) - Math.max(cue.start, w.start);
           if (ovSec > 0.15) {
             errors.push(
-              `左下角公播UI叠字阻断: char_badge("${cue.text || cue.name || cue.id}" side=left ${cue.start.toFixed(3)}–${cue.end.toFixed(3)}s) 与左下公播弹幕窗 live_hud(${w.id} ${w.start.toFixed(3)}–${w.end.toFixed(3)}s) 重叠 ${ovSec.toFixed(3)}s（须将该条 char_badge 设为 side:"right" 或错峰避让弹幕）`,
+              `左下角公播UI叠字阻断: char_badge("${cue.text || cue.name || cue.id}" side=left ${cue.start.toFixed(3)}–${cue.end.toFixed(3)}s) 与左下公播弹幕窗 live_hud(${w.id} ${w.start.toFixed(3)}–${w.end.toFixed(3)}s) 重叠 ${ovSec.toFixed(3)}s（须将该条 char_badge 设为 side:"right"、调整坐标避让或错峰避让弹幕）`,
             );
           }
         }
@@ -2033,12 +2022,14 @@ export function auditOpenFilmProjectDir(
 
     if (timeline && Array.isArray(timeline.debutCharacters) && timeline.debutCharacters.length > 0) {
       const badgedNames = new Set(charCues.flatMap(c => [c.name, c.text]).filter(Boolean));
+      const debutLookup = characterDebutIndex(读取项目同步规则(ctx?.dir), debutEpisode(timeline, projDir, handoffPlan));
       const missingDebuts = timeline.debutCharacters
-        .map(x => typeof x === 'string' ? x.trim() : String(x?.name || '').trim())
+        .filter(cue => isDebutDeclaration(cue) && !debutLookup?.(cue)?.reason)
+        .map(x => typeof x === 'string' ? x.trim() : String(x?.name || x?.text || '').trim())
         .filter(n => n && ![...badgedNames].some(bn => bn.includes(n) || n.includes(bn)));
       if (missingDebuts.length > 0) {
         warnings.push(
-          `[疑似漏挂人物介绍标签] 本集声明的新登场角色（${missingDebuts.join('、')}）尚未配置对应的 char_badge 双行人物介绍标签`,
+          `[疑似漏挂人物介绍标签] 本集声明的新登场角色（${missingDebuts.join('、')}）尚未配置对应的 char_badge 人物介绍标签`,
         );
       }
     }
@@ -2319,7 +2310,7 @@ export function auditOpenFilmProjectDir(
   };
 }
 
-const NON_ACTIVE_PROJECT_DIR_RE = /(?:模板|试剪|测试|备份|废弃|废稿|旧版|归档|\.bak$)/u;
+const NON_ACTIVE_PROJECT_DIR_RE = /(?:模板|样片|试剪|测试|备份|废弃|废稿|旧版|归档|\.bak$)/u;
 
 function isArchivedOpenFilmProjectDir(dirAbs) {
   if (fs.existsSync(path.join(dirAbs, '.archived'))) return true;
@@ -2564,6 +2555,8 @@ async function verifyReleaseEditorialEvidence(ctx, fileReports, bundles, signedB
     errors.push(...review.errors.map(error => `${report.unit} ${error}`));
     if (!review.review?.receiptSha256 || review.review.receiptSha256 !== provenance.finalReview?.receiptSha256) {
       errors.push(`${report.unit} 独立终审回执与母版发布凭证不符`);
+    } else if (provenance.finalReview?.rootSha256 && review.review.rootSha256 !== provenance.finalReview.rootSha256) {
+      errors.push(`${report.unit} 归档终审回执的 rootSha256 与工程根签发真源凭证不符`);
     } else {
       checkedFiles.set(path.join(pack.exportsDir, 'final_review.json'), review.review.receiptSha256);
     }
@@ -2653,6 +2646,24 @@ function inferReleaseUnitTag(nameOrPath) {
     if (parentEp !== null) return `EP${String(parentEp).padStart(2, '0')}`;
   }
   return 'UNSCOPED';
+}
+
+function resolveApprovedEpisodeMaxSec(syncPolicy, unit, filePath) {
+  const baseMax = Number(syncPolicy?.approvedMaxDurationSec);
+  if (!Number.isFinite(baseMax) || baseMax <= 0) return null;
+  if (unit === 'TRAILER' || /预告/u.test(path.basename(String(filePath || '')))) return null;
+  const epNum = parseEpisodeNumber(unit) ?? parseEpisodeNumber(path.basename(String(filePath || '')));
+  const waivers = syncPolicy?.durationWaivers;
+  if (epNum !== null && waivers && typeof waivers === 'object') {
+    const entry = waivers[String(epNum)]
+      ?? waivers[`EP${String(epNum).padStart(2, '0')}`]
+      ?? waivers[`EP${epNum}`];
+    const waiverMax = Number(typeof entry === 'number' ? entry : entry?.maxSec);
+    if (Number.isFinite(waiverMax) && waiverMax > 0) {
+      return { maxSec: waiverMax, baseMax, waived: true };
+    }
+  }
+  return { maxSec: baseMax, baseMax, waived: false };
 }
 
 function parseAssStyleMargins(assPath) {
@@ -2957,6 +2968,12 @@ export async function 核验平台发布包(ctx, r = {}) {
       integratedLufs: loud.integratedLufs, truePeakDb: loud.truePeakDb,
       sha256: digest.sha256.slice(0, 16), fullSha256: digest.sha256,
     };
+    const durationGate = resolveApprovedEpisodeMaxSec(syncPolicy, unit, vf);
+    if (durationGate && rep.durationSec > durationGate.maxSec) {
+      errors.push(
+        `[成片时长超限P0] ${rel}: 实测时长 ${rep.durationSec}s 超出上限 ${durationGate.maxSec}s（项目 approvedMaxDurationSec=${durationGate.baseMax}s；确需豁免请在 同步规则.json 的 durationWaivers 登记）`,
+      );
+    }
     fileReports.push(rep);
     if (!unitBuckets.has(unit)) unitBuckets.set(unit, []);
     unitBuckets.get(unit).push(rep);

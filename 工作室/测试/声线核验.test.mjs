@@ -91,13 +91,15 @@ test('声线：路径分隔符与相对路径归一，同名跨目录不误绑�
 });
 
 test('声线：仅复核各模式明确给出的推荐参数，省略可选列不报错', () => {
-  for (const [mode, low, high] of [['平叙',1.15,1.4], ['强情绪 Voice Design',1.35,1.75], ['固定克隆',1,1]]) {
+  for (const [mode, low, high] of [['平叙',1.15,1.4], ['强情绪 Voice Design',1.35,1.75], ['固定克隆',1,1.75]]) {
     for (const n of [low-0.01,low,high,high+0.01]) {
       const r = run(table('小汐.wav', mode, 'cfg='+n+' / temp=0.72'));
       assert.deepEqual(r.errors, []);
       assert.equal(r.warnings.some(w=>w.includes('cfg')), n < low || n > high);
     }
   }
+  assert.deepEqual(run(table('母版：`小汐.wav`（`BreezeBlue` 精裁）', '固定克隆', '`1.15–1.35`')).warnings, []);
+  assert.match(run(table('小汐.wav', '固定克隆', '1.15–1.90')).warnings.join(), /cfg/u);
   const r = auditVoiceTable({markdown:'| 锁定母版 |\n|---|\n| 小汐.wav |',samples:[{file:'小汐.wav',durationSec:5}]});
   assert.deepEqual([r.errors,r.warnings,r.metrics.matched], [[],[],1]);
 });

@@ -35,14 +35,17 @@ function indexSamples(samples, errors) {
 
 function checkSettings(text, mode, warn) {
   if (missing(text)) return;
-  const pair = /^(?:cfg\s*[:=：]?\s*)?(\d+(?:\.\d+)?)\s*\/\s*(?:temp\s*[:=：]?\s*)?\d+(?:\.\d+)?$/iu.exec(text);
+  const cleaned = String(text).replace(/`/gu, '').trim();
+  const pair = /^(?:cfg\s*[:=：]?\s*)?(\d+(?:\.\d+)?)(?:\s*[-–—~～]\s*(\d+(?:\.\d+)?))?(?:\s*\/\s*(?:temp\s*[:=：]?\s*)?\d+(?:\.\d+)?(?:\s*[-–—~～]\s*\d+(?:\.\d+)?)?)?$/iu.exec(cleaned);
   if (!pair) return warn('参数格式未识别，请复核 cfg / temp');
-  const cfg = Number(pair[1]);
+  const cfgLow = Number(pair[1]);
+  const cfgHigh = pair[2] !== undefined ? Number(pair[2]) : cfgLow;
+  if (cfgHigh < cfgLow) return warn('参数区间逆序，请复核 cfg');
   if (/固定克隆|固定音色复刻/u.test(mode)) {
-    if (cfg !== 1) warn('固定复刻建议 cfg 1.0');
+    if (cfgLow < 1.0 || cfgHigh > 1.75) warn('固定复刻建议 cfg 1.0–1.75');
   } else if (/强情绪/u.test(mode) && /无锚点|voice\s*design/iu.test(mode)) {
-    if (cfg < 1.35 || cfg > 1.75) warn('强情绪设计建议 cfg 1.35–1.75');
-  } else if (/平叙/u.test(mode) && (cfg < 1.15 || cfg > 1.4)) warn('平叙建议 cfg 1.15–1.40');
+    if (cfgLow < 1.35 || cfgHigh > 1.75) warn('强情绪设计建议 cfg 1.35–1.75');
+  } else if (/平叙/u.test(mode) && (cfgLow < 1.15 || cfgHigh > 1.4)) warn('平叙建议 cfg 1.15–1.40');
 }
 
 export function auditVoiceTable({ markdown, samples = [] } = {}) {
@@ -57,7 +60,7 @@ export function auditVoiceTable({ markdown, samples = [] } = {}) {
       continue;
     }
     const strategy = headers.findIndex(h => /^(?:默认)?出声策略$/u.test(h));
-    const settings = headers.findIndex(h => /cfg\s*\/\s*temp/iu.test(h));
+    const settings = headers.findIndex(h => /cfg(?:\s*\/\s*temp)?/iu.test(h));
     for (const {line, cells} of rows) {
       if (cells.every(missing)) continue;
       if (cells.length !== headers.length) { errors.push('第 ' + line + ' 行 声线表列数不匹配'); continue; }
@@ -75,7 +78,9 @@ export function auditVoiceTable({ markdown, samples = [] } = {}) {
         if (!design) warn('未明确母版或 voice_id');
         continue;
       }
-      const file = /^\[[^\]]*\]\((.+)\)$/u.exec(ref)?.[1] ?? ref;
+      const linkPath = /^\[[^\]]*\]\((.+)\)$/u.exec(ref)?.[1];
+      const labeledAudio = !linkPath && /(?:母版|定稿参考|主推母版|现场|通话|演播室无滤波直麦态|战略部电话滤波态|样本)\s*[:：]\s*([^\s（()）<>|]+?\.(?:wav|mp3|m4a))/iu.exec(ref)?.[1];
+      const file = linkPath ?? labeledAudio ?? ref;
       const sample = id === undefined && index.get(key(file));
       if (!sample) {
         if (id || /^[\w-]+(?:\.breeze)?$/iu.test(ref)) {

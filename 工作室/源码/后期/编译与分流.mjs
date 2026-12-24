@@ -4,6 +4,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { 文件摘要, 读JSON, SHA, 读取项目同步规则 } from '../存储.mjs';
 import { buildHudVoices } from './弹幕声纹.mjs';
 import { isClearGlassStyle } from './清透采光.mjs';
+import { usesOrbit, orbitFiles, orbitRoot, addOrbitDebuts, compileOrbit } from './星轨人物.mjs';
 
 const THREE_VENDOR_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'vendor');
 import { OPENFILM_BOLD_FONT_REL, escapeFfmpegFilterPath, findStaticNotoBoldFont, probeMedia, readAssFontFamily, resolveMediaBinaries, resolveTargetDir, runExec, snapToFrame } from './环境与锁.mjs';
@@ -140,7 +141,12 @@ export function computeTimelineMediaDigest(projDir, timeline, ctxDir = null, pro
   }
   const helpers = ['./HUD模板.mjs', './剪辑精修.mjs'];
   const defaults = 读取项目同步规则(ctxDir)?.hudDefaults;
-  if ([...(timeline?.overlays || []), ...collectOpenFilmInlineOverlays(timeline)].some(o =>
+  const allHud = addOrbitDebuts([...(timeline?.overlays || []), ...collectOpenFilmInlineOverlays(timeline)], timeline, defaults);
+  if (ctxDir && allHud.some(o => usesOrbit(o, defaults))) {
+    helpers.push('./星轨人物.mjs');
+    for (const item of orbitFiles) pushRef(item, orbitRoot(ctxDir));
+  }
+  if (allHud.some(o => !usesOrbit(o, defaults) &&
     (o?.type === 'live_hud' || o?.type === 'loc_badge' || o?.type === 'char_badge') && isClearGlassStyle(o.hudStyle ?? defaults?.hudStyle))) {
     helpers.push('./弹幕声纹.mjs', './清透采光.mjs');
     for (const file of fs.readdirSync(new URL('./清透公播/', import.meta.url)).sort()) {
@@ -1206,7 +1212,8 @@ async function compileProject(ctx, req, projDir, timelinePath, tx) {
       lookupShot: id => shotById.get(id), lookupAnchorShot, shiftAbsoluteTimestamp,
     });
 
-  const rawOverlays = [...(timeline.overlays || []), ...collectOpenFilmInlineOverlays(timeline)];
+  const hudDefaults = 读取项目同步规则(ctx?.dir)?.hudDefaults || {};
+  const rawOverlays = addOrbitDebuts([...(timeline.overlays || []), ...collectOpenFilmInlineOverlays(timeline)], timeline, hudDefaults);
   const overlaysInput = rawOverlays.map((raw, index) => {
     const ov = !raw.id && (raw.type === 'live_hud' || raw.type === 'loc_badge' || raw.type === 'char_badge')
       ? { ...raw, id: `ov_${raw.type}_${index + 1}` }
@@ -1247,7 +1254,16 @@ async function compileProject(ctx, req, projDir, timelinePath, tx) {
     if (ov.type === 'sys_bar' || ov.type === 'loc_badge' || ov.type === 'char_badge') {
       return {
         ...ov,
-        cues: (ov.cues || []).map(c => resolveCueWindow(c, ovFallbackId, ov.type, ovUsesAnchor, ovLabel)),
+        cues: (ov.cues || []).map(c => {
+          if (usesOrbit(ov, hudDefaults)) {
+            const autoLength = c.end == null && c.duration == null && c.durationSec == null && c.endShot == null
+              && c.endAnchorShotId == null && c.offsetEnd == null && c.offsetOut == null && !c.followShotEnd;
+            const bound = c.shotId || c.anchorShotId || ovFallbackId;
+            c = { ...(bound && !c.allowCrossShot ? { clampToShotEnd: true } : {}), ...c,
+              ...(autoLength ? { duration: ov.duration ?? 2.5 } : {}) };
+          }
+          return resolveCueWindow(c, ovFallbackId, ov.type, ovUsesAnchor, ovLabel);
+        }),
       };
     }
     if (ov.type === 'legacy_reference' && ov.anchorShotId) {
@@ -1311,7 +1327,7 @@ async function compileProject(ctx, req, projDir, timelinePath, tx) {
   const overlayPages = [];
   const overlayRenderSpecs = [];
   const hasTopRightHud = overlaysInput.some(ov => ov.type === 'live_hud' || ov.type === 'sys_bar');
-  const hudDefaults = 读取项目同步规则(ctx?.dir)?.hudDefaults || {};
+  let orbitCount = 0;
   for (let i = 0; i < overlaysInput.length; i++) {
     const ov = overlaysInput[i];
     if (ov.type === 'legacy_reference' && ov.sourcePage) {
@@ -1363,7 +1379,8 @@ async function compileProject(ctx, req, projDir, timelinePath, tx) {
     let htmlStr = null;
     let windows = [];
     const hudStyle = ov.hudStyle ?? hudDefaults.hudStyle;
-    const clearHud = isClearGlassStyle(hudStyle) && width === 1920 && height === 1080
+    const starTrack = usesOrbit(ov, hudDefaults);
+    const clearHud = !starTrack && isClearGlassStyle(hudStyle) && width === 1920 && height === 1080
       && (ov.type === 'live_hud' || ov.type === 'loc_badge' || ov.type === 'char_badge');
     const glassBlur = ov.tuning?.backdropBlurPx ?? (clearHud ? 6.5 : undefined);
     let hudVoices;
@@ -1398,12 +1415,34 @@ async function compileProject(ctx, req, projDir, timelinePath, tx) {
         backdropBlurPx: c.tuning?.backdropBlurPx ?? glassBlur,
       }));
     } else if (ov.type === 'char_badge') {
-      htmlStr = renderCharBadgePage({ ...hudDefaults, ...ov, hudStyle, duration: totalDuration, fps, width, height });
-      windows = (ov.cues || []).map(c => ({
-        start: Number(c.start),
-        end: Number(c.end),
-        backdropBlurPx: c.tuning?.backdropBlurPx ?? glassBlur,
-      }));
+      if (starTrack) {
+        const bundle = compileOrbit(ctx.dir, ov, { duration: totalDuration, fps, width, height }, (src, name) => {
+          const rel = tx.copy(src, 'assets/' + name);
+          keepAssetRels.add(rel);
+          return path.posix.relative('pages', rel);
+        });
+        htmlStr = bundle.html;
+        const reports = charBadgeCues.filter(c => c.overlayId === ov.id);
+        windows = bundle.cues.map(({ start, end, box }, index) => {
+          Object.assign(reports[index], box, { start, end });
+          return { start, end, backdropBlurPx: 0 };
+        });
+        for (const { at, volume, pcm } of bundle.sounds) {
+          const id = 'ui_orbit_' + (++orbitCount);
+          const rel = tx.write('assets/' + id + '.wav', pcm);
+          keepAssetRels.add(rel);
+          const duration = (pcm.length - 44) / (48000 * 6);
+          audioEvents.push({ id, section: 'track_sfx_ui', srcRel: rel, absPath: path.join(projDir, rel),
+            at, in: 0, out: duration, duration, speed: 1, volume, antiClick: false });
+        }
+      } else {
+        htmlStr = renderCharBadgePage({ ...hudDefaults, ...ov, hudStyle, duration: totalDuration, fps, width, height });
+        windows = (ov.cues || []).map(c => ({
+          start: Number(c.start),
+          end: Number(c.end),
+          backdropBlurPx: c.tuning?.backdropBlurPx ?? glassBlur,
+        }));
+      }
     } else if (ov.type === 'parallax_25d') {
       htmlStr = renderParallax25dPage({ ...ov, duration: totalDuration, fps, width, height });
       windows = (ov.cues || []).map(c => ({
@@ -2002,7 +2041,7 @@ ${nativeTracks.audioHtml}${audioSectionsHtml}
       HUD或25D: hudOr25dCount,
       缺陷占位: defects.length,
     },
-    自动UI音效数: uiSfxCues.length,
+    自动UI音效数: uiSfxCues.length + orbitCount,
     字幕条数: finalSubs.length,
     交接包目录: defectDir,
     OpenFilm合并: compiledPlan.nativeCompile,

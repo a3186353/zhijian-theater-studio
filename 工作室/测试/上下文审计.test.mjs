@@ -1,17 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { auditContextGovernance, auditProjectAssetParity, checkWebHelperThresholds } from '../源码/上下文审计.mjs';
+import { 刷新画布预览 } from '../源码/画布预览.mjs';
 import { DEFAULT_PROMPT_POLICY } from '../源码/镜头正文.mjs';
 
 const ROOT = path.resolve(fileURLToPath(new URL('../../', import.meta.url)));
 
 test('网页盲审按各自含义核阈值，互换数字、只改正文或变更量纲也能检出',t=>{
-  const tmp=fs.mkdtempSync(path.join(ROOT,'工作室','测试','.审计测试-'));
+  const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'studio-ctx-audit-'));
   t.after(()=>fs.rmSync(tmp,{recursive:true,force:true}));
   const dir = path.join('工作室','源码','红队网页桥','prompts');
   fs.cpSync(path.join(ROOT,dir),path.join(tmp,dir),{recursive:true});
@@ -34,7 +36,7 @@ test('网页盲审按各自含义核阈值，互换数字、只改正文或变�
 });
 
 test('路由表只认有效行，目录、本体、表内名称及唯一版本互相对应', t => {
-  const tmp = fs.mkdtempSync(path.join(ROOT, '工作室', '测试', '.审计测试-'));
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-ctx-route-'));
   t.after(() => fs.rmSync(tmp, {recursive:true,force:true}));
   const base = path.join(tmp,'.agents','skills');
   fs.cpSync(path.join(ROOT,'.agents','skills'),base,{recursive:true});
@@ -89,7 +91,7 @@ test('核对版本只查本机固定 Skill，回传摘要匹配才归入实读�
 });
 
 test('制作基线覆盖已暂存、未跟踪及改名删除，避坑池只准向待消化表尾追加六列',t=>{
-  const tmp=fs.mkdtempSync(path.join(ROOT,'工作室','测试','.审计测试-'));
+  const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'studio-ctx-git-'));
   t.after(()=>fs.rmSync(tmp,{recursive:true,force:true}));
   const git=(...args)=>execFileSync('git',args,{cwd:tmp,encoding:'utf8',windowsHide:true}).trim();
   git('init','-q');
@@ -167,7 +169,7 @@ test('读取记录只认回传行和实际出包卡号，不能靠只扫目录�
 });
 
 test('预算查询可在空目录运行，6000 B 的参考文件与资产模板走不同上限', () => {
-  const tmp = fs.mkdtempSync(path.join(ROOT, '工作室', '测试', '.预算测试-'));
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-ctx-budget-'));
   try {
     const cli = spawnSync(process.execPath, [path.join(ROOT, '工作室', '源码', '上下文审计.mjs'), '--预算'], { cwd: tmp, encoding: 'utf8' });
     assert.equal(cli.status, 0, cli.stderr);
@@ -189,8 +191,8 @@ test('预算查询可在空目录运行，6000 B 的参考文件与资产模板�
   }
 });
 
-test('真实工作区通过上下文审计：整树≤55KB、单Skill≤6.5KB、AGENTS≤5KB、5大核心Skill、0断链与0重复规则', () => {
-  const res = auditContextGovernance(ROOT, { includeProjects: false });
+test('真实工作区通过上下文审计（含项目级 includeProjects:true）：整树≤55KB、单Skill≤6.5KB、AGENTS≤5KB、5大核心Skill、0断链与0重复规则', () => {
+  const res = auditContextGovernance(ROOT, { includeProjects: true });
   assert.equal(res.ok, true, '审计失败:\n' + res.issues.join('\n'));
   assert.ok(res.totalBytes <= 55000, `总字节 ${res.totalBytes} 超过 55000`);
   const agentsBytes = fs.statSync(path.join(ROOT, 'AGENTS.md')).size;
@@ -200,7 +202,7 @@ test('真实工作区通过上下文审计：整树≤55KB、单Skill≤6.5KB、
 });
 
 test('收尾 C6 核对 README 和 STATE 的完片声明，规划与剧本定稿不要求双母版', t => {
-  const tmp = fs.mkdtempSync(path.join(ROOT,'工作室','测试','.审计测试-'));
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(),'studio-ctx-c6-'));
   t.after(() => fs.rmSync(tmp,{recursive:true,force:true}));
   const settings = path.join(tmp,'制作资料','剧情与设定'), final = path.join(tmp,'交付','定稿成片');
   for (const dir of [settings, final]) fs.mkdirSync(dir,{recursive:true});
@@ -253,8 +255,7 @@ test('提示词策略.json 唯一真源、3份网页盲审提示词规范与 CLI
 });
 
 test('上下文审计阻断未登记 Skill、超限文件、断链、重复规则与退役违规', () => {
-  const base = path.join(ROOT, '工作室', '测试');
-  const tmp = fs.mkdtempSync(path.join(base, '.审计测试-'));
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-ctx-full-'));
   try {
     fs.cpSync(path.join(ROOT, '.agents'), path.join(tmp, '.agents'), { recursive: true });
     fs.cpSync(path.join(ROOT, '配置'), path.join(tmp, '配置'), { recursive: true });
@@ -281,8 +282,11 @@ test('上下文审计阻断未登记 Skill、超限文件、断链、重复规�
       path.join(tmp, '项目/IP004/任务记录/IP004_前四集定稿与第五集冻结里程碑总账.md'),
       '# stub\n\n## 2026-11-23 至 11-26 主预告定版、UI 总库 v3 与首轮归并\n',
     );
-    for (const rel of ['AGENTS.md', 'README.md', 'SCOPE.md', '工作室/制作工作流.md', '工作室/避坑池.md', '工作室/入口/使用.md']) {
-      fs.copyFileSync(path.join(ROOT, rel), path.join(tmp, rel));
+    for (const rel of [
+      'AGENTS.md', 'README.md', 'SCOPE.md', '工作室/制作工作流.md', '工作室/避坑池.md', '工作室/入口/使用.md',
+      'studio-workbench/纸间剧场工作台.exe', 'studio-workbench/docs/Toonflow能力对照表.md',
+    ]) {
+      fs.cpSync(path.join(ROOT, rel), path.join(tmp, rel));
     }
     const stubNovelDir = path.join(tmp, '项目/IP004/来源/小说接入/NOVEL-ae5260e684eb815283f55aee5b520dbc0742be05be8c8a3d3af9969027a01b70/原稿');
     fs.mkdirSync(stubNovelDir, { recursive: true });
@@ -435,6 +439,28 @@ test('上下文审计阻断未登记 Skill、超限文件、断链、重复规�
     fs.rmSync(activeDoc);
     fs.rmSync(targetDoc);
 
+    // 7b. #L 行号锚点范围校验（覆盖 .md 与 .mjs 目标文件：合法范围放行，越界、0行与逆序拦截）
+    const lineCheckDoc = path.join(tmp, 'docs', '_line_anchor_test.md');
+    const threeLineTarget = path.join(tmp, 'docs', '_three_lines.md');
+    const twoLineMjs = path.join(tmp, '工作室', '源码', '_two_lines.mjs');
+    fs.writeFileSync(threeLineTarget, '# 一\n二\n三\n', 'utf8');
+    fs.writeFileSync(twoLineMjs, 'export const a = 1;\nexport const b = 2;\n', 'utf8');
+    fs.writeFileSync(
+      lineCheckDoc,
+      '# 行号测试\n[合法md](_three_lines.md#L1-L3)\n[合法mjs](../工作室/源码/_two_lines.mjs#L2)\n',
+      'utf8',
+    );
+    assert.equal(auditContextGovernance(tmp).ok, true, '合法行号范围应通过');
+    for (const badAnchor of ['_three_lines.md#L1-L4', '_three_lines.md#L0', '_three_lines.md#L3-L2', '../工作室/源码/_two_lines.mjs#L1-L9']) {
+      fs.writeFileSync(lineCheckDoc, `# 行号越界测试\n[越界](${badAnchor})\n`, 'utf8');
+      const rBadLine = auditContextGovernance(tmp);
+      assert.equal(rBadLine.ok, false, `${badAnchor} 应被拦截`);
+      assert.ok(rBadLine.issues.some(x => x.includes('目标行号锚点失效') && x.includes(badAnchor)), badAnchor);
+    }
+    fs.rmSync(lineCheckDoc, { force: true });
+    fs.rmSync(threeLineTarget, { force: true });
+    fs.rmSync(twoLineMjs, { force: true });
+
     // 8. C7: 项目/*/任务记录/*.md 超限拦截，历史归档/ 子目录豁免
     const projBigRec = path.join(tmp, '项目', 'IP004', '任务记录', '2026-12-02_项目超限测试.md');
     const projArchDir = path.join(tmp, '项目', 'IP004', '任务记录', '历史归档');
@@ -542,14 +568,28 @@ test('上下文审计阻断未登记 Skill、超限文件、断链、重复规�
     assert.ok(rTfUnmounted.issues.some(x => x.includes('未挂载到目录 00 预览画布') && x.includes('clip2_unmounted.mp4')));
     fs.rmSync(path.join(tfTestDir, '回片审看_EP1', 'clip2_unmounted.mp4'));
 
-    // 缺少 00*.json 预览画布拦截
-    const noPrevDir = path.join(tfTestDir, '声音取用', '新补音包');
-    fs.mkdirSync(noPrevDir, { recursive: true });
-    fs.writeFileSync(path.join(noPrevDir, 'line1.wav'), 'stub-wav');
+    // 缺少 00*.json 预览画布拦截 + 多层嵌套声音子目录（04_声音/.../精选成品/）漏挂拦截与 刷新画布预览 自动补全闭环
+    const nestedVoiceDir = path.join(tfTestDir, '04_声音', '14_Breeze_EP9_1.1.0补音与公播弹幕', '精选成品');
+    fs.mkdirSync(nestedVoiceDir, { recursive: true });
+    fs.writeFileSync(path.join(nestedVoiceDir, 'dm1_piaozaijian.wav'), 'stub-wav-1');
     let rTfNoPrev = auditContextGovernance(tmp);
     assert.equal(rTfNoPrev.ok, false);
-    assert.ok(rTfNoPrev.issues.some(x => x.includes('缺少 00*.json 预览画布') && x.includes('新补音包')));
-    fs.rmSync(path.join(tfTestDir, '声音取用'), { recursive: true, force: true });
+    assert.ok(rTfNoPrev.issues.some(x => x.includes('缺少 00*.json 预览画布') && x.includes('精选成品')));
+    刷新画布预览({ id: 'IP004', dir: path.join(tmp, '项目', 'IP004') }, { 工作区: tfTestDir });
+    assert.equal(auditContextGovernance(tmp).ok, true, '刷新画布预览后嵌套声音子目录应通过');
+    fs.writeFileSync(path.join(nestedVoiceDir, 'dm1_piaozaijian_v2.wav'), 'stub-wav-2');
+    let rTfVoiceV2Miss = auditContextGovernance(tmp);
+    assert.equal(rTfVoiceV2Miss.ok, false, '新增嵌套 wav 未刷预览必须检出');
+    assert.ok(rTfVoiceV2Miss.issues.some(x => x.includes('dm1_piaozaijian_v2.wav')));
+    const memSnapRel = '生产过程/制作准备/_mem_preview_snap.json';
+    fs.copyFileSync(path.join(nestedVoiceDir, '00 预览.json'), path.join(tmp, '项目', 'IP004', memSnapRel));
+    刷新画布预览(
+      { id: 'IP004', dir: path.join(tmp, '项目', 'IP004') },
+      { 工作区: tfTestDir, 目录: '04_声音/14_Breeze_EP9_1.1.0补音与公播弹幕/精选成品', 内存画布: memSnapRel },
+    );
+    fs.rmSync(path.join(tmp, '项目', 'IP004', memSnapRel), { force: true });
+    assert.equal(auditContextGovernance(tmp).ok, true, '带内存画布快照二次刷新预览后新增嵌套 wav 应补挂通过');
+    fs.rmSync(path.join(tfTestDir, '04_声音'), { recursive: true, force: true });
 
     // 活动说明卡残留已删除 OpenFilm 工程拦截（含代码块内残留）、缺失 textPath、缺失挂载 url 与损坏 JSON 拦截
     fs.writeFileSync(
@@ -654,13 +694,20 @@ test('上下文审计阻断未登记 Skill、超限文件、断链、重复规�
     assert.ok(rHelper3.issues.some(x => x.includes('严禁在 docs/ 下残留伪 *_SKILL.md')));
     fs.rmSync(staleDocsSkill, { force: true });
 
-    // 10f. 改稿与送前核对.md 必须与提示词策略.json 甜区一致
+    // 10f. 改稿与送前核对.md 与 comic-studio/SKILL.md 必须与提示词策略.json 阈值一致
     const checklistPath = path.join(tmp, '.agents', 'skills', 'jimeng-video-prompts', 'references', '改稿与送前核对.md');
     const origChecklist = fs.readFileSync(checklistPath, 'utf8');
     fs.writeFileSync(checklistPath, origChecklist.replace(/(?<!\d)350(?!\d)/gu, '300'), 'utf8');
     let rChecklist = auditContextGovernance(tmp);
     assert.ok(rChecklist.issues.some(x => x.includes('改稿与送前核对.md') && x.includes('350')));
     fs.writeFileSync(checklistPath, origChecklist, 'utf8');
+
+    const studioSkillPath = path.join(tmp, '.agents', 'skills', 'comic-studio', 'SKILL.md');
+    const origStudioSkill = fs.readFileSync(studioSkillPath, 'utf8');
+    fs.writeFileSync(studioSkillPath, origStudioSkill.replace('≤ 24', '≤ 28'), 'utf8');
+    const rStudioSkill = auditContextGovernance(tmp);
+    assert.ok(rStudioSkill.issues.some(x => x.includes('comic-studio/SKILL.md') && x.includes('画内开口气口')));
+    fs.writeFileSync(studioSkillPath, origStudioSkill, 'utf8');
 
     // 10g. 复盘回归：角色卡中少一层 ../ 解析落入 项目/工作室/... 必须拦截，不得被误判为未检出项目而静默放行
     const roleDir = path.join(tmp, '项目', 'IP004', '制作资料', '剧情与设定', '角色');
@@ -683,8 +730,6 @@ test('上下文审计阻断未登记 Skill、超限文件、断链、重复规�
     let r12 = auditContextGovernance(tmp);
     assert.equal(r12.ok, true, '干净检出态应通过上下文审计:\n' + r12.issues.join('\n'));
   } finally {
-    if (path.dirname(tmp) === base && path.basename(tmp).startsWith('.审计测试-')) {
-      fs.rmSync(tmp, { recursive: true, force: true });
-    }
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

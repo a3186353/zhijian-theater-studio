@@ -914,6 +914,8 @@ test('--强制超分 与 --强制超分镜头 保护原生真1080p、前置2/3�
       _runExec: mockRunExec,
     });
     assert.equal(renderForce.状态, 'passed');
+    assert.equal(renderForce.档位, 'preview');
+    assert.match(renderForce.档位降级提示 || '', /--跳过验收.*preview/u);
     assert.equal(topazCalls.length, 1, '720p 应命中缓存、未指定原生 1080p 被保护，仅显式指定 SSOFT 触发');
     assert.equal(topazCalls[0].inFile, 'magic_soft_1080.mp4');
     assert.ok(topazCalls[0].vfArg.includes('scale=trunc(iw/3)*2:trunc(ih/3)*2:flags=area,tvai_up=model=prob-4:scale=2'));

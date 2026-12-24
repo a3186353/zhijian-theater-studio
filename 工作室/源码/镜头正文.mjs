@@ -15,6 +15,13 @@ function loadPromptPolicyFallback() {
     创作硬顶: 4000,
     目标长度上限: 4500,
     本地长度上限: 5000,
+    参考音频总长上限秒: 15.0,
+    对白气口上限: { 画内开口: 24, 画外与OS: 30, 闭口心声连写: 45 },
+    分集镜数与碎度: { 建议镜数区间: [18, 32], 偏碎最少镜数: 28, 偏碎均长下限秒: 4.2, 长段基准秒: 12, 长段最低占比: 0.08 },
+    快切与回位策略: { 成片ASL区间秒: [3, 7], 单镜默认生成区间秒: [4, 8], 精选长段打包区间秒: [12, 22] },
+    语速档位字每秒: { 慢抒情: [3.5, 4.5], 常态: [4.5, 5.5], 偏快提醒: 6.0, 爆窗阻断: 7.5 },
+    单镜发声护尾: { 前摇秒: 0.4, 闭口余量秒: 0.6, 停顿标点折算秒: 0.35, 画内有效语速提醒: 6.5 },
+    碎秒最小跨度秒: 0.8,
   };
 }
 
@@ -199,13 +206,12 @@ const DIR_MUTE_CLIP_RE = /全程无人声|全程纯现场自然声|全程无对�
 const DIR_FINE_INTERACT_RE = /执筷|夹菜|夹起(?:菜|肉|鱼|饭|冷饭|饺|筷|丸|块|片|粒|豆|花生|果|炭|火炭|余烬)|递名片|递上名片|签字|写字|系鞋带|牌匾|大匾|烫金匾|中文标牌|全息.*(?:卡|面板)|鉴别卡|结算卡/u;
 const DIR_LONG_FINE_HAND_RE = /执筷|夹菜|夹起(?:菜|肉|鱼|饭|冷饭|饺|筷|丸|块|片|粒|豆|花生|果|炭|火炭|余烬)|递名片|递上名片|签字|写字|系鞋带|鞋带|解扣|藤扣|(?:捏碎|按入|翻开|揭开|塞进|推过|推回|拨进|按住|压住)[^，。；\n]{0,8}(?:票|卡|纸|信|单|册|账|页|盒|瓶|盖|扣|栓|针|线|匙|钥匙|戒指|玉佩|徽章|芯片|引信|火折|竹签|药丸|果核)/u;
 const DIR_AGGRESSIVE_CAM_RE = /急甩|甩镜|剧烈晃动|高速跟拍|高速前跟|快速环绕/u;
-const DIR_CROSS_LOC_LONG_RE = /(?:(?:骤切|直切|硬切|切|闪切|转场|画面一转(?:切)?)(?:至|进|入)|跨空间(?:切至|硬切|转场))(?:异地|另一(?:处|空间|房间|现场|场地)|[^，。；\n]{0,10}(?:室内|室外|房间|大厅|走廊|街道|办公室|医院|码头|教室|营地|船舱|车厢|仓库|广场|厂房|场馆|院落|阳台|天台|地下室|演播室|演播厅|指挥室|会议室|化验室|冷库|荒原|冰原|冻土|雪原|雪林|丛林|密林|山林|树林|洞口|洞穴|石洞|河滩|浅滩|溪边|河边|海滩|悬崖|山谷|峡谷|山顶|废墟|战场|内|室|厅|库|房|馆|站|桥))|切回(?:异地|另一(?:处|空间|房间|现场)|原处|室内|室外)/u;
+const LOCKED_CAM_MOVE_RE = /急推|急拉|(?:高速|快速|大幅度?)(?:运镜|推|拉|环绕|横移|摇|跟拍|绕拍)|(?:镜头|机位|摄影机)(?:猛然)?(?:环绕|跟拍|横移|俯冲|推进|拉远|绕拍|大幅移动)/u;
 const DIR_RIGID_COMBAT_LONG_RE = /(?:刺入|捅入|扎进|扎入|穿透|贯穿|劈断|撞断|崩断|折断|卡死在|卡滞在|硬木尖|木尖|枪尖|刀刃|剑刃)[^。！？\n]{0,18}(?:咽喉|胸膛|肩胛|后臀|躯干|树干|岩壁|护盾|骨|甲|肉|折断|崩裂)|(?:拼刀|白刃交锋|连续格挡|多回合搏杀)/u;
 const DIR_UI_FILE_RE = /(?:^|[\\/_-])UI[_A-Za-z0-9]*|(?:全息|鉴别卡|结算卡|属性面板|抽奖面板|状态栏|牌匾)/iu;
 const DIR_FEMALE_AUDIO_RE = /女声|女音|系统女|女主|女配|母亲|妈妈|妹妹|姐姐|女孩|少女|少妇|老妇|女青年|女主持|阿姨|婆婆|奶奶|夫人|小姐/u;
 const DIR_MALE_AUDIO_RE = /男声|男音|男主|男配|父亲|爸爸|哥哥|弟弟|男孩|少年|青年男|男青年|中年男|老年男|大叔|爷爷|老翁|老汉|男兵|男队员/u;
 const DIR_MALE_CROWD_RE = /官兵|男兵|士兵|男性(?:群众|人群|队员|群演|欢呼)|男声.*欢呼|壮汉.*(?:喊|欢呼)/u;
-const DIR_TIME_BLOCK_RE = /(?:^|\n)\s*\d+(?:\.\d+)?\s*[—\-–~～至]\s*\d+(?:\.\d+)?\s*(?:s|秒)/gu;
 const DIR_INTERNAL_LABEL_RE = /【\s*(?:空当|强调)\s*】|(?:^|\n)\s*(?:空当|强调)\s*[：:]/gu;
 const DIR_VFX_FACE_OCCLUDE_RE = /(?:强光|电弧|粒子|光柱|激光|烈焰|爆炸火光|能量流)[^，。；\n]{0,10}(?:糊满|遮住|覆盖|吞没|淹没)[^，。；\n]{0,6}(?:五官|整张脸|脸庞|面部)/gu;
 const DIR_PROFILE_OR_BACK_RE = /(?<![\d.])\d{1,3}(?:\.\d+)?\s*[°度]\s*(?:微侧|[正大]?侧[脸面影])|(?:微侧|侧脸|侧面|[脸面]部偏转)\s*\d{1,3}(?:\.\d+)?\s*[°度]|(?<!微|半|轻)正侧[脸面]|大侧脸|背对(?:镜头|画面|机位)|纯背影/u;
@@ -311,6 +317,59 @@ export function 剥离参考职责头(prompt) {
   return kept.join('\n').trim();
 }
 
+// 只核画面线索。原话、参考图上已有的状态和场外音都不能充当一次在画面里完成的动作。
+export function visualText(prompt) {
+  return 剥离参考职责头(prompt).normalize('NFKC')
+    .replace(/【(?:声音|配音|音效|同期声|画外音|旁白|心声|对白|参考资产|参考职责|画面边界|负面约束|限制|禁语)】[\s\S]*?(?=\n\s*【|$)/gu, '\n')
+    .replace(/^(?:限制|约束|禁语|负面约束|对白|声音|台词|音效|画外音|旁白|心声|同期声)\s*:.*$/gmu, '')
+    .replace(/“[^”]*”|「[^」]*」|『[^』]*』|"[^"\n]*"|‘[^’]*’|\{\{[^}]*\}\}|\{[^{}\n]*\}|@(?:图片|视频|音频)\d+/gu, ' ')
+    .replace(/(?:严禁|禁止|不要|不得|避免|切勿|不可|不拍|不再|禁用|不许|无需|不准|不使用|不采用|(?:不|无|未)(?=再|出现|甩|推|拉|跟拍|环绕|横移|急|高速|快速|大幅|钉|击中|刺|抽|拔|起身|转身|回头))[^,。;!?\n]*/gu, ' ');
+}
+
+// 镜内切回另一空间时，后一段人物的眼神和露脸都不能算在前一段。
+const EYE_TURN_RE = /(?:眼神|目光|视线|眼底|瞳孔)[^,。;!?\n]{0,12}(?:转|变|移|闪|掠过|颤|收|躲|亮|暗|凝|定|落|抬|避|缩|松)|(?:看清|读出|捕捉|特写)[^,。;!?\n]{0,8}(?:眼神|眼睛|目光|双眼)/u;
+export function hiddenEyeTurn(visual, source, offsets) {
+  if (!EYE_TURN_RE.test(source ?? visual)) return false;
+  let end = 0;
+  return visual.split(/(?=硬切|切至|切回|切到|切入|骤切|转场|反打)/u).some(part => {
+    const start = end;
+    end += part.length;
+    const matched = offsets ? offsets.filter(pos => pos >= start && pos < end).length >= 2 : EYE_TURN_RE.test(part);
+    if (!matched) return false;
+    const back = part.search(/纯背[面影]|背[对向](?:着)?(?:镜头|机位)|(?:只拍|只见|全程|始终)(?:是|拍)?背影/u);
+    const turn = part.search(EYE_TURN_RE);
+    if (back < 0 || (turn >= 0 && turn < back)) return false;
+    const before = part.slice(back, turn < 0 ? undefined : turn).replace(/(?:不|未|没|没有)(?:再|曾)?(?:露脸|回头|转身|转脸|露出(?:正脸|侧脸|眼睛))/gu, '');
+    return !/回头|转(?:过)?(?:头|身|脸)|回眸|转正|正脸|侧脸|露脸|露出[^,。;!?\n]{0,6}眼|镜中|倒影/u.test(before);
+  });
+}
+
+// 只数能落到画面的主动变化。同类动作跨秒重述、受力反馈和收势不另起一击。
+const ACTION_CHANGE_RE = /(?<draw>抽[出尽净]|拔出|拔刀|拔剑|取出|接住|夺过)|(?<switch>换手|换到[左右]手)|(?<handoff>递给|交给|递出)|(?<rise>翻身跃起|站起身|起身|腾身跃起)|(?<turn>折返|转身)|(?<step>跨[步出]|换脚|侧滚|翻滚)|(?<hit>猛钉|钉[进入牢紧回住]|(?<!反)打中(?!近景|景)|[击砸踢踹劈斩刺射扫捅扎]中|[刺扎捅][进入穿]|[拳脚刀剑矛][^,。;!?\n]{0,5}(?:砸在|打在|落在|击在|踹在|劈在)|劈断|命中)/gu;
+function actionChanges(visual) {
+  const text = visual.replace(/【(?:场景与起始状态|起始状态|起态|首帧|终止状态|终态|尾帧|光线与风格|摄影机|机位|运镜)】[\s\S]*?(?=【|$)/gu, '\n');
+  let last, lastSide, primaryHits = 0, changeCount = 0;
+  for (const clause of text.split(/[,。;!?\n]/u)) {
+    if (/被|余势|反震|回震|回弹|反作用|冲力|惯性|同一击|仍然|已经|次要命中|未能|没有|未曾|落空|险些|未命中|不命中/u.test(clause)) continue;
+    let previousEnd = 0;
+    for (const m of clause.matchAll(ACTION_CHANGE_RE)) {
+      const kind = Object.keys(m.groups).find(k => m.groups[k]);
+      const followup = /又|再|接着|随后|紧接|另|第[二三四五2-5]|补上/u.test(clause.slice(previousEnd, m.index));
+      previousEnd = m.index + m[0].length;
+      if (kind === 'draw' && last === 'hit' && m[0] === '拔出' && !followup && !/另|最后|第[二三四五2-5]/u.test(clause)) continue;
+      if (kind === 'hit') {
+        const side = clause.slice(m.index).match(/([左右远近])(?:侧|前|后)?(?:肩|臂|腿|胸|肋|拳|脚)/u)?.[1];
+        if (last === 'hit' && !followup && !(side && lastSide && side !== lastSide)) continue;
+        lastSide = side;
+        primaryHits++;
+      } else if (last === kind) continue;
+      last = kind;
+      changeCount++;
+    }
+  }
+  return { primaryHits, changeCount };
+}
+
 const SPEAKER_DELIVERY_SUFFIX_RE =
   /(?:[，,\s]*(?:以\s*(?:@(?:音频|视频)\d+|\{\{\s*ref\s+\d+\s*\}\})[^，,。！？!；;\n\[]{0,20})?[，,\s]*(?:低声|沉声|轻声|高声|冷声|厉声|柔声|哑声|嘶声|缓声|大声|冷笑着?|哽咽着?|笑着|咬牙|怒喝|低语|喝道|说道|开口)?)+$/u;
 const NON_SPEAKER_TOKEN_RE =
@@ -382,11 +441,14 @@ export function 扫描镜头导演信号({
   seg = 'UNKNOWN',
   prompt = '',
   promptNoDlg = '',
+  visual = visualText(promptNoDlg || prompt),
+  doubleLock = false,
   refs = [],
   duration = null,
   channel = '',
   modelLabel = '',
   spokenChars = 0,
+  resolution = '',
 } = {}) {
   const raw = String(prompt ?? '').replace(/\r\n?/g, '\n').trim();
   const noDlg = String(promptNoDlg || raw);
@@ -398,6 +460,10 @@ export function 扫描镜头导演信号({
   const warnings = [];
   const tags = [];
 
+  if (doubleLock && (DIR_AGGRESSIVE_CAM_RE.test(visual) || LOCKED_CAM_MOVE_RE.test(visual))) {
+    warnings.push('[双锁运镜待核] ' + seg + ' 首尾双锁宜固定机位或仅作极微移动，大幅运镜容易偏离两端构图');
+    tags.push('[双锁运镜待核]');
+  }
   const slopHits = collectUniqueMatches(bodyNoDlg, DIR_ANTISLOP_RE);
   if (slopHits.length) {
     warnings.push(`[视听虚词脱水] ${seg} 含不可拍空评价/感觉词：${slopHits.join('、')} → 改用具体机位、物理光源与材质动作（参 01 分册第五节）`);
@@ -484,6 +550,10 @@ export function 扫描镜头导演信号({
     tags.push('[⚠️I2V复述静貌]');
   }
 
+  if (hiddenEyeTurn(visual)) {
+    warnings.push('[眼神转折待核] ' + seg + ' 纯背面看不清眼神转折，可在转折前转到能看见眼睛的一侧');
+    tags.push('[眼神转折待核]');
+  }
   const onCamStats = 统计画内开口轮次与说话人(raw);
   const onCamTurns = Math.max((raw.match(/\[画内开口\]/gu) || []).length, onCamStats.turnCount);
   const onCamSpeakers = onCamStats.speakers;
@@ -496,35 +566,42 @@ export function 扫描镜头导演信号({
   }
 
   const isMagi = /magi/iu.test(channel) || /magi/iu.test(modelLabel);
-  const isHappyWan = /happywan|\bwan\b/iu.test(channel) || /happywan/iu.test(modelLabel);
+  const isSeedanceOrVeo = /toonflow|seedance|即梦|veo/iu.test(channel) || /seedance|即梦|veo/iu.test(modelLabel);
+  const isHappyWan = !isMagi && (
+    /happywan|\bwan\b/iu.test(channel)
+    || /happywan|\bwan\b/iu.test(modelLabel)
+    || (!isSeedanceOrVeo && (/oiioii/iu.test(channel) || /oiioii/iu.test(modelLabel)))
+  );
   const shortSweetMax = Number(DEFAULT_PROMPT_POLICY.短镜推荐甜区?.[1]) || 800;
   const shortWarnMax = Math.round(shortSweetMax * 1.1875);
   if (dur !== null && dur >= 20) {
+    // 接触词只提示核对可读性。已经明报的精确接触另由模式和时长校验。
     const longRedlines = [];
-    const isHappyWanScreenOrHolo = isHappyWan && (
-      /(?:演播室|曲面屏|三联屏|主屏|大屏)[\s\S]{0,140}(?:硬切|切至|切入|推入|快切)/u.test(noDlg)
-      || /全息(?:光幕|虚屏|视讯|连线)|跨界.*连线|视讯光窗/u.test(noDlg)
-    );
     const isHappyWanHoloCall = isHappyWan && /全息(?:光幕|虚屏|视讯|连线)|跨界.*连线|视讯光窗/u.test(noDlg);
-    if (DIR_CROSS_LOC_LONG_RE.test(noDlg) && !isHappyWanScreenOrHolo) longRedlines.push('①跨异地切场');
-    if (DIR_LONG_FINE_HAND_RE.test(bodyNoDlg)) longRedlines.push('②精细手部小道具');
-    const bodyRawForUi = 剥离参考职责头(raw);
-    const hasHardPlaqueOrCardText = /(?:牌匾|大匾|烫金匾|中文标牌|鉴别卡|结算卡|全息(?:面板|界面|字卡|提示框)|抽奖(?:面板|轮盘|界面))(?:[：:\s]*[“"「『]|[^。！？\n]{0,14}(?:大字|字样|文字|中文|汉字))/u.test(bodyRawForUi);
-    const hasHoloScreenText = !isHappyWanHoloCall && /全息光幕(?:[：:\s]*[“"「『]|[^。！？\n]{0,14}(?:大字|字样|文字|中文|汉字))/u.test(bodyRawForUi);
-    const hasUiOrPlaqueText = uiRefs.length > 0 || hasHardPlaqueOrCardText || hasHoloScreenText;
-    if (hasUiOrPlaqueText) longRedlines.push('③汉字牌匾/带字3D UI');
-    if ((onCamSpeakers.size >= 3 || onCamTurns >= 4) && !isHappyWanHoloCall) {
-      longRedlines.push(`④高频多角交替口型(${onCamSpeakers.size >= 3 ? `${onCamSpeakers.size}角` : `${onCamTurns}切`})`);
-    }
     if (DIR_RIGID_COMBAT_LONG_RE.test(bodyNoDlg)) {
-      longRedlines.push('⑤刚体武器刺入/折断形变');
+      warnings.push(`[长段接触待核] ${seg} 确认发力路径、接触和受力后果能看清。需要锁定终态再选刚体接触并核对前后镜。`);
+    }
+    const bodyRawForUi = 剥离参考职责头(raw);
+    const hasPhysicalPlaque = /(?:牌匾|大匾|烫金匾|中文标牌)(?:[：:\s]*[“"「『]|[^。！？\n]{0,14}(?:大字|字样|文字|中文|汉字))/u.test(bodyRawForUi);
+    const uiCardMentions = bodyRawForUi.match(/鉴别(?:卡|框|面板)|鉴定(?:卡|框|面板)|识别(?:框|面板)|结算(?:卡|面板)|全息(?:面板|界面|字卡|提示框)|抽奖(?:面板|轮盘|界面)/gu) || [];
+    const hasMultiUiCard = uiRefs.length >= 2 || new Set(uiCardMentions).size >= 2;
+    if (hasPhysicalPlaque || hasMultiUiCard) {
+      longRedlines.push('拆短②实体牌匾或≥2卡带字UI');
+    }
+    const hasFineHand = DIR_LONG_FINE_HAND_RE.test(bodyNoDlg);
+    const hasThreePlusOnCam = onCamSpeakers.size >= 3 && !isHappyWanHoloCall;
+    if (hasFineHand || hasThreePlusOnCam) {
+      const details = [];
+      if (hasFineHand) details.push('精细手部小道具');
+      if (hasThreePlusOnCam) details.push(`${onCamSpeakers.size}角开口防串音`);
+      longRedlines.push(`拆短③${details.join('/')}`);
     }
     if (longRedlines.length) {
-      warnings.push(`[长段触发拆短红线] ${seg} (${dur}s) 命中 ${longRedlines.join('、')} → 建议评估拆短稳拍（精细手部/带字 UI 单拆 4–7s，刚体刺入/折断须切 3–5s 首尾帧双锁 FLF2V 缝合）`);
+      warnings.push(`[长段触发拆短红线] ${seg} (${dur}s) 命中 ${longRedlines.join('、')} → 评估单拆（实体牌匾/多卡 UI/精细手部拆 4–7s 稳镜，≥3 角开口拆 ≤2 人镜）`);
       tags.push(`[⚠️20s触红线:${longRedlines.length}项]`);
     }
   } else {
-    if (DIR_FINE_INTERACT_RE.test(bodyNoDlg) && DIR_AGGRESSIVE_CAM_RE.test(bodyNoDlg)) {
+    if (DIR_FINE_INTERACT_RE.test(bodyNoDlg) && DIR_AGGRESSIVE_CAM_RE.test(visual)) {
       warnings.push(`[精细交互非稳镜] ${seg} 含牌匾/全息大字或精细手部交互却配大幅动镜 → 建议改固定/极缓稳机位并单拆 4–7s 稳镜`);
       tags.push('[⚠️精细交互晃镜]');
     }
@@ -532,17 +609,8 @@ export function 扫描镜头导演信号({
       warnings.push(`[精细交互混塞多角口型] ${seg} 同镜混塞带字 UI/精细手部交互与 ${onCamSpeakers.size} 角交替画内开口 → 极易糊字或穿模，须将精细交互单拆 4–7s 纯稳镜`);
       tags.push('[⚠️UI/手部混多角口型]');
     }
-    const actionSectionMatch = raw.match(/【(?:时间线与动作|动作与时间线|分秒动作|画面与动作)】([\s\S]*?)(?=\n\s*【|$)/u);
-    const timeScanText = actionSectionMatch
-      ? actionSectionMatch[1]
-      : raw.replace(/【(?:声音|配音|音效|摄影机|机位|运镜|光线与风格|终止状态|画面边界|参考资产)】[\s\S]*?(?=\n\s*【|$)/gu, '\n');
-    const timeBlocks = timeScanText.match(DIR_TIME_BLOCK_RE) || [];
-    if (dur !== null && dur <= 8 && timeBlocks.length >= 4) {
-      warnings.push(`[短镜拍数过载] ${seg} (${dur}s) 动作轨塞入 ${timeBlocks.length} 个独立时间段（5–8s 短镜宜控 1–3 个核心拍，避免虎头蛇尾）`);
-      tags.push(`[⚠️短镜过载:${timeBlocks.length}拍]`);
-    }
     if (dur !== null && dur <= 6) {
-      const hitMotorGroups = DIR_GROSS_MOTOR_GROUPS.filter(([, re]) => re.test(bodyNoDlg)).map(([name]) => name);
+      const hitMotorGroups = DIR_GROSS_MOTOR_GROUPS.filter(([, re]) => re.test(visual)).map(([name]) => name);
       if (hitMotorGroups.length >= 4) {
         warnings.push(`[短镜动作拓扑过载] ${seg} (${dur}s) 单条极短镜连塞 ${hitMotorGroups.length} 类全身大位移（${hitMotorGroups.join('→')}）→ 建议按「一镜一核心动作」拆镜防肢体崩坏`);
         tags.push(`[⚠️动作过载:${hitMotorGroups.length}步]`);
@@ -571,36 +639,41 @@ export function 扫描镜头导演信号({
       }
     }
   }
-  if (isMagi || isHappyWan) {
-    const labelName = isHappyWan ? 'HappyWan' : 'Magi-2';
+  if (isHappyWan || isMagi) {
+    const labelName = isMagi ? 'Magi-2' : 'HappyWan';
     const firstLine = (raw.split('\n')[0] || '').normalize('NFKC');
-    if (isHappyWan) {
+    const expectedRes = /^(?:720p|1080p)$/iu.test(String(resolution || '').trim())
+      ? String(resolution).trim().toLowerCase()
+      : '1080p';
+    if (!isMagi) {
       const missing = [];
       if (!/^\d+(?:\.\d+)?\s*(?:s|秒钟?)(?!\s*(?:至|[-–—~]))/iu.test(firstLine)) missing.push('秒数');
       if (!/\b(?:16\s*:\s*9|9\s*:\s*16)\b/u.test(firstLine)) missing.push('画幅');
-      if (!/\b1080\s*p\b/iu.test(firstLine)) missing.push('1080p');
+      const expectedResRe = expectedRes === '720p' ? /\b720\s*p\b/iu : /\b1080\s*p\b/iu;
+      if (!expectedResRe.test(firstLine)) missing.push(expectedRes);
       if (missing.length) {
-        warnings.push('[HappyWan 首行缺项] ' + seg + ' 首行缺少' + missing.join('、') + '，请按本剧画幅核对');
+        warnings.push('[HappyWan 首行缺项] ' + seg + ' 首行缺少' + missing.join('、') + '，请按本剧画幅与生成分辨率核对');
         tags.push('[首行缺项]');
       }
     }
     if (/\b24\s*fps\b/iu.test(firstLine)) {
       warnings.push(
-        isHappyWan
-          ? `[HappyWan 无效帧率] ${seg} 首行写了 24fps（首行只写「X 秒，<16:9|9:16>，1080p。」）`
-          : `[Magi-2 无效帧率] ${seg} 首行写了 24fps（Magi-2 原生输出 25fps 由后期统一转 24fps，首行只写「X 秒，16:9，1080p。」）`,
+        isMagi
+          ? `[Magi-2 无效帧率] ${seg} 首行写了 24fps（历史 Magi-2 原生输出 25fps 由后期统一转 24fps，首行只写「X 秒，16:9，1080p。」）`
+          : `[HappyWan 无效帧率] ${seg} 首行写了 24fps（HappyWan 默认按 24fps 交付，首行只写「X 秒，<16:9|9:16>，${expectedRes}。」）`,
       );
       tags.push('[⚠️首行24fps]');
     }
     const intentionalCut = hasIntentionalInternalCut(noDlg);
-    const isLongMultiShot = isHappyWan && dur !== null && dur >= 15;
+    const isLongMultiShot = !isMagi && dur !== null && dur >= 15;
     if (!intentionalCut && !isLongMultiShot && !/no cuts|一镜到底|单一长镜头/iu.test(raw)) {
       warnings.push(`[缺防乱切尾签] ${seg} 为 ${labelName} 单空间短镜但未附 no cuts 声明 → 建议末附 One continuous camera move, no cuts. 或 Locked-off tripod shot, no cuts.`);
       tags.push('[缺no cuts]');
     }
   }
 
-  return { warnings, tags, uiRefCount: uiRefs.length, isMagi };
+  const subjectCount = onCamSpeakers.size >= 3 ? 统计画内开口轮次与说话人(visual).speakers.size : 0;
+  return { warnings, tags, uiRefCount: uiRefs.length, isMagi, subjectCount, ...actionChanges(visual) };
 }
 
 const INTERNAL_CUT_TOKEN_PATTERN =

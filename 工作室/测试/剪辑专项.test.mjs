@@ -7,6 +7,8 @@ import { execFileSync } from 'node:child_process';
 import { auditOpenFilmProjectDir, auditTimelineFilterAndSpeedHazards, 核验平台发布包 } from '../源码/OpenFilm体检.mjs';
 import { resolveMediaBinaries } from '../源码/后期/环境与锁.mjs';
 import { buildMasterAudioFilterGraph, formatAssTime, sanitizeSubtitlesForProHygiene } from '../源码/后期/剪辑精修.mjs';
+import { auditOpenFilmReleaseEvidence } from '../源码/后期/剪辑交接.mjs';
+import { SHA } from '../源码/存储.mjs';
 
 test('审片代理只核实独立文件，横竖 720p 与十进制 100MB 严格边界，不能拿音轨冒充画面', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'openfilm-proxy-'));
@@ -627,4 +629,61 @@ test('发布核验输出不能覆盖工程页面、分轨、他稿或空白文�
   await run('报告.md');
   await run('报告.md');
   assert.match(fs.readFileSync(path.join(dir,'报告.md'),'utf8'),/^# PJ315 多平台成片发布核验单/u);
+});
+
+test('终审回执单源契约：工程根 final_review.json 为唯一工作真源，误放 exports/ 报 pending 且校验归档 rootSha256', t => {
+  const projDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openfilm-root-review-'));
+  t.after(() => fs.rmSync(projDir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(projDir, 'exports'), { recursive: true });
+
+  const cleanSha = SHA('clean-mp4');
+  const subSha = SHA('sub-mp4');
+  const outputs = { cleanMaster: { sha256: cleanSha }, subMaster: { sha256: subSha } };
+  const handoff = { status: 'passed', digest: SHA('handoff-digest'), beats: [], comments: [] };
+  const baseReceipt = {
+    reviewedBy: '独立盲审员',
+    reviewedAt: '2026-12-17T20:00:00+08:00',
+    verdict: 'PASS',
+    handoffSha256: handoff.digest,
+    masters: outputs,
+    passes: { silentStory: true, isolatedAudio: true, continuousPlayback: true },
+    beats: [],
+    comments: [],
+  };
+
+  // 1) 仅放 exports/final_review.json 而缺工程根回执 -> pending 且指明唯一工作真源
+  fs.writeFileSync(path.join(projDir, 'exports', 'final_review.json'), JSON.stringify(baseReceipt), 'utf8');
+  const misplaced = auditOpenFilmReleaseEvidence({ projDir, handoff, outputs });
+  assert.equal(misplaced.status, 'pending');
+  assert.match(misplaced.errors.join('\n'), /唯一工作真源.*exports\/final_review\.json/u);
+
+  // 2) 工程根写入真源后通过，归档副本附加合法 rootSha256 可透传，损坏 rootSha256 被拦截
+  const rootBytes = Buffer.from(JSON.stringify(baseReceipt, null, 2) + '\n', 'utf8');
+  fs.writeFileSync(path.join(projDir, 'final_review.json'), rootBytes);
+  const rootOk = auditOpenFilmReleaseEvidence({ projDir, handoff, outputs });
+  assert.equal(rootOk.status, 'passed', rootOk.errors.join('\n'));
+
+  const rootSha256 = SHA(rootBytes);
+  fs.writeFileSync(
+    path.join(projDir, 'exports', 'final_review.json'),
+    JSON.stringify({ ...baseReceipt, rootSha256 }, null, 2) + '\n',
+    'utf8',
+  );
+  const archivedOk = auditOpenFilmReleaseEvidence({
+    projDir,
+    handoff,
+    outputs,
+    receiptFile: 'exports/final_review.json',
+  });
+  assert.equal(archivedOk.status, 'passed', archivedOk.errors.join('\n'));
+  assert.equal(archivedOk.review.rootSha256, rootSha256);
+
+  const badRootSha = auditOpenFilmReleaseEvidence({
+    projDir,
+    handoff,
+    outputs,
+    receipt: { ...baseReceipt, rootSha256: 'invalid-sha' },
+  });
+  assert.equal(badRootSha.status, 'blocked');
+  assert.match(badRootSha.errors.join('\n'), /rootSha256/u);
 });

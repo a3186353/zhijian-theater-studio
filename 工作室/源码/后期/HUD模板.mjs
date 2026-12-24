@@ -2193,9 +2193,9 @@ function resolveNationClass(c) {
     }
   }
   if (/北熊|熊国|俄/.test(n)) return 'nation-ru';
-  if (/星旗|鹰国|美/.test(n)) return 'nation-us';
-  if (/海东|樱国|日/.test(n)) return 'nation-jp';
-  if (/西半岛|韩/.test(n)) return 'nation-kr';
+  if (/漂亮|灯塔|星旗|鹰国|美/.test(n)) return 'nation-us';
+  if (/樱花|海东|樱国|日/.test(n)) return 'nation-jp';
+  if (/泡菜|寒国|西半岛|韩/.test(n)) return 'nation-kr';
   if (/系统|宇宙/.test(n)) return 'nation-sys';
   return 'nation-cn';
 }

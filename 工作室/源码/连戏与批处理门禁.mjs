@@ -1223,7 +1223,7 @@ export function filterStageValidImages(images, speaker, context = {}, stageAsset
 /**
  * 后期起稿规范化镜头主键提取：
  * - 完整保留多级拆镜后缀与语义段号（`EP5-S04B1` !== `EP5-S04B2`、`S15BA` !== `S15BB`、`EP5-FIGHT-24S`）；
- * - 自动剥离 `_V2` 重抽版号以及 `_6s` / `_1080p` / `_Magi2` / 中文描述尾缀，确保音画 1:1 精准配对。
+ * - 自动剥离 `_V2` 重抽版号以及 `_6s` / `_1080p` / `_HappyWan` / `_Prime` / `_Magi2` / 中文描述尾缀，确保音画 1:1 精准配对。
  */
 function normalizeEpisodeAndSepInShotToken(rawToken) {
   let token = String(rawToken ?? '').toUpperCase().replace(/[_\-]+/gu, '-');
@@ -1233,7 +1233,7 @@ function normalizeEpisodeAndSepInShotToken(rawToken) {
 }
 
 const NON_SEMANTIC_SHOT_SUFFIX_RE =
-  /^(?:v\d+|redo\d*|fix\d*|reroll[a-z0-9]*|patch\d*|take[a-z0-9]*|cand[a-z0-9]*|try\d*|alt[a-z0-9]*|bak|old|draft|test|prob\d*|topaz|upscale\d*|trim\d*|crop\d*|clean|sub|master|proxy|raw|magi\d*|seedance\d*|vidu\d*|veo\d*|flow\d*|oiioii|toonflow|1080p|720p|480p|4k|2k|\d+fps|\d+(?:\.\d+)?s|\d+x\d+)$/iu;
+  /^(?:v\d+|redo\d*|fix\d*|reroll[a-z0-9]*|patch\d*|take[a-z0-9]*|cand[a-z0-9]*|try\d*|alt[a-z0-9]*|bak|old|draft|test|prob\d*|topaz|upscale\d*|trim\d*|crop\d*|clean|sub|master|proxy|raw|happywan(?:prime)?|wan\d*(?:prime)?|prime|magi\d*|seedance\d*|vidu\d*|veo\d*|flow\d*|oiioii|toonflow|1080p|720p|480p|4k|2k|\d+fps|\d+(?:\.\d+)?s|\d+x\d+)$/iu;
 
 export function extractCanonicalShotKey(filename) {
   const base = path.basename(String(filename ?? ''), path.extname(String(filename ?? '')));

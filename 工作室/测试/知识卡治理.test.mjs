@@ -105,3 +105,14 @@ test('四类戏种引用号逐一走导演备镜单卡入口，冻结区间保�
   }
   assert.throws(() => pick(99999), /未命中知识卡/);
 });
+
+test('编剧与片头知识卡 01、38、51 及总索引统一对齐 v4 首屏 0–5 秒涉险与前 15 秒禁设定开会口径', () => {
+  const card01Text = fs.readFileSync(path.join(root, '工作室/资料来源/知识库/01_编剧与片头.md'), 'utf8');
+  const indexText = fs.readFileSync(path.join(root, '工作室/资料来源/知识库/00_index.md'), 'utf8');
+  assert.match(card01Text, /### 卡 01｜中段切入：0–5 秒事中涉险与前 15 秒禁设定开会/u);
+  assert.match(card01Text, /### 卡 51｜开篇 0–5 秒物理变局钩子五式/u);
+  assert.doesNotMatch(card01Text, /开场 8–15 秒事中截流|开篇 0–3 秒物理变局/u);
+  assert.match(indexText, /\|\s*卡 01\s*\|\s*中段切入：0–5 秒事中涉险与前 15 秒禁设定开会/u);
+  assert.match(indexText, /\|\s*卡 51\s*\|\s*开篇 0–5 秒物理变局钩子五式/u);
+  assert.doesNotMatch(indexText, /开场 8–15 秒事中截流|开篇 0–3 秒物理变局/u);
+});

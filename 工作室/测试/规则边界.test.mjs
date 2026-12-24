@@ -230,18 +230,56 @@ test('结构配置的范围、顺序、必填项和实际消费对象保持一�
   }
   assert.ok(speech.慢抒情[1] <= speech.常态[0]);
   assert.ok(increasing([speech.常态[1], speech.偏快提醒, speech.爆窗阻断]));
+  const tailGuard = config.单镜发声护尾;
+  assert.ok(tailGuard && typeof tailGuard === 'object');
+  for (const k of ['前摇秒', '闭口余量秒', '停顿标点折算秒', '画内有效语速提醒']) {
+    assert.ok(positive(tailGuard[k]), `单镜发声护尾.${k} 须为正数`);
+  }
   assert.ok(increasing([config.创作硬顶, config.目标长度上限, config.本地长度上限]));
   assert.ok(config.长镜推荐甜区[1] <= config.创作硬顶);
   assert.ok(config.短镜推荐甜区[1] <= config.创作硬顶);
-  for (const key of ['画内开口', '画外与OS', '自然停顿宽容增量', '闭口心声连写']) {
+  for (const key of ['画内开口', '画外与OS', '闭口心声连写']) {
     assert.ok(positive(config.对白气口上限[key]));
   }
+  assert.equal(Object.hasOwn(config.对白气口上限, '自然停顿宽容增量'), false, '已移除零引用死键 自然停顿宽容增量');
+  const frag = config.分集镜数与碎度;
+  assert.ok(frag && Array.isArray(frag.建议镜数区间) && frag.建议镜数区间.length === 2 && increasing(frag.建议镜数区间));
+  for (const k of ['偏碎最少镜数', '偏碎均长下限秒', '长段基准秒', '长段最低占比']) {
+    assert.ok(positive(frag[k]), `分集镜数与碎度.${k} 须为正数`);
+  }
+  const fastCut = config.快切与回位策略;
+  assert.ok(fastCut && typeof fastCut === 'object');
+  for (const k of ['成片ASL区间秒', '单镜默认生成区间秒', '精选长段打包区间秒']) {
+    assert.ok(Array.isArray(fastCut[k]) && fastCut[k].length === 2 && increasing(fastCut[k]), `快切与回位策略.${k} 须为递增区间`);
+  }
+  // 镜头功能按情境选择，通用模板不设反应和空间回位硬配额。
+  assert.equal(fastCut.连续非建立上限镜数, undefined);
+  assert.equal(fastCut.同集反应镜默认上限, undefined);
   assert.ok(positive(config.碎秒最小跨度秒));
   assert.ok(positive(config.参考音频总长上限秒));
   assert.deepEqual(new RegExp(config.碎秒表正则, 'u').exec('0–0.5s').slice(1), ['0', '0.5']);
   const terms = config.通用泄露元词表;
   assert.ok(terms.length && terms.every(s => typeof s === 'string' && s.trim()));
   assert.equal(terms.length, new Set(terms).size);
+
+  // P2-55：提示词策略.json 全部非文档说明键（顶层与嵌套对象叶子键）均须在 工作室/源码 中有实际消费引用
+  const srcRoot = fileURLToPath(new URL('../源码', import.meta.url));
+  const collectMjsText = dir => fs.readdirSync(dir, { withFileTypes: true }).flatMap(ent => {
+    const abs = path.join(dir, ent.name);
+    if (ent.isDirectory()) return collectMjsText(abs);
+    return ent.name.endsWith('.mjs') ? [fs.readFileSync(abs, 'utf8')] : [];
+  }).join('\n');
+  const allSrcCode = collectMjsText(srcRoot);
+  const docMetaKeys = new Set(['计数口径', '依据', '说明', '建议镜数区间']);
+  const collectPolicyKeys = obj => Object.entries(obj).flatMap(([k, v]) => {
+    if (docMetaKeys.has(k)) return [k];
+    if (v && typeof v === 'object' && !Array.isArray(v)) return [k, ...collectPolicyKeys(v)];
+    return [k];
+  });
+  for (const key of collectPolicyKeys(config)) {
+    if (['计数口径', '依据', '说明'].includes(key)) continue;
+    assert.ok(allSrcCode.includes(key), `提示词策略.json 配置键「${key}」未被任何 工作室/源码/*.mjs 消费（疑似死键）`);
+  }
 });
 
 test('原著对应不另起场，正文中仅口述的无声秒数提示核对且不擅扣时', () => {

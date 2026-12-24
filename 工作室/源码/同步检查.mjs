@@ -1,10 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { crc32 } from 'node:zlib';
+import { imageHeader } from './图片头.mjs';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { 文件摘要, 本地路径, 读取项目同步规则 } from './存储.mjs';
+import { 读取静帧验收记录, 匹配静帧验收, 历史静帧核验, 读取图源限制, 停用图源原因 } from './美术取用.mjs';
 import { 精确版本 } from './资产.mjs';
 import { resolveMediaTools, imageTooLarge, imageReadiness, auditKeyframeImageGenNodes, buildProjectKfCatalog } from './制作送模四视图.mjs';
 import { DEFAULT_PROMPT_POLICY, 统计提示词分段预算, 格式化分段超限明细 } from './镜头正文.mjs';
@@ -190,8 +191,6 @@ export function findFragmentRun(text) {
   return findFragmentSecondRanges(text, { consecutive: true });
 }
 
-export const DEFAULT_CLEAR_4VIEW_REGEX = /清晰四视图/u;
-
 export const DEFAULT_EPISODE_CANVAS_RE = /^(?!00(?:\s|_|\||｜|$|首屏|预览)|99(?:\s|_|\||｜|$)(?!.*(?:第\s*\d+\s*集|EP\s*\d+)))(?!.*(?:出图台|资产台|定妆|补图|关键帧|固定资产|正剧场景|四视图|审看[｜|]|母版[｜|]|预览\.json))(?:0*[1-9]\d*[A-Z]?[\s_｜|-]+|.*制作[｜|].*(?:正剧|预告|先导|番外|试播|第\s*\d+\s*集|EP\s*\d+)).*\.json$/iu;
 
 const ARCHIVED_CANVAS_STATUS_RE = /^(?:archived|published|completed|retired|已归档|已发布|已完结|已退役)$/iu;
@@ -237,7 +236,7 @@ export function isClear4ViewPath(filePath, patterns = DEFAULT_CLEAR_4VIEW_PATTER
   if (base.includes('清晰四视图') && !base.includes('送模四视图')) return true;
   // ② 合规“*_送模四视图”及拆出的四栏单图后缀不限目录名一律放行
   if (/_?送模四视图(?:[_.-][a-z0-9]+)?\.(?:png|jpe?g|webp)$/iu.test(base)) return false;
-  if (/_(?:脸部特写|正面全身|侧面全身|背面全身|face|front|side|back)(?:_面部模糊)?(?:_中性灰送模)?\.(?:png|jpe?g|webp)$/iu.test(base)) {
+  if (/_(?:脸部特写|正面全身|侧面全身|背面全身|face|front|side|back)(?:_面部模糊|_无五官(?:素面)?|_无脸(?:素面)?)?(?:_中性灰送模)?\.(?:png|jpe?g|webp)$/iu.test(base)) {
     return false;
   }
   // ③ 其余按项目 clear4ViewPatterns 匹配
@@ -1543,47 +1542,7 @@ export function mimeFromPath(p) {
 }
 
 // Verify the actual container before assigning a MIME type. Pixel/pose review stays separate.
-const PNG_IHDR = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
-export function imageHeader(bytes) {
-  if (bytes.length >= 33 && bytes.subarray(0, 16).equals(PNG_IHDR) &&
-      bytes.readUInt32BE(16) > 0 && bytes.readUInt32BE(20) > 0) {
-    let hasPixels = false;
-    for (let offset = 8; offset + 12 <= bytes.length;) {
-      const size = bytes.readUInt32BE(offset);
-      const type = bytes.toString('latin1', offset + 4, offset + 8);
-      const crcAt = offset + 8 + size;
-      if (crcAt + 4 > bytes.length) return null;
-      // 只核对影响解码的关键块，损坏的附加元数据不影响送模。
-      if (['IHDR', 'PLTE', 'IDAT', 'IEND'].includes(type)
-        && crc32(bytes.subarray(offset + 4, crcAt)) !== bytes.readUInt32BE(crcAt)) return null;
-      offset = crcAt + 4;
-      if (type === 'IDAT' && size) hasPixels = true;
-      if (type === 'IEND') return hasPixels && !size
-        ? { type: 'image/png', width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20) } : null;
-    }
-  }
-  if (bytes[0] === 0xff && bytes[1] === 0xd8) {
-    let frame = null;
-    for (let pos = 2; bytes[pos] === 0xff;) {
-      while (bytes[pos] === 0xff) pos++;
-      const marker = bytes[pos++];
-      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
-      if (pos + 2 > bytes.length) break;
-      const size = bytes.readUInt16BE(pos);
-      if (size < 2 || pos + size > bytes.length) break;
-      if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker)) {
-        if (size < 11 || size !== 8 + 3 * bytes[pos + 7]) return null;
-        frame = { type: 'image/jpeg', height: bytes.readUInt16BE(pos + 3), width: bytes.readUInt16BE(pos + 5) };
-      }
-      if (marker === 0xda && (size < 8 || size !== 6 + 2 * bytes[pos + 2])) return null;
-      pos += size;
-      if (marker === 0xda) {
-        return frame?.width && frame.height && bytes.indexOf(Buffer.from([0xff, 0xd9]), pos) > pos ? frame : null;
-      }
-    }
-  }
-  return null;
-}
+export { imageHeader };
 
 function submissionImagePath(dir, ref) {
   return 本地路径(dir, path.isAbsolute(ref) ? path.relative(dir, ref) : ref);
@@ -2460,6 +2419,7 @@ export async function 同步检查(ctx, options = {}) {
       }
       kfCatalog ??= buildProjectKfCatalog(ctx.dir);
       const rep = auditKeyframeImageGenNodes({
+        ctx, sourceAbs: path.join(toonsDir, ent.name),
         projectDir: ctx.dir,
         canvasObj,
         catalog: kfCatalog,
@@ -2537,6 +2497,61 @@ export async function 同步检查(ctx, options = {}) {
     syncReport,
     syncPolicy: effectiveSyncPolicy,
   });
+
+  // 4b. 静帧独立审图回执联动：除已有正式签发成片证明可沿用的历史静帧外，所有新图/换图须经独立复审通过（合法结构、无冲突、带审图人与依据）方可进入视频生成；任何明确退回或冲突图一律阻断
+  {
+    const stillReviews = 读取静帧验收记录(ctx.dir);
+    const { limits, configErrors } = 读取图源限制(ctx.dir);
+    for (const error of configErrors) errors.push('[静帧验收阻断] ' + error);
+    if (stillReviews.error) {
+      errors.push(`[静帧验收阻断] ${stillReviews.error}`);
+    } else {
+      let historical;
+      const resolveRefSha = ref => {
+        const direct = String(ref.sha256 || '').trim().toLowerCase();
+        if (/^[a-f0-9]{64}$/u.test(direct)) return direct;
+        // 由冻结 MEDIA 绑定的相对文件也必须核审，路径与采用镜头实物核验一致。
+        try { return 文件摘要(本地路径(toonsDir, ref.rel)).sha256; }
+        catch { return null; }
+      };
+      for (const shot of adoptedManifests.allShots) {
+        const seg = shot?.seg || shot?.镜号 || 'SHOT';
+        for (const ref of shot?.refs || []) {
+          if (ref.mediaType !== 'image') continue;
+          const sha = resolveRefSha(ref);
+          const name = ref?.rel || (sha ? sha.slice(0, 12) : '未命名图片');
+          if (!sha) {
+            errors.push(`[静帧验收阻断] ${seg} 引用图片「${name}」无法核对 SHA-256 摘要，禁止送视频生成。`);
+            continue;
+          }
+          const episode = shot.epNum ?? shot.ep;
+          const stop = 停用图源原因(stillReviews, limits, sha, episode);
+          if (stop) {
+            errors.push('[静帧验收阻断] ' + seg + ' 引用图片「' + name + '」' + stop);
+            continue;
+          }
+          const rec = 匹配静帧验收(stillReviews, sha, { episode, seg, role: ref.role, isKeyFrame: ref.isKeyFrame });
+          if (rec) {
+            if (rec.scopeError) {
+              errors.push('[静帧验收阻断] ' + seg + ' 引用图片「' + name + '」' + rec.scopeError);
+            } else if (rec.conflict) {
+              errors.push(`[静帧验收阻断] ${seg} 引用图片「${name}」在 静帧验收记录.json 中存在冲突结论（${rec.conflictDetail}），核清前禁止送视频生成。`);
+            } else if (rec.rejected) {
+              errors.push(`[静帧验收阻断] ${seg} 引用了独立审图已退回的图片「${name}」（${rec.note || '见静帧验收记录.json'}），请返修复审后再送视频生成。`);
+            } else if (rec.approved && !rec.validApproved) {
+              errors.push(`[静帧验收阻断] ${seg} 引用图片「${name}」的通过记录缺少审图人或审图依据/意见，补齐前禁止送视频生成。`);
+            } else if (!rec.validApproved) {
+              errors.push(`[静帧验收阻断] ${seg} 引用图片「${name}」当前状态为待审，须完成独立复审通过后再送视频生成。`);
+            }
+          } else {
+            historical ??= 历史静帧核验(ctx, { offline: Boolean(options.offline), ffprobe: resolveMediaTools().ffprobe, warnings });
+            if (historical(shot, sha)) continue;
+            errors.push(`[静帧验收阻断] ${seg} 引用了未经独立复审的新静帧「${name}」（摘要 ${sha.slice(0, 12)}），新图或换图须独立复审通过并登记至 生产过程/制作准备/静帧验收记录.json 后方可付费生成。`);
+          }
+        }
+      }
+    }
+  }
 
   const allErrors = [...errors, ...syncReport.错误, ...adoptedShotCheck.errors];
   const allWarnings = [...new Set([...warnings, ...(syncReport.warnings || syncReport.警告 || [])])];

@@ -40,6 +40,7 @@ export function getDefaultGpuLockPath() {
   return path.join(REPO_ROOT, '工作室', '缓存', '临时文件', '.gpu-render.lock');
 }
 
+export const DEFAULT_OPENFILM_PKG_SPEC = 'openfilm@0.5.5';
 const DEFAULT_RUNTIME_FFMPEG_DIR = process.env.OPENFILM_FFMPEG_DIR || 'D:\\openfilm\\resources\\runtime\\ffmpeg';
 const DEFAULT_TOPAZ_FFMPEG = process.env.TOPAZ_FFMPEG || 'C:\\Program Files\\Topaz Labs LLC\\Topaz Video AI BETA\\ffmpeg.exe';
 const DEFAULT_TOPAZ_MODELS_DIR = process.env.TOPAZ_MODELS_DIR || 'C:\\ProgramData\\Topaz Labs LLC\\Topaz Video AI BETA\\models';
@@ -49,11 +50,13 @@ const DEFAULT_TOPAZ_MODELS_DIR = process.env.TOPAZ_MODELS_DIR || 'C:\\ProgramDat
  * @param {object} [overrides]
  */
 export function resolveMediaBinaries(overrides = {}) {
-  const runtimeDir = overrides.runtimeDir ?? DEFAULT_RUNTIME_FFMPEG_DIR;
-  const runtimeFfmpeg = path.join(runtimeDir, 'ffmpeg.exe');
-  const runtimeFfprobe = path.join(runtimeDir, 'ffprobe.exe');
-  const ffmpeg = overrides.ffmpeg ?? (fs.existsSync(runtimeFfmpeg) ? runtimeFfmpeg : 'ffmpeg');
-  const ffprobe = overrides.ffprobe ?? (fs.existsSync(runtimeFfprobe) ? runtimeFfprobe : 'ffprobe');
+  const runtimeDir = overrides.runtimeDir ?? (process.env.OPENFILM_FFMPEG_DIR || DEFAULT_RUNTIME_FFMPEG_DIR);
+  const envFfmpeg = process.env.FFMPEG_PATH && fs.existsSync(process.env.FFMPEG_PATH) ? process.env.FFMPEG_PATH : null;
+  const envFfprobe = process.env.FFPROBE_PATH && fs.existsSync(process.env.FFPROBE_PATH) ? process.env.FFPROBE_PATH : null;
+  const runtimeFfmpeg = path.join(runtimeDir, process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg');
+  const runtimeFfprobe = path.join(runtimeDir, process.platform === 'win32' ? 'ffprobe.exe' : 'ffprobe');
+  const ffmpeg = overrides.ffmpeg ?? envFfmpeg ?? (fs.existsSync(runtimeFfmpeg) ? runtimeFfmpeg : 'ffmpeg');
+  const ffprobe = overrides.ffprobe ?? envFfprobe ?? (fs.existsSync(runtimeFfprobe) ? runtimeFfprobe : 'ffprobe');
   const topazFfmpeg = overrides.topazFfmpeg ?? (fs.existsSync(DEFAULT_TOPAZ_FFMPEG) ? DEFAULT_TOPAZ_FFMPEG : null);
   const topazModelsDir = overrides.topazModelsDir ?? DEFAULT_TOPAZ_MODELS_DIR;
   const pathSep = process.platform === 'win32' ? ';' : ':';
@@ -61,7 +64,7 @@ export function resolveMediaBinaries(overrides = {}) {
     ? `${runtimeDir}${pathSep}${process.env.PATH || ''}`
     : (process.env.PATH || '');
 
-  const openfilmPkgSpec = overrides.openfilmPkgSpec || process.env.OPENFILM_PKG_SPEC || 'openfilm@0.5.5';
+  const openfilmPkgSpec = overrides.openfilmPkgSpec || process.env.OPENFILM_PKG_SPEC || DEFAULT_OPENFILM_PKG_SPEC;
   const nodeDir = path.dirname(process.execPath);
   const npxCliJs = path.join(nodeDir, 'node_modules', 'npm', 'bin', 'npx-cli.js');
   const hasDirectNpxCli = process.platform === 'win32' && fs.existsSync(npxCliJs);

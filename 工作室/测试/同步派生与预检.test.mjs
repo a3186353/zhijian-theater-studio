@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { crc32, deflateSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import {
   buildSafeNodeUpdate,
@@ -41,7 +42,7 @@ import { canonicalCanvasHash, checkToonflowWriteGuard, guardToonflowMcpWrite } f
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const BASE = os.tmpdir();
-import { DEFAULT_EPISODE_FILES, loadProjectOiioiiDefaults, resolveEpisodeFiles, resolveSourceOutput, runOiioii, 派生采用分集产物, routeVideoShotPlatform, describeEffectiveEpisodeRouting } from '../源码/分集派生与核验.mjs';
+import { DEFAULT_EPISODE_FILES, loadProjectOiioiiDefaults, resolveEpisodeFiles, resolveEpisodeShotVideoRoute, resolveSourceOutput, runOiioii, 派生采用分集产物, routeVideoShotPlatform, describeEffectiveEpisodeRouting } from '../源码/分集派生与核验.mjs';
 import { 同步检查, checkHandoffSheets, LEAKED_META_WORDS, MAX_REF_AUDIO_SECONDS, pickOiioiiChecklistMarkdowns, validatePromptLength } from '../源码/同步检查.mjs';
 import { DEFAULT_PROMPT_POLICY } from '../源码/镜头正文.mjs';
 import { auditStoryboardDirecting } from '../源码/导演体检.mjs';
@@ -92,6 +93,10 @@ function buildTempFixtureProject(prefix = '.同步测试-') {
   assert.equal(initRes.status, 0, initRes.stderr);
 
   const projectDir = path.join(temp, '项目', projectId);
+  const syncRulePath = path.join(projectDir, '配置', '同步规则.json');
+  const syncRuleObj = JSON.parse(fs.readFileSync(syncRulePath, 'utf8'));
+  syncRuleObj.oiioiiPrimaryModel = 'magi-2';
+  fs.writeFileSync(syncRulePath, JSON.stringify(syncRuleObj, null, 2) + '\n', 'utf8');
   const toonsDir = path.join(projectDir, '生产过程', '制作准备', '2026-11-21_Toonflow整理副本');
   const entryDir = path.join(toonsDir, 'OiiOii短段手点入口');
   fs.mkdirSync(path.join(toonsDir, 'refs'), { recursive: true });
@@ -99,6 +104,9 @@ function buildTempFixtureProject(prefix = '.同步测试-') {
 
   fs.writeFileSync(path.join(toonsDir, 'refs', 'scene.png'), PNG_300X300);
   fs.writeFileSync(path.join(toonsDir, 'refs', 'voice.wav'), makeWav(2.5));
+  fs.writeFileSync(path.join(projectDir, '生产过程', '制作准备', '静帧验收记录.json'), JSON.stringify({
+    records: [{ sha256: 文件摘要(path.join(toonsDir, 'refs', 'scene.png')).sha256, status: 'approved', reviewer: 'fixture-review', note: '测试静态参考图已核' }],
+  }), 'utf8');
 
   const shortPromptRaw = '雪夜独行 {{ref 1}}，低语 {{ref 2}}。';
   const longPromptRaw = '长段雪林 {{ref 1}}，闭口内心声 {{ref 2}}。';
@@ -816,7 +824,7 @@ test('双端互斥去重与分端时长/分辨率门禁（OiiOii 仅限 <20s、T
       path.join(siblingDir, 'oiioii_drafts_result.json'),
       JSON.stringify({ mapping: [{ seg: 'EP7-LONG', client_id: 'c7', duration: 22, status: 'empty', targetChannel: 'oiioii' }] }),
     );
-    const siblingFail = verifyAllSync({ toonsDir, offline: true });
+    const siblingFail = verifyAllSync({ toonsDir, offline: true, syncPolicy: { oiioiiPrimaryModel: 'magi-2' } });
     assert.equal(siblingFail.允许手点, false);
     assert.match(siblingFail.错误.join('\n'), /OiiOii_extra\/EP7-LONG:.*>= 20s/);
     fs.rmSync(siblingDir, { recursive: true, force: true });
@@ -1775,6 +1783,9 @@ test('阶段资产版本锁 stageAssetRules、无头人台拦截、OiiOii 漂移
   const refPng = path.join(wsDir, '03_资产', 'hero_ref.png');
   fs.mkdirSync(path.dirname(refPng), { recursive: true });
   fs.writeFileSync(refPng, PNG_300X300);
+  fs.writeFileSync(path.join(projDir, '生产过程', '制作准备', '静帧验收记录.json'), JSON.stringify({
+    records: [{ sha256: 文件摘要(refPng).sha256, status: 'approved', reviewer: 'fixture-review', note: '测试静态参考图已核' }],
+  }), 'utf8');
   const ep1ScriptRel = '制作资料/剧本/第1集/EP01_剧本.md';
   fs.mkdirSync(path.join(projDir, '制作资料', '剧本', '第1集'), { recursive: true });
   fs.writeFileSync(path.join(projDir, ep1ScriptRel), '# 第 1 集《冰缝突变》\n## 场 1｜雪原 · 日\n主角跃过冰缝裂口。\n', 'utf8');
@@ -2043,4 +2054,325 @@ test('Toonflow 写前协议核对声明总数、画布身份与跨页修订号',
   ]) {
     assert.equal((await run({ ...valid, ...change })).允许写入, false);
   }
+});
+
+test('默认无配置直走 HappyWan 2–45s、派生 composition 显式记录 expectedModel 且缺失 OIIOII_CLI_JS 输出可读提示', (t) => {
+  const tmp = fs.mkdtempSync(path.join(BASE, '.hw-default-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  // 1) P1-22 / P1-23：空配置默认走 HappyWan 2–45s 1080p，仅显式 oiioiiPrimaryModel:'magi-2' 走旧 <20s 分支
+  const r28 = resolveEpisodeShotVideoRoute({ duration: 28, prompt: '28 秒，16:9，1080p。常规同景推进。' }, {});
+  assert.equal(r28.platform, 'oiioii');
+  assert.equal(r28.model, 'happywan');
+  assert.equal(r28.modelId, 90);
+  assert.equal(r28.resolution, '1080p');
+  assert.match(describeEffectiveEpisodeRouting({}), /HappyWan.*2–45s/u);
+  assert.doesNotMatch(describeEffectiveEpisodeRouting({}), /默认走 OiiOii Magi-2/u);
+
+  const legacy12 = resolveEpisodeShotVideoRoute({ duration: 12, prompt: '12 秒，16:9，1080p。旧批补镜。' }, { oiioiiPrimaryModel: 'magi-2' });
+  assert.equal(legacy12.platform, 'oiioii');
+  assert.equal(legacy12.model, 'magi-2');
+  assert.match(describeEffectiveEpisodeRouting({ oiioiiPrimaryModel: 'magi-2' }), /历史 legacy 模式/u);
+
+  // 2) P2-20 / P2-23：默认项目 collectCompositionPlan 与 派生采用分集产物 显式写入 expectedModel / expected_model（不回退 magi-2）
+  const { 项目目录: projDir } = 初始化(tmp, { 项目: 'PJHWDEF', 名称: '默认HappyWan派生' });
+  const toonsDir = path.join(projDir, '生产过程', '制作准备', 'Toonflow工作区');
+  fs.mkdirSync(path.join(toonsDir, 'refs'), { recursive: true });
+  fs.writeFileSync(path.join(toonsDir, 'refs', 'a.png'), PNG_300X300);
+  fs.writeFileSync(path.join(toonsDir, 'c1.json'), JSON.stringify({
+    nodes: [
+      { id: 'i1', type: 'remote-imageNode', data: { outputs: { image: { value: { url: 'refs/a.png' } } } } },
+      { id: 'v1', type: 'remote-videoGenerationNode', data: { label: 'EP01-S01｜默认测试', duration: 10, resolution: '1080p', prompt: '{{ref 1}}' } },
+    ],
+    edges: [{ id: 'e1', source: 'i1', sourceHandle: 'image', target: 'v1', targetHandle: 'in' }],
+  }), 'utf8');
+  const plan = collectCompositionPlan({
+    toonsDir,
+    files: [{ ep: 'ep1', title: 'EP1', file: 'c1.json' }],
+    cache: { 'refs/a.png': 'hogi://image/a.png' },
+    dryRun: true,
+  });
+  assert.equal(plan.nodes[0].generation_config.mcp_method_name, 'generate_video_wan');
+  assert.equal(plan.nodes[0].generation_config.model_version, '4.0');
+  assert.equal(plan.nodes[0].expected_model, 'happywan');
+
+  const derivedOut = 运行项目(tmp, 'PJHWDEF', true, ctx => {
+    const { 资产编号: aid } = 登记(ctx, { 类型: 'EP', 标题: '第1集' }, 'hw-def-ep1');
+    保存(ctx, {
+      资产编号: aid,
+      版本号: '1.0.0',
+      资产正文对象: {
+        project_id: 'PJHWDEF', asset_id: aid, version: '1.0.0', type: 'EP', refs: [],
+        data: {
+          episode: 'EP01', canvas_file: 'EP01.json', oiioii_dir: 'OiiOii_EP01',
+          shots: [{ seg: 'EP01-S01', title: '长段推进', duration: 22, prompt: '22 秒，9:16，1080p。参考 @图片1 推进。', refs: [{ mediaType: 'image', rel: 'refs/a.png' }] }],
+        },
+      },
+    });
+    采用版本(ctx, { 资产编号: aid, 版本号: '1.0.0', 依据: '测试' });
+    return 派生采用分集产物(ctx, { 资产: aid });
+  });
+  const compJson = JSON.parse(fs.readFileSync(path.join(projDir, derivedOut.OiiOii清单目录, 'oiioii_composition.json'), 'utf8'));
+  assert.equal(compJson.expectedModel, 'happywan');
+  assert.equal(compJson.nodes[0].expected_model, 'happywan');
+
+  // 3) P2-08：OiiOii CLI 路径缺失时立即输出 OIIOII_CLI_JS 设置指引
+  assert.throws(
+    () => runOiioii(['points', 'balance', '--json'], { cliJs: path.join(tmp, 'missing-oiioii-cli.js'), maxTries: 1 }),
+    /OIIOII_CLI_JS/u,
+  );
+});
+
+test('sync --check 静帧独立复审硬门禁：拦截未审新图、换图重采、缺项回执、顶层数组、损坏JSON与冲突结论，豁免已签发历史定稿图', async (t) => {
+  const makeTestPng = (w, h, fillByte = 0) => {
+    const chunk = (tag, bytes) => {
+      const out = Buffer.alloc(bytes.length + 12);
+      out.writeUInt32BE(bytes.length);
+      out.write(tag, 4);
+      bytes.copy(out, 8);
+      out.writeUInt32BE(crc32(out.subarray(4, -4)), out.length - 4);
+      return out;
+    };
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(w);
+    ihdr.writeUInt32BE(h, 4);
+    ihdr[8] = 8;
+    ihdr[9] = 2;
+    const stride = w * 3 + 1;
+    const pixels = Buffer.alloc(stride * h, fillByte);
+    for (let y = 0; y < h; y++) pixels[y * stride] = 0;
+    return Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), chunk('IHDR', ihdr), chunk('IDAT', deflateSync(pixels)), chunk('IEND', Buffer.alloc(0))]);
+  };
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sync-still-review-'));
+  t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+
+  const initRes = 初始化(tmpRoot, { 项目: 'PJSTILL', 名称: '静帧复审门禁剧' });
+  const projDir = initRes.项目目录;
+  fs.writeFileSync(path.join(projDir, '配置', '同步规则.json'), JSON.stringify({ aspectRatio: '16:9', enableOiiOii: false }, null, 2), 'utf8');
+
+  const scriptRel = '制作资料/剧本/第1集/EP01_剧本.md';
+  fs.mkdirSync(path.join(projDir, '制作资料', '剧本', '第1集'), { recursive: true });
+  fs.writeFileSync(path.join(projDir, scriptRel), [
+    '# 第 1 集《冰裂截击》',
+    '## 场 1｜冰裂前哨 · 夜',
+    '**苏璃〔开口〕**　三秒后引爆气密栓！',
+  ].join('\n'), 'utf8');
+  const scriptSha = 文件摘要(path.join(projDir, scriptRel)).sha256;
+
+  const wsDir = path.join(projDir, '生产过程', '制作准备', 'Toonflow工作区');
+  const voiceAbs = path.join(wsDir, '04_声音', 'v_main.wav');
+  const img1Rel = '03_资产/KF_E01_S01_v1.png';
+  const img2Rel = '03_资产/KF_E01_S01_v2.png';
+  const img1Abs = path.join(wsDir, img1Rel);
+  const img2Abs = path.join(wsDir, img2Rel);
+  fs.mkdirSync(path.dirname(voiceAbs), { recursive: true });
+  fs.mkdirSync(path.dirname(img1Abs), { recursive: true });
+  fs.writeFileSync(voiceAbs, makeWav(2.0));
+  fs.writeFileSync(img1Abs, makeTestPng(640, 360, 12));
+  fs.writeFileSync(img2Abs, makeTestPng(640, 360, 180));
+  const img1Sha = 文件摘要(img1Abs).sha256;
+  const img2Sha = 文件摘要(img2Abs).sha256;
+  assert.notEqual(img1Sha, img2Sha);
+
+  const reviewFile = path.join(projDir, '生产过程', '制作准备', '静帧验收记录.json');
+  let epAssetId = '';
+  let derivedCanvasRel = '';
+
+  const saveAdoptDerive = (version, baseVersion, imgRel, imgSha, withMemCanvas = false, mediaType = 'image') => {
+    运行项目(tmpRoot, 'PJSTILL', true, ctx => {
+      if (!epAssetId) epAssetId = 登记(ctx, { 类型: 'EP', 标题: '第1集', 原因: '初始化EP01' }, 'idem-still-ep01').资产编号;
+      保存(ctx, {
+        资产编号: epAssetId,
+        版本号: version,
+        资产正文对象: {
+          project_id: 'PJSTILL', asset_id: epAssetId, version, type: 'EP', refs: [],
+          data: {
+            episode: 'EP01', script_file: scriptRel, script_sha256: scriptSha,
+            shots: [{
+              seg: 'EP01-S01', duration: 22, ratio: '16:9', platform: 'toonflow', resolution: '720p',
+              refs: [
+                { mediaType, rel: imgRel, sha256: imgSha },
+                { mediaType: 'audio', rel: '04_声音/v_main.wav' },
+              ],
+              prompt: '22 秒，16:9，720p。0-22s：按 {{ref 1}} 首帧固定中景，苏璃扣紧引信 {{ref 2}}[画内开口]：“三秒后引爆气密栓！”',
+            }],
+          },
+        },
+      });
+      采用版本(ctx, { 资产编号: epAssetId, 版本号: version, ...(baseVersion ? { 基于版本: baseVersion } : {}), 依据: '测试采用' });
+      const opts = { 资产: epAssetId, 纯Toonflow: true };
+      if (withMemCanvas && derivedCanvasRel) {
+        const memRel = path.isAbsolute(derivedCanvasRel) ? path.relative(projDir, derivedCanvasRel).replace(/\\/g, '/') : derivedCanvasRel;
+        fs.copyFileSync(path.join(projDir, memRel), path.join(projDir, '独立回读.json'));
+        opts.内存画布 = '独立回读.json';
+      }
+      const d = 派生采用分集产物(ctx, opts);
+      derivedCanvasRel = d.派生画布 || d.画布文件;
+    });
+  };
+  const runOnlineCheck = () => 运行项目(tmpRoot, 'PJSTILL', false, ctx => 同步检查(ctx, { offline: false }));
+
+  // 1) 新项目从未建静帧验收记录 -> 必须阻断
+  saveAdoptDerive('1.0.0', null, img1Rel, img1Sha, false, 'image/png');
+  const r1 = await runOnlineCheck();
+  assert.equal(r1.允许付费手点, false);
+  assert.equal(r1.状态, 'blocked');
+  assert.match(r1.错误.join('\n'), /未经独立复审/u);
+
+  // 2) 只写 sha256 和 approved，无审图人或依据 -> 必须阻断
+  fs.writeFileSync(reviewFile, JSON.stringify({ records: [{ sha256: img1Sha, status: 'approved' }] }), 'utf8');
+  const r2 = await runOnlineCheck();
+  assert.equal(r2.允许付费手点, false);
+  assert.match(r2.错误.join('\n'), /缺少审图人或审图依据/u);
+
+  // 3) 顶层直接放数组（未包在 records/记录 中） -> 必须阻断
+  fs.writeFileSync(reviewFile, JSON.stringify([{ sha256: img1Sha, status: 'rejected' }]), 'utf8');
+  const r3 = await runOnlineCheck();
+  assert.equal(r3.允许付费手点, false);
+  assert.match(r3.错误.join('\n'), /结构无效/u);
+
+  // 4) 损坏 JSON -> 必须阻断
+  fs.writeFileSync(reviewFile, '{broken', 'utf8');
+  const r4 = await runOnlineCheck();
+  assert.equal(r4.允许付费手点, false);
+  assert.match(r4.错误.join('\n'), /解析失败/u);
+
+  // 5) 同摘要先列 12-22 退回、再列 12-21 通过 -> 冲突必须阻断
+  fs.writeFileSync(reviewFile, JSON.stringify({
+    records: [
+      { sha256: img1Sha, status: 'rejected', reviewer: '审图A', note: '穿帮', reviewedAt: '2026-12-22T08:00:00Z' },
+      { sha256: img1Sha, status: 'approved', reviewer: '审图B', note: '无问题', reviewedAt: '2026-12-21T08:00:00Z' },
+    ],
+  }), 'utf8');
+  const r5 = await runOnlineCheck();
+  assert.equal(r5.允许付费手点, false);
+  assert.match(r5.错误.join('\n'), /冲突结论/u);
+
+  // 6) 当前摘要明确退回 -> 必须阻断
+  fs.writeFileSync(reviewFile, JSON.stringify({
+    records: [{ sha256: img1Sha, status: 'rejected', reviewer: '独立审图', note: '手部穿帮' }],
+  }), 'utf8');
+  const r6 = await runOnlineCheck();
+  assert.equal(r6.允许付费手点, false);
+  assert.match(r6.错误.join('\n'), /独立审图已退回.*手部穿帮/u);
+
+  const pass = { sha256: img1Sha, status: 'approved', reviewer: '审图A', evidence: '核对手部接触点' };
+  for (const extra of [{ 结论: '退回' }, { reviewer: false }, { evidence: {} }, { reviewer: {} }, { evidence: false },
+    { 审图者: '审图B' }, { status: ['approved'] }]) {
+    fs.writeFileSync(reviewFile, JSON.stringify({ records: [{ ...pass, ...extra }] }));
+    const res = await runOnlineCheck();
+    assert.equal(res.允许付费手点, false, JSON.stringify(extra));
+    assert.match(res.错误.join(), /静帧验收阻断/u);
+  }
+  const missing = { sha256: img1Sha, status: 'approved' };
+  for (const records of [[pass, missing], [missing, pass], [
+    { sha256: img1Sha, status: 'pending', reviewedAt: '2026-11-02' }, { ...pass, reviewedAt: '2026-11-01' },
+  ]]) {
+    fs.writeFileSync(reviewFile, JSON.stringify({ records }));
+    assert.equal((await runOnlineCheck()).允许付费手点, false);
+  }
+  fs.writeFileSync(reviewFile, JSON.stringify({ records: [
+    { sha256: img1Sha, status: 'pending' }, { ...pass, 结论: '通过' },
+  ] }));
+  assert.equal((await runOnlineCheck()).允许付费手点, true);
+  // 7) 当前摘要有完整通过回执 -> 放行
+  fs.writeFileSync(reviewFile, JSON.stringify({
+    records: [{ sha256: img1Sha, status: 'approved', reviewer: '独立审图', note: '1:1 实看无穿帮' }],
+  }), 'utf8');
+  const r7 = await runOnlineCheck();
+  assert.equal(r7.允许付费手点, true);
+  assert.equal(r7.送生成交接结论, 'ready_for_paid_generation');
+
+  // 8) 通过后换图并重新采用 1.1.0、派生，保留 1.0.0 旧回执 -> 新摘要必须阻断
+  saveAdoptDerive('1.1.0', '1.0.0', img2Rel, img2Sha, true, 'IMAGE');
+  const { 读取美术取用 } = await import('../源码/美术取用.mjs');
+  运行项目(tmpRoot, 'PJSTILL', false, ctx => {
+    const history = 读取美术取用(ctx, 2, []);
+    assert.deepEqual(history.list.上集末镜.参考.map(r => r.sha256), [img2Sha]);
+    assert.deepEqual(history.classify(img2Sha, img2Rel).历史采用, [epAssetId + '@1.1.0']);
+  });
+  const r8 = await runOnlineCheck();
+  assert.equal(r8.允许付费手点, false);
+  assert.match(r8.错误.join('\n'), /未经独立复审/u);
+
+  // 9) 已有正式签发证据（signed_for_release REPORT 绑定 EP 1.2.0 含 img1）的历史静帧可免补录验收文件，但改版 1.3.0 换新图 img2 仍必拦
+  saveAdoptDerive('1.2.0', '1.1.0', img1Rel, img1Sha, true);
+  fs.rmSync(reviewFile);
+  const signoffRel = '交付/EP01_发布签发单.json';
+  fs.mkdirSync(path.join(projDir, '交付'), { recursive: true });
+  const { resolveMediaTools } = await import('../源码/制作送模四视图.mjs');
+  const mp4 = '交付/EP01_测试片.mp4';
+  const clip = spawnSync(resolveMediaTools().ffmpeg, ['-v', 'error', '-f', 'lavfi', '-i', 'color=black:s=64x64:r=2',
+    '-t', '1', '-c:v', 'mpeg4', path.join(projDir, mp4)], { windowsHide: true });
+  assert.equal(clip.status, 0, clip.stderr?.toString());
+  const video = { file: mp4, sha256: 文件摘要(path.join(projDir, mp4)).sha256 };
+  const valid = { episode: 1, signedAt: new Date().toISOString(), signedBy: '测试签发人', files: [video] };
+  const signoff = path.join(projDir, signoffRel);
+  const policyFile = path.join(projDir, '配置/美术取用.json');
+  const owner = epAssetId + '@1.2.0';
+  const digest = 运行项目(tmpRoot, 'PJSTILL', false, ctx => 精确版本(ctx, epAssetId, '1.2.0').清单SHA256);
+  function legacy(fields) {
+    fs.writeFileSync(policyFile, JSON.stringify({ 历史留档: { [owner]: { 集号: 1, 清单SHA256: digest, ...fields } } }));
+  }
+  // 免签旧分镜只能只读比对，不能代替签发；任意同名文件也不能授权。
+  fs.writeFileSync(signoff, JSON.stringify(valid));
+  assert.equal((await runOnlineCheck()).允许付费手点, false);
+  legacy({ 仅离线: true });
+  const checkOffline = () => 运行项目(tmpRoot, 'PJSTILL', false, ctx => 同步检查(ctx, { offline: true }));
+  assert.equal((await checkOffline()).状态, 'checked');
+  assert.equal((await runOnlineCheck()).允许付费手点, false);
+  legacy({ 仅离线: true, 清单SHA256: img2Sha });
+  assert.equal((await checkOffline()).状态, 'blocked');
+  legacy({ 签发单SHA256: 文件摘要(signoff).sha256 });
+  assert.equal((await runOnlineCheck()).允许付费手点, true);
+  fs.writeFileSync(signoff, JSON.stringify({ ...valid, episode: 2 }));
+  legacy({ 签发单SHA256: 文件摘要(signoff).sha256 });
+  assert.equal((await runOnlineCheck()).允许付费手点, false);
+
+  let repId, last;
+  const subtitle = '交付/EP01_测试字幕.vtt';
+  fs.writeFileSync(path.join(projDir, subtitle), 'WEBVTT\n\n');
+  const archive = [video, { file: subtitle, sha256: 文件摘要(path.join(projDir, subtitle)).sha256 }];
+  const adoptReport = (version, doc) => {
+    fs.writeFileSync(signoff, JSON.stringify(doc));
+    const signoffSha256 = 文件摘要(signoff).sha256;
+    运行项目(tmpRoot, 'PJSTILL', true, ctx => {
+      repId ??= 登记(ctx, { 类型: 'REPORT', 标题: '第1集定稿签发' }, 'idem-rep-01').资产编号;
+      保存(ctx, { 资产编号: repId, 版本号: version, 资产正文对象: {
+        project_id: 'PJSTILL', asset_id: repId, version, type: 'REPORT',
+        refs: [{ asset_id: epAssetId, version: '1.2.0', role: '签发对应分镜' }],
+        data: { episode: 1, release: { status: 'signed_for_release', signoff: signoffRel, signoffSha256, files: archive } },
+      } });
+      采用版本(ctx, { 资产编号: repId, 版本号: version, ...(last ? { 基于版本: last } : {}), 依据: '临时项目验证' });
+    });
+    last = version;
+  };
+  for (const [i, patch] of [{ files: [] }, { episode: undefined }, { episode: 2 },
+    { episode: [1] }, { project_id: 'PJOTHER' }, { signedBy: '' }, { signedAt: '2000-01-01' },
+    { files: [video, { ...video, file: '交付/缺片.mp4' }] }, { files: [{ ...video, sha256: img1Sha }] }].entries()) {
+    adoptReport('1.0.' + i, { ...valid, ...patch });
+    assert.equal((await runOnlineCheck()).允许付费手点, false, JSON.stringify(patch));
+  }
+  // 有 REPORT 不能在其摘要失效后退回旧制。
+  fs.writeFileSync(signoff, JSON.stringify(valid));
+  legacy({ 签发单SHA256: 文件摘要(signoff).sha256 });
+  assert.equal((await runOnlineCheck()).允许付费手点, false);
+  adoptReport('1.1.0', valid);
+  const r9a = await runOnlineCheck();
+  assert.equal(r9a.允许付费手点, true, r9a.错误.join());
+  fs.writeFileSync(path.join(projDir, subtitle), '字幕发生漂移');
+  assert.equal((await runOnlineCheck()).允许付费手点, false);
+  fs.writeFileSync(path.join(projDir, subtitle), 'WEBVTT\n\n');
+  fs.writeFileSync(reviewFile, JSON.stringify({ records: [{ ...pass, status: 'rejected' }] }));
+  assert.equal((await runOnlineCheck()).允许付费手点, false);
+  fs.rmSync(reviewFile);
+  // 随后改版 1.3.0 塞入未经复审的新图 img2 -> 即使存在旧签发 REPORT，新图仍必须阻断
+  saveAdoptDerive('1.3.0', '1.2.0', img2Rel, img2Sha, true);
+  const r9b = await runOnlineCheck();
+  assert.equal(r9b.允许付费手点, false);
+  assert.match(r9b.错误.join('\n'), /未经独立复审/u);
+  saveAdoptDerive('1.4.0', '1.3.0', img1Rel, img1Sha, true);
+  assert.equal((await runOnlineCheck()).允许付费手点, false, '旧签发不能豁免新版对同图的新取用');
+  assert.throws(() => saveAdoptDerive('1.5.0', '1.4.0', img1Rel, img1Sha, true, 'video'), /媒体类型/);
 });

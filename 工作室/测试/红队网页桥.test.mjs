@@ -29,7 +29,8 @@ const CLI_SCRIPT = path.join(BRIDGE_DIR, '控制与调用.mjs');
 
 test('盲审档位：显式弱档、已淘汰型号或无法择强时不发送正文', async () => {
   for (const option of [{modelMode:'hydrogen'}, {modelMode:'flash'}, {modelMode:'flash-lite'}, {modelMode:'auto'},
-    {modelMode:'argon'}, {thinkingLevel:'low'}, {thinkingLevel:'medium'}, {modelMode:'neoon'}]) {
+    {modelMode:'argon'}, {modelMode:'4 Argon'}, {modelMode:'pro'}, {modelMode:'3.1 Pro'},
+    {thinkingLevel:'low'}, {thinkingLevel:'medium'}, {modelMode:'neoon'}]) {
     const calls = [];
     const client = {callTool(name){calls.push(name);return {response:'已复核'}}};
     await assert.rejects(() => requestReviewViaMcp(client,{prompt:'纸面例题',...option}), /档位|模型|思考深度/);
@@ -290,9 +291,11 @@ test('模型枚举兼容与软拒答识别：工作室别名安全走默认档�
   assert.equal(resolveReviewModelMode('carbon').mcpModel, '4 Carbon');
   assert.equal(resolveReviewModelMode('neon').mcpModel, '4 Neon');
   assert.equal(resolveReviewModelMode('keep').mcpModel, null);
-  assert.equal(resolveReviewModelMode('pro').mcpModel, '3.1 Pro');
-  assert.equal(resolveReviewModelMode('4 Argon').mcpModel, '4 Argon');
-  assert.equal(resolveReviewModelMode('flash').mcpModel, '3.8 Flash');
+  for (const retiredAlias of ['pro', '3.1 Pro', '4 Argon', 'argon', 'flash', '3.8 Flash', '3.5 Flash-Lite', '4 Hydrogen', 'auto']) {
+    const parsed = resolveReviewModelMode(retiredAlias);
+    assert.equal(parsed.mcpModel, null, `${retiredAlias} 不得再映射为可用模型`);
+    assert.equal(parsed.retired, true, `${retiredAlias} 必须标记为已淘汰/禁用的弱档别名`);
+  }
   assert.equal(resolveReviewModelMode('quality-first').autoSelect, true);
   assert.equal(resolveReviewModelMode('择强').autoSelect, true);
   assert.equal(resolveReviewModelMode('carobn').unknown, true);
@@ -336,19 +339,28 @@ test('模型枚举兼容与软拒答识别：工作室别名安全走默认档�
     '4 Carbon',
     '效果优先：无 Neon 有 4 Carbon 时选 4 Carbon',
   );
-  assert.equal(
-    selectQualityFirstModel({ active_model: '3.8 Flash', models_available: ['4 Argon', '3.1 Pro', '3.8 Flash'] }).mcpModel,
-    '4 Argon',
-    '效果优先：无 Carbon 有 4 Argon 时自动择强',
+  // 无 Neon/Carbon 时严禁回退已淘汰的 4 Argon 或 3.1 Pro，且空值 / keep 模式强制核验 status.active_model 拦截弱档或淘汰档
+  assert.throws(
+    () => selectQualityFirstModel({ active_model: '3.8 Flash', models_available: ['4 Argon', '3.1 Pro', '3.8 Flash'] }),
+    /档位不符或已淘汰/,
   );
-  assert.equal(
-    selectQualityFirstModel({ active_model: '3.8 Flash', models_available: ['3.1 Pro', '3.8 Flash'] }).mcpModel,
-    '3.1 Pro',
-    '效果优先：无 Carbon/Argon/Neon 有 3.1 Pro 时择 3.1 Pro',
+  assert.throws(
+    () => selectQualityFirstModel({ active_model: '3.1 Pro', models_available: ['3.1 Pro', '3.8 Flash'] }),
+    /档位不符或已淘汰/,
   );
-  const weakWarn = selectQualityFirstModel({ active_model: '4 Hydrogen', models_available: ['Everyday help - 4 Hydrogen'] });
-  assert.equal(weakWarn.mcpModel, null);
-  assert.match(weakWarn.warning, /轻量档/);
+  assert.throws(
+    () => selectQualityFirstModel({ active_model: '4 Hydrogen', models_available: ['Everyday help - 4 Hydrogen'] }, 'keep'),
+    /档位不符或已淘汰/,
+  );
+  assert.throws(
+    () => selectQualityFirstModel({ active_model: '4 Argon' }, ''),
+    /档位不符或已淘汰/,
+  );
+  assert.equal(selectQualityFirstModel({ active_model: '4 Neon' }, 'keep').mcpModel, null);
+  const noActiveWarn = selectQualityFirstModel({ active_model: '', models_available: [] });
+  assert.equal(noActiveWarn.mcpModel, null);
+  assert.match(noActiveWarn.warning, /4 Neon \/ 4 Carbon/);
+  assert.doesNotMatch(noActiveWarn.warning, /Argon|3\.1\s*Pro/i);
 
   assert.equal(parseNumericFlag('30000', '冷却', 30000, { min: 0 }), 30000);
   assert.throws(() => parseNumericFlag('abc', '冷却', 6000, { min: 0 }), /无效/);
@@ -404,7 +416,7 @@ test('MCP Stdio 通信闭环：彻底无查额度、默认极简零多余点击�
       fs.writeFileSync(attachFile, '附件正文', 'utf8');
       const { data: uploadRes } = await requestReviewViaMcp(client1, {
         prompt: '看看我附的这份文件',
-        modelMode: 'pro',
+        modelMode: 'carbon',
         thinkingLevel: 'high',
         resetChat: false,
         filePaths: [attachFile],
@@ -413,7 +425,13 @@ test('MCP Stdio 通信闭环：彻底无查额度、默认极简零多余点击�
       assert.equal(uploadRes.newChat, false);
       assert.equal(uploadRes.deleteAfterChat, false);
       assert.equal(uploadRes.deleted, false);
-      assert.match(uploadRes.reply, /tool=gemini_upload_and_ask\|.*new_chat=false\|del=false\|model=3\.1 Pro\|think=high\|files=1/);
+      assert.match(uploadRes.reply, /tool=gemini_upload_and_ask\|.*new_chat=false\|del=false\|model=4 Carbon\|think=high\|files=1/);
+
+      // 空值 / keep 模式下若浏览器当前 active_model 为淘汰/弱档，必须前置或回执拦截
+      await assert.rejects(
+        () => requestReviewViaMcp(client1, { prompt: '测试 keep 弱档拦截', modelMode: 'keep', status: { active_model: '3.1 Pro' } }),
+        /档位不符或已淘汰/,
+      );
 
       // 不支持的参数明确报错，不静默忽略
       await assert.rejects(

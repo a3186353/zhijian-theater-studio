@@ -25,6 +25,26 @@ function nativeImpactPicturePos(src, cut, shotStartFrame, fps) {
   return pos(src, start, end, at) + rate((end - start) / duration);
 }
 
+function nativePicturePos(src, shot, fps) {
+  const startFrame = Number.isInteger(shot.startFrame) ? shot.startFrame : Math.round((shot.at ?? 0) * fps);
+  const durationFrames = Number.isInteger(shot.durationFrames) ? shot.durationFrames : Math.max(1, Math.round(shot.duration * fps));
+  const at = frameTimeMs(startFrame, fps);
+  const duration = Number((frameTimeMs(startFrame + durationFrames, fps) - at).toFixed(3));
+  if (Math.abs((shot.speed ?? 1) - 1) < 0.000001) {
+    let start = sourceTimeMs(shot.clipIn);
+    let end = Number((start + duration).toFixed(3));
+    const mediaEnd = Number(shot.sourceDurationSec || 0);
+    if (mediaEnd > 0 && end > mediaEnd + 1e-6) {
+      end = Math.floor(mediaEnd * 1000 + 0.000001) / 1000;
+      start = Math.max(0, Number((end - duration).toFixed(3)));
+    }
+    return pos(src, start, end, at);
+  }
+  const start = sourceTimeMs(shot.clipIn);
+  const end = sourceTimeMs(shot.clipOut);
+  return pos(src, start, end, at) + rate((end - start) / duration);
+}
+
 function fadeAttrs(fade, volume = []) {
   const hasFade = Array.isArray(fade) && fade.some(Boolean);
   if (!hasFade && !volume.length) return '';
@@ -297,7 +317,7 @@ export async function buildNativeShotTracks({ solvedShots, fps, width, height, t
     } else {
       const audio = shot.muted || wantsAudio ? ' muted' : attribute('volume', shot.volume);
       const split = wantsAudio ? ' data-jl-split="true"' : '';
-      picture[lanes[index]].push(`<video${attribute('id', shot.id)}${pos(shot.assetRel, shot.clipIn, shot.clipOut, at)}${rate(shot.speed)}${audio}${split}${common}${fadeAttrs(fade)}></video>`);
+      picture[lanes[index]].push(`<video${attribute('id', shot.id)}${nativePicturePos(shot.assetRel, shot, fps)}${audio}${split}${common}${fadeAttrs(fade)}></video>`);
     }
     if (wantsAudio) {
       shot.nativeAudioManaged = true;

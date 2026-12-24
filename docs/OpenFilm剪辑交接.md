@@ -49,7 +49,7 @@ node 工作室/入口/工作室.mjs 后期 起稿 --项目 PJ001 --工程 交付
 
 有声弹幕还要填写 `voice: {disposition: "voiced", eventId, speaker, sourceSha256, allowedFrames}`；音频事件写同一 `commentId` 和 `speaker`，字卡填写 `voiceVip: true` 和同名 `user`。跨镜声桥登记 `bridge: {sameAction: true, shotIds, evidence}`。独听或混音失败时，保留文字和 `commentId`，移除声轨并登记 `voice: {disposition: "text-only", reason, reviewedBy}`。原因取 `dry-failed` 或 `mix-failed`。
 
-剪辑就绪后先运行 `后期 送审台` 推送进 OpenFilm Studio 供主创预览或微调；获主创确认满意后运行 `后期 渲染 --档位 master --工作台已确认` 先生成可看片的候选双母版。独立看片人先静音复述因果，再拆独立 WAV 听表演和尾音，最后在 1× 看前后镜并对照已采用剧本。将机器回执写入工程根目录的 `final_review.json`。示例中的哈希从该轮候选报告读取。
+剪辑就绪后先运行 `后期 送审台` 推送进 OpenFilm Studio 供主创预览或微调；获主创确认满意后运行 `后期 渲染 --档位 master --工作台已确认` 先生成可看片的候选双母版。独立看片人先静音复述因果，再拆独立 WAV 听表演和尾音，最后在 1× 看前后镜并对照已采用剧本。将机器回执写入工程根目录 `final_review.json`（唯一工作真源；正式出片时管线自动在 `exports/final_review.json` 生成带 `rootSha256` 的发布归档副本，切勿手放 `exports/`）。示例中的哈希从该轮候选报告读取。
 
 ```json
 {
@@ -80,7 +80,7 @@ node 工作室/入口/工作室.mjs 后期 起稿 --项目 PJ001 --工程 交付
 node 工作室/入口/工作室.mjs 质检 发布核验 --项目 PJ001 --工程 交付/OpenFilm工程/EP05_工作副本 --签发单 交付/EP05_发布签发单.json
 ```
 
-`signed_for_release` 表示签发通过。省略签发单时，`passed` 表示技术核验通过。
+`signed_for_release` 表示签发通过（项目配 `approvedMaxDurationSec` 时一并核验成片时长与 `durationWaivers` 豁免表）；取得签发结论后，须作为收尾必跑步骤把该集成片采用版本、实测秒数及签发单哈希回写进 `项目数据库.sqlite`。省略签发单时，`passed` 表示技术核验通过。
 
 ## Studio 编辑与正式出片能力
 

@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { auditModelRoute } from '../源码/模型路由核验.mjs';
+import { auditModelRoute, SUPPORTED_MODEL_HOSTS } from '../源码/模型路由核验.mjs';
 import { SHA } from '../源码/存储.mjs';
 import { auditOpenFilmReleaseEvidence } from '../源码/后期/剪辑交接.mjs';
 import { requestReviewViaMcp } from '../源码/红队网页桥/控制与调用.mjs';
@@ -44,11 +44,12 @@ test('终审文件按实际路由拦截静默降档、网页和越权子任务�
   };
   assert.equal(check(undefined).status, 'passed');
   assert.equal(check(final).status, 'passed');
+  assert.equal(check({...final, thinkingLevel:'xhigh'}).status, 'passed');
   assert.equal(check({...final, Model:'inherit'}).status, 'passed');
   for (const patch of [
     {local:false}, {local:undefined}, {modelVerified:false}, {modelVerified:'true'},
     {host:'web',authorized:true}, {task:'编剧'}, {modelMode:carbon}, {modelMode:hydrogen},
-    {modelMode:undefined,requestedModel:neon}, {thinkingLevel:'xhigh'}, {thinkingLevel:null},
+    {modelMode:undefined,requestedModel:neon}, {thinkingLevel:'medium'}, {thinkingLevel:null},
     {EnableMCPTools:true}, {EnableWriteTools:'false'}, {EnableSubagentTools:undefined},
     {independent:0}, {subagent:false}, {Model:'flash'}, {inputs:['video']}, {inputs:['audio']},
   ]) {
@@ -161,4 +162,55 @@ test('异构高配白名单与常规创作共用宿主档位门禁，Flash 请�
   for (const patch of [opus,sonnet]) {
     for (const Model of ['flash','flash_lite','pro','inherit']) check({...patch,Model}, ['pro','inherit'].includes(Model));
   }
+});
+
+test('多宿主并列兼容：Antigravity 与豆包/Codex/工作台宿主共享高配能力门禁与只读隔离校验', () => {
+  for (const expectedHost of ['agy', 'antigravity', 'local', 'web', 'doubao', 'codex', 'workbench']) {
+    assert.ok(SUPPORTED_MODEL_HOSTS.includes(expectedHost), `缺少宿主支持: ${expectedHost}`);
+  }
+  for (const host of ['doubao', 'codex', 'workbench']) {
+    check({ host, task: '编剧', modelMode: neon, thinkingLevel: 'high', inputs: ['text'] }, true);
+    check({ host, task: '核心对白比稿', modelMode: 'claude-opus-5-5', thinkingLevel: 'high', rounds: 1, inputs: ['text'] }, true);
+    check({ host, task: '编剧', modelMode: hydrogen, thinkingLevel: 'low', inputs: ['text'] }, false);
+    check({ host, task: '剧本盲审', modelMode: neon, thinkingLevel: 'high', inputs: ['text'], subagent: true, EnableWriteTools: false, EnableSubagentTools: false }, true);
+    check({ host, task: '剧本盲审', modelMode: neon, thinkingLevel: 'high', inputs: ['text'], subagent: true, EnableWriteTools: true, EnableSubagentTools: false }, false);
+  }
+  // Antigravity 主会话显式 subagent:false 不强制禁写，子代理仍锁 Model 枚举与禁写禁再派
+  check({ host: 'antigravity', subagent: false, task: '编剧', modelMode: neon, thinkingLevel: 'high', inputs: ['text'], EnableWriteTools: true }, true);
+  check({ host: 'antigravity', subagent: true, Model: 'pro', task: '剧本盲审', modelMode: neon, thinkingLevel: 'high', inputs: ['text'], EnableWriteTools: true, EnableSubagentTools: false }, false);
+  check({ host: 'unknown-host', task: '编剧', modelMode: neon, thinkingLevel: 'high', inputs: ['text'] }, false);
+});
+
+test('双主力异构旗舰 GPT 6.3 允许高档图文创作与文稿/分镜盲审，禁止音视频与成片终审', () => {
+  for (const modelMode of ['gpt-6.3', 'GPT 6.3', 'gpt-6.3-high', 'gpt-6.3-astra', 'GPT 6.3 Astra']) {
+    for (const task of ['编剧', '分镜', '视觉设计', '剧本盲审', '分镜质检', '重点集文稿盲审', '核心对白比稿']) {
+      check({ host: 'codex', task, modelMode, thinkingLevel: 'high', inputs: ['text', 'image'] }, true);
+    }
+  }
+  check({ host: 'codex', task: '分镜', modelMode: 'gpt-6.3', thinkingLevel: 'xhigh', inputs: ['text', 'image'] }, true);
+  check({ host: 'codex', task: '编剧', modelMode: 'gpt-6.3', thinkingLevel: 'medium', inputs: ['text'] }, false);
+  check({ host: 'codex', task: '成片初筛', modelMode: 'gpt-6.3', thinkingLevel: 'high', inputs: ['video'] }, false);
+  check({ ...final, host: 'codex', modelMode: 'gpt-6.3', thinkingLevel: 'high' }, false);
+});
+
+test('GPT 6.3 Astra 在 Codex 校验档位与后缀，拒绝错宿主和伪造回执', () => {
+  const gpt = { host: 'codex', modelMode: 'gpt-6.3-astra', thinkingLevel: 'max' };
+  for (const thinkingLevel of ['high', 'xhigh', 'max']) {
+    for (const label of ['gpt-6.3-astra', 'GPT 6.3 Astra', 'gpt-6.3']) {
+      for (const suffix of ['', '-' + thinkingLevel, ' ' + thinkingLevel]) {
+        check({ ...gpt, modelMode: label + suffix, thinkingLevel }, true);
+      }
+    }
+  }
+  for (const host of SUPPORTED_MODEL_HOSTS.filter(h => h !== 'codex')) {
+    check({ ...gpt, host, requestedModel: 'gpt-6.3-max' }, false);
+    check({ host, modelMode: 'gpt-6.3-high', requestedModel: 'gpt-6.3-high' }, false);
+  }
+  for (const patch of [
+    { modelMode: 'GPT 6.3 Astra High' }, { modelMode: 'gpt-6.3-astra-max', thinkingLevel: 'high' },
+    { modelMode: 'gpt-6.3-astra-extra' }, { modelMode: neon + '-max' }, { modelMode: carbon },
+    { thinkingLevel: 'pro' }, { thinkingLevel: 'low' }, { modelVerified: false },
+    { inputs: ['audio'] }, { inputs: ['video'] }, { subagent: true, EnableWriteTools: true, EnableSubagentTools: false },
+  ]) check({ ...gpt, ...patch }, false);
+  check({ ...final, ...gpt }, false);
 });

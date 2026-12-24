@@ -199,8 +199,12 @@ function parseFrontmatter(text) {
   const m = text.match(/^---\r?\n([\s\S]*?)\r?\n---/);
   if (!m) return {};
   const data = {};
+  let inMetadata = false;
   for (const line of m[1].split(/\r?\n/)) {
-    const kv = line.match(/^([a-zA-Z0-9_-]+)\s*:\s*(.+)$/);
+    if (/^metadata:\s*$/u.test(line)) { inMetadata = true; continue; }
+    if (/^\S/u.test(line)) inMetadata = false;
+    const kv = line.match(/^([a-zA-Z0-9_-]+)\s*:\s*(.+)$/)
+      || (inMetadata && line.match(/^ {2}(version):\s*(.+)$/u));
     if (kv) data[kv[1]] = kv[2].trim().replace(/^["']|["']$/g, '');
   }
   return data;
@@ -545,7 +549,7 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
     if (!indexText.includes('禁全文加载') || !indexText.includes('任务记录') || !indexText.includes('创作方法出处.md')) {
       issues.push('SKILL-INDEX.md 缺少大文件禁全文加载规则');
     }
-    if (!indexText.includes('加载清单')) issues.push('SKILL-INDEX.md 缺少任务开头输出加载清单规则');
+    if (!indexText.includes('加载清单')) issues.push('SKILL-INDEX.md 缺少加载清单适用条件');
     if (!indexText.includes('dreamina-canvas-cli') || !indexText.includes('xyq')) {
       issues.push('SKILL-INDEX.md 缺少外部全局多媒体 Skill（dreamina-canvas-cli / xyq-*）隔离规则');
     }
@@ -618,6 +622,26 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
       for (const [k, v] of expected) {
         if (v && !bText.includes(String(v))) {
           issues.push(`改稿与送前核对.md 缺少与提示词策略.json 一致的 ${k} (${v})`);
+        }
+      }
+    }
+    const studioSkillMd = join(skillsRoot, 'comic-studio', 'SKILL.md');
+    if (existsSync(studioSkillMd)) {
+      const sText = normalizeNumberText(readFileSync(studioSkillMd, 'utf8')).replace(/[\x60* \t]/gu, '').replace(/(?<=\d)[—~～-](?=\d)/gu, '–');
+      const speech = policy.语速档位字每秒 || {};
+      const breath = policy.对白气口上限 || {};
+      const studioChecks = [
+        ['画内开口气口', /画内[^，。；\n]*?≤([\d.]+)字/u, [breath.画内开口]],
+        ['画外与OS气口', /画外[^，。；\n]*?≤([\d.]+)字/u, [breath['画外与OS']]],
+        ['闭口心声连写', /连写≤([\d.]+)字/u, [breath.闭口心声连写]],
+        ['偏快提醒区间', /([\d.]+)–([\d.]+)字\/秒/u, [speech.偏快提醒, speech.爆窗阻断]],
+        ['爆窗阻断语速', />([\d.]+)字\/秒判P0/u, [speech.爆窗阻断]],
+      ];
+      for (const [label, re, exp] of studioChecks) {
+        if (!exp.length || exp.some(n => n === undefined)) continue;
+        const vals = sText.match(re)?.slice(1).map(Number);
+        if (vals?.length !== exp.length || exp.some((n, i) => n !== vals[i])) {
+          issues.push(`comic-studio/SKILL.md 缺少与提示词策略.json 一致的 ${label} (${exp.join('–')})`);
         }
       }
     }
@@ -806,6 +830,19 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
     }
     return anchorCache.get(absPath);
   };
+  const lineCountCache = new Map();
+  const getLineCount = absPath => {
+    if (!lineCountCache.has(absPath)) {
+      try {
+        const raw = readFileSync(absPath, 'utf8');
+        const count = raw.length === 0 ? 0 : raw.replace(/\r?\n$/u, '').split(/\r?\n/u).length;
+        lineCountCache.set(absPath, count);
+      } catch {
+        lineCountCache.set(absPath, 0);
+      }
+    }
+    return lineCountCache.get(absPath);
+  };
 
   for (const absDoc of docCandidates) {
     const rawDocText = readFileSync(absDoc, 'utf8');
@@ -872,12 +909,23 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
           if (topAbsentOrEmpty || projAbsent) continue;
         }
         brokenLinks.push(`目标文件不存在 (${relDoc} -> ${target})`);
-      } else if (anchorPart && targetFile.endsWith('.md')) {
-        if (/^L\d+(?:-L?\d+)?$/u.test(anchorPart)) continue;
-        let want = anchorPart.toLowerCase();
-        try { want = decodeURIComponent(anchorPart).toLowerCase(); } catch { /* keep raw */ }
-        if (!getAnchors(targetFile).has(want)) {
-          brokenLinks.push(`目标锚点失效 (${relDoc} -> ${target})`);
+      } else if (anchorPart) {
+        const lineMatch = /^L(\d+)(?:-L?(\d+))?$/u.exec(anchorPart);
+        if (lineMatch) {
+          const start = Number(lineMatch[1]);
+          const end = lineMatch[2] !== undefined ? Number(lineMatch[2]) : start;
+          const totalLines = getLineCount(targetFile);
+          if (!(start >= 1 && end >= start && end <= totalLines)) {
+            brokenLinks.push(`目标行号锚点失效 (${relDoc} -> ${target}，有效行范围 1..${totalLines})`);
+          }
+          continue;
+        }
+        if (targetFile.endsWith('.md')) {
+          let want = anchorPart.toLowerCase();
+          try { want = decodeURIComponent(anchorPart).toLowerCase(); } catch { /* keep raw */ }
+          if (!getAnchors(targetFile).has(want)) {
+            brokenLinks.push(`目标锚点失效 (${relDoc} -> ${target})`);
+          }
         }
       }
     }

@@ -3,12 +3,25 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { 精确版本 } from '../资产.mjs';
 import { extractCanonicalShotKey, parseEpisodeNumber } from '../连戏与批处理门禁.mjs';
+import { 剥离参考职责头 } from '../镜头正文.mjs';
+import { findFragmentSecondRanges } from '../同步检查.mjs';
 import { 本地路径, 文件摘要, 读JSON } from '../存储.mjs';
 
 export const isEditorialSha = value => /^[\da-f]{64}$/iu.test(String(value ?? ''));
 export const editorialSourceWindow = value => Array.isArray(value) && value.length === 2
   && value.every(Number.isFinite) && value[0] >= 0 && value[1] > value[0];
 export const editorialText = value => typeof value === 'string' && value.trim().length > 0;
+
+// 复用动作段提取器，只带出本集镜号和导演秒段，提示词不进剪辑回执。
+export function directorPictureWindows(shots) {
+  return shots.filter(shot => editorialText(shot.seg)).map(({ seg, prompt, 提示词, 画面 }) => {
+    const text = 剥离参考职责头(prompt ?? 提示词 ?? 画面 ?? '').normalize('NFKC')
+      .replace(/(\d)[ \t]*(?:s|秒钟?)?[ \t]*[—\-–~至][ \t]*(?=\d+(?:\.\d+)?[ \t]*(?:s|秒))/giu, '$1–');
+    const windows = findFragmentSecondRanges(text, { minSpan: Infinity })
+      .map(range => range.match(/\d+(?:\.\d+)?/gu).map(Number));
+    return { seg, windows };
+  }).filter(shot => shot.windows.length);
+}
 
 function openReadOnlyProjectDb(projectDir) {
   if (!projectDir) return null;
@@ -182,7 +195,7 @@ function readAdoptedEditorialHandoffWithDb(ctx, episodeAssetId, episodeHint = nu
     snapshot: path.relative(ctx.dir, snap.dir).replaceAll('\\', '/'),
     script: frozenScript,
   };
-  const adoptedShots = (data.shots ?? []).map(shot => shot.seg).filter(editorialText);
+  const shots = [...(data.shots ?? [])];
   for (const ref of snap.body.refs) {
     const asset = ctx.db.prepare(`
       SELECT a.标题 AS title, c.版本号 AS version
@@ -191,8 +204,12 @@ function readAdoptedEditorialHandoffWithDb(ctx, episodeAssetId, episodeHint = nu
     `).get(ref.asset_id);
     if (!asset) continue;
     if (asset.version !== ref.version) errors.push(`镜头 ${ref.asset_id}@${ref.version} 与当前采用版不符`);
-    else adoptedShots.push(精确版本(ctx, ref.asset_id, ref.version).body.data.seg ?? asset.title);
+    else {
+      const shot = 精确版本(ctx, ref.asset_id, ref.version).body.data;
+      shots.push({ ...shot, seg: shot.seg ?? asset.title });
+    }
   }
+  const adoptedShots = shots.map(shot => shot.seg).filter(editorialText);
   if (!editorialText(editorial?.approvedBy) || !Array.isArray(editorial?.beats) || !editorial.beats.length) {
     errors.push(`采用版 ${row.id}@${row.version} 缺少导演确认的必兑现节拍清单`);
     return { adopted, adoptedShots, errors };
@@ -238,7 +255,7 @@ function readAdoptedEditorialHandoffWithDb(ctx, episodeAssetId, episodeHint = nu
     }
   }
   if (!requiredCount) errors.push('导演剪辑交接缺少本集要兑现的节拍');
-  return { adopted, adoptedShots, editorial, errors };
+  return { adopted, adoptedShots, editorial, pictureWindows: directorPictureWindows(shots), errors };
 }
 
 function fsHashMatches(base, relative, expected) {

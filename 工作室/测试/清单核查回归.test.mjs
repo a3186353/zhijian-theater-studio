@@ -310,7 +310,8 @@ test('清单05：新剧初始化默认 9:16 与 HappyWan 2–45s 按内容分流
   const initWide = 初始化(tmpRoot, { 项目: 'CHK05B', 名称: '显式横屏剧', 画幅: '16:9', 主力模型: 'legacy' });
   const ruleWide = JSON.parse(fs.readFileSync(path.join(initWide.项目目录, '配置', '同步规则.json'), 'utf8'));
   assert.equal(ruleWide.aspectRatio, '16:9');
-  assert.equal(ruleWide.oiioiiPrimaryModel, undefined);
+  assert.equal(ruleWide.oiioiiPrimaryModel, 'magi-2');
+  assert.equal(ruleWide.legacyMagi2, true);
   const initSeedance = 初始化(tmpRoot, { 项目: 'CHK05C', 名称: '纯即梦剧', 主力模型: 'seedance2.5' });
   const ruleSeedance = JSON.parse(fs.readFileSync(path.join(initSeedance.项目目录, '配置', '同步规则.json'), 'utf8'));
   assert.equal(ruleSeedance.enableOiiOii, false);

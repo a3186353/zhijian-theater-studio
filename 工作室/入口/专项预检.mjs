@@ -51,11 +51,13 @@ function checkHappyWanRefTags({ channel, seg, refs }, errors) {
 function screenplayContract() {
   const line = mode => '**〈人物〉〔' + mode + '〕**　〈原话〉';
   const block = [
-    '# 〈集名〉', '## 场 1｜〈地点 · 时间〉', '> **戏眼**：〈这一场的转折〉',
+    '# 〈集名〉',
+    '> 单集因果链：因为〈X〉→ 必须〈Y〉→ 否则失〈Z〉',
+    '## 场 1｜〈地点 · 时间〉', '> **戏眼**：承接上场〈前场结果〉；〈这一场的转折〉',
     '〈开场动作〉', line('开口'), line('闭口 OS'), '[动作默演 2 秒] 〈动作〉',
     '> **后期公播弹幕层**：', '> - 有声：〈网友〉「〈原话〉」', '> - 无声滚动：〈网友〉「〈原文〉」',
     '## 集末状态', '- 〈道具与去向〉', '## 原著逐段对照',
-    '| 行号 | 原著要点 | 处理 | 理由 |', '| --- | --- | --- | --- |', '| L1 | 〈情节〉 | 保留 | 〈理由〉 |',
+    '| 行号 | 原著要点 | 处理 | 补桥落点 | 理由 |', '| --- | --- | --- | --- | --- |', '| L1 | 〈情节〉 | 保留 | — | 〈理由〉 |',
   ];
   return { 分场格式: block.join('\n') };
 }
@@ -149,6 +151,8 @@ export function inspectDraft(r, imageDir = null) {
         if (!parsed.scenes.length || parsed.danmakuIntrusionLines.length) break;
         const match = reconcileScriptWithStoryboard(r.script, r.items, r.syncPolicy, parsed);
         metrics.coveragePct = match.coveragePct;
+        metrics.actionReview = match.actionReview;
+        warnings.push(...match.actionReview.warnings);
         metrics.missingLines = match.missingDialogues.map(d => d.lineNo);
         errors.push(...match.secrecyErrors, ...match.voiceBindingErrors);
         warnings.push(...match.voiceBindingWarnings, ...match.modeSwitchWarnings);
@@ -271,7 +275,7 @@ export function inspectDraft(r, imageDir = null) {
   }
   const result = { 状态: errors.length ? 'blocked' : 'prechecked', 错误: errors, 警告: warnings, 指标: metrics };
   if (r.专项 === '编剧' && r.syncPolicy?.requireSourceMap === true
-    && (!/\|\s*行号\s*\|\s*原著要点\s*\|\s*处理\s*\|\s*理由\s*\|/u.test(r.script)
+    && (!/\|\s*行号\s*\|\s*原著要点\s*\|\s*处理\s*\|(?:\s*补桥落点\s*\|)?\s*理由\s*\|/u.test(r.script)
       || [...warnings, ...errors].some(s => /原著对照|交接待补|默演未计时|弹幕混入|无有效场次|缺集末状态/u.test(s)))) {
     result.契约 = screenplayContract();
   }
@@ -280,7 +284,7 @@ export function inspectDraft(r, imageDir = null) {
 
 const samples = {
   导演表: () => ({markdown:'| 段号 | 观众看谁 | 必须看见什么变化 | 交给下一镜什么 | 机位·声源·参考取舍 |\n| --- | --- | --- | --- | --- |\n| S01 | 小汐 | 她伸掌护住票心 | 右手停在票角 | 固定近景，画内开口 |'}),
-  声线表: () => ({markdown:'| 角色 / 声域 | 默认出声策略 | 锁定母版 / voice_id | 推荐 cfg / temp |\n|---|---|---|---|\n| 小汐 | 视频原生直出 | 小汐.wav | 1.35 / 0.72 |',
+  声线表: () => ({markdown:'| 角色 / 声域 | 冻结基底音色锚定词 | 默认出声策略 | 锁定母版 / voice_id | 推荐 cfg / temp |\n|---|---|---|---|---|\n| 小汐 | 清脆克制青年女声 | 视频原生直出 | 小汐.wav | 1.35 / 0.72 |',
     samples:[{file:'小汐.wav',durationSec:4,source:'frozen',integratedLufs:-16,group:false}]}),
   制片成本: () => ({markdown:'| 批次 / 集数 | 通道与计费口径 | 开工前余额 | 在途 + 本批预计上界 | 完工后实测余额 | 实耗积分 | 成片有效秒数 | 每有效秒成本 / 重抽率 |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| EP01 | HappyWan 按秒 | 1000 | 50 + 120 | 900 | 100 | 20 | 5 pts/s · 重抽 10% |'}),
   角色卡: () => ({markdown:'---\nasset_id: PJ901-CHAR-001\nname: 小汐\naliases: []\nfirst_chapter: 1\n---\n| 字段 | 内容 |\n| --- | --- |\n| 身份定位 | 第1章 L1，渡口乘客 |\n| 可检查底线 | 场1，护住票心 |'}),
@@ -316,11 +320,16 @@ const samples = {
   }),
   导演: () => ({
     script: '## 场 1\n**小汐〔开口〕**　等等。',
-    items: [{ seg: 'S01', channel: 'oiioii_happywan', duration: 4,
-      prompt: '4 秒，16:9，1080p。\n固定中近景。@图片1 小汐右手接住船票。第1秒，画面左侧亮起 @图片2 登船卡，倒计时跳到零，第3秒熄灭。小汐抬头，以 @音频1 [画内开口]：“等等。”\nLocked-off tripod shot, no cuts.',
+    items: [{ seg: 'S01', channel: 'oiioii_happywan', duration: 4, editSec: 3.5,
+      directing: { scriptBeats: [{ line: 2, cues: ['接住船票', '抬头'] }] },
+      prompt: '4 秒，16:9，1080p。\n固定中近景。参考 @图片1 小汐脸部五官与 @图片2 消权正面全身风衣体态，小汐右手接住船票。第1秒，画面左侧亮起 @图片3 登船卡，倒计时跳到零，第3秒熄灭。小汐抬头，以 @音频1 清脆克制青年女声微带急切 [画内开口]：“等等。”\nLocked-off tripod shot, no cuts.',
       hud: { fields: ['倒计时'], start: 1, end: 3 },
-      refs: [{ mediaType: 'image', tag: '@图片1' }, { mediaType: 'image', tag: '@图片2' },
-        { mediaType: 'audio', tag: '@音频1' }] }],
+      refs: [
+        { mediaType: 'image', tag: '@图片1', file: '小汐_脸部特写.png' },
+        { mediaType: 'image', tag: '@图片2', file: '小汐_正面全身_面部模糊.png' },
+        { mediaType: 'image', tag: '@图片3', file: 'UI01_登船卡.png' },
+        { mediaType: 'audio', tag: '@音频1', file: '小汐.wav' },
+      ] }],
   }),
   剪辑: () => ({ timeline: {
     fps: 24, shots: [{ id: 'S01', video: { src: 's01.mp4', in: 0.25, out: 4.25, speed: 1, muted: false } }],
@@ -423,7 +432,7 @@ async function run() {
       适用边界: '仅用于未落盘内存草稿与8类设定卡片快速预检；已落盘正式稿直跑 质检 剧本/分镜/OpenFilm工程，已入库分集直跑 sync --check，勿重复双跑',
       '--格式': Object.keys(samples),
       '--起草': { 编剧: ['script'], 审片: [['sha256', 'clips[{clipId,videoDurationSec}]', 'baseVersion?'], ['manifest', 'batch?']] },
-      字段: { 导演表: ['markdown','script?','complex?'], 声线表: ['markdown','samples[{file,durationSec,source?,integratedLufs?,group?}]?'], 制片成本: ['markdown'],
+      字段: { 导演表: ['markdown','script?','complex?','items[{seg,ep?}]?（同集整单）'], 声线表: ['markdown','samples[{file,durationSec,source?,integratedLufs?,group?}]?'], 制片成本: ['markdown'],
       角色卡: ['markdown'], 世界观: ['markdown'], 道具台账: ['markdown','items[{seg,props,refs?}]?'],
       逐章索引: ['markdown','chapters[{chapter,startLine,lines}]?','currentChapter?','totalChapters?'], 原片索引: ['markdown','clips[{clipId,videoDurationSec,durationSec?}]?'],
       编剧: ['script', 'targetSec', 'syncPolicy.requireSourceMap?', 'finalDraft?:boolean', 'adaptations?[{行号,分级,单段快剪秒?,改幅百分比?,方案?,确认记录?,复核依据?}]'],
@@ -431,7 +440,7 @@ async function run() {
         '有 prompt 与 CHAR/GRP ownerTag 时按人物静态生图查同剧锚点，顶层 role 可标立项首图、双参考换装',
         '图 role 可标常驻空景、清晰四视图、服装正背图或画风锚点纯图', '--图片目录 <本地目录> 时可省略 base64，指定画风基准目录时省略 images 核全目录'],
       关键帧: ['items[{id,label?,prompt,refs[{file,label?,tag?}],pending?}] | markdown | canvas', 'catalog?{characters,props}', 'onlyPending?:boolean'],
-      导演: ['items[{seg,prompt,duration,refs?,hud?}]', 'script?'], 剪辑: ['timeline', 'videoTimeline?', 'transitionShotIds?'],
+      导演: ['items[{seg,prompt,duration,ep?,editSec?,refs?,hud?,directing?}]', 'script?'], 剪辑: ['timeline', 'videoTimeline?', 'transitionShotIds?'],
       审片: ['reply', 'sha256', 'clips[{clipId,videoDurationSec}]', 'inspectedCapabilities?', 'baseVersion?'] },
       示例: { id: 'EP01', 专项: '编剧', script: '## 场 1\n她接过船票。', targetSec: 5 } };
     console.log(JSON.stringify(usage, null, 2));

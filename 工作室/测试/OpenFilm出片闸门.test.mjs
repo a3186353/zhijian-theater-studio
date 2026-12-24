@@ -75,6 +75,28 @@ test('片尾黑卡凭证绑定现场工程和证据文件，失效和禁用的�
   assert.deepEqual(collectOpenFilmQualityWindows(plan, timeline, project), []);
 });
 
+test('bright_cut 凭证仅在工程与证据哈希匹配时豁免 white flash', t => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'openfilm-bright-cut-'));
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }));
+  const evidence = path.join(project, 'frame-329.png');
+  fs.writeFileSync(evidence, 'bright cut frame');
+  const entry = {
+    type: 'bright_cut', startFrame: 329, endFrame: 330, approvedBy: 'fixture', reason: '正常明暗切镜',
+    evidenceRel: 'frame-329.png', evidenceSha256: 文件摘要(evidence).sha256, nativeStateSha256: 'live',
+  };
+  const timeline = { pictureQualityWindows: [entry] };
+  const plan = { totalFrames: 400, nativeState: { hash: 'live' }, solvedShots: [] };
+  const windows = collectOpenFilmQualityWindows(plan, timeline, project);
+  assert.deepEqual(windows, [entry]);
+  const scan = { mode: 'full', fps: 24, stdout: 'watching every frame (400)\n! white flash at 13.7s: bright [329]' };
+  const passed = parseOpenFilmLook({ ...scan, windows });
+  assert.equal(passed.status, 'passed');
+  assert.equal(passed.findings[0].exempt, 'bright_cut');
+  assert.equal(parseOpenFilmLook({ ...scan, windows: collectOpenFilmQualityWindows({ ...plan, nativeState: { hash: 'stale' } }, timeline, project) }).status, 'blocked');
+  fs.writeFileSync(evidence, 'tampered');
+  assert.equal(collectOpenFilmQualityWindows(plan, timeline, project).length, 0);
+});
+
 test('可用带保留显式裁点，并拦下护声冲突、源替换和缺批准的废帧裁点', t => {
   const project = fs.mkdtempSync(path.join(os.tmpdir(), 'openfilm-bands-'));
   t.after(() => fs.rmSync(project, { recursive: true, force: true }));

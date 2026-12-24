@@ -76,8 +76,6 @@ export function timelineCutaway(cutaway, index) {
   return { id, filmId: `c${index + 1}_${slug}`, video };
 }
 
-export { escapeFfmpegFilterPath as escapeFilterPath } from './环境与锁.mjs';
-
 export function resolveLutFilePath(lutRef, projDir = null) {
   if (!lutRef || typeof lutRef !== 'string') return null;
   const trimmed = lutRef.trim();

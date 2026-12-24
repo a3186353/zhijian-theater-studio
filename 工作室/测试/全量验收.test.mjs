@@ -26,7 +26,9 @@ test('全量复核使用真实 CLI 和实际发现数，失败、跳过、待办
     {cwd,windowsHide:true,stdio:'pipe'});
   git('init','-q');
   for (const f of ['.agents/skills','配置','docs','工作室/资料来源','工作室/示例','工作室/源码','工作室/入口',
-    '工作室/模板','AGENTS.md','README.md','SCOPE.md','工作室/制作工作流.md','工作室/避坑池.md']) {
+    '工作室/模板','AGENTS.md','README.md','SCOPE.md','工作室/制作工作流.md','工作室/避坑池.md',
+    // 使用手册引用的两个真实目标。无需复制工作台数据、配置或启动程序。
+    'studio-workbench/纸间剧场工作台.exe','studio-workbench/docs/Toonflow能力对照表.md']) {
     fs.cpSync(path.join(root,f), path.join(cwd,f), {recursive:true,filter:p=>!fs.lstatSync(p).isSymbolicLink()});
   }
   const pass = "import test from 'node:test';test('实跑',()=>{});";

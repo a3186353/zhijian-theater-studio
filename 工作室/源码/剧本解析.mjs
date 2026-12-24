@@ -138,13 +138,33 @@ export function parseDialogueLine(trimmedLine) {
 }
 
 export function classifyDialogueMode(speaker, mode) {
-  const sp = String(speaker || '');
+  const sp = String(speaker || '').trim();
   const md = String(mode || '');
-  if (/世界广播|全服公告|法则|公告/u.test(sp)) return '画外公告';
-  if (/系统|向导|提示/u.test(sp)) return '画外系统';
   if (isPrivateVoiceMode(md)) return '闭口心声';
+  const isOffCamMode = /画外|系统|公告|广播|通话|电话|对讲|电台|无线电/u.test(md);
+  const isExplicitOnCam = /(?:开口|画内)/u.test(md) && !isOffCamMode;
+  if (!isExplicitOnCam) {
+    if (/世界广播|全服公告|法则|公告/u.test(sp)) return '画外公告';
+    if (/系统|向导|提示/u.test(sp)) return '画外系统';
+  } else {
+    if (/^(?:世界广播|全服公告|宇宙意志|天道公告)$/u.test(sp)) return '画外公告';
+    if (/^(?:系统|系统小向导|系统提示|系统播报|系统音)$/u.test(sp)) return '画外系统';
+  }
   if (/画外|广播|通话|电话|对讲|电台|无线电/u.test(md)) return '画外声源';
   return '画内开口';
+}
+
+export function estimateDurationRange({
+  minSpeechSec = 0,
+  silentActionSec = 0,
+  dialogueCount = 0,
+  extraMinSec = 0,
+  extraMaxSec = 0,
+  sceneCount = 1,
+} = {}) {
+  const minSec = Number((minSpeechSec + silentActionSec + extraMinSec + dialogueCount * 0.45).toFixed(1));
+  const maxSec = Number((minSpeechSec * 1.25 + silentActionSec + extraMaxSec + dialogueCount * 0.75 + sceneCount * 2).toFixed(1));
+  return [minSec, maxSec];
 }
 
 export function extractSpeechPolicy() {
@@ -543,7 +563,7 @@ export function parseScreenplayMarkdown(
         .filter(n => n > 0);
       const maxClauseChars = clauses.length ? Math.max(...clauses) : pureChars;
       const category = classifyDialogueMode(dlg.speaker, dlg.mode);
-      const isOffScreen = category !== '画内开口' || /闭口|OS|内心|画外|贴耳|广播|通话|电话|对讲|电台/iu.test(dlg.mode);
+      const isOffScreen = category !== '画内开口';
       const maxBreath = isOffScreen ? speechPolicy.offCamMaxChars : speechPolicy.onCamMaxChars;
       const dlgRec = {
         id: `DLG${String(dlgSeq).padStart(2, '0')}`,
@@ -563,7 +583,7 @@ export function parseScreenplayMarkdown(
         maxClauseChars,
         minSecNormal: Number((pureChars / speechPolicy.normalCps).toFixed(2)),
         minSecSlow: Number((pureChars / speechPolicy.slowCps).toFixed(2)),
-        breathExceeded: pureChars > maxBreath,
+        breathExceeded: maxClauseChars > maxBreath,
         breathLimit: maxBreath,
       };
       curScene.dialogues.push(dlgRec);
@@ -600,8 +620,14 @@ export function parseScreenplayMarkdown(
     ? Number(((totalVoicedDanmakuChars / speechPolicy.normalCps) + voicedDanmakuLines.length * 0.25).toFixed(2))
     : 0;
   const netDanmakuAddSec = Number((estDanmakuSec * 0.65).toFixed(2));
-  const estMinSec = Number((totalMinSpeechSec + totalSilentActionSec + netDanmakuAddSec + totalDialogues * 0.45).toFixed(1));
-  const estMaxSec = Number((totalMinSpeechSec * 1.25 + totalSilentActionSec + estDanmakuSec + totalDialogues * 0.75 + scenes.length * 2).toFixed(1));
+  const [estMinSec, estMaxSec] = estimateDurationRange({
+    minSpeechSec: totalMinSpeechSec,
+    silentActionSec: totalSilentActionSec,
+    dialogueCount: totalDialogues,
+    extraMinSec: netDanmakuAddSec,
+    extraMaxSec: estDanmakuSec,
+    sceneCount: scenes.length,
+  });
 
   return {
     title: title || '未命名分场剧本',

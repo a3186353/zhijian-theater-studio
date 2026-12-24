@@ -10,6 +10,8 @@
   "scripts": {
     "start": "node 工作室/入口/工作室.mjs",
     "studio": "node 工作室/入口/工作室.mjs",
-    "test": "node --test --test-concurrency=1 \"工作室/测试/*.test.mjs\""
+    "pretest": "node -e \"const m=Number(process.versions.node.split('.')[0]);if(m<24){console.error('需要 Node.js >= 24（当前 '+process.version+'），请安装或切换至 Node.js 24+ 后重试');process.exit(1);}\"",
+    "test": "node --test --test-concurrency=1 \"工作室/测试/*.test.mjs\"",
+    "test:fast": "node 工作室/源码/上下文审计.mjs && node --test --test-concurrency=1 \"工作室/测试/上下文审计.test.mjs\" \"工作室/测试/入口契约.test.mjs\" \"工作室/测试/路由核验.test.mjs\" \"工作室/测试/收尾复核.test.mjs\""
   }
 }

@@ -10,7 +10,8 @@ import {
   scanConcreteTextDeadlines,
   scanConcreteVisualDeadlines,
 } from '../源码/合规刻度2026.mjs';
-import { parseScreenplayMarkdown } from '../源码/剧本解析.mjs';
+import { classifyDialogueMode, parseScreenplayMarkdown } from '../源码/剧本解析.mjs';
+import { extractCanonicalShotKey } from '../源码/连戏与批处理门禁.mjs';
 import { auditScreenplayQuality, 检查剧本工程 } from '../源码/剧本体检.mjs';
 import { 初始化, 运行项目 } from '../源码/项目.mjs';
 import { 回填剧本Patch } from '../源码/盲审打包与回填.mjs';
@@ -346,4 +347,121 @@ test('有声弹幕文案质量体检：拦截 >20 字朗读腔长句与外网刻
   const rep = auditScreenplayQuality(dmQualityScript);
   assert.ok(rep.警告.some(w => w.includes('[有声弹幕过长易出朗读腔]')), rep.警告.join('\n'));
   assert.ok(rep.警告.some(w => w.includes('[外网弹幕口头禅机械复读]')), rep.警告.join('\n'));
+});
+
+test('回归：放行「阿西吧/八嘎呀路」破防语气词、照拦原国名且 11-16 字涉外弹幕不误报', () => {
+  const realIp004Policy = JSON.parse(fs.readFileSync(path.join(process.cwd(), '项目/IP004/配置/同步规则.json'), 'utf8'));
+  const okScript = [
+    '# 第 12 集《破防口头禅放行与16字阈值》',
+    '## 场 1｜异星谷地 · 白昼',
+    '田啸收起弓箭转身烤肉，油花滋啦冒香 [动作默演约 6.0s]。',
+    '> **后期公播弹幕层**：',
+    '> - 有声：[西半岛区] 朴宰贤「阿西吧！一顿炫三斤虎肉太浪费了！」',
+    '> - 有声：[海东区] 健太「八嘎呀路！这红老虎比卡车还大？！」',
+    '## 集末状态',
+    '- 完。',
+  ].join('\n');
+  const okRep = auditScreenplayQuality(okScript, { syncPolicy: realIp004Policy });
+  assert.equal(okRep.错误.length, 0, okRep.错误.join('\n'));
+  assert.ok(!okRep.警告.some(w => w.includes('口头禅机械复读') || w.includes('朗读腔')), okRep.警告.join('\n'));
+
+  const badOriginScript = [
+    '# 第 12 集《原国名拦截》',
+    '## 场 1｜演播室 · 白昼',
+    '副屏滚动弹幕。',
+    '**主持〔开口〕**　西八国和东瀛网友都破防了。',
+    '## 集末状态',
+    '- 完。',
+  ].join('\n');
+  const badRep = auditScreenplayQuality(badOriginScript, { syncPolicy: realIp004Policy });
+  assert.ok(badRep.错误.some(e => e.includes('西八国')), badRep.错误.join('\n'));
+  assert.ok(badRep.错误.some(e => e.includes('东瀛')), badRep.错误.join('\n'));
+});
+
+test('回归：真人实体角色含向导/公告词尊重显式开口、涉外超长有声弹幕不双报、HappyWan/Prime 尾缀剥离正确', () => {
+  assert.equal(classifyDialogueMode('老向导', '开口'), '画内开口');
+  assert.equal(classifyDialogueMode('公告员', '开口'), '画内开口');
+  assert.equal(classifyDialogueMode('系统小向导', '画外'), '画外系统');
+  assert.equal(classifyDialogueMode('系统小向导', '开口'), '画外系统');
+  assert.equal(classifyDialogueMode('老向导', '闭口 OS'), '闭口心声');
+
+  const parsed = parseScreenplayMarkdown([
+    '# 第 1 集《山谷向导》',
+    '## 场 1｜雪山山口 · 清晨',
+    '**老向导〔开口〕**　这条近道天黑之前必须走出去否则暴风雪封山谁都别想活着下山！',
+    '## 集末状态',
+    '- 进山。',
+  ].join('\n'));
+  assert.equal(parsed.dialogueLines[0].category, '画内开口');
+  assert.equal(parsed.dialogueLines[0].isOffScreen, false);
+  assert.equal(parsed.dialogueLines[0].breathLimit, 24);
+
+  const foreignDmScript = [
+    '# 第 2 集《涉外弹幕不双报》',
+    '## 场 1｜演播室 · 夜',
+    '画面切到选手冲刺 [动作默演约 5.0s]。',
+    '> **后期公播弹幕层**：',
+    '> - 有声：樱花网友「这个选手的速度怎么会这么离谱我们这边已经完全看傻了根本追不上啊」',
+    '## 集末状态',
+    '- 继续。',
+  ].join('\n');
+  const dmRep = auditScreenplayQuality(foreignDmScript, {
+    syncPolicy: { hasPublicLivestreamShell: true, foreignDanmakuMarkers: ['樱花网友'] },
+  });
+  const longWarns = dmRep.警告.filter(w => w.includes('弹幕过长') || w.includes('涉外有声弹幕超长'));
+  assert.equal(longWarns.length, 1, dmRep.警告.join('\n'));
+  assert.ok(longWarns[0].includes('[有声弹幕过长易出朗读腔]'));
+
+  assert.equal(extractCanonicalShotKey('EP10-S01_HappyWan_1080p.mp4'), 'EP10-S01');
+  assert.equal(extractCanonicalShotKey('EP10-S01_HappyWanPrime_1080p.mp4'), 'EP10-S01');
+  assert.equal(extractCanonicalShotKey('EP10-S01_Prime_6s.mp4'), 'EP10-S01');
+  assert.equal(extractCanonicalShotKey('EP10-S01_Wan2_1080p.mp4'), 'EP10-S01');
+});
+
+test('演播室今昔对比情绪放大器放行、纯复读照拦，且原著对照表补桥落点列精准校验', () => {
+  const syncPolicy = {
+    soloProtagonistSpeakers: ['田啸'],
+    studioCommentatorSpeakers: ['高菁菁'],
+    requireSourceMap: true,
+  };
+  const amplifierScript = [
+    '# 第 11 集《放大器与补桥回归》',
+    '> 原著起止行号：L1–L30｜目标时长：110–130s｜版次：1.0.0',
+    '## 场 1｜异星密林 × 演播室 · 日',
+    '> **戏眼**：承接上集末态｜正面一箭秒杀黑牙猪。',
+    '田啸拉满钢丝硬木弓正面一箭贯颈秒杀八百千克黑牙猪。',
+    '演播室内，高菁菁拍手惊叹。',
+    '**高菁菁〔开口〕**　以前还得靠食人花，现在正面一箭就秒了黑牙猪！',
+    '## 集末状态',
+    '- 定妆号：冬装｜伤损：无｜道具去向：钢丝弓随身',
+    '## 原著逐段对照',
+    '| 行号 | 原著要点 | 处理 | 补桥落点 | 理由 |',
+    '| --- | --- | :---: | --- | --- |',
+    '| L1–L10 | 进林造弓 | 保留 | — | 核心战力升级 |',
+    '| L11–L20 | 删去重复赶路 | S2剪 | | 提速压缩 |',
+    '| L21–L30 | 补动机 | L1因果修补 | 场1开篇 OS 交代 | 补齐进林动机 |',
+  ].join('\n');
+
+  const ampRep = auditScreenplayQuality(amplifierScript, { syncPolicy });
+  assert.equal(ampRep.警告.some(w => w.includes('演播室复读已知动作')), false, ampRep.警告.join('\n'));
+  assert.ok(ampRep.警告.some(w => w.includes('缺补桥落点')), ampRep.警告.join('\n'));
+
+  const parrotScript = amplifierScript.replace(
+    '以前还得靠食人花，现在正面一箭就秒了黑牙猪！',
+    '田啸拉满钢丝硬木弓正面一箭贯颈秒杀八百千克黑牙猪！',
+  );
+  const parrotRep = auditScreenplayQuality(parrotScript, { syncPolicy });
+  assert.ok(parrotRep.警告.some(w => w.includes('演播室复读已知动作')), parrotRep.警告.join('\n'));
+
+  // 正式定稿若沿用旧 4 列表且含删改行，须温和提醒升级为 5 列表写明补桥落点
+  const legacy4Col = amplifierScript
+    .replace('| 行号 | 原著要点 | 处理 | 补桥落点 | 理由 |', '| 行号 | 原著要点 | 处理 | 理由 |')
+    .replace('| --- | --- | :---: | --- | --- |', '| --- | --- | :---: | --- |')
+    .replace('| L1–L10 | 进林造弓 | 保留 | — | 核心战力升级 |', '| L1–L10 | 进林造弓 | 保留 | 核心战力升级 |')
+    .replace('| L11–L20 | 删去重复赶路 | S2剪 | | 提速压缩 |', '| L11–L20 | 删去重复赶路 | S2剪 | 提速压缩 |')
+    .replace('| L21–L30 | 补动机 | L1因果修补 | 场1开篇 OS 交代 | 补齐进林动机 |', '| L21–L30 | 补动机 | L1因果修补 | 补齐进林动机 |');
+  const legacyDraft = auditScreenplayQuality(legacy4Col, { syncPolicy, targetSec: 120, finalDraft: false });
+  assert.equal(legacyDraft.警告.some(w => w.includes('未设「补桥落点」列')), false, legacyDraft.警告.join('\n'));
+  const legacyFinal = auditScreenplayQuality(legacy4Col, { syncPolicy, targetSec: 120, finalDraft: true });
+  assert.ok(legacyFinal.警告.some(w => w.includes('未设「补桥落点」列')), legacyFinal.警告.join('\n'));
 });

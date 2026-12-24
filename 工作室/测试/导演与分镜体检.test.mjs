@@ -71,7 +71,7 @@ function makeSlotPrompt(slotCount, charsPerSlot) {
   return slots.join('\n');
 }
 
-test('导演备镜包：拆解戏眼/必拍因果/硬时长账/4红线，并按角色卡别名与优先级盘点本地资产（零特定剧目硬编码）', () => {
+test('导演备镜包：拆解戏眼/必拍因果/硬时长账/3类真拆短点，并按角色卡别名与优先级盘点本地资产（零特定剧目硬编码）', () => {
   const { temp, projDir, ctx } = makeTempDramaProject('PJ808');
   try {
     fs.writeFileSync(path.join(projDir, '制作资料', '剧情与设定', '角色', '01_林岚.md'), '# 林岚\n', 'utf8');
@@ -109,7 +109,7 @@ test('导演备镜包：拆解戏眼/必拍因果/硬时长账/4红线，并按�
       '',
       '老船长执筷夹起冷饭顿住，双手递名片推过桌面。',
       '',
-      '**老船长〔开口〕**　天亮前把灯塔钥匙交出来，否则整条航线的货船全部停运没人救你！',
+      '**老船长〔开口〕**　天亮前立刻把灯塔备用钥匙全部交出来否则整条航线货船全部停运！',
       '',
       '码头上官兵群众齐声欢呼沸腾。',
       '',
@@ -132,9 +132,9 @@ test('导演备镜包：拆解戏眼/必拍因果/硬时长账/4红线，并按�
     assert.equal(res.统计.silentActionSec, 4.5);
     assert.equal(res.统计.breathExceededCount, 1, '老船长开口超 24 字须计入气口预警');
     assert.equal(res.场次拆解[0].建议轨别, 'B 轨（高光反差）');
-    assert.ok(res.场次拆解[0].拆短红线.some(x => x.includes('红线①跨异地切场')));
-    assert.ok(res.场次拆解[0].拆短红线.some(x => x.includes('红线②精细手部')));
-    assert.ok(res.场次拆解[0].拆短红线.some(x => x.includes('红线③汉字牌匾')));
+    assert.ok(res.场次拆解[0].拆短红线.some(x => x.includes('拆短③精细小道具')));
+    assert.ok(res.场次拆解[0].长视频合拍范式.some(x => x.includes('演播室向屏直推')));
+    assert.ok(res.场次拆解[0].长视频合拍范式.some(x => x.includes('单卡HUD')));
     assert.ok(res.场次拆解[0].片内直出.some(x => x.includes('群众中文欢呼')));
 
     const captain = res.资产盘点.明细.find(x => x.speaker === '老船长');
@@ -164,7 +164,7 @@ test('外置知识卡 51/52/53 按需挑卡、区间语法与导演备镜包痛�
     const kb = 提取按需知识卡(projDir, '51,52,53');
     assert.deepEqual(kb.picked, ['卡 51', '卡 52', '卡 53']);
     assert.equal(kb.missing.length, 0);
-    assert.ok(kb.sections[0].includes('开篇 0–3 秒物理变局钩子五式'));
+    assert.ok(kb.sections[0].includes('开篇 0–5 秒物理变局钩子五式'));
     assert.ok(kb.sections[1].includes('砍空想水独白转物理动作') && kb.sections[1].includes('独狼保密短心声'));
     assert.ok(kb.sections[2].includes('单镜任务消冲突与参考剥底卡'));
 
@@ -271,6 +271,7 @@ test('导演体检引擎：精准拦截 P0 硬伤与闭口泄密，并抓出全�
     assert.ok(rep.警告.some(w => w.includes('剧本台词差异提醒') && w.includes('剧本台词覆盖率')), JSON.stringify(rep.警告));
 
     const allW = rep.警告.join('\n');
+    assert.doesNotMatch(allW, /节奏均分平推预警/u, '纯净稿只给出生成秒数');
     for (const kw of [
       '视听虚词脱水',
       '结果表演词',
@@ -285,7 +286,6 @@ test('导演体检引擎：精准拦截 P0 硬伤与闭口泄密，并抓出全�
       '精细交互非稳镜',
       '长段触发拆短红线',
       '缓推复读预警',
-      '节奏均分平推预警',
     ]) {
       assert.ok(allW.includes(kw), `必须检出「${kw}」，实际警告:\n${allW}`);
     }
@@ -364,7 +364,7 @@ test('导演体检引擎：干净多镜分镜 0 阻断 0 误报，兼容 OiiOii 
     assert.equal(oiRep.错误.length, 0);
     assert.equal(oiRep.警告.length, 0);
 
-    const helpOut = execFileSync('node', [CLI, '--帮助'], { encoding: 'utf8', cwd: ROOT });
+    const helpOut = execFileSync(process.execPath, [CLI, '--帮助'], { encoding: 'utf8', cwd: ROOT });
     assert.ok(helpOut.includes('导演 备镜包'));
     assert.ok(helpOut.includes('质检 分镜工程'));
   } finally {
@@ -679,7 +679,7 @@ test('视频一次成片率 7 类防崩、同首帧跳切/同场跳光、时间�
   assert.ok(kfRep.警告.some(w => w.includes('缓推复读预警')));
   assert.ok(!kfRep.警告.some(w => w.includes('爆窗')));
 
-  // 2b) 直出台词绑了图片参考却漏绑音色参考判 P0；20s+ 刚体武器刺入触发第⑤条拆短红线
+  // 2b) 直出台词绑了图片参考却漏绑音色参考判 P0；20s+ 刚体接触只建议核查发力路径
   const noVoiceComp = path.join(projDir, 'oiioii_no_voice.json');
   fs.writeFileSync(noVoiceComp, JSON.stringify({
     nodes: [{
@@ -699,16 +699,34 @@ test('视频一次成片率 7 类防崩、同首帧跳切/同场跳光、时间�
     duration: 24,
     prompt: '24 秒，16:9，720p。0-12s：林默绕过树干逼近巨猪。12-24s：林默双手握紧硬木尖狠狠刺入咽喉，木杆崩断。',
   });
-  assert.ok(rigidSig.warnings.some(w => w.includes('⑤刚体武器刺入/折断形变')));
+  assert.ok(rigidSig.warnings.some(w => w.includes('[长段接触待核]')));
+  assert.ok(!rigidSig.warnings.some(w => w.includes('长段触发拆短红线')));
 
-  // 3) @图片多角红线 + 时间轴超镜长 P0 + 引号包元词 + 分镜公播泄密 P0
+  // 3) 3 类真拆短点（≥3 角开口 + 实体牌匾）命中 & 长视频三范式（≤2 角 4 切交锋 / 单卡 HUD 柔收）0 误报
   const sig = 扫描镜头导演信号({
     seg: 'EP01-S01',
     duration: 24,
-    prompt: '24 秒，16:9，720p。0-10s：在冰渊矿洞内，@图片1 陆凛开口喝道：“快退后！” @图片2 苏璃回应：“阀芯卡死了！” @图片3 陈默急喊：“顶不住了！” 10-24s：画面骤切至地面指挥大厅全景。',
+    prompt: '24 秒，16:9，720p。0-10s：在挂着烫金牌匾大字「禁区调度」的矿洞内，@图片1 陆凛开口喝道：“快退后！” @图片2 苏璃回应：“阀芯卡死了！” @图片3 陈默急喊：“顶不住了！” 10-24s：三人抢修闸阀。',
   });
-  assert.ok(sig.warnings.some(w => w.includes('①跨异地切场') && w.includes('④高频多角交替口型')));
+  assert.ok(sig.warnings.some(w => w.includes('拆短②实体牌匾或≥2卡带字UI') && w.includes('拆短③3角开口防串音')), sig.warnings.join('\n'));
   assert.ok(sig.tags.includes('[⚠️20s触红线:2项]'));
+
+  const duoExchangeSig = 扫描镜头导演信号({
+    seg: 'EP11-S04',
+    duration: 24,
+    channel: 'oiioii_happywan',
+    prompt: '24 秒，16:9，1080p。0-6s：@图片1 林默开口道：“退路被封了。” 6-12s：@图片2 陆凛反问：“往高坡走？” 12-18s：@图片1 林默回道：“声东击西。” 18-24s：@图片2 陆凛点头：“我引开它。”',
+  });
+  assert.equal(duoExchangeSig.warnings.some(w => w.includes('长段触发拆短红线')), false, duoExchangeSig.warnings.join('\n'));
+
+  const singleHudLongSig = 扫描镜头导演信号({
+    seg: 'EP11-S05',
+    duration: 20,
+    channel: 'oiioii_happywan',
+    refs: [{ mediaType: 'image', tag: '@图片2', file: 'UI01_鉴别卡.png', rel: '03_资产/UI/UI01_鉴别卡.png' }],
+    prompt: '20 秒，16:9，1080p。0-8s：@图片1 林默蹲身查验雪地兽痕。8-13s：半空亮起单张半透明全息鉴别卡显示目标弱点，随后鉴别卡柔收消失。13-20s：林默果断抽刀起身转向林深处。',
+  });
+  assert.equal(singleHudLongSig.warnings.some(w => w.includes('长段触发拆短红线')), false, singleHudLongSig.warnings.join('\n'));
 
   const p0Dir = path.join(projDir, 'shots_p0');
   fs.mkdirSync(p0Dir, { recursive: true });
@@ -739,7 +757,7 @@ test('视频一次成片率 7 类防崩、同首帧跳切/同场跳光、时间�
   const s01W = fpRep.逐镜明细.find(x => x.seg === 'EP1-S01').warnings.join('\n');
   assert.ok(s01W.includes('吃重口型角度防崩') && s01W.includes('高能特效糊脸风险') && s01W.includes('精细交互混塞多角口型'));
   assert.equal(fpRep.逐镜明细.find(x => x.seg === 'EP1-S02').warnings.length, 0);
-  assert.ok(!fpRep.逐镜明细.find(x => x.seg === 'EP1-S03').warnings.some(w => w.includes('高频多角交替口型')));
+  assert.ok(!fpRep.逐镜明细.find(x => x.seg === 'EP1-S03').warnings.some(w => w.includes('长段触发拆短红线')));
 
   assert.equal(isHeadlessMannequinAsset('无头骑士冲出浓雾'), false);
   assert.equal(isHeadlessMannequinAsset('03_资产/服装/冬装_无头人台.png'), true);
@@ -821,14 +839,14 @@ test('前沿规则对齐：HappyWan 全息多角/大屏直推快切免强拆、�
   assert.equal(seqRep.警告.some(w => w.includes('景别偏挤预警')), false, seqRep.警告.join('\n'));
   assert.equal(seqRep.警告.some(w => w.includes('反应镜处数待核')), false, seqRep.警告.join('\n'));
 
-  // 4) 全息连线长镜若同时混塞烫金大匾汉字，仍须触发 ③汉字牌匾/带字3D UI 提醒
+  // 4) 全息连线长镜若同时混塞烫金大匾汉字，仍须触发拆短②提醒
   const holoWithPlaqueSig = 扫描镜头导演信号({
     seg: 'EP07-S02B',
     duration: 24,
     channel: 'oiioii_happywan',
     prompt: '24 秒，16:9，1080p。三维全息光幕跨界连线，客厅墙上挂着烫金大匾“功臣之家”大字，小悦 [画内开口]：“哥你看！”',
   });
-  assert.ok(holoWithPlaqueSig.warnings.some(w => w.includes('③汉字牌匾/带字3D UI')), holoWithPlaqueSig.warnings.join('\n'));
+  assert.ok(holoWithPlaqueSig.warnings.some(w => w.includes('拆短②实体牌匾或≥2卡带字UI')), holoWithPlaqueSig.warnings.join('\n'));
 
   // 5) 否定词“全程无硬切”不得误判为有意内切而漏检 no cuts 尾签
   const negatedCutSig = 扫描镜头导演信号({
@@ -864,15 +882,26 @@ test('防多轮复盘自动检测：无颜色词激光眼、HappyWan全集偏碎
   });
   assert.equal(cleanEye.warnings.some(w => w.includes('[激光眼/红眼泪风险]')), false, cleanEye.warnings.join('\n'));
 
-  // 2) HappyWan 全集 22 镜均长 7s（无 ≥12s 长段）-> 触发 [全集分镜偏碎预警]
-  const fragmented = Array.from({ length: 22 }, (_, idx) => ({
+  // 2) 快切解耦阈值核验：22 镜均长 7s 不再误报偏碎；极端 30 镜均长 3.5s 无长段触发 [全集分镜偏碎预警]
+  const normalFastCut = Array.from({ length: 22 }, (_, idx) => ({
     seg: `EP10-S${String(idx + 1).padStart(2, '0')}`,
     duration: idx % 2 === 0 ? 6 : 8,
     channel: 'oiioii_happywan',
-    prompt: `${idx % 2 === 0 ? 6 : 8} 秒，16:9，1080p。${idx === 0 ? '全景' : '中近景'}，三脚架固定跟拍人物动作。Locked-off tripod shot, no cuts.`,
+    prompt: `${idx % 2 === 0 ? 6 : 8} 秒，16:9，1080p。${idx % 4 === 0 ? '全景' : '中近景'}，三脚架固定跟拍人物动作。Locked-off tripod shot, no cuts.`,
+  }));
+  const normalRep = auditStoryboardDirecting({ preloadedItems: normalFastCut });
+  assert.equal(normalRep.警告.some(w => w.includes('[全集分镜偏碎预警]')), false, normalRep.警告.join('\n'));
+  assert.equal(normalRep.警告.some(w => w.includes('[空间回位待核]')), false, normalRep.警告.join('\n'));
+
+  const fragmented = Array.from({ length: 30 }, (_, idx) => ({
+    seg: `EP10-S${String(idx + 1).padStart(2, '0')}`,
+    duration: idx % 2 === 0 ? 3 : 4,
+    channel: 'oiioii_happywan',
+    prompt: `${idx % 2 === 0 ? 3 : 4} 秒，16:9，1080p。${idx === 0 ? '全景' : '中近景'}，三脚架固定跟拍人物动作。Locked-off tripod shot, no cuts.`,
   }));
   const fragRep = auditStoryboardDirecting({ preloadedItems: fragmented });
   assert.ok(fragRep.警告.some(w => w.includes('[全集分镜偏碎预警]')), fragRep.警告.join('\n'));
+  assert.equal(fragRep.警告.some(w => w.includes('[空间回位待核]')), false, '连续近景不单独判定站位不清');
 
   // 3) 同集其他镜已绑定怪物/道具母版，本镜画面提及却漏挂参考图 -> 触发 [疑似漏挂道具/生物参考]
   const entityItems = [
@@ -975,12 +1004,12 @@ test('二轮升级：长视频合拍范式分流、无遮挡收放自如颜艺�
   });
   assert.equal(goodOpenElastic.warnings.some(w => w.includes('[颜艺硬切或刻意挡脸提醒]')), false, goodOpenElastic.warnings.join('\n'));
 
-  // 3) 全身参考未打码提醒（正面未打码提醒，_面部模糊 与 背面全身 静默）& 17 镜均长 7.5s 触发分镜偏碎预警
+  // 3) 全身参考未打码提醒（正面未打码提醒，_面部模糊 与 背面全身 静默）& 双端极端碎剁（30 镜均长 3.5s）触发偏碎预警
   const sixteenFrag = Array.from({ length: 17 }, (_, idx) => ({
     seg: `EP11-S${String(idx + 1).padStart(2, '0')}`,
     duration: idx % 2 === 0 ? 7 : 8,
     channel: 'oiioii_happywan',
-    prompt: `${idx % 2 === 0 ? 7 : 8} 秒，16:9，1080p。${idx === 0 ? '全景' : '中近景'}，@图片1 角色 稳步观察。Locked-off tripod shot, no cuts.`,
+    prompt: `${idx % 2 === 0 ? 7 : 8} 秒，16:9，1080p。${idx % 4 === 0 ? '全景' : '中近景'}，@图片1 角色 稳步观察。Locked-off tripod shot, no cuts.`,
     refs: [{
       mediaType: 'image',
       tag: '@图片1',
@@ -988,8 +1017,218 @@ test('二轮升级：长视频合拍范式分流、无遮挡收放自如颜艺�
     }],
   }));
   const rep17 = auditStoryboardDirecting({ preloadedItems: sixteenFrag });
-  assert.ok(rep17.警告.some(w => w.includes('[全集分镜偏碎预警]')), rep17.警告.join('\n'));
+  assert.equal(rep17.警告.some(w => w.includes('[全集分镜偏碎预警]')), false, rep17.警告.join('\n'));
+  // 双端混排极端碎剁（18 条 HappyWan + 12 条 Seedance 2.5，均长 3.5s 且无 ≥12s 长段）准确触发偏碎预警
+  const mixedFrag = Array.from({ length: 30 }, (_, idx) => ({
+    seg: `EP12-S${String(idx + 1).padStart(2, '0')}`,
+    duration: idx % 2 === 0 ? 3 : 4,
+    channel: idx < 18 ? 'oiioii_happywan' : 'toonflow_seedance25',
+    allowShortSeedance: true,
+    prompt: `${idx % 2 === 0 ? 3 : 4} 秒，16:9，1080p。${idx % 4 === 0 ? '全景' : '中近景'}，角色稳步观察。Locked-off tripod shot, no cuts.`,
+  }));
+  const mixedRep = auditStoryboardDirecting({ preloadedItems: mixedFrag });
+  assert.ok(mixedRep.警告.some(w => w.includes('[全集分镜偏碎预警]')), mixedRep.警告.join('\n'));
   const unblurredWarns = rep17.逐镜明细.flatMap(s => s.warnings).filter(w => w.includes('[全身参考未打码提醒]'));
   assert.equal(unblurredWarns.length, 1, unblurredWarns.join('\n'));
   assert.match(unblurredWarns[0], /EP11-S01/u);
+});
+
+test('对白气口单源按无停顿连气子句判定、空 modelVer 禁错配 OiiOii Seedance 与横屏 HUD 软预警', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'breath-hud-oiioii-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  // 1) P1-28 / P1-29：含自然标点停顿的多短子句（整句 33 字 > 24 字，但最长单子句 12 字 <= 24 字）不报 breathExceeded
+  const projDir = path.join(tmp, '项目', 'PJ899');
+  fs.mkdirSync(path.join(projDir, '制作资料', '剧本', '第1集'), { recursive: true });
+  const spPath = path.join(projDir, '制作资料', '剧本', '第1集', 'EP01.md');
+  fs.writeFileSync(spPath, [
+    '# 第 1 集《气口测试》',
+    '## 场 1｜甲板 · 夜',
+    '**林岚〔开口〕**　先关左舱阀门，再切备用电源，天亮之前谁都不准撤退半步！',
+    '**陈海〔闭口 OS〕**　风向不对，暗礁就在船底三米，再往前冲肯定触礁，必须马上倒车避险！',
+    '**大副〔开口〕**　现在马上把整条航线所有备用救生艇全部放下去一秒钟都别耽误快点！',
+    '## 集末状态',
+    '- 已停船。',
+  ].join('\n'), 'utf8');
+  const prep = 生成导演备镜包({ id: 'PJ899', dir: projDir }, { 剧本: spPath });
+  // 林岚（整句 25 字，单子句最长 12 字 <= 24）与陈海（OS 整句 31 字，单子句最长 10 字 <= 30）均不超限；仅大副无标点 30 字 > 24 字超限
+  assert.equal(prep.统计.breathExceededCount, 1);
+
+  // 2) P1-25：oiioii_composition.json 节点 modelVer 为空时按 OiiOii 默认路由识别为 OiiOii HappyWan，严禁错拼为 OiiOii Seedance 2.5
+  const oiDir = path.join(projDir, '生产过程', '制作准备', 'Toonflow工作区', 'OiiOii_EP01');
+  fs.mkdirSync(oiDir, { recursive: true });
+  const compPath = path.join(oiDir, 'oiioii_composition.json');
+  fs.writeFileSync(compPath, JSON.stringify({
+    nodes: [{
+      client_id: 'ep1_n1',
+      type: 'video',
+      title: 'EP01-S01｜测试空模型字段',
+      prompt: '15 秒，16:9，1080p。全景跟拍人物沿栈桥稳步前行。',
+      generation_config: { mcp_method_name: '', model_version: '', model: '', duration: 15, resolution: '1080p', ratio: '16:9' },
+      references: [],
+    }],
+  }, null, 2), 'utf8');
+  const loaded = loadStoryboardItems(projDir, compPath);
+  assert.equal(loaded.items.length, 1);
+  assert.equal(loaded.items[0].channel, 'oiioii_happywan');
+  assert.equal(loaded.items[0].modelLabel, 'OiiOii HappyWan');
+  assert.doesNotMatch(loaded.items[0].modelLabel, /Seedance/i);
+
+  // 3) P2-34：横屏 16:9 单屏结构化 HUD >4 项或持续 >6s 触发软预警，<=4 项且 <=6s 静默放行
+  const hudOverRep = auditStoryboardDirecting({
+    preloadedItems: [
+      {
+        seg: 'EP01-H1',
+        duration: 10,
+        channel: 'oiioii_happywan',
+        prompt: '10 秒，16:9，1080p。近景，全息鉴别面板显示：「名称｜等级｜毒性｜倍率｜弱点」并持续 8 秒。Locked-off tripod shot, no cuts.',
+      },
+      {
+        seg: 'EP01-H2',
+        duration: 8,
+        channel: 'oiioii_happywan',
+        hud: { items: ['A', 'B', 'C'], durationSec: 4.5 },
+        prompt: '8 秒，16:9，1080p。近景，全息鉴别面板显示：「名称｜等级｜倍率」持续 4 秒。Locked-off tripod shot, no cuts.',
+      },
+    ],
+  });
+  const h1Warns = hudOverRep.逐镜明细.find(s => s.seg === 'EP01-H1').warnings.join('\n');
+  const h2Warns = hudOverRep.逐镜明细.find(s => s.seg === 'EP01-H2').warnings.join('\n');
+  assert.match(h1Warns, /\[横屏HUD超载提醒\].*单屏项数 5 项 > 4 项.*单次停留 8s > 6s/u);
+  assert.doesNotMatch(h2Warns, /\[横屏HUD超载提醒\]/u);
+
+  // 4) 未消权全身命名绕过（全身立绘 / 后期妆造候选v3 / 战损派生）在导演体检触发警告，且导演备镜包对缺消权回退清晰全身显式提示 [待消权提醒]
+  const bypassAudit = auditStoryboardDirecting({
+    preloadedItems: [
+      {
+        seg: 'EP11-B1',
+        duration: 8,
+        channel: 'oiioii_happywan',
+        prompt: '8 秒，16:9，1080p。中景，@图片1 角色 稳步向前。Locked-off tripod shot, no cuts.',
+        refs: [{ mediaType: 'image', tag: '@图片1', file: '田啸_后期妆造_鞋带局部修正_候选v3.png' }],
+      },
+      {
+        seg: 'EP11-B2',
+        duration: 8,
+        channel: 'oiioii_happywan',
+        prompt: '8 秒，16:9，1080p。中景，@图片1 角色 稳步向前。Locked-off tripod shot, no cuts.',
+        refs: [{ mediaType: 'image', tag: '@图片1', file: '李冰儿_全身立绘_面部模糊.png' }],
+      },
+    ],
+  });
+  assert.match(bypassAudit.逐镜明细[0].warnings.join('\n'), /\[全身参考未打码提醒\].*候选v3/u);
+  assert.doesNotMatch(bypassAudit.逐镜明细[1].warnings.join('\n'), /\[全身参考未打码提醒\]/u);
+
+  // 导演备镜包：林岚仅有未消权正面全身时显式附带 [待消权提醒]，陈海已有 _面部模糊 全身、大副仅有背面全身时不误报
+  const assetsRoot = path.join(projDir, '生产过程', '制作准备', 'Toonflow工作区', '03_资产', '角色定妆');
+  const voicesRoot = path.join(projDir, '生产过程', '制作准备', 'Toonflow工作区', '04_声音', '精裁音色母版');
+  fs.mkdirSync(assetsRoot, { recursive: true });
+  fs.mkdirSync(voicesRoot, { recursive: true });
+  fs.writeFileSync(path.join(assetsRoot, '林岚_脸部特写.png'), Buffer.from('png'));
+  fs.writeFileSync(path.join(assetsRoot, '林岚_正面全身.png'), Buffer.from('png'));
+  fs.writeFileSync(path.join(assetsRoot, '陈海_脸部特写.png'), Buffer.from('png'));
+  fs.writeFileSync(path.join(assetsRoot, '陈海_正面全身_面部模糊.png'), Buffer.from('png'));
+  fs.writeFileSync(path.join(assetsRoot, '大副_脸部特写.png'), Buffer.from('png'));
+  fs.writeFileSync(path.join(assetsRoot, '大副_背面全身.png'), Buffer.from('png'));
+  writeSilentWav(path.join(voicesRoot, '01_林岚.wav'), 3.0);
+  writeSilentWav(path.join(voicesRoot, '02_陈海.wav'), 3.0);
+  writeSilentWav(path.join(voicesRoot, '03_大副.wav'), 3.0);
+
+  const prepBlurCheck = 生成导演备镜包({ id: 'PJ899', dir: projDir }, { 剧本: spPath });
+  const linItem = prepBlurCheck.资产盘点.明细.find(x => x.speaker === '林岚');
+  const chenItem = prepBlurCheck.资产盘点.明细.find(x => x.speaker === '陈海');
+  const mateItem = prepBlurCheck.资产盘点.明细.find(x => x.speaker === '大副');
+  assert.equal(linItem.bodyNeedsFaceBlur, true);
+  assert.match(linItem.bodyBlurNotice, /待消权提醒.*--single/u);
+  assert.match(prepBlurCheck.备镜包正文, /林岚_正面全身\.png.*\[待消权提醒：当前仅检出未打码全身图/u);
+  assert.equal(chenItem.bodyNeedsFaceBlur, false);
+  assert.equal(chenItem.bodyBlurNotice, null);
+  assert.equal(mateItem.bodyNeedsFaceBlur, false);
+  assert.equal(mateItem.bodyBlurNotice, null);
+});
+
+test('导演体检：画内开口扣前摇闭口余量与停顿折算防吞尾，拦逗号跨镜断句且不误报OS与打断破折号', () => {
+  // 1) 4s 画内开口 18 字（净窗 3.0s = 6.0 字/秒安全）vs 20 字（表观 5.0 绿灯，净窗 3.0s = 6.67 字/秒 -> 命中 [画内净窗吞尾提醒]）
+  const onCamSafe18 = analyzePromptSpeechRate(
+    '4 秒，16:9，1080p。固定中近景，林岚抬头以 @音频1 [画内开口]：“这笔账今天必须当面算清楚谁都别想跑掉。”Locked-off tripod shot, no cuts.',
+    4,
+  );
+  assert.equal(onCamSafe18.totalSpokenChars, 18);
+  assert.equal(onCamSafe18.effectiveOnCamRate, 6);
+  const onCamTight20 = analyzePromptSpeechRate(
+    '4 秒，16:9，1080p。固定中近景，林岚抬头以 @音频1 [画内开口]：“这笔旧账今天必须当面算清楚谁都别想逃走啦。”Locked-off tripod shot, no cuts.',
+    4,
+  );
+  assert.equal(onCamTight20.totalSpokenChars, 20);
+  assert.equal(onCamTight20.effectiveWindowSec, 3);
+  assert.equal(onCamTight20.effectiveOnCamRate, 6.67);
+
+  // 2) 同为 4s 20 字但走 [闭口心声] / 〔闭口 OS〕，不触发画内净窗吞尾；句尾打断 —— 不计入句中停顿
+  const offCamSame = analyzePromptSpeechRate(
+    '4 秒，16:9，1080p。固定中近景，林岚合拢双唇以 @音频1 〔闭口 OS〕：“这笔旧账今天必须当面算清楚谁都别想逃走啦。”Locked-off tripod shot, no cuts.',
+    4,
+  );
+  assert.equal(offCamSame.effectiveOnCamRate, null);
+  const interruptDash = analyzePromptSpeechRate(
+    '4 秒，16:9，1080p。固定中近景，林岚以 @音频1 [画内开口]：“妈把棉鞋垫都缝厚了——”Locked-off tripod shot, no cuts.',
+    4,
+  );
+  assert.equal(interruptDash.pauseMarksCount, 0);
+
+  // 3) 5s 画内开口 22 字带两处停顿标点（…… 与 —— = 0.7s），净窗 5 - 1.0 - 0.7 = 3.3s -> 6.67 字/秒
+  const withPauses = analyzePromptSpeechRate(
+    '5 秒，16:9，1080p。固定中近景，林岚以 @音频1 [画内开口]：“这根雪参须……真把老人从鬼门关——硬生生给拉回来了啊！”Locked-off tripod shot, no cuts.',
+    5,
+  );
+  assert.equal(withPauses.totalSpokenChars, 22);
+  assert.equal(withPauses.pauseMarksCount, 2);
+  assert.equal(withPauses.pauseSec, 0.7);
+  assert.equal(withPauses.effectiveWindowSec, 3.3);
+  assert.equal(withPauses.effectiveOnCamRate, 6.67);
+
+  // 4) 导演体检端到端：逗号悬空断句预警 + 画内吞尾预警；句号与动作打断破折号不误报
+  const rep = auditStoryboardDirecting({
+    preloadedItems: [
+      {
+        seg: 'EP11-T1',
+        duration: 4,
+        channel: 'oiioii_happywan',
+        prompt: '4 秒，16:9，1080p。固定中近景，林岚以 @音频1 [画内开口]：“这笔旧账今天必须当面算清楚谁都别想逃走啦，”Locked-off tripod shot, no cuts.',
+        refs: [{ mediaType: 'audio', tag: '@音频1', file: '林岚.wav' }],
+      },
+      {
+        seg: 'EP11-T2',
+        duration: 4,
+        channel: 'oiioii_happywan',
+        prompt: '4 秒，16:9，1080p。固定中近景，林岚以 @音频1 [画内开口]：“妈把棉鞋垫都缝厚了——”Locked-off tripod shot, no cuts.',
+        refs: [{ mediaType: 'audio', tag: '@音频1', file: '林岚.wav' }],
+      },
+      {
+        seg: 'EP11-T3',
+        duration: 4,
+        channel: 'oiioii_happywan',
+        prompt: '4 秒，16:9，1080p。固定中近景，林岚以 @音频1 [闭口心声]：“这笔旧账今天必须当面算清楚谁都别想逃走啦。”Locked-off tripod shot, no cuts.',
+        refs: [{ mediaType: 'audio', tag: '@音频1', file: '林岚.wav' }],
+      },
+      {
+        seg: 'EP11-T4',
+        duration: 4,
+        channel: 'oiioii_happywan',
+        prompt: '4 秒，16:9，1080p。固定中近景，林岚以 @音频1 [画内开口]：“今天这笔旧账必须当面算清楚不管谁来求情都别想溜走。”Locked-off tripod shot, no cuts.',
+        refs: [{ mediaType: 'audio', tag: '@音频1', file: '林岚.wav' }],
+      },
+    ],
+  });
+  const w1 = rep.逐镜明细[0].warnings.join('\n');
+  const w2 = rep.逐镜明细[1].warnings.join('\n');
+  const w3 = rep.逐镜明细[2].warnings.join('\n');
+  const w4 = rep.逐镜明细[3].warnings.join('\n');
+  assert.match(w1, /\[画内净窗吞尾提醒\]/u);
+  assert.match(w1, /\[跨镜悬空断句提醒\]/u);
+  assert.doesNotMatch(w2, /\[跨镜悬空断句提醒\]/u);
+  assert.doesNotMatch(w2, /\[画内净窗吞尾提醒\]/u);
+  assert.doesNotMatch(w3, /\[画内净窗吞尾提醒\]/u);
+  assert.doesNotMatch(w3, /\[跨镜悬空断句提醒\]/u);
+  assert.match(w4, /\[画内净窗吞尾提醒\]/u);
+  assert.doesNotMatch(w4, /\[全镜语速偏快提醒\]/u);
 });

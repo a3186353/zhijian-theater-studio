@@ -2,7 +2,8 @@ import { auditModelRoute } from '../模型路由核验.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { extractCanonicalShotKey, parseEpisodeNumber } from '../连戏与批处理门禁.mjs';
-import { SHA, 文件摘要 } from '../存储.mjs';
+import { SHA, 文件摘要, 读取项目同步规则 } from '../存储.mjs';
+import { auditCharacterDebuts } from '../人物首秀.mjs';
 import { iterTimelineAudioTracks, timelineCutaway } from './剪辑精修.mjs';
 import { openFilmClipSpan, parseOpenFilmDocument } from './原生工程.mjs';
 import { editorialSourceWindow, editorialText, isEditorialSha, readAdoptedEditorialHandoff } from './采用版剪辑交接.mjs';
@@ -57,6 +58,60 @@ function clipsInFilm(html) {
       visual: ['video', 'img', 'iframe'].includes(tag),
     };
   }));
+}
+
+// 保护窗可只覆盖长镜后半场。用整条画面裁点找被完全剪走的导演段，不能拿声音或窄绑定代替画面。
+export function collectSkippedPictureWarnings({ pictureWindows, timeline, beats = [], plan, clips, byClip = getOriginalClips(timeline) }) {
+  if (!pictureWindows?.length) return [];
+  const used = new Map();
+  // 同集补切常只有短号。多集重号时不猜，显式集号也不跨集归并。
+  const aliases = new Map();
+  for (const { seg } of pictureWindows) {
+    const full = extractCanonicalShotKey(seg), short = full.replace(/^EP\d+-/u, '');
+    aliases.set(short, aliases.has(short) ? null : full);
+  }
+  const canonical = id => {
+    const key = extractCanonicalShotKey(id);
+    return aliases.get(key) ?? key;
+  };
+  const solved = new Map([...(plan?.solvedShots ?? []), ...(plan?.solvedCutaways ?? [])].map(shot => [shot.id, shot]));
+  const bindings = Array.isArray(timeline.beatBindings) ? timeline.beatBindings : [];
+  for (const [id, { shot, video, cutawayId }] of byClip) {
+    if (!video?.src) continue;
+    const seg = shot.adoptedShotId ?? bindings.find(b => b?.clipId === id && b.channel === 'picture')?.adoptedShotId ?? id;
+    const key = canonical(seg);
+    const windows = used.get(key) ?? [];
+    used.set(key, windows);
+    const filmId = cutawayId ?? id;
+    const active = solved.get(filmId);
+    if (active?.nativeHidden || active?.mode === 'defect' || shot.mode === 'defect') continue;
+    if (clips) {
+      const scale = active?.timeScale ?? active?.sourceTimeScale ?? 1;
+      const offset = active?.sourceOffset ?? 0;
+      const src = plan?.nativeClipBaseline?.[filmId]?.attrs.src?.split('#')[0] ?? active?.assetRel ?? active?.srcRel;
+      for (const clip of clips) {
+        if (src && clip.src !== src && !(clip.tag === 'img' && clip.attrs['data-impact-source'] === src)) continue;
+        if (!clip.visible || !clip.visual || (clip.id !== filmId && clip.attrs['data-impact-group'] !== filmId)) continue;
+        windows.push([clip.in / scale + offset, clip.out / scale + offset]);
+      }
+    } else {
+      const start = Number(video.in ?? 0);
+      windows.push([start, Number(video.out ?? start + Number(shot.duration) * Number(video.speed ?? 1))]);
+    }
+  }
+  const missing = [];
+  const seconds = ranges => ranges.map(pair => pair.map(t => Number(t.toFixed(3))).join('–')).join('、');
+  for (const { seg, windows } of pictureWindows) {
+    const key = extractCanonicalShotKey(seg);
+    const decisions = beats.filter(beat => Array.isArray(beat?.shotIds) && beat.shotIds.some(id => canonical(id) === key));
+    const ranges = used.get(key) ?? [];
+    if (decisions.length && !decisions.some(beat => Array.isArray(beat.channels) && beat.channels.includes('picture')
+      && (ranges.length ? ['required', 'replaceable'].includes(beat.kind) : beat.kind === 'required' && beat.shotIds.length === 1))) continue;
+    if (!ranges.every(editorialSourceWindow)) continue;
+    const skipped = windows.filter(win => !ranges.some(range => intersects(win, range)));
+    if (skipped.length) missing.push(seg + ' ' + seconds(skipped) + (ranges.length ? '（实取 ' + seconds(ranges) + '）' : '（整镜未取）'));
+  }
+  return missing.length ? ['[留戏待核] 导演秒段与画面取用无交集（原片秒）：' + missing.join('；') + '。回看情绪拍或主击是否另有落点。'] : [];
 }
 
 function checkBinding({ binding, original, beat, projDir, fps, aspect, hash, errors }) {
@@ -370,6 +425,9 @@ function auditComments({ timeline, editorial, plan, clips, beats, hash, projDir,
 }
 
 export function auditOpenFilmHandoff({ ctx, projDir, timeline, plan, html, formal = false }) {
+  // 编译、体检、发布核验共用，预览工程即使还未绑定采用版也要检查。
+  const policy = 读取项目同步规则(ctx?.dir, { strict: true });
+  const badgeErrors = auditCharacterDebuts(policy, timeline, projDir, plan);
   const issues = (Array.isArray(timeline?.importWarnings) ? timeline.importWarnings : [])
     .map(warning => `工程导入待复核：${warning}`);
   for (const shot of plan?.solvedShots ?? timeline?.shots ?? []) {
@@ -381,14 +439,15 @@ export function auditOpenFilmHandoff({ ctx, projDir, timeline, plan, html, forma
   let truth = { errors: [] };
   const identity = timeline?.editorialIdentity;
   const shouldCheck = Boolean(identity || formal || timeline?.beatBindings?.length);
-  if (!shouldCheck) return { status: 'pending', errors: [], warnings: issues, adopted: null, beats, comments: [], digest: null };
+  if (!shouldCheck) return { status: badgeErrors.length ? 'blocked' : 'pending', errors: badgeErrors, warnings: issues, adopted: null, beats, comments: [], digest: null };
   try {
     truth = readAdoptedEditorialHandoff(ctx, identity?.episodeAssetId, timeline?.episodeNumber ?? timeline?.episodeId);
   } catch (error) {
     issues.push(`采用快照读取失败：${error.message}`);
   }
   issues.push(...truth.errors);
-  if (!sameEditorialIdentity(identity, truth.adopted)) {
+  const identityMatches = sameEditorialIdentity(identity, truth.adopted);
+  if (!identityMatches) {
     issues.push(`工程剪辑锁版与当前采用版不一致（工程=${identity?.episodeAssetId ?? '?'}@${identity?.episodeVersion ?? '?'}，采用=${truth.adopted?.episodeAssetId ?? '?'}@${truth.adopted?.episodeVersion ?? '?'}）`);
   }
   const byClip = getOriginalClips(timeline ?? {});
@@ -438,10 +497,14 @@ export function auditOpenFilmHandoff({ ctx, projDir, timeline, plan, html, forma
     beats.push({ beatId: beat.beatId, fact: beat.fact, bindings: verified });
   }
   const comments = auditComments({ timeline: timeline ?? {}, editorial: truth.editorial, plan, clips, beats, hash, projDir, fps, errors: issues });
+  const warnings = formal ? [] : [...issues];
+  if (identityMatches) warnings.push(...collectSkippedPictureWarnings({
+    pictureWindows: truth.pictureWindows, timeline, beats: directorBeats, plan, clips: plan && html ? clips : null, byClip,
+  }));
   const report = { adopted: truth.adopted ?? null, beats, comments };
   return { ...report, digest: SHA(JSON.stringify(report)),
-    status: issues.length ? (formal ? 'blocked' : 'pending') : (plan ? 'passed' : 'bound'),
-    errors: formal ? issues : [], warnings: formal ? [] : issues,
+    status: badgeErrors.length || (formal && issues.length) ? 'blocked' : issues.length ? 'pending' : (plan ? 'passed' : 'bound'),
+    errors: formal ? [...badgeErrors, ...issues] : badgeErrors, warnings,
   };
 }
 
@@ -459,14 +522,17 @@ export function auditOpenFilmReleaseEvidence({ projDir, handoff, outputs, receip
         const misplaced = path.join(projDir, 'exports', receiptFile);
         if (fs.existsSync(misplaced)) {
           return {
-            errors: [`缺少工程根目录的独立终审回执 ${receiptFile}（检测到误放在 exports/${receiptFile}，请移至工程根目录后再重跑母版渲染）`],
+            errors: [`缺少工程根目录的独立终审回执 ${receiptFile}（工程根 final_review.json 为唯一工作真源；检测到误放在 exports/${receiptFile}，请移至工程根目录后再重跑母版渲染）`],
             status: 'pending',
             review: null,
           };
         }
       }
-      return { errors: [`缺少可读的独立终审回执 ${receiptFile}（请放置在工程根目录，勿放 exports/）`], status: error.code === 'ENOENT' ? 'pending' : 'blocked', review: null };
+      return { errors: [`缺少可读的独立终审回执 ${receiptFile}（工程根 final_review.json 为唯一工作真源，勿放 exports/）`], status: error.code === 'ENOENT' ? 'pending' : 'blocked', review: null };
     }
+  }
+  if (receipt && Object.hasOwn(receipt, 'rootSha256') && !isEditorialSha(receipt.rootSha256)) {
+    errors.push('终审回执归档副本的 rootSha256 摘要格式无效');
   }
   if (receipt && Object.hasOwn(receipt, 'modelRoute')) errors.push(...auditModelRoute(receipt.modelRoute, '成片终审').errors);
   if (handoff?.status !== 'passed' || receipt?.handoffSha256 !== handoff?.digest) errors.push('终审回执未绑定当前通过的节拍、剪辑窗和采用版本');
@@ -507,6 +573,7 @@ export function auditOpenFilmReleaseEvidence({ projDir, handoff, outputs, receip
   }
   return { errors, status: errors.length ? 'blocked' : 'passed', review: errors.length ? null : {
     reviewedBy: receipt.reviewedBy, reviewedAt: receipt.reviewedAt, receiptSha256: receiptSha256 ?? SHA(JSON.stringify(receipt)),
+    ...(isEditorialSha(receipt?.rootSha256) ? { rootSha256: receipt.rootSha256 } : {}),
     handoffSha256: handoff.digest, masters: receipt.masters,
   } };
 }

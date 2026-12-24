@@ -155,3 +155,28 @@ test('原生叠化、独立 MP4 原声、纯帧冲击页与 FFmpeg 成片共用�
     assert.ok(meanYDifference < 4, `两端接触闪帧亮度差 ${meanYDifference.toFixed(2)}`);
   }
 });
+
+test('普通视频片段整毫秒对齐：24fps 连续镜头零重叠零空隙', async () => {
+  const mk = (id, startFrame, durationFrames, clipIn) => ({
+    id, startFrame, durationFrames, at: startFrame / fps, endAt: (startFrame + durationFrames) / fps,
+    duration: durationFrames / fps, clipIn: Number(clipIn.toFixed(6)),
+    clipOut: Number((clipIn + durationFrames / fps).toFixed(6)),
+    speed: 1, volume: 1, muted: true, assetRel: `assets/${id}.mp4`, absVideoPath: `/${id}.mp4`,
+  });
+  const shots = [
+    mk('S06A3', 459, 11, 26 / fps),
+    mk('S06B', 470, 20, 22 / fps),
+    mk('S09', 642, 170, 38 / fps),
+    mk('S10A', 812, 76, 0),
+  ];
+  const { pictureHtml } = await buildNativeShotTracks({
+    solvedShots: shots, fps, width: 1920, height: 1080, totalDuration: 888 / fps,
+    projDir: os.tmpdir(), bins: {}, keepAssetRels: new Set(), keepPageRels: new Set(),
+  });
+  const spans = [...pictureHtml.matchAll(/<video id="([^"]+)" src="[^"]+#t=([\d.]+),([\d.]+)" at="([\d.]+)"/gu)]
+    .map(([, id, s, e, a]) => ({ id, startMs: Math.round(Number(s) * 1000), endMs: Math.round(Number(e) * 1000), atMs: Math.round(Number(a) * 1000) }));
+  assert.equal(spans.length, 4);
+  const byId = Object.fromEntries(spans.map(s => [s.id, s]));
+  assert.equal(byId.S06A3.atMs + (byId.S06A3.endMs - byId.S06A3.startMs), byId.S06B.atMs);
+  assert.equal(byId.S09.atMs + (byId.S09.endMs - byId.S09.startMs), byId.S10A.atMs);
+});

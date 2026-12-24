@@ -52,6 +52,9 @@ test('对白、禁用描述、普通群像及单纯引用标签不改变模型',
 test('刚体接触提示复核短段，普通打斗和已拆短镜没有拆分提醒', () => {
   assert.equal(selectHappyWanContentRoute({ contentProfile: '刚体接触', duration: 12 }).needsSplit, true);
   assert.equal(selectHappyWanContentRoute({ title: '首尾帧双锁', duration: 5 }).needsSplit, undefined);
+  for (const contentProfile of [undefined, '精确分镜', '复杂空间调度']) {
+    assert.equal(selectHappyWanContentRoute({ contentProfile, title: '绕柱避开刚体接触', duration: 13 }).needsSplit, undefined);
+  }
   assert.equal(selectHappyWanContentRoute({ title: '动作打斗与绕场', duration: 28 }).needsSplit, undefined);
 });
 

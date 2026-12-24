@@ -11,7 +11,8 @@ import { readAdoptedEditorialHandoff } from './后期/采用版剪辑交接.mjs'
 import { assertIndependentSnapshot, checkToonflowWriteGuard, orderIncomingEdges } from './Toonflow写前校验.mjs';
 export { parseReferenceOrderKey, orderIncomingEdges } from './Toonflow写前校验.mjs';
 import { matchesEpisodeFilter, naturalCompare, parseEpisodeNumber, parseStateLedger } from './连戏与批处理门禁.mjs';
-import { selectHappyWanContentRoute } from './视频内容路由.mjs';
+import { inspectOiiModePlan, selectHappyWanContentRoute } from './视频内容路由.mjs';
+import { inspectTailFrame } from './Oii视频模式预检.mjs';
 import { collectDerivedOiioiiPlan } from './OiiOii派生计划.mjs';
 import { assertDraftCommand } from './草稿命令.mjs';
 
@@ -21,11 +22,24 @@ export const MAX_SHOT_DURATION_SEC = 30;
 export const HAPPYWAN_MIN_DURATION_SEC = 2;
 export const HAPPYWAN_MAX_DURATION_SEC = 45;
 
-export function isHappyWanOiioiiPolicy(syncPolicy = {}, modelOrChannel = '') {
+export function isLegacyMagi2OiioiiPolicy(syncPolicy = {}, modelOrChannel = '') {
   const prim = String(syncPolicy?.oiioiiPrimaryModel || '').trim().toLowerCase();
-  const maxDur = Number(syncPolicy?.oiioiiMaxDurationSec || 0);
   const mc = String(modelOrChannel || '').trim().toLowerCase();
-  return /^(happywan|wan)/.test(prim) || maxDur > SHORT_SHOT_THRESHOLD_SEC || /happywan|\bwan\b|model[_-]?9[01]/i.test(mc);
+  return /^(?:legacy|magi[-_]?2|old)$/u.test(prim)
+    || syncPolicy?.legacyMagi2 === true
+    || /magi[-_]?2|\blegacy\b/iu.test(mc);
+}
+
+export function isHappyWanOiioiiPolicy(syncPolicy = {}, modelOrChannel = '') {
+  if (syncPolicy?.enableOiiOii === false) return false;
+  if (isLegacyMagi2OiioiiPolicy(syncPolicy, modelOrChannel)) return false;
+  const mc = String(modelOrChannel || '').trim().toLowerCase();
+  if (/^(?:toonflow(?:_seedance25)?|seedance|veo)/iu.test(mc)) {
+    const prim = String(syncPolicy?.oiioiiPrimaryModel || '').trim().toLowerCase();
+    const maxDur = Number(syncPolicy?.oiioiiMaxDurationSec || 0);
+    return !prim || /^(happywan|wan)/.test(prim) || maxDur > SHORT_SHOT_THRESHOLD_SEC;
+  }
+  return true;
 }
 
 const ACTIVE_TASK_STATES = new Set(['running', 'queued', 'processing', 'pending', 'submitting', 'generating', 'submitted', 'in_progress']);
@@ -241,7 +255,10 @@ export function routeVideoShotPlatform(arg = {}) {
   } = opts;
   const dur = Number(duration);
   const cleanChannel = targetChannel ? String(targetChannel).trim().toLowerCase() : '';
-  const happyWan = isHappyWanOiioiiPolicy({ oiioiiPrimaryModel, oiioiiMaxDurationSec }, cleanChannel);
+  const hasExplicitHwSignal = Boolean(String(oiioiiPrimaryModel || '').trim())
+    || Number(oiioiiMaxDurationSec) > SHORT_SHOT_THRESHOLD_SEC
+    || /happywan|\bwan\b|model[_-]?9[01]/i.test(cleanChannel);
+  const happyWan = hasExplicitHwSignal && isHappyWanOiioiiPolicy({ oiioiiPrimaryModel, oiioiiMaxDurationSec }, cleanChannel);
   const effMin = happyWan ? Math.min(minDurationSec, HAPPYWAN_MIN_DURATION_SEC) : minDurationSec;
   const effMax = happyWan ? Math.max(maxDurationSec, Number(oiioiiMaxDurationSec) || HAPPYWAN_MAX_DURATION_SEC) : maxDurationSec;
   if (Number.isFinite(dur) && (dur < effMin || dur > effMax)) {
@@ -264,7 +281,8 @@ export function resolveEpisodeShotVideoRoute(shot, syncPolicy = {}) {
   const fixedChannel = channel && channel !== 'auto' ? channel : '';
   const family = canonicalizeVideoModelFamily(modelExplicit);
   const happyWanModel = family === 'happywan' || family === 'happywanprime';
-  const useHappyWan = isHappyWanOiioiiPolicy(syncPolicy, fixedChannel) || happyWanModel;
+  const legacyMode = isLegacyMagi2OiioiiPolicy(syncPolicy, modelExplicit || fixedChannel);
+  const useHappyWan = !legacyMode && (isHappyWanOiioiiPolicy(syncPolicy, fixedChannel) || happyWanModel);
   const duration = Number(shot.duration);
   if (!useHappyWan) {
     const platform = routeVideoShotPlatform({
@@ -272,7 +290,7 @@ export function resolveEpisodeShotVideoRoute(shot, syncPolicy = {}) {
     });
     const resolution = shot.resolution || (duration >= SHORT_SHOT_THRESHOLD_SEC ? '720p' : '1080p');
     const model = modelExplicit || (platform === 'oiioii' && resolution === '1080p' ? 'magi-2' : 'seedance2.5');
-    return { platform, model, resolution, reason: '沿用项目的原有分流规则' };
+    return { platform, model, resolution, reason: '显式启用历史 Magi-2 / Seedance 2.5 双端分流规则' };
   }
 
   const minHappyWan = Math.max(HAPPYWAN_MIN_DURATION_SEC, Number(syncPolicy.oiioiiMinDurationSec) || HAPPYWAN_MIN_DURATION_SEC);
@@ -311,8 +329,11 @@ export function resolveEpisodeShotVideoRoute(shot, syncPolicy = {}) {
     && (!['oiioii_happywan', 'happywan'].includes(fixedChannel) || Boolean(modelId))
     && (!legacyOiioii || modelFamily === 'magi2')
     && (!fixedChannel || /^(?:toonflow(?:_seedance25)?|oiioii(?:_happywan|_magi2)?|happywan)$/u.test(fixedChannel));
+  const defaultOiioiiRes = /^(?:720p|1080p)$/iu.test(String(syncPolicy.oiioiiResolution || '').trim())
+    ? String(syncPolicy.oiioiiResolution).trim().toLowerCase()
+    : '1080p';
   const resolution = shot.resolutionExplicit === false || !shot.resolution
-    ? (platform === 'toonflow' ? '720p' : '1080p')
+    ? (platform === 'toonflow' ? '720p' : defaultOiioiiRes)
     : shot.resolution;
   return {
     platform: durationFits && channelMatchesModel ? platform : 'invalid_duration',
@@ -330,12 +351,15 @@ export function describeEffectiveEpisodeRouting(syncPolicy = {}) {
   if (!enableOiioii) {
     return `纯 Toonflow 单端模式（已显式配置 enableOiiOii=false）：全部 [${MIN_SHOT_DURATION_SEC}, ${MAX_SHOT_DURATION_SEC}]s 镜头统一走 Toonflow（画幅 ${aspect}，使用 {{ref k}} 槽位，勿改写为 OiiOii @图片/@音频）；禁用 480p 与 >${MAX_SHOT_DURATION_SEC}s 超长镜`;
   }
-  if (isHappyWanOiioiiPolicy(syncPolicy)) {
+  if (!isLegacyMagi2OiioiiPolicy(syncPolicy)) {
     const hwMin = Number(syncPolicy?.oiioiiMinDurationSec) || HAPPYWAN_MIN_DURATION_SEC;
     const hwMax = Number(syncPolicy?.oiioiiMaxDurationSec) || HAPPYWAN_MAX_DURATION_SEC;
-    return `按内容分流（画幅 ${aspect}）：精确分镜、2D、特效、长段连戏和视频局改优先 OiiOii HappyWan（默认 1080p，${hwMin}–${hwMax}s）；以写实克制微表演或复杂站位为戏眼的适长段走 Toonflow Seedance 2.5（4–30s）。刚体接触保留 3–5s 首尾帧双锁；已指定通道或模型的镜头尊重采用清单；整场多镜勿加 no cuts.，禁用 480p。`;
+    const hwRes = /^(?:720p|1080p)$/iu.test(String(syncPolicy?.oiioiiResolution || '').trim())
+      ? String(syncPolicy.oiioiiResolution).trim().toLowerCase()
+      : '1080p';
+    return `按内容分流（画幅 ${aspect}）：精确分镜、2D、特效、长段连戏和视频局改默认走 OiiOii HappyWan（24fps，${hwRes}，${hwMin}–${hwMax}s）；以写实克制微表演或复杂站位为戏眼的适长段走 Toonflow Seedance 2.5（4–30s）。连续动作先保路径，明报刚体接触须 3–5s 首尾帧双锁；已指定通道或模型的镜头尊重采用清单；整场多镜勿加 no cuts.，禁用 480p。`;
   }
-  return `双端分流（本集画幅 ${aspect}）：< ${shortThr}s 短镜默认走 OiiOii Magi-2（1080p，首行写「X 秒，${aspect}，1080p。」，禁写 24fps；显式 allowShortInToonflow 例外可留 Toonflow）＋ ${shortThr}–${MAX_SHOT_DURATION_SEC}s 连贯重头戏走 Toonflow Seedance 2.5（720p＋Topaz 超分）；合法时长 [${MIN_SHOT_DURATION_SEC}, ${MAX_SHOT_DURATION_SEC}]s（>${MAX_SHOT_DURATION_SEC}s 或 <${MIN_SHOT_DURATION_SEC}s 硬阻断），禁用 480p`;
+  return `【历史 legacy 模式】双端分流（本集画幅 ${aspect}）：显式指定历史 Magi-2（1080p，[${MIN_SHOT_DURATION_SEC}, ${shortThr})s）与 Toonflow Seedance 2.5（720p＋Topaz 超分，[${MIN_SHOT_DURATION_SEC}, ${MAX_SHOT_DURATION_SEC}]s），禁用 480p`;
 }
 
 /**
@@ -417,6 +441,26 @@ export function prepareEpisodeShotVideoTarget(shot, syncPolicy = {}) {
   };
 }
 
+// 老稿中的单张首帧可仅作外观参考，不因其名称自动认定锁帧。
+function oiiFrameIntent(shot) {
+  if (![90, 91].includes(shot.videoRoute.modelId)) return null;
+  const plan = inspectOiiModePlan(shot);
+  return plan.required && (shot.mode != null || shot.refs?.[0]?.from || plan.required !== 'firstframe2Video') ? plan : null;
+}
+
+// 派生和同步只消费这一次归一化的类型。显式矛盾不能靠改扩展名或标签跳过图片检查。
+export function referenceMediaType(raw, rel, seg) {
+  const kind = /\.(?:wav|mp3|m4a|flac|ogg|aac|opus)$/iu.test(rel) ? 'audio'
+    : /\.(?:mp4|mov|webm|mkv|m4v|avi)$/iu.test(rel) ? 'video'
+      : /\.(?:png|jpe?g|webp|gif|bmp|avif|heic|tiff?)$/iu.test(rel) ? 'image' : null;
+  const declared = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (raw == null || raw === '') return kind || 'image';
+  const type = /^(image|video|audio)(?:\/[a-z0-9.+-]+)?$/u.exec(declared)?.[1]
+    || (declared === 'text' ? 'text' : null);
+  if (!type || (kind && type !== kind)) throw Error('镜头 ' + seg + ' 参考媒体类型无效或与文件冲突：' + rel);
+  return type;
+}
+
 function normalizeManifestShot(rawShot, fallbackEp = null, ownerTag = '', defaultRatio = '16:9') {
   if (!rawShot || typeof rawShot !== 'object') {
     throw Error(`采用镜头清单项须为对象 (${ownerTag})`);
@@ -433,18 +477,16 @@ function normalizeManifestShot(rawShot, fallbackEp = null, ownerTag = '', defaul
   }
   const refs = (Array.isArray(rawShot.refs) ? rawShot.refs : []).map((ref, idx) => {
     const rel = normalizeSlash(ref.rel ?? ref.file ?? ref.path ?? '').replace(/^(?:\.\/)+/u, '');
-    const ext = path.posix.extname(rel).toLowerCase();
-    const inferredType = /\.(?:wav|mp3|m4a|flac|ogg)$/iu.test(ext)
-      ? 'audio'
-      : (/\.(?:mp4|mov|webm|mkv)$/iu.test(ext) ? 'video' : 'image');
     return {
       slot: idx + 1,
-      mediaType: ref.mediaType || inferredType,
+      mediaType: referenceMediaType(ref.mediaType, rel, seg),
       rel,
       sha256: ref.sha256 || null,
       asset_id: ref.asset_id || ref.assetId || null,
       version: ref.version || null,
       role: ref.role || null,
+      ...(ref.from != null ? { from: ref.from } : {}),
+      ...(ref.sourceVideo != null ? { sourceVideo: ref.sourceVideo } : {}),
       isKeyFrame: Boolean(
         ref.isKeyFrame
         || ref.is_key_frame
@@ -467,6 +509,8 @@ function normalizeManifestShot(rawShot, fallbackEp = null, ownerTag = '', defaul
     model: rawShot.model ?? null,
     targetChannel: rawShot.targetChannel ?? rawShot.channel ?? null,
     contentProfile: rawShot.contentProfile ?? rawShot.拍摄重点 ?? null,
+    ...(rawShot.mode != null ? { mode: rawShot.mode } : {}),
+    ...(rawShot.参考取舍 != null ? { 参考取舍: rawShot.参考取舍 } : {}),
     allowShortInToonflow: Boolean(rawShot.allowShortInToonflow || rawShot.allowShortSeedance),
     prompt,
     promptSha256: rawShot.promptSha256 || sha256Str(prompt),
@@ -590,13 +634,13 @@ function validatePrevEpisodeStateBinding({
 
 export function resolveShotAssetMediaRefs(ctx, sSnap, sData) {
   if (Array.isArray(sData?.refs)) {
-    return sData.refs.filter(x => x && (x.file || x.rel || x.path));
+    return sData.refs.filter(x => x && (x.file || x.rel || x.path || x.from));
   }
   const rawRefs = Array.isArray(sSnap?.body?.refs) ? sSnap.body.refs : [];
   const out = [];
   for (const x of rawRefs) {
     if (!x || typeof x !== 'object') continue;
-    if (x.file || x.rel || x.path) {
+    if (x.file || x.rel || x.path || (x.from && !x.asset_id)) {
       out.push(x);
       continue;
     }
@@ -742,6 +786,7 @@ export function loadAdoptedEpisodeManifests(ctx, { episodeFilter = null } = {}) 
           resolution: sData.resolution,
           ratio: sData.ratio ?? sData.aspect_ratio ?? sData.aspectRatio ?? sData.画幅,
           model: sData.model,
+          mode: sData.mode, 参考取舍: sData.参考取舍,
           targetChannel: sData.targetChannel ?? sData.channel,
           contentProfile: sData.contentProfile ?? sData.拍摄重点,
           allowShortInToonflow: sData.allowShortInToonflow ?? sData.allowShortSeedance,
@@ -787,6 +832,7 @@ export function loadAdoptedEpisodeManifests(ctx, { episodeFilter = null } = {}) 
       resolution: sData.resolution,
       ratio: sData.ratio ?? sData.aspect_ratio ?? sData.aspectRatio ?? sData.画幅,
       model: sData.model,
+      mode: sData.mode, 参考取舍: sData.参考取舍,
       targetChannel: sData.targetChannel ?? sData.channel,
       contentProfile: sData.contentProfile ?? sData.拍摄重点,
       allowShortInToonflow: sData.allowShortInToonflow ?? sData.allowShortSeedance,
@@ -904,6 +950,10 @@ function loadOiioiiPromptsBySeg(toonsDir, oiioiiDir) {
         prompt,
         promptSha256: sha256Str(prompt),
         refLocalPaths,
+        pending: isOiioiiPendingEntry(m),
+        retry: /^(failed|error)$/iu.test(String(m.status).trim()),
+        hasGenerated: isOiioiiGeneratedEntry(m.status ? { status: m.status } : m),
+        file: m.adoptedLocalFile || m.downloadedLocalFile || m.localPath,
         sourceDir: dirName,
       };
       allRecords.push(rec);
@@ -1002,6 +1052,14 @@ export function verifyAdoptedShotsAgainstTargets({
     if (tfHit) matchedTfKeys.add(tfHit._key);
     if (oiHit) matchedOiKeys.add(oiHit._key);
 
+    // 只查待生成目标。跨端同镜号按集定位，优先核已登记原片，空稿与在途不能拿旧图并发。
+    if (expectedTarget === 'toonflow' ? tfHit && !tfHit.hasGenerated : oiHit?.pending || oiHit?.retry) {
+      inspectTailFrame(shot, { errors, resolve: name => 本地路径(toonsDir, name), upstream: matches => {
+        const hits = [...oiioiiIdx.allRecords, ...allTfRecords].filter(row => matches(row.seg, row.epNum));
+        return { blocked: hits.length !== 1 || !hits[0].hasGenerated, file: hits[0]?.file };
+      } });
+    }
+
     if (expectedTarget === 'toonflow') {
       if (!tfHit) {
         const wrongHint = oiHit ? '（实际却落入了 OiiOii 清单）' : '（Toonflow 活跃画布中未找到该节点）';
@@ -1070,6 +1128,16 @@ export function verifyAdoptedShotsAgainstTargets({
         continue;
       }
       let oiDrifted = false;
+      const frameIntent = oiHit.pending && oiiFrameIntent(shot);
+      if (frameIntent) {
+        const issues = [...frameIntent.errors];
+        // 此入口只核画布，CLI 干跑回执不证明空稿的实际模式。
+        if (syncReport?.模式 !== 'offline') {
+          issues.push(`Oii 画布空草稿只有普通参考，无法证明已锁定 ${frameIntent.required}，禁止据此手点`);
+        }
+        for (const issue of issues) errors.push(`[Oii 锁帧阻断] ${shot.seg} ${issue}`);
+        if (issues.length) oiDrifted = true;
+      }
       const expectedOiRatio = String(shot.ratio || syncPolicy.aspectRatio || '16:9').trim();
       if (!oiHit.compRatio || oiHit.compRatio !== expectedOiRatio || (oiHit.entryRatio && oiHit.entryRatio !== expectedOiRatio)) {
         const actualRatio = (!oiHit.compRatio || oiHit.compRatio !== expectedOiRatio) ? (oiHit.compRatio || '缺失') : oiHit.entryRatio;
@@ -1110,6 +1178,7 @@ export function verifyAdoptedShotsAgainstTargets({
         采用版本: shot.ownerTag,
         去向: 'oiioii',
         画布或目录: oiHit.sourceDir,
+        ...(frameIntent ? { 待核锁帧模式: frameIntent.required } : {}),
         时长秒: shot.duration,
         提示词SHA256: oiHit.promptSha256,
       });
@@ -1892,6 +1961,7 @@ export function 派生采用分集产物(ctx, r = {}) {
         type: 'video',
         title: `${sh.seg}｜${sh.title}`,
         prompt: sh.oiioiiPrompt,
+        expected_model: oiModelSpec.modelName,
         generation_config: {
           mcp_method_name: oiModelSpec.mcpMethod,
           model_version: oiModelSpec.modelVersion,
@@ -1949,10 +2019,14 @@ export function 派生采用分集产物(ctx, r = {}) {
         content: JSON.stringify(cacheShaMap, null, 2) + '\n',
       });
     }
+    const expectedPrimaryOiModel = isLegacyMagi2OiioiiPolicy(syncPolicy)
+      ? 'magi-2'
+      : (/prime/i.test(String(syncPolicy?.oiioiiPrimaryModel || '')) ? 'happywan-prime' : 'happywan');
     stagedWrites.push({
       targetPath: oiCompPath,
       content: JSON.stringify({
         derivedFrom: epManifest.ownerTag,
+        expectedModel: expectedPrimaryOiModel,
         nodes: compNodes,
         groups: nextGroups,
       }, null, 2) + '\n',
@@ -1988,7 +2062,12 @@ export function 派生采用分集产物(ctx, r = {}) {
     const dest = platform === 'oiioii' ? 'OiiOii' : 'Toonflow';
     mdLines.push(`### ${idx + 1}. \`${sh.seg}\`（${sh.duration}s · ${sh.resolution} · ${dest}）`,
       `- **选模** \`${model}\`${modelId ? `（${modelId}）` : ''} · ${reason}`);
-    if (needsSplit) mdLines.push('- **送前复核** 确认关键接触已拆出 3–5s，并备好首尾帧。');
+    if (needsSplit) mdLines.push('- **送前复核** 核对本镜是否要求锁定接触终态。已申报刚体接触须 3–5s、首尾实图与两侧接点一致。');
+    const frameIntent = oiiFrameIntent(sh);
+    if (frameIntent) {
+      mdLines.push(`- **禁止凭空稿手点** 需核实 \`${frameIntent.required}\`。画布普通参考无法证明锁帧。`,
+        ...frameIntent.errors.map(issue => '  - ' + issue));
+    }
     sh.refs.forEach((ref, rIdx) => {
       const absMedia = path.resolve(toonsDir, ref.rel);
       const relLink = path.relative(handoffDir, absMedia).replace(/\\/g, '/');
@@ -2275,6 +2354,11 @@ function sleepMs(ms) {
 /** Execute @oiioii/cli with retry on transient network, timeout, or log-lock errors. */
 export function runOiioii(args, { cliJs = DEFAULT_CLI_JS, maxTries = 6, timeoutMs = 45000 } = {}) {
   args = assertDraftCommand(args);
+  if (!cliJs || !fs.existsSync(cliJs)) {
+    throw new Error(
+      `未找到 OiiOii CLI 入口文件 (${cliJs || '未配置'})：请设置环境变量 OIIOII_CLI_JS 指向本机 @oiioii/cli/dist/cli.js 实际路径。`,
+    );
+  }
   for (let attempt = 1; attempt <= maxTries; attempt++) {
     try {
       const stdout = execFileSync(process.execPath, [cliJs, ...args], {
@@ -2794,7 +2878,11 @@ function matchDerivedDraft(node, entry, remoteAssets, retiredIds) {
     throw Error(`${entry.seg} 的远端草稿与派生台账无法唯一匹配，请检查工作区和节点 ID。`);
   }
   const match = candidates[0] ?? null;
-  const matchedSeg = match && title(match) ? extractSegFromLabel(title(match)) : null;
+  // 派生标题首栏是完整镜号。保留中文后缀，避免把 S09尾 与原片 S09 互认。
+  const remoteTitle = String(match && title(match) || '').trim();
+  const firstField = remoteTitle.split(/[｜|]/u, 1)[0].trim();
+  const matchedSeg = /^(?:EP\d+-)?S\d+[\p{L}\p{N}_-]*$/iu.test(firstField)
+    ? firstField : extractSegFromLabel(remoteTitle);
   if (matchedSeg && matchedSeg !== entry.seg) {
     throw Error(`拒绝覆盖其他镜头的草稿：${entry.seg} 的客户端编号已被 ${matchedSeg} 使用。`);
   }
@@ -2870,6 +2958,19 @@ export function collectCompositionPlan({
     }
   }
 
+  let projectSyncRule = {};
+  for (let cur = path.resolve(toonsDir), i = 0; i < 6; i++) {
+    const ruleCandidate = path.join(cur, '配置', '同步规则.json');
+    if (fs.existsSync(ruleCandidate)) {
+      try { projectSyncRule = JSON.parse(fs.readFileSync(ruleCandidate, 'utf8').replace(/^\uFEFF/u, '')); } catch {}
+      break;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  const projectLegacyMagi2 = isLegacyMagi2OiioiiPolicy(projectSyncRule);
+
   for (const epInfo of resolvedFiles) {
     const canvasPath = path.join(toonsDir, epInfo.file);
     if (!fs.existsSync(canvasPath)) continue;
@@ -2939,11 +3040,30 @@ export function collectCompositionPlan({
       const slotMappings = buildSlotMappings(resolvedSlots);
       const rawPrompt = String(n.data?.prompt || '');
       const oiioiiPrompt = convertPromptTags(rawPrompt, slotMappings, safeTitle);
-      const rawResolution = String(n.data?.resolution || '1080p').trim();
+      const defaultOiRes = /^(?:720p|1080p)$/iu.test(String(projectSyncRule?.oiioiiResolution || '').trim())
+        ? String(projectSyncRule.oiioiiResolution).trim().toLowerCase()
+        : '1080p';
+      const rawResolution = String(n.data?.resolution || defaultOiRes).trim();
       if (/^480p$/i.test(rawResolution)) {
         throw new Error(`Forbidden 480p resolution on ${epInfo.file} node ${n.id} (${safeTitle}): 480p draft previews are banned.`);
       }
-      const defaultIsMagi2 = /^1080p$/iu.test(rawResolution);
+      const use1080Oiioii = /^1080p$/iu.test(rawResolution);
+      const explicitNodeLegacy = isLegacyMagi2OiioiiPolicy(
+        projectSyncRule,
+        `${n.data?.model || ''} ${n.data?.modelVersion || ''} ${n.data?.mcpMethodName || ''} ${n.data?.targetChannel || ''}`,
+      );
+      const useLegacyMagi2 = projectLegacyMagi2 || explicitNodeLegacy;
+      const useHappyWanChannel = !useLegacyMagi2 && isHappyWanOiioiiPolicy(projectSyncRule);
+      const usePrime = useHappyWanChannel && /prime/iu.test(`${projectSyncRule?.oiioiiPrimaryModel || ''} ${n.data?.model || ''} ${n.data?.modelVersion || ''}`);
+      const defaultOiMcp = useHappyWanChannel
+        ? 'generate_video_wan'
+        : (use1080Oiioii ? 'generate_video_magi2' : 'generate_video_seedance25');
+      const defaultOiModelVer = useHappyWanChannel
+        ? (usePrime ? '4.0-prime' : '4.0')
+        : (use1080Oiioii ? 'magi-2' : 'seedance2.5');
+      const defaultOiExpected = useHappyWanChannel
+        ? (usePrime ? 'happywan-prime' : 'happywan')
+        : (use1080Oiioii ? 'magi-2' : 'seedance2.5');
       epNodes.push({
         client_id: cid,
         ep: epInfo.ep.toUpperCase(),
@@ -2953,8 +3073,9 @@ export function collectCompositionPlan({
         duration: Number(n.data?.duration),
         ratio: String(n.data?.ratio || '16:9'),
         resolution: rawResolution,
-        mcpMethodName: String(n.data?.mcpMethodName || (defaultIsMagi2 ? 'generate_video_magi2' : 'generate_video_seedance25')),
-        modelVersion: String(n.data?.modelVersion || (defaultIsMagi2 ? 'magi-2' : 'seedance2.5')),
+        mcpMethodName: String(n.data?.mcpMethodName || defaultOiMcp),
+        modelVersion: String(n.data?.modelVersion || defaultOiModelVer),
+        expectedModel: String(n.data?.expectedModel || defaultOiExpected),
         rawPrompt,
         oiioiiPrompt,
         slotMappings,
@@ -3005,9 +3126,10 @@ export function collectCompositionPlan({
         rawPrompt: node.rawPrompt,
         slotMappings: slotMappingsWithUri,
         toonflowNodeId: node.toonflowNodeId,
+        expected_model: node.expectedModel || node.modelVersion || 'happywan',
         generation_config: {
-          mcp_method_name: node.mcpMethodName || 'generate_video_seedance25',
-          model_version: node.modelVersion || 'seedance2.5',
+          mcp_method_name: node.mcpMethodName || 'generate_video_wan',
+          model_version: node.modelVersion || '4.0',
           ratio: node.ratio,
           duration: node.duration,
           resolution: node.resolution,
@@ -3557,7 +3679,7 @@ export function runBuildPipeline({
   }
 
   const compositionNodes = plan.nodes.filter(node => !toCreate || toCreate.has(node.client_id))
-    .map(({ rawPrompt, slotMappings, toonflowNodeId, modelId, ...rest }) => rest);
+    .map(({ rawPrompt, slotMappings, toonflowNodeId, modelId, expected_model, expectedModel, ...rest }) => rest);
   const createdClientIds = new Set(compositionNodes.map(node => node.client_id));
   const compositionGroups = (plan.groups || [])
     .map(group => ({

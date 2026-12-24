@@ -1397,3 +1397,60 @@ execFileSync(${JSON.stringify(bins.ffmpeg)}, [
     fs.rmSync(temp, { recursive: true, force: true });
   }
 });
+
+test('质检 发布核验：approvedMaxDurationSec 成片时长超限硬阻断与 durationWaivers 按集豁免放行', async t => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'of-release-dur-waiver-'));
+  t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
+  const bins = resolveMediaBinaries();
+  const masterDir = path.join(temp, '交付', '定稿成片');
+  const cfgDir = path.join(temp, '配置');
+  fs.mkdirSync(masterDir, { recursive: true });
+  fs.mkdirSync(cfgDir, { recursive: true });
+
+  const makeMaster = (name, durSec) => {
+    const out = path.join(masterDir, name);
+    execFileSync(bins.ffmpeg, [
+      '-y', '-v', 'error',
+      '-f', 'lavfi', '-i', `color=c=0x1b2838:s=1920x1080:r=24:d=${durSec}`,
+      '-f', 'lavfi', '-i', `sine=frequency=440:sample_rate=48000:duration=${durSec}`,
+      '-af', 'volume=-8dB',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+      '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709',
+      '-c:a', 'aac', '-b:a', '128k',
+      out,
+    ], { env: bins.env, windowsHide: true });
+    return out;
+  };
+
+  makeMaster('IP004_正剧第7集_正式定稿_1080p_纯净母版.mp4', 3.2);
+  makeMaster('IP004_正剧第7集_正式定稿_1080p_手机大字字幕版.mp4', 3.2);
+  makeMaster('IP004_正剧第8集_正式定稿_1080p_纯净母版.mp4', 2.4);
+  makeMaster('IP004_正剧第8集_正式定稿_1080p_手机大字字幕版.mp4', 2.4);
+  makeMaster('IP004_主预告_最终定版_1080p_纯净母版.mp4', 3.5);
+
+  // 1) 未配置 approvedMaxDurationSec 时默认全部放行
+  fs.writeFileSync(path.join(cfgDir, '同步规则.json'), JSON.stringify({ aspectRatio: '16:9' }), 'utf8');
+  const noLimit = await 核验平台发布包({ dir: temp, id: 'TEST' }, { _bins: bins });
+  assert.equal(noLimit.状态, 'passed', JSON.stringify(noLimit.错误));
+
+  // 2) 配置 approvedMaxDurationSec=3.0 且无豁免：EP07 (3.2s) 精准阻断，主预告 (3.5s) 不受单集上限误拦，EP08 (2.4s) 正常
+  fs.writeFileSync(path.join(cfgDir, '同步规则.json'), JSON.stringify({
+    aspectRatio: '16:9',
+    approvedMaxDurationSec: 3.0,
+  }), 'utf8');
+  const blockedEp7 = await 核验平台发布包({ dir: temp, id: 'TEST' }, { _bins: bins });
+  assert.equal(blockedEp7.状态, 'blocked');
+  assert.ok(blockedEp7.错误.some(e => e.includes('[成片时长超限P0]') && e.includes('第7集')));
+  assert.equal(blockedEp7.错误.some(e => e.includes('第8集') || e.includes('主预告')), false);
+
+  // 3) 登记 durationWaivers["7"].maxSec=3.3 后：EP07 合法豁免放行
+  fs.writeFileSync(path.join(cfgDir, '同步规则.json'), JSON.stringify({
+    aspectRatio: '16:9',
+    approvedMaxDurationSec: 3.0,
+    durationWaivers: {
+      '7': { maxSec: 3.3, reason: '双章合并高潮定稿豁免' },
+    },
+  }), 'utf8');
+  const waivedOk = await 核验平台发布包({ dir: temp, id: 'TEST' }, { _bins: bins });
+  assert.equal(waivedOk.状态, 'passed', JSON.stringify(waivedOk.错误));
+});

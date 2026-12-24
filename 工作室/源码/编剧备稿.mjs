@@ -555,7 +555,7 @@ function 提取世界观阶段(worldText, maxCh, { forScreenwriter = false, minC
   return { text: out.join('\n').trim(), blocked };
 }
 
-function 提取角色名称集合(fileName, content) {
+export function 提取角色名称集合(fileName, content) {
   const names = new Set();
   const base = fileName.replace(/\.md$/u, '').replace(/^\d+_/u, '');
   for (const part of base.split('_')) {
@@ -1197,7 +1197,111 @@ export function 解析主源设定文件列表(ctxOrDir, settingDirAbs, assetTyp
   }
 }
 
-export function 提取上集剧本末态(ctxDir, prevScriptRel) {
+// 编剧和导演共用集号、冻结正文和上集来源校验。章节号不能直接当集号。
+export function 读取冻结剧本(ctx, id, version, episode, policy = {}) {
+  const { body, dir, files } = 精确版本(ctx, id, version);
+  if (body.project_id !== ctx.id || body.asset_id !== id || body.version !== version || body.type !== 'SC') throw Error('剧本快照身份不符');
+  const attachments = Object.keys(files).filter(p => /\.md$/iu.test(p));
+  const raw = body.data?.content ?? (attachments.length === 1 ? fs.readFileSync(本地路径(dir, attachments[0]), 'utf8') : null);
+  if (typeof raw !== 'string' || !raw.trim()) throw Error('剧本正文不明');
+  const parsed = parseScreenplayMarkdown(raw, { syncPolicy: policy });
+  if (parseEpisodeNumber(parsed.title) !== episode) throw Error('剧本标题集号不符');
+  return parsed;
+}
+
+export function 分集剧本登记(ctx) {
+  return ctx.db?.prepare("SELECT 编号 AS 资产编号, 版本号, 标题 FROM 资产 LEFT JOIN 采用 ON 编号=资产编号 WHERE 类型='SC'")
+    .all().map(row => ({ ...row, 集号: parseEpisodeNumber(row.标题) })) || [];
+}
+
+// 只取已采用剧本的主改编范围，排除调序旁注。多集共用一章时由明确的上集消歧。
+function 备稿集号(ctx, chapter, plot, hint) {
+  const from = Number(chapter.meta.start_line), to = Number(chapter.meta.end_line);
+  const matches = new Set();
+  if (from > 0 && to >= from) {
+    for (const row of 分集剧本登记(ctx)) {
+      if (!row.版本号 || !row.集号) continue;
+      const { body } = 精确版本(ctx, row.资产编号, row.版本号);
+      const header = body.data?.content?.split('\n', 12).join('\n') || '';
+      const range = /原著起止行号\s*[：:]\s*L?(\d+)\s*[—\-–~至]\s*L?(\d+)/u.exec(header);
+      if (range && Number(range[1]) <= to && Number(range[2]) >= from) {
+        if (parseEpisodeNumber(header.match(/^#\s+(.+)$/mu)?.[1]) !== row.集号) throw Error('采用稿标题与登记集号不符，无法定位本集。');
+        matches.add(row.集号);
+      }
+    }
+  }
+  if (!matches.size) {
+    for (const [ep, ch] of 提取集数到起始章映射(plot)) if (ch === chapter.chNo) matches.add(ep);
+  }
+  if (matches.size === 1) return [...matches][0];
+  if (matches.size > 1) {
+    const prev = parseEpisodeNumber(hint);
+    if (prev !== null && matches.has(prev + 1)) return prev + 1;
+    throw Error('目标章横跨多集，请用 --上集 明确本次承接的集号。');
+  }
+  return chapter.chNo === 1 ? 1 : null;
+}
+
+function 签发依据(ctx, ep, notes) {
+  if (!ctx.db || !ep) return [];
+  const refs = [];
+  const rows = ctx.db.prepare("SELECT 资产编号,版本号,标题 FROM 采用 JOIN 资产 ON 编号=资产编号 WHERE 类型='REPORT'").all();
+  for (const row of rows.filter(x => parseEpisodeNumber(x.标题) === ep)) {
+    const ref = row.资产编号 + '@' + row.版本号;
+    try {
+      const { body } = 精确版本(ctx, row.资产编号, row.版本号);
+      const release = body.data?.release;
+      if (!release?.signoff) continue;
+      const bytes = fs.readFileSync(本地路径(ctx.dir, release.signoff));
+      const doc = JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/u, ''));
+      if (SHA(bytes) !== release.signoffSha256 || parseEpisodeNumber(doc.episode) !== ep) throw Error();
+      refs.push({ 版本: ref, 摘要: release.signoffSha256 });
+    } catch { notes.push(ref + ' 上集回执或签发单无法核实，复核后再沿用。'); }
+  }
+  return refs;
+}
+
+export function 核对上集承接(ctx, r, currentEpNum, minCh) {
+  const explicit = String(r.上集 ?? '').trim();
+  const given = parseEpisodeNumber(explicit);
+  const expected = currentEpNum === null ? given : currentEpNum - 1;
+  if (explicit && (given === null || given !== expected)) {
+    throw Error('上集集号不符，当前集应衔接 EP' + expected + '，已拒绝静默兜底最后一行。');
+  }
+  const hint = explicit || (expected > 0 ? 'EP' + expected : null);
+  const fallback = r.上集剧本 ? 提取上集剧本末态(ctx.dir, r.上集剧本, expected) : null;
+  const notes = [];
+  let locked = null;
+  if (fallback) {
+    if (expected === null) throw Error('无法确认本集与上集的关系，请用 --上集 标明上集集号。');
+    const rows = 分集剧本登记(ctx).filter(x => x.集号 === expected);
+    const active = rows.filter(x => x.版本号);
+    if (rows.length && active.length !== 1) throw Error('上集剧本未唯一采用，禁止用工作稿替代锁稿。');
+    if (active.length) {
+      const { 资产编号: id, 版本号: version } = active[0];
+      if (读取冻结剧本(ctx, id, version, expected).baseSha256 !== fallback.sha256) throw Error('上集剧本与采用快照不符，禁止用工作稿替代锁稿。');
+      locked = id + '@' + version;
+    }
+  }
+  const bundle = loadAdoptedStateLedger(ctx, { allowLegacyCompact: true });
+  const hasState = fallback && bundle.entries.some(e => e.parsed.rows.some(row =>
+    !row.isPreFilled && matchesEpisodeBoundary((row.cells[0] || '').replace(/\*\*/gu, ''), hint)));
+  const ledger = !fallback || hasState
+    ? resolvePrevEpisodeFromLedger(bundle, { prevEpHint: hint, currentEpNum, minCh }) : null;
+  const script = ledger ? null : fallback;
+  if (script && !locked) notes.push('上集无可比对的采用快照，所给剧本仅暂接，须复核锁稿。');
+  const row = ledger?.matchedRow;
+  const signoff = 签发依据(ctx, expected, notes);
+  if (script && signoff.length) throw Error('上集已有签发单，缺少有效 STATE 时不能用剧本代替成片结余。');
+  const proof = {
+    上集: hint, 来源: row ? 'STATE' : script ? '剧本暂接' : '首集',
+    版本: row ? ledger.entry.assetId + '@' + ledger.entry.version : locked,
+    摘要: row ? SHA(row.raw) : script?.sha256 ?? null, 签发: signoff, 待核: notes,
+  };
+  return { ledger, script, proof };
+}
+
+export function 提取上集剧本末态(ctxDir, prevScriptRel, expectedEpisode = null) {
   const prevAbs = 解析项目输入路径(ctxDir, prevScriptRel, '请通过 --上集剧本 指定上集已锁定剧本路径。');
   if (!fs.existsSync(prevAbs) || !fs.statSync(prevAbs).isFile()) {
     throw Error(`找不到 --上集剧本 指定文件：${prevScriptRel}`);
@@ -1207,6 +1311,13 @@ export function 提取上集剧本末态(ctxDir, prevScriptRel) {
   const endLines = (parsed.endStateLines || []).filter(line => line.trim() && !/^-{3,}$/u.test(line.trim()));
   if (!endLines.length) {
     throw Error(`上集剧本缺少「## 集末状态」区块，无法作为并行连写连续性锚点：${prevScriptRel}`);
+  }
+  const expected = parseEpisodeNumber(expectedEpisode);
+  const actual = parseEpisodeNumber(parsed.title);
+  const named = parseEpisodeNumber(path.basename(prevAbs));
+  if (actual === null || (named !== null && named !== actual)) throw Error('上集剧本集号不明或文件名与标题冲突，不能作为连续性锚点。');
+  if (expected !== null && expected !== actual) {
+    throw Error(`上集剧本集号不符：预期第 ${expected} 集，实际第 ${actual} 集。请核对上集锁稿。`);
   }
   const rel = path.relative(ctxDir, prevAbs).replace(/\\/g, '/');
   return {
@@ -1271,30 +1382,15 @@ export function 生成备稿包(ctx, r) {
     }
   }
 
-  let inferredPrevEpHint = r.上集 ?? null;
-  if (!inferredPrevEpHint && minCh > 1 && plotTexts.length > 0) {
-    const epStartMap = 提取集数到起始章映射(plotTexts);
-    const orderedEps = [...epStartMap.entries()].sort((a, b) => a[0] - b[0]);
-    const curIdx = orderedEps.findIndex(([, startCh]) => startCh === minCh);
-    if (curIdx > 0) {
-      inferredPrevEpHint = `EP${orderedEps[curIdx - 1][0]}`;
-    }
-  }
-
+  const currentEp = 备稿集号(ctx, chEntries[0], plotTexts, r.上集);
+  const { script: prevScriptFallback, ledger: prevStateResolved, proof } = 核对上集承接(ctx, r, currentEp, minCh);
+  const inferredPrevEpHint = proof.上集;
   const stateSnippets = [];
-  let prevScriptFallback = null;
-  if (r.上集剧本) {
-    prevScriptFallback = 提取上集剧本末态(ctx.dir, r.上集剧本);
+  if (prevScriptFallback) {
     stateSnippets.push(
       `### 来源：${prevScriptFallback.rel}（并行连写只读直取上集锁定剧本末态，未改写 STATE-001）\n\n> 上集标题：${prevScriptFallback.title} ｜ SHA-256：\`${prevScriptFallback.sha256.slice(0, 12)}\`\n\n${重写嵌入相对链接(prevScriptFallback.markdown, path.dirname(prevScriptFallback.abs), outDirAbs)}`,
     );
   } else {
-    const stateBundle = loadAdoptedStateLedger(ctx, { allowLegacyCompact: true });
-    const prevStateResolved = resolvePrevEpisodeFromLedger(stateBundle, {
-      prevEpHint: inferredPrevEpHint,
-      currentEpNum: null,
-      minCh,
-    });
     if (prevStateResolved.hasLedger) {
       if (prevStateResolved.isFirstEpisode) {
         stateSnippets.push(`### 来源：${prevStateResolved.entry.name}\n\n> 本备稿从第 1 章开篇起步，无上集状态。`);
@@ -1321,7 +1417,10 @@ export function 生成备稿包(ctx, r) {
     `# ${ctx.id} 编剧精准备稿包｜第 ${chapters.join('、')} 章`,
     '',
     `- **目标章节**：第 ${chapters.join('、')} 章（共 ${chapters.length} 章）`,
-    `- **衔接上集**：${prevScriptFallback ? `${r.上集 || prevScriptFallback.title}（只读直取 \`${prevScriptFallback.rel}\` 集末状态）` : (r.上集 ?? '最新现行状态')}`,
+    `- **衔接上集**：${prevScriptFallback ? `${r.上集 || prevScriptFallback.title}（只读直取 \`${prevScriptFallback.rel}\` 集末状态）` : (inferredPrevEpHint || '首集，无上集')}`,
+    '- **承接与兑现**　先核上集留下的动作、持物与知情范围，在本集改变处标出原因和可见结果，未兑现的接点沿用集末结余。并行锁稿只作暂接，待成片后复核。',
+    ...proof.待核.map(s => '- **待核**　' + s),
+    ...proof.签发.map(x => '- **上集签发单已核对**　' + x.版本 + '，另核收尾实帧和声音。'),
     `- **命中角色卡（${roleCards.length}）**：${roleCards.length ? roleCards.map(c => c.aliases[0]).join('、') : '未自动命中'}`,
     `- **防剧透屏蔽（>${maxCh}章规则）**：${blockedWorldChapters.length ? blockedWorldChapters.join('、') : '无'}`,
     '',
@@ -1349,7 +1448,7 @@ export function 生成备稿包(ctx, r) {
     }
   }
 
-  parts.push('## 一、上集末态结余（STATE）', '');
+  parts.push(prevScriptFallback ? '## 一、上集剧本暂接（成片后复核）' : '## 一、上集末态结余（STATE）', '');
   parts.push(stateSnippets.length ? stateSnippets.join('\n\n') : '> 暂缺 `STATE-*.md` 文件。', '');
 
   parts.push('## 二、已生效世界观规则（≤ 第 ' + maxCh + ' 章）', '');
@@ -1508,6 +1607,7 @@ export function 生成备稿包(ctx, r) {
   return {
     项目编号: ctx.id,
     目标章节: chapters,
+    承接核对: proof,
     最大章号: maxCh,
     命中角色: roleCards.map(c => c.aliases[0] ?? c.file),
     ...(r.挑卡 ? { 命中知识卡: pickedKb.picked, 未命中知识卡: pickedKb.missing } : {}),

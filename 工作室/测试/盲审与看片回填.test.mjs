@@ -385,6 +385,31 @@ test('剧本导出：纯净盲审剥离 + 微封无截断角色补齐 + 原著�
     assert.ok(sensRes.盲审包正文.includes('南亚区选手陨落'));
     assert.ok(sensRes.盲审包正文.includes('弱点：脖子，后臀，肚皮'));
     assert.ok(sensRes.盲审包正文.includes('菊花茶'), '精准上下文替换不得误伤日常词汇菊花茶');
+    assert.equal(sensRes.涉外弹幕超16字预警数, 0, '未超 16 字涉外弹幕不得预警');
+    const dm14Script = path.join(projDir, 'dm_14.md');
+    fs.writeFileSync(dm14Script, [
+      '# 第 12 集《涉外14字不预警》',
+      '## 场 1｜异星谷地 · 白昼',
+      '田啸烤肉。',
+      '> **后期公播弹幕层**：',
+      '> - 有声：[西半岛区] 朴宰贤「阿西吧！一顿炫三斤虎肉太浪费！」',
+      '## 集末状态',
+      '- 完。',
+    ].join('\n'));
+    assert.equal(导出剧本盲审包(ctx, { 剧本: dm14Script, 集: '第12集' }).涉外弹幕超16字预警数, 0, '11-16 字涉外自然普通话弹幕不得触发预警');
+    const dmWarnScript = path.join(projDir, 'dm_over16.md');
+    fs.writeFileSync(dmWarnScript, [
+      '# 第 12 集《涉外16字阈值》',
+      '## 场 1｜异星谷地 · 白昼',
+      '田啸烤肉。',
+      '> **后期公播弹幕层**：',
+      '> - 有声：[西半岛区] 朴宰贤「阿西吧！一顿炫三斤虎肉实在太浪费了吧啊！」',
+      '## 集末状态',
+      '- 完。',
+    ].join('\n'));
+    const dmWarnExport = 导出剧本盲审包(ctx, { 剧本: dmWarnScript, 集: '第12集' });
+    assert.equal(dmWarnExport.涉外弹幕超16字预警数, 1, '17+ 字涉外有声弹幕应触发预警');
+    assert.ok(dmWarnExport.盲审包正文.includes('涉外有声弹幕超 16 字'));
     fs.writeFileSync(ch4Path, ch4RawBefore, 'utf8');
 
     // 验证 --拆附件目录 拆成极简指令 + 剧本正文附件 + 原著切片附件
@@ -550,7 +575,7 @@ test('剧本回填硬门禁：双向保密拦截（闭口洗开口 & 开口泄�
     assert.ok(res3.警告.some(w => w.includes('格式建议')));
     assert.ok(res3.错误.some(e => e.includes('纯戏剧边界拦截') && e.includes('85mm')));
 
-    // D. 回填敏感原词回流（西八国/阿西八） -> 阻断
+    // D. 回填敏感原国名回流（西八国） -> 阻断
     const r4 = path.join(projDir, 'bad_raw_sensitive.md');
     fs.writeFileSync(r4, [
       '<<<SCRIPT_PATCH mode="replace" scene="场 2">>>',
@@ -1166,6 +1191,23 @@ test('STRUCT-01 多剧解耦：无 blindReviewRedactions 时不含任何 IP004 �
   }
 });
 
+
+test('成片初筛提示词的静态示例可直接回填，只裁切、不签收口型', () => {
+  const prompt = fs.readFileSync(new URL('../源码/红队网页桥/prompts/漫剧成片初筛助手_提示词.md', import.meta.url), 'utf8');
+  const example = prompt.match(/^<<<MEDIA_AUDIT_JSON>>>[\s\S]*?<<<END_MEDIA_AUDIT_JSON>>>/mu)?.[0];
+  assert.ok(example);
+  const sha = sha256Text('静态接触表');
+  const reply = example.replace('<微封指纹>', sha).replace('<微封版本，无则省略>', '1.0.0');
+  const parsed = parseMediaAuditReply(reply, {
+    expectedClipIds: ['EP01_S01.mp4'], expectedBaseVersion: '1.0.0', expectedBaseSha256: sha,
+    requireChecks: true, clipDurationSecMap: { 'EP01_S01.mp4': 5 },
+    inspectedCapabilities: { sentAudioStream: false, canVerifyLipSyncAndVoiceover: false },
+  });
+  assert.equal(parsed.verdict, 'PROVISIONAL');
+  assert.ok(parsed.summary.includes(`共 ${parsed.items.length} 条`));
+  assert.equal(parsed.items[0].tier, '2_trim');
+  assert.equal(parsed.items[0].checks.lip_sync_os, 'warn');
+});
 
 test('看片初筛：classifyMediaRisk 高误报预筛与六档回执解析（含遇阻跳过闭环）', (t) => {
   assert.equal(MEDIA_AUDIT_OPENING.includes('虚构科幻动画'), false);

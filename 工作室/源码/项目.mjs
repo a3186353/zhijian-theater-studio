@@ -96,6 +96,8 @@ export function 初始化(root, options) {
         aspectRatio,
         fps: 24,
         deliveryResolution: '1080p',
+        oiioiiPrimaryModel: 'magi-2',
+        legacyMagi2: true,
       };
     } else if (/^(?:seedance(?:2\.?5)?|toonflow)$/iu.test(primaryModelRaw)) {
       syncRule = {

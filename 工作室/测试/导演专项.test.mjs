@@ -261,10 +261,10 @@ test('导演：采用 EP 体检只读冻结版 HUD，不污染派生清单，兼
       return { asset_id: 资产编号, version: body.version };
     };
     fs.writeFileSync(path.join(ctx.dir, 'script.md'), '## 场 1｜渡口\n晨光落在表盘。\n');
-    const ref = freeze('SHOT', 'EP01-S03', { ...shot, seg: 'EP01-S03', hud: tooLong, directing });
+    const ref = freeze('SHOT', 'EP01-S03', { ...shot, seg: 'EP01-S03', hud: tooLong, directing, editSec: 3.25 });
     const ep = freeze('EP', 'EP01', {
       episode: 'EP01', script_file: 'script.md',
-      shots: [{ ...shot, seg: 'EP01-S01' }, { ...shot, 镜号: 'EP01-S02', hud: tooMany, directing }],
+      shots: [{ ...shot, seg: 'EP01-S01' }, { ...shot, 镜号: 'EP01-S02', hud: tooMany, directing, editSec: 2.5 }],
     }, [ref]);
     return ep.asset_id;
   });
@@ -280,6 +280,9 @@ test('导演：采用 EP 体检只读冻结版 HUD，不污染派生清单，兼
     assert.equal(Object.hasOwn(loaded.items[0].rawData, 'hud'), false);
     assert.deepEqual(loaded.items.map(it => it.rawData.hud), [undefined, tooMany, tooLong]);
     assert.deepEqual(loaded.items.map(it => it.rawData.directing), [undefined, directing, directing]);
+    assert.deepEqual(loaded.items.map(it => it.rawData.editSec), [undefined, 2.5, 3.25]);
+    assert.deepEqual(report.逐镜明细.map(it => it.editSec), [null, 2.5, 3.25]);
+    assert.equal(report.统计.调度覆盖.planned, 2);
     assert.match(report.警告.join('\n'), /同主体跳切待核.*EP01-S02.*EP01-S03/u);
     assert.doesNotMatch(JSON.stringify(before.episodes[0].shots), /directing|angleDeg/u);
     assert.equal(精确版本(ctx, epId, '1.0.0').清单SHA256, hash);
@@ -529,12 +532,14 @@ test('导演：双端带单位、全角时间窗同样核镜长，排除台词�
   assert.doesNotMatch(errors('【参考资产】\n@音频1 截取 0s–8s\n【时间线与动作】\n0s–6.05s：林岚说“0s–9s 的都留下。”'), /时间轴超镜长/u);
 });
 
-test('导演：HappyWan 首行缺项逐一提示，兼容全角数字和冒号', () => {
-  const scan = p => analyzeShotDirectingRisks(item(p, [], { channel: 'oiioii_happywan' })).warnings.join('\n');
+test('导演：HappyWan 首行缺项逐一提示，兼容全角数字和冒号，并按有效生成分辨率核对', () => {
+  const scan = (p, opt = {}, ctx = {}) => analyzeShotDirectingRisks(item(p, [], { channel: 'oiioii_happywan', ...opt }), ctx).warnings.join('\n');
   assert.match(scan('16:9，1080p。'), /HappyWan 首行缺项.*秒数/u);
   assert.match(scan('6s，1080p。'), /HappyWan 首行缺项.*画幅/u);
   assert.match(scan('6 秒，16:9。'), /HappyWan 首行缺项.*1080p/u);
   assert.doesNotMatch(scan('６ 秒，９：１６，１０８０Ｐ。一镜到底。'), /首行缺项/u);
+  assert.doesNotMatch(scan('6 秒，16:9，720p。一镜到底。', {}, { syncPolicy: { oiioiiResolution: '720p' } }), /首行缺项/u);
+  assert.match(scan('6 秒，16:9，480p。一镜到底。', {}, { syncPolicy: { oiioiiResolution: '720p' } }), /HappyWan 首行缺项.*720p/u);
 });
 
 test('导演：按项目选定 HappyWan 的独立净稿也核首行，不追溯明确的其他通道', () => {
@@ -798,22 +803,30 @@ test('导演：同主体邻镜取短弧，30 度或两档景别满足任一即�
   assert.match(inspectAnnotations(annotated(a), annotated(a, 6, 'EP1')), risk);
 });
 
-test('导演：同轴同侧邻镜只在高度、景别、角度和运动四项齐全时比较两项变化', () => {
-  const a = { axisId: 'A', axisSide: 'left', height: 'low', shotSize: 'M', angleDeg: 0, cameraMove: 'PAN_TILT' };
-  const scan = patch => inspectAnnotations(annotated(a), annotated({ ...a, ...patch }));
-  const risk = /同侧机位待核.*S01.*S02/u;
+test('导演：同主体已知时，邻镜直接取正文景别和运镜，不要求重复标注', () => {
+  const shot = angleDeg => ({ ...annotated({ subjectId: 'A', angleDeg }), prompt: '固定中景，手停在桌沿。' });
+  assert.match(inspectAnnotations(shot(20), shot(30)), /同主体跳切待核/u);
+  assert.doesNotMatch(inspectAnnotations(shot(20), shot(60)), /同主体跳切待核/u);
+  assert.match(inspectAnnotations(shot(20), shot(20), shot(20)), /景别运镜复读待核/u);
+});
+
+test('导演：同轴正反打、视点变化或任务变化可保持景别，空间换位才核是否重建', () => {
+  const a = { subjectId: 'A', axisId: 'desk', axisSide: 'left', height: 'eye', shotSize: 'MS', angleDeg: 45, cameraMove: 'STATIC' };
+  const scan = patch => inspectAnnotations(annotated(a), annotated({ ...a, ...patch }), annotated(a));
+  const risk = /同侧机位待核|同主体跳切待核|景别运镜复读|空间回位待核/u;
   assert.match(scan({}), risk);
-  assert.match(scan({ angleDeg: 360, height: 'high' }), risk);
-  assert.match(scan({ cameraMove: 'STATIC' }), risk);
-  for (const patch of [{ height: 'high', shotSize: 'CU' }, { angleDeg: 35, cameraMove: 'STATIC' },
-    { height: null }, { axisId: 'B' }, { axisSide: 'right' }, { cameraMove: '?' }, { axisSide: null }]) {
+  for (const patch of [{ subjectId: 'B', angleDeg: 135 }, { subjectId: 'B' }, { height: 'high' }, { shotFunc: '反应' }, { angleDeg: 135 }]) {
     assert.doesNotMatch(scan(patch), risk);
   }
+  const conversation = Array.from({length: 8}, (_, i) => annotated({ ...a, subjectId: i%2 ? 'B' : 'A' }));
+  assert.doesNotMatch(inspectAnnotations(...conversation), /同主体跳切|景别运镜复读|缺乏建立|空间回位/u);
+  assert.match(scan({ spaceChange: true, shotFunc: '回位' }), /空间回位待核/u);
+  assert.doesNotMatch(scan({ spaceChange: true, spaceEstablished: true }), /空间回位待核/u);
 });
 
 test('导演：明示同景别同运镜三连只提醒一次，变景别、换运镜和未标注均中断', () => {
   const scan = (cameraMove, change = {}) => {
-    const a = { cameraMove, shotSize: 'M' };
+    const a = { subjectId: 'A', cameraMove, shotSize: 'M' };
     const shot = patch => ({ ...annotated({ ...a, ...patch }), prompt: '中景，缓推。' });
     return inspectAnnotations(shot(), shot(change), shot(), shot());
   };
@@ -842,20 +855,30 @@ test('导演：缺字段和未知标注不压掉缓推预警，序列缺行、�
   const items = [{ ...shot(d), seg: 'S01' }, undefined, { ...shot(d), seg: 'S03' }];
   assert.doesNotMatch(auditSequenceDirecting(reports, items).warnings.join(), /同主体跳切待核/u);
   reports[1].collapsed = true;
-  assert.match(auditSequenceDirecting(reports, items).warnings.join(), /同主体跳切待核.*S01.*S03/u);
+  assert.doesNotMatch(auditSequenceDirecting(reports, items).warnings.join(), /同主体跳切待核.*S01.*S03/u);
 });
 
-test('导演：只核明示关键前置动作的秒数，3 与 6 秒均可', () => {
-  for (const setupSec of [2.9, 3, 6, 6.1, null, undefined, '7']) {
-    assert.equal(/关键前置时长/u.test(inspectAnnotations(annotated({ setupSec }, 9))), [2.9, 6.1].includes(setupSec));
+test('导演：前置动作查真实窗口，允许短促起手或慢慢试探', () => {
+  for (const setupSec of [-1, 0.3, 2.9, 3, 6, 6.1, 9, 10, null, undefined, '7']) {
+    assert.equal(/关键前置时长/u.test(inspectAnnotations(annotated({ setupSec }, 9))), [-1, 10].includes(setupSec));
   }
 });
 
-test('导演：关键反应逐处核 2 至 4 秒，按集提醒第三处，忽略折叠镜', () => {
+test('导演：仅正时长反应计数，默认不设配额，保留项目提示和时窗检查', () => {
   const shot = (reactionSec, ep) => annotated({ reactionSec }, 7, ep);
-  assert.match(inspectAnnotations(shot(1.9), shot(4.1)), /反应镜时长.*S01[\s\S]*反应镜时长.*S02/u);
-  assert.match(inspectAnnotations(shot(2), shot(3), shot(4)), /反应镜处数.*S03/u);
-  assert.doesNotMatch(inspectAnnotations(shot(2), shot(4), shot(2, 'EP02'), { ...shot(1), collapsed: true }), /反应镜/u);
+  assert.match(inspectAnnotations(shot(-1), shot(7.1)), /反应镜时长.*S01[\s\S]*反应镜时长.*S02/u);
+  assert.doesNotMatch(inspectAnnotations(shot(0), shot(0.2), shot(5), ...Array.from({ length: 9 }, () => shot(3))), /反应镜处数|反应镜时长/u);
+  const strict = sec => auditSequenceDirecting(
+    [1, 2, 3].map(i => ({ seg: 'S0' + i, duration: 7 })),
+    [shot(2), shot(sec), shot(4)].map((it, i) => ({ ...it, seg: 'S0' + (i + 1) })),
+    { syncPolicy: { maxReactionShotsPerEp: 2 } },
+  );
+  assert.match(strict(3).warnings.join('\n'), /反应镜处数.*S03/u);
+  assert.doesNotMatch(strict(0).warnings.join('\n'), /反应镜处数/u);
+  assert.equal(strict(0).metrics.coverage.reactions, 2);
+  assert.equal(strict(0).metrics.coverage.subject, 0);
+  assert.equal(strict(0).metrics.coverage.load, 0);
+  assert.doesNotMatch(inspectAnnotations(annotated({ shotFunc: '建立' }, 9), annotated({ shotFunc: '细节' }, 6)), /镜头功能/u);
 });
 
 test('导演：申报高危短镜只提醒 3 至 7 秒越界和密字 UI 超一卡', () => {
@@ -868,27 +891,145 @@ test('导演：申报高危短镜只提醒 3 至 7 秒越界和密字 UI 超一�
   assert.doesNotMatch(inspectAnnotations(annotated({}, 9)), /高危短镜时长|密字UI卡数/u);
 });
 
-test('导演：长走位只核明示镜型的 15 至 30 秒边界', () => {
-  for (const n of [14.9, 15, 30, 30.1]) {
-    assert.equal(/长走位时长/u.test(inspectAnnotations(annotated({ kind: '长走位' }, n))), n === 14.9 || n === 30.1);
+test('导演：长走位优先项目约定，普通调度没有通用时长配额', () => {
+  for (const n of [9, 10, 13, 18, 20]) {
+    const shot = annotated({ kind: '长走位' }, n);
+    assert.doesNotMatch(inspectAnnotations(shot), /长走位时长/u);
+    const check = range => analyzeShotDirectingRisks(shot, { syncPolicy: { longWalkSecRange: range } }).warnings.join();
+    assert.equal(/长走位时长/u.test(check([10,18])), n < 10 || n > 18);
+    assert.doesNotMatch(check([20,10]), /长走位时长/u);
   }
   assert.doesNotMatch(inspectAnnotations(item('长走位，随后推近。')), /长走位时长/u);
 });
 
-test('导演：5 至 8 秒单镜分别核已标主体数、核心变化数与运镜种数', () => {
-  const good = { subjectCount: 1, changeCount: 2, moveCount: 1 };
+test('导演：短镜生成或计划用时均核负载，两人同景和跟拍收稳可并行', () => {
+  const good = { subjectCount: 2, changeCount: 2, moveCount: 2 };
   const risk = /短镜调度待核/u;
-  for (const patch of [{ subjectCount: 2 }, { changeCount: 3 }, { changeCount: 0 }, { moveCount: 2 }]) {
-    for (const n of [4.9, 5, 8, 8.1]) {
-      assert.equal(risk.test(inspectAnnotations(annotated({ ...good, ...patch }, n))), n === 5 || n === 8);
+  for (const patch of [{ subjectCount: 3 }, { changeCount: 4 }, { moveCount: 3 }]) {
+    for (const n of [3, 4, 4.9, 5, 8, 8.1]) {
+      assert.equal(risk.test(inspectAnnotations(annotated({ ...good, ...patch }, n))), n <= 8);
     }
   }
-  assert.doesNotMatch(inspectAnnotations(annotated(good), annotated({ changeCount: 1 }), annotated({ moveCount: null })), risk);
+  assert.match(inspectAnnotations({ ...annotated({ changeCount: 4 }, 12), editSec: 3.5 }), risk);
+  assert.doesNotMatch(inspectAnnotations(annotated(good), annotated({ changeCount: 0 }), annotated({ moveCount: null })), risk);
 });
 
-test('导演：单镜只数明示主命中，次要事件与对白不参与', () => {
+test('导演：生成秒数不代替计划节拍，缺项、跨场、跨集和内部多镜均中断等拍', () => {
+  const seq = editSec => Array.from({length: 5}, (_,i) => ({ ...annotated({}), editSec, seg: 'S0' + (i + 1) }));
+  const scan = (seconds, patch) => {
+    const shots = seq(seconds);
+    shots[2] = { ...shots[2], ...patch };
+    return auditSequenceDirecting(shots.map(x => analyzeShotDirectingRisks(x)), shots);
+  };
+  const risk = /节奏均分平推/u;
+  assert.doesNotMatch(scan(undefined).warnings.join(), risk);
+  assert.equal(scan(undefined).metrics.coverage.planned, 0);
+  assert.match(scan(2.2, { duration: 8 }).warnings.join(), risk);
+  assert.match(scan(2.2, { editSec: null, rawData: { ep: 'EP01', editSec: 2.2 } }).warnings.join(), risk);
+  for (const patch of [{ editSec: 0 }, { editSec: 1 }, { editSec: null }, { directing: { scene: '码头' } },
+    { rawData: { ep: 'EP02' } }, { prompt: '中景，随后硬切近景欢呼。' }]) {
+    assert.doesNotMatch(scan(2.2, patch).warnings.join(), risk);
+  }
+});
+
+test('导演：真实首帧优先于过程图、尾幅和文件名，同图异名仍硬拦', () => {
+  const ref = (role, file, sha = 'a') => ({ mediaType: 'image', file, role, sha256: sha.repeat(64) });
+  const scan = (refs, mode, rawData) => {
+    const items = [{ seg:'S01', refs, mode, rawData }, { seg:'S02', refs: [ref('首帧', '窗边.png')], mode: 'firstframe2Video' }];
+    return auditSequenceDirecting(items, items).errors.join();
+  };
+  const p0 = /相邻镜复用相同首帧阻断P0/u;
+  assert.match(scan([ref('first_frame', '接续.png')], 'firstframe2Video'), p0);
+  assert.match(scan([ref('', '接续.png')], undefined, { mode:'firstframe2Video' }), p0);
+  assert.match(scan([ref('过程参考', 'KF01.png', 'b'), ref('首帧', '动作.png')]), p0);
+  assert.doesNotMatch(scan([ref('首帧','动作.png','b'), ref('尾帧','KF01.png')], 'frame2Video'), p0);
+  for (const mode of ['auto', 'image2Video', 'omni2Video']) {
+    assert.doesNotMatch(scan([ref('', 'KF01.png')], mode), p0);
+  }
+  assert.match(scan([ref('剧情首帧', '实图.png')]), p0);
+  assert.match(scan([ref('', '实图.png')], undefined, { references:[{ role:'首帧' }] }), p0);
+  assert.doesNotMatch(scan([ref('非首帧', 'KF01.png')]), p0);
+  assert.doesNotMatch(scan([ref('过程参考', 'KF01.png')]), p0);
+  assert.doesNotMatch(scan([ref('', 'KF01.png')], undefined, { references:[{ role:'过程参考' }] }), p0);
+});
+
+test('导演：跨集、待补拍列表中隔着已拍镜，不拼成相邻首帧', () => {
+  const shot = seg => ({ seg, mode: 'firstframe2Video', refs: [{ mediaType: 'image', role: '首帧', file: '窗边.png', sha256: 'f'.repeat(64) }] });
+  const errors = (...items) => auditSequenceDirecting(items, items).errors.join();
+  const a = shot('EP01-S01'), b = shot('EP01-S03');
+  assert.match(errors(a, b), /相同首帧阻断P0/u);
+  assert.doesNotMatch(errors(a, { ...shot('EP01-S02'), collapsed:true }, b), /相同首帧阻断P0/u);
+  assert.doesNotMatch(errors(a, shot('EP02-S01')), /相同首帧阻断P0/u);
+  assert.doesNotMatch(errors(shot('E01-S01'), shot('E02-S01')), /相同首帧阻断P0/u);
+  assert.match(errors(shot('E01-S01'), b), /相同首帧阻断P0/u);
+});
+
+test('导演：计划取用不足时提醒核对反应和延音，保留原生成时长的物理硬检', () => {
+  const shot = { ...annotated({ reactionSec: 3 }, 10), prompt: '阿南 [画内开口]：“今晚走了以后还会回来跟我一起吃饭吗？”' };
+  const check = editSec => analyzeShotDirectingRisks({ ...shot, editSec });
+  assert.doesNotMatch(check(8).warnings.join(), /计划取用/u);
+  const short = check(1.2);
+  assert.match(short.warnings.join(), /计划取用台词待核/u);
+  assert.match(short.warnings.join(), /计划取用反应待核/u);
+  assert.doesNotMatch(short.errors.join(), /全镜物理爆窗/u);
+  assert.match(analyzeShotDirectingRisks({ ...shot, duration: 2, editSec: 8 }).errors.join(), /全镜物理爆窗/u);
+});
+
+test('导演：旧稿明示主命中仍可用，次要事件与对白不参与', () => {
   assert.match(inspectAnnotations(annotated({ primaryHits: 2 })), /主命中次数.*S01/u);
   assert.doesNotMatch(inspectAnnotations(annotated({ primaryHits: 1, secondaryHits: 3 }), item('她说：“主命中两次。”')), /主命中次数/u);
+});
+
+test('导演：无标注也能查到连续命中和换手负载，回震、被动结果、重复分秒不加拍', () => {
+  const prompt = '0–1秒 她抽出短矛。\n1–2秒 反握猛钉，左肩被钉紧。\n2–3秒 她抽尽最后一根，跨步钉牢右肩。\n3–4秒 右肩被钉进泥地。';
+  const shot = item(prompt, [], { duration: 4 });
+  const report = auditStoryboardDirecting({ preloadedItems: [shot] });
+  assert.deepEqual(report.错误, []);
+  assert.equal(report.逐镜明细[0].primaryHits, 2);
+  assert.equal(report.统计.调度覆盖.load, 1);
+  assert.match(report.警告.join(), /主命中次数待核.*正文疑有 2/u);
+  assert.match(report.警告.join(), /短镜调度待核.*核心变化/u);
+  const old = inspectAnnotations({ ...shot, directing: { primaryHits: 1, changeCount: 2 } });
+  assert.equal(old.match(/主命中次数待核/gu)?.length, 1);
+  const scan = (prompt, editSec) => analyzeShotDirectingRisks(item(prompt, [], { duration: 12, editSec })).warnings.join();
+  assert.match(scan('他取出船票，换到左手，递给船工。', 4), /短镜调度待核/u);
+  assert.doesNotMatch(scan('他取出船票，换到左手，递给船工。'), /短镜调度待核/u);
+  assert.equal(analyzeShotDirectingRisks(item('从窗边切入反打中近景。')).primaryHits, null);
+  const one = '0–1秒 她抽出剑。\n1–2秒 剑尖刺入木盾。\n2–3秒 冲力将剑尖再钉进盾中。\n3–4秒 剑尖回震，木盾被刺穿。';
+  for (const prefix of ['【参考职责】@图片1 ' + prompt.replaceAll('\n', ' ') + '\n【画面与声音】\n',
+    '她说：“' + prompt + '”\n', '【声音】' + prompt + '\n【画面与声音】\n', '禁止抽出短矛、转身、再钉入右肩。']) {
+    const r = analyzeShotDirectingRisks(item(prefix + one));
+    assert.equal(r.primaryHits, 1);
+    assert.doesNotMatch(r.warnings.join(), /主命中次数待核|短镜调度待核|短镜拍数过载/u);
+  }
+});
+
+test('导演：运镜按种类去重，不数人和环境的位移；首尾双锁才提示大运镜', () => {
+  const scan = (prompt, patch) => analyzeShotDirectingRisks(item(prompt, [], patch)).warnings.join();
+  const big = '镜头急推、横摇、快速环绕。';
+  assert.match(scan(big), /短镜调度待核.*运镜/u);
+  assert.doesNotMatch(scan(big), /双锁运镜/u);
+  const pair = ['首帧','尾帧'].map(role => ({ mediaType: 'image', role }));
+  for (const patch of [{ mode: 'frame2Video' }, { rawData: { generation_config: { generation_mode: 'frame2Video' } } }, { refs: pair }]) {
+    assert.match(scan(big, patch), /双锁运镜待核/u);
+    for (const prompt of ['镜头极微横移，随后固定。', '固定机位，避免高速跟拍、横移、急推。', '镜头不甩镜、不高速跟拍、不环绕。',
+      '她说：“' + big + '”', '甲横移，乙后拉，尘土环绕两人。', '镜头微推，继续微推，再微推后收稳。']) {
+      assert.doesNotMatch(scan(prompt, patch), /双锁运镜|短镜调度待核/u, prompt);
+    }
+  }
+  assert.match(scan('林岚 [画内开口]：“走。”\n陈海 [画内开口]：“好。”\n老宋 [画内开口]：“慢。”'), /短镜调度待核.*主体/u);
+});
+
+test('导演：明确要读眼神才查纯背面，先背后转、镜中倒影与不同镜内人物不误报', () => {
+  const scan = prompt => analyzeShotDirectingRisks(item(prompt)).warnings.join();
+  for (const line of ['林岚全程背向镜头，眼底掠过一丝迟疑。','前景是窗，纯背影，眼神一变。',
+    '全程背向镜头，不露脸，眼底掠过一丝迟疑。','纯背影，眼神一变，随后转身。']) {
+    assert.match(scan(line), /眼神转折待核/u, line);
+  }
+  for (const prompt of ['纯背影离去。', '背对镜头，听见喊声后转身，眼神一变。', '纯背影，镜中看清眼神变化。',
+    '纯背影走远。硬切演播室，主播眼底掠过迟疑。', '禁止纯背影。眼底掠过迟疑。']) {
+    assert.doesNotMatch(scan(prompt), /眼神转折待核/u, prompt);
+  }
 });
 
 test('导演：眩晕变焦按集统计，跨场仍提醒，跨集与普通推镜分开', () => {
@@ -896,4 +1037,21 @@ test('导演：眩晕变焦按集统计，跨场仍提醒，跨集与普通推�
   assert.match(inspectAnnotations(zoom('A'), annotated({}), zoom('B')), /眩晕变焦.*S01.*S03/u);
   assert.doesNotMatch(inspectAnnotations(zoom('A'), zoom('B', 'EP02'), annotated({ cameraMove: 'PUSH' }),
     item('避免眩晕变焦。'), { ...zoom('C'), collapsed: true }), /眩晕变焦/u);
+});
+
+test('导演：OiiOii 默认按 HappyWan 2–45s 校验，仅显式 magi-2 启用旧 20s 与 25fps 提示', () => {
+  const defaultOiLong = analyzeShotDirectingRisks(
+    item('26 秒，16:9，1080p，24fps。固定中景，林岚转身走向栈桥。', [], { duration: 26, channel: 'oiioii' }),
+    {},
+  );
+  assert.deepEqual(defaultOiLong.errors, []);
+  assert.match(defaultOiLong.warnings.join('\n'), /\[HappyWan 无效帧率\]/u);
+  assert.doesNotMatch(defaultOiLong.warnings.join('\n'), /Magi-2/u);
+
+  const explicitLegacyLong = analyzeShotDirectingRisks(
+    item('24 秒，16:9，1080p，24fps。固定中景，林岚转身。Locked-off tripod shot, no cuts.', [], { duration: 24, channel: 'oiioii_magi2', modelLabel: 'OiiOii Magi-2' }),
+    { syncPolicy: { oiioiiPrimaryModel: 'magi-2' } },
+  );
+  assert.match(explicitLegacyLong.errors.join('\n'), /\[双端分流违例\].*Magi-2/u);
+  assert.match(explicitLegacyLong.warnings.join('\n'), /\[Magi-2 无效帧率\]/u);
 });

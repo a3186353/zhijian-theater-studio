@@ -1,4 +1,5 @@
 import { MASTER_ENCODE_ARGS } from './交付编码.mjs';
+import { auditCharacterDebuts } from '../人物首秀.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -6,6 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { isDeepStrictEqual } from 'node:util';
 import { 文件摘要, 读JSON, SHA, 本地路径, 读取项目同步规则 } from '../存储.mjs';
 import {
+  DEFAULT_OPENFILM_PKG_SPEC,
   OPENFILM_BOLD_FONT_REL,
   escapeFfmpegFilterPath,
   findStaticNotoBoldFont,
@@ -21,6 +23,7 @@ import { 标准化媒体 } from './标准化.mjs';
 import { computeTimelineMediaDigest, 编译时间线 } from './编译与分流.mjs';
 import { auditMasterDigitalSilence, auditOpenFilmProjectDir } from '../OpenFilm体检.mjs';
 import { HUD_OPTICAL_TUNING, renderCharBadgePage } from './HUD模板.mjs';
+import { compileOrbit, patchOrbitAudio } from './星轨人物.mjs';
 import { LIGHT_VERSION, attachGlassLight, hasClearGlassMarker, sampleGlassWindow } from './清透采光.mjs';
 import { WORKBENCH_HANDOFF_REL, applyOpenFilmRuntimeEdits, withOpenFilmWriteLock, writeWorkbenchHandoff } from './原生工程.mjs';
 export { WORKBENCH_HANDOFF_REL, writeWorkbenchHandoff };
@@ -1212,7 +1215,7 @@ function writeRenderProvenanceManifest({
     ...(editorialHandoff ? { editorialHandoff } : {}),
     ...(finalReview ? { finalReview } : {}),
     tools: {
-      openfilmPkgSpec: bins.openfilmPkgSpec || 'openfilm@latest',
+      openfilmPkgSpec: bins.openfilmPkgSpec || DEFAULT_OPENFILM_PKG_SPEC,
       ffmpegPath: bins.ffmpeg,
       ffmpegVersion: probeBinaryVersionLine(bins.ffmpeg, ['-version'], bins.env),
       ffprobePath: bins.ffprobe,
@@ -1319,6 +1322,13 @@ async function renderUnderLock(ctx, projDir, req) {
 
   const tier = req.档位 === 'master' && !req.跳过验收 && !req.跳过体检 ? 'master' : 'preview';
   const mediaTier = req.档位 === 'master' ? 'master' : 'preview';
+  const downgradedReasons = req.档位 === 'master' && tier !== 'master'
+    ? [req.跳过验收 ? '--跳过验收' : null, req.跳过体检 ? '--跳过体检' : null].filter(Boolean)
+    : [];
+  const tierDowngradeNotice = downgradedReasons.length > 0
+    ? `已因 ${downgradedReasons.join(' / ')} 将出片档位由 master 降级为 preview（仅导出至 exports/preview/，不替代正式母版；素材标准化仍按 master 执行）。`
+    : null;
+  if (tierDowngradeNotice) console.warn(`[OpenFilm 渲染] ${tierDowngradeNotice}`);
   const compiledPlanPath = path.join(projDir, '.pipeline-cache', 'compiled_plan.json');
   const manifestPath = path.join(projDir, '.pipeline-cache', 'manifest.json');
   const curTimelineSha = 文件摘要(timelinePath).sha256;
@@ -1594,8 +1604,12 @@ async function renderUnderLock(ctx, projDir, req) {
     }
     finalReview = evidence.review;
     const reviewBytes = fs.readFileSync(path.join(projDir, 'final_review.json'));
-    if (SHA(reviewBytes) !== finalReview.receiptSha256) throw new Error('签发期间终审回执有变动，请重新验收。');
-    fs.writeFileSync(path.join(candidateDir, 'final_review.json'), reviewBytes);
+    const rootSha256 = SHA(reviewBytes);
+    if (rootSha256 !== finalReview.receiptSha256) throw new Error('签发期间终审回执有变动，请重新验收。');
+    const parsedRootReview = JSON.parse(reviewBytes.toString('utf8').replace(/^\uFEFF/u, ''));
+    const archivedReviewBytes = Buffer.from(JSON.stringify({ ...parsedRootReview, rootSha256 }, null, 2) + '\n', 'utf8');
+    fs.writeFileSync(path.join(candidateDir, 'final_review.json'), archivedReviewBytes);
+    finalReview = { ...finalReview, rootSha256, receiptSha256: SHA(archivedReviewBytes) };
   } else if (masterProbe.hasAudio) {
     try {
       const measuredMp4 = await measureLoudnessAsync(bins.ffmpeg, cleanMasterPath, bins.env);
@@ -1684,6 +1698,7 @@ async function renderUnderLock(ctx, projDir, req) {
     项目编号: ctx.id,
     工程目录: projDir,
     档位: tier,
+    ...(tierDowngradeNotice ? { 档位降级提示: tierDowngradeNotice } : {}),
     复现凭证: provenancePath,
     交付分轨: stemFiles,
     OpenFilm透明叠层窗口: overlayStats,
@@ -1795,7 +1810,7 @@ export async function 一键出片(ctx, req = {}) {
 
 /**
  * 基于既有 `1080p_纯净母版.mp4` (+ 可选 `.ass`) 的局部无损补贴人物介绍标签（`char_badge`）能力：
- * 仅对角色首秀的 2.5s 短窗口采样真实底片磨砂并叠加双通道清透玻璃铭牌，音轨 `100% -c:a copy` 无损直拷（-14 LUFS 零变化）。
+ * 清透牌或静音补挂直拷原音轨；星轨有声版混入首秀音效。
  */
 export async function 补齐母版人物标签(ctx, req = {}) {
   const resolveProjPath = (raw, label) => {
@@ -1829,6 +1844,9 @@ export async function 补齐母版人物标签(ctx, req = {}) {
   if (!Array.isArray(rawCues) || rawCues.length === 0) {
     throw new Error('--标签 须为非空人物标签数组 [{ start, end?, duration?, name, role, side? }]');
   }
+  const policy = 读取项目同步规则(ctx?.dir, { strict: true });
+  const conflicts = auditCharacterDebuts(policy, { overlays: [{ type: 'char_badge', cues: rawCues }] }, masterIn);
+  if (conflicts.length) throw Error(conflicts.join('；'));
 
   const bins = req._bins || resolveMediaBinaries();
   const probe = probeMedia(bins.ffprobe, masterIn, bins.env);
@@ -1840,8 +1858,8 @@ export async function 补齐母版人物标签(ctx, req = {}) {
     ? probe.videoFrames
     : Math.max(1, Math.round(totalDuration * fps));
 
-  const hudDefaults = 读取项目同步规则(ctx?.dir)?.hudDefaults || {};
-  const hudStyle = req.样式 || hudDefaults.hudStyle || 'ip004-clear';
+  const hudDefaults = policy.hudDefaults || {};
+  const hudStyle = req.样式 || hudDefaults.charBadgeStyle || hudDefaults.hudStyle || 'ip004-clear';
   const cues = rawCues.map((c, idx) => {
     const start = Number(c.start);
     const dur = Number.isFinite(Number(c.duration)) && Number(c.duration) > 0 ? Number(c.duration) : 2.5;
@@ -1870,7 +1888,15 @@ export async function 补齐母版人物标签(ctx, req = {}) {
     if (boldFont && fs.existsSync(boldFont)) {
       fs.copyFileSync(boldFont, path.join(stageProj, OPENFILM_BOLD_FONT_REL));
     }
-    const pageHtml = renderCharBadgePage({
+    const fontDependencies = [];
+    const orbit = hudStyle === 'orbit-v4' ? compileOrbit(ctx.dir, { cues }, {
+      duration: totalDuration, fps, width, height,
+    }, (src, name) => {
+      fs.copyFileSync(src, path.join(stageProj, 'fonts', name));
+      fontDependencies.push('fonts/' + name);
+      return '../fonts/' + name;
+    }) : null;
+    const pageHtml = orbit?.html ?? renderCharBadgePage({
       ...hudDefaults,
       hudStyle,
       duration: totalDuration,
@@ -1889,12 +1915,12 @@ export async function 补齐母版人物标签(ctx, req = {}) {
       height,
       totalFrames,
       totalDuration,
-      overlayPages: [{ id: 'ov_char_patch', src: pageRel, at: 0, pageHash: SHA(pageHtml) }],
-      overlayRenderSpecs: cues.map(c => ({
+      overlayPages: [{ id: 'ov_char_patch', src: pageRel, at: 0, pageHash: SHA(pageHtml), dependencies: fontDependencies }],
+      overlayRenderSpecs: (orbit?.cues ?? cues).map(c => ({
         pageId: 'ov_char_patch',
         start: c.start,
         end: c.end,
-        backdropBlurPx: 6.5,
+        backdropBlurPx: orbit ? 0 : 6.5,
         windowHash: SHA(JSON.stringify(c)),
       })),
     };
@@ -1930,6 +1956,8 @@ export async function 补齐母版人物标签(ctx, req = {}) {
     const fcFlag = resolveFilterComplexFileFlag(bins.ffmpeg, bins.env);
     const hasFont = fs.existsSync(path.join(stageProj, OPENFILM_BOLD_FONT_REL));
     const videoOnlyEncodeArgs = MASTER_ENCODE_ARGS.slice(0, MASTER_ENCODE_ARGS.indexOf('-c:a'));
+    const patchAudio = patchOrbitAudio(orbit?.sounds, { compArgs, filters, stageProj, nextInputIdx,
+      totalDuration, hasAudio: probe.hasAudio, split: Boolean(subOut) });
 
     if (subOut && tmpSubOut) {
       const subAssFilter = hasFont ? 'ass=filename=patch_subs.ass:fontsdir=fonts' : 'ass=filename=patch_subs.ass';
@@ -1938,19 +1966,16 @@ export async function 补齐母版人物标签(ctx, req = {}) {
       fs.writeFileSync(graphScript, filters.join(';\n') + '\n', 'utf8');
       compArgs.push(
         fcFlag, graphScript,
-        '-map', '[vclean]', ...(probe.hasAudio ? ['-map', '0:a:0'] : []),
-        ...videoOnlyEncodeArgs, ...(probe.hasAudio ? ['-c:a', 'copy'] : ['-an']),
+        '-map', '[vclean]', ...videoOnlyEncodeArgs, ...patchAudio(0),
         tmpMasterOut,
-        '-map', '[vsub]', ...(probe.hasAudio ? ['-map', '0:a:0'] : []),
-        ...videoOnlyEncodeArgs, ...(probe.hasAudio ? ['-c:a', 'copy'] : ['-an']),
+        '-map', '[vsub]', ...videoOnlyEncodeArgs, ...patchAudio(1),
         tmpSubOut,
       );
     } else {
       fs.writeFileSync(graphScript, filters.join(';\n') + '\n', 'utf8');
       compArgs.push(
         fcFlag, graphScript,
-        '-map', '[vfinal]', ...(probe.hasAudio ? ['-map', '0:a:0'] : []),
-        ...videoOnlyEncodeArgs, ...(probe.hasAudio ? ['-c:a', 'copy'] : ['-an']),
+        '-map', '[vfinal]', ...videoOnlyEncodeArgs, ...patchAudio(0),
         tmpMasterOut,
       );
     }
@@ -1968,7 +1993,7 @@ export async function 补齐母版人物标签(ctx, req = {}) {
       状态: 'patched',
       项目编号: ctx?.id || null,
       补贴标签数: cues.length,
-      音轨模式: probe.hasAudio ? 'copy_lossless' : 'no_audio',
+      音轨模式: orbit?.sounds.length ? 'orbit_sfx_mix' : probe.hasAudio ? 'copy_lossless' : 'no_audio',
       输出母版: masterOut,
       ...(subOut ? { 输出成片: subOut } : {}),
       标签明细: cues.map(c => ({ id: c.id, name: c.name, role: c.role, side: c.side, start: c.start, end: c.end })),

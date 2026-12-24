@@ -9,7 +9,7 @@ const PROFILES = new Map([
   ['长段连戏', { platform: 'oiioii', reason: '优先保住同场连拍与跨拍状态' }],
   ['克制微表演', { platform: 'toonflow', reason: '优先保住贴脸文戏里克制的表情与反应' }],
   ['复杂空间调度', { platform: 'toonflow', reason: '优先保住多条动线、前后站位或跨地标空间关系' }],
-  ['刚体接触', { platform: 'oiioii', reason: '走位和刚体接触分开处理，核心接触沿用 3–5s 首尾帧双锁' }],
+  ['刚体接触', { platform: 'oiioii', reason: '精确控制接触终态，明报刚体接触须 3–5s 首尾帧双锁' }],
 ]);
 
 const CONTENT_CUES = [
@@ -42,8 +42,17 @@ export function selectHappyWanContentRoute({ title, prompt, refs = [], contentPr
   const route = hasVideoRef && profile !== '视频局改'
     ? { platform: 'oiioii', reason: '已绑定视频参考，使用支持视频输入的 HappyWan 通道' }
     : (PROFILES.get(profile) || { platform: 'oiioii', reason: '常规镜头沿用 HappyWan' });
-  const needsSplit = (explicit === '刚体接触' || cue === '刚体接触') && Number(duration) > CONTACT_MAX_SEC;
+  // 描述中的接触词可以帮助推荐模型，不能代替导演选择锁定终态。
+  const requestedPair = !explicit && shotDescription.some(part => /首尾帧双锁|\bFLF2V\b/iu.test(part));
+  const needsSplit = (explicit === '刚体接触' || (requestedPair && cue === '刚体接触')) && Number(duration) > CONTACT_MAX_SEC;
   return needsSplit ? { ...route, needsSplit } : { ...route };
+}
+
+export function frameRole(role) {
+  const value = String(role ?? '').trim();
+  if (/^(?:首帧|起始帧|start|(?:first|start)[_-]?frame)$/iu.test(value)) return '首帧';
+  if (/^(?:尾帧|末帧|结束帧|end|(?:last|end)[_-]?frame)$/iu.test(value)) return '尾帧';
+  return null;
 }
 
 // 标题、对白和运镜词只能建议分流。只有清单明确申报接触镜时，才核对时长和绑定槽。
@@ -66,10 +75,8 @@ export function inspectDeclaredContact({ seg, contentProfile, duration, refs }) 
     if (ref?.mediaType === 'audio' || ref?.mediaType === 'video') continue;
     if (ref?.mediaType !== 'image') { uncertain++; continue; }
     const role = String(ref.role ?? '').trim();
-    let frame;
-    if (/^(?:首帧|起始帧|(?:first|start)[_-]?frame)$/iu.test(role)) frame = '首帧';
-    else if (/^(?:尾帧|末帧|结束帧|(?:last|end)[_-]?frame)$/iu.test(role)) frame = '尾帧';
-    else {
+    const frame = frameRole(role);
+    if (!frame) {
       if (!/^(?:画风锚点(?:纯图)?|画风参考|风格参考)$/u.test(role)) uncertain++;
       continue;
     }
@@ -87,4 +94,40 @@ export function inspectDeclaredContact({ seg, contentProfile, duration, refs }) 
     warnings.push('[刚体首尾帧待核] ' + seg + ' 请核实未标明职责的图槽是否对应' + [...missing].join('、'));
   }
   return { errors, warnings };
+}
+
+// 这是本地意图。画布的普通 references 没有证明命中首尾帧模式的能力。
+export function inspectOiiModePlan(shot) {
+  const refs = Array.isArray(shot.refs) ? shot.refs : [];
+  const mode = String(shot.mode ?? 'auto').trim();
+  const roles = refs.map(ref => frameRole(ref?.role));
+  const contact = String(shot.contentProfile ?? '').trim() === '刚体接触';
+  const pair = contact || mode === 'frame2Video' || roles.includes('尾帧') && roles.includes('首帧');
+  const required = pair ? 'frame2Video'
+    : mode === 'endframe2Video' || roles.includes('尾帧') ? 'endframe2Video'
+      : mode === 'firstframe2Video' || roles.includes('首帧') ? 'firstframe2Video' : null;
+  const errors = [];
+  if (contact) errors.push(...inspectDeclaredContact(shot).errors);
+  if (required === 'endframe2Video' || mode === 'endframe2Video') {
+    errors.push('HappyWan 90/91 不支持单尾帧 endframe2Video，需补首帧或改切点');
+  } else if (required && mode !== required) {
+    errors.push(`锁帧必须显式选择 ${required}，${mode} 不能证明锁帧`);
+  }
+  const imagesOnly = refs.every(ref => ref?.mediaType === 'image');
+  if (pair && (!imagesOnly || refs.length !== 2 || roles[0] !== '首帧' || roles[1] !== '尾帧')) {
+    errors.push('frame2Video 只能按首帧、尾帧依次绑定两张图，不可追加图、音频或视频');
+  }
+  if (required === 'firstframe2Video' && (!imagesOnly || refs.length !== 1 || roles[0] !== '首帧')) {
+    errors.push('firstframe2Video 仅允许一张明确标注的首帧，不可追加图、音频或视频');
+  }
+  if (!['auto', 'text2Video', 'image2Video', 'omni2Video', 'firstframe2Video', 'frame2Video', 'endframe2Video'].includes(mode)) {
+    errors.push('未知 HappyWan 模式 ' + mode);
+  } else if (mode === 'text2Video' && refs.length) {
+    errors.push('text2Video 不接受参考素材');
+  } else if (mode === 'image2Video' && (!refs.length || !imagesOnly)) {
+    errors.push('image2Video 只接受图片参考');
+  } else if (mode === 'omni2Video' && !refs.length) {
+    errors.push('omni2Video 至少需要一个参考');
+  }
+  return { required, mode: mode === 'auto' ? (refs.length ? 'omni2Video' : 'text2Video') : mode, errors };
 }

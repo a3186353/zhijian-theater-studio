@@ -341,3 +341,34 @@ test('远端客户端编号已属于另一镜头时，在上传或写入前阻�
   assert.deepEqual(calls, ['points balance --json', 'workspace assets list']);
   assert.deepEqual(readJson(resultFile), ledger);
 });
+
+test('补拍原位更新保留尾镜与合拍的完整镜号，拒绝和原片或重名节点混用', t => {
+  const { toonsDir, fromDerived, resultFile, compositionFile } = deriveEpisode(t);
+  const ledger = readJson(resultFile);
+  const comp = readJson(compositionFile);
+  const assets = [];
+  const preview = path.join(fromDerived, 'preview.json');
+  for (const [index, seg] of ['EP01-S09尾', 'EP01-S14_16_合拍'].entries()) {
+    const row = ledger.mapping[index];
+    row.seg = seg;
+    row.oiioiiAssetId = 'draft-' + index;
+    comp.nodes.find(n => n.client_id === row.client_id).title = seg + '｜新版';
+    assets.push({ assetId: row.oiioiiAssetId, status: 'empty', metadata: { title: seg + '｜旧版' } });
+  }
+  fs.writeFileSync(resultFile, JSON.stringify(ledger));
+  fs.writeFileSync(compositionFile, JSON.stringify(comp));
+  const check = () => {
+    fs.writeFileSync(preview, JSON.stringify(assets));
+    return runBuildPipeline({ toonsDir, fromDerived, dryRun: true, updateExisting: true,
+      syncPrompt: true, replaceEmpty: true, existingAssetsFile: preview });
+  };
+  assert.deepEqual(check().updatePreview.map(row => row.assetId), ['draft-0', 'draft-1']);
+  assets[0].metadata.title = 'EP01-S09｜原片';
+  assert.throws(check, /拒绝覆盖其他镜头的草稿/u);
+  assets[0].metadata.title = 'EP01-S09尾｜同名';
+  assets.push({ ...assets[0], assetId: 'another-draft' });
+  assert.equal(check().updatePreview[0].assetId, 'draft-0');
+  ledger.mapping[0].seg = 'EP01-S09';
+  fs.writeFileSync(resultFile, JSON.stringify(ledger));
+  assert.throws(check, /拒绝覆盖其他镜头的草稿/u);
+});
