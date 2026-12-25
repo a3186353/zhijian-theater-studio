@@ -49,7 +49,7 @@ node 工作室/入口/工作室.mjs 后期 起稿 --项目 PJ001 --工程 交付
 
 有声弹幕还要填写 `voice: {disposition: "voiced", eventId, speaker, sourceSha256, allowedFrames}`；音频事件写同一 `commentId` 和 `speaker`，字卡填写 `voiceVip: true` 和同名 `user`。跨镜声桥登记 `bridge: {sameAction: true, shotIds, evidence}`。独听或混音失败时，保留文字和 `commentId`，移除声轨并登记 `voice: {disposition: "text-only", reason, reviewedBy}`。原因取 `dry-failed` 或 `mix-failed`。
 
-剪辑就绪后先运行 `后期 送审台` 推送进 OpenFilm Studio 供主创预览或微调；获主创确认满意后运行 `后期 渲染 --档位 master --工作台已确认` 先生成可看片的候选双母版。独立看片人先静音复述因果，再拆独立 WAV 听表演和尾音，最后在 1× 看前后镜并对照已采用剧本。将机器回执写入工程根目录 `final_review.json`（唯一工作真源；正式出片时管线自动在 `exports/final_review.json` 生成带 `rootSha256` 的发布归档副本，切勿手放 `exports/`）。示例中的哈希从该轮候选报告读取。
+剪辑就绪后先运行 `后期 送审台` 推送进 OpenFilm Studio 供主创预览或微调；获主创确认满意后运行 `后期 渲染 --档位 master --工作台已确认` 先生成可看片的候选双母版。独立只读看片人先静音复述因果，再拆独立 WAV 听表演和尾音，最后在 1× 看前后镜并对照已采用剧本，输出结构化回执；由剪辑统筹原样落盘至工程根目录 `final_review.json`（唯一工作真源；正式出片时管线自动在 `exports/final_review.json` 生成带 `rootSha256` 的发布归档副本，切勿手放 `exports/`）。示例中的哈希从该轮候选报告读取。
 
 ```json
 {

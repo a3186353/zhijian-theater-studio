@@ -4,12 +4,13 @@ import { execFileSync } from 'node:child_process';
 import { 本地路径, SHA } from './存储.mjs';
 import { imageHeader } from './图片头.mjs';
 import { parseEpisodeNumber } from './连戏与批处理门禁.mjs';
-import { 读取美术取用, 读取静帧验收记录, 匹配静帧验收, 停用图源原因, framePosition } from './美术取用.mjs';
+import { 读取美术取用, 读取静帧验收记录, 匹配静帧验收, 停用图源原因 } from './美术取用.mjs';
+import { framePosition, frameUse, frameOrLayoutPattern } from './参考图用途.mjs';
 import { markdownTables } from './卡片表格.mjs';
 
 const rel = (dir, f) => path.relative(dir, f).replaceAll('\\', '/');
 const key = f => path.parse(f).name;
-const scope = s => s?.match(/(?:KF|IF)[_-]EP?(\d+)[_-]/iu)?.[1];
+const scope = s => s?.match(/(?:KF|IF|REF_LAYOUT)[_-]EP?(\d+)[_-]/iu)?.[1];
 const sameSize = (a, b) => a.width === b.width && a.height === b.height;
 const size = a => a.width + '×' + a.height;
 
@@ -141,9 +142,9 @@ function channelLimit(job, header, limits) {
 }
 
 // 先取出链接，路径里的标点、图号和历史用途都不能改写当前声明。
-function directorRefs(cell) {
+export function directorRefs(cell) {
   const links = [], refs = [];
-  const pattern = /(?<![A-Z0-9])(?:KF|IF)_[A-Z0-9]+_[A-Z0-9]+(?:_START|_END)?(?![A-Z0-9])/giu;
+  const pattern = frameOrLayoutPattern;
   const text = String(cell || '').replaceAll('**', '').replace(/\[([^\]]*)\]\((?:<([^>]+)>|([^)]+))\)/gu,
     (_, label, angle, bare) => {
       let target = (angle || bare).split('#')[0].trim();
@@ -159,15 +160,30 @@ function directorRefs(cell) {
     const tokens = [...part.matchAll(tokenPattern)];
     for (const [i, token] of tokens.entries()) {
       const link = links[token[1]];
-      const before = part.slice(i ? tokens[i - 1].index + tokens[i - 1][0].length : 0, token.index).split(/[,，]/u).at(-1);
+      const before = part.slice(i ? tokens[i - 1].index + tokens[i - 1][0].length : 0, token.index)
+        .split(/[,，、/|｜]|(?:\s*(?:与|和|兼|及|配)\s*)/u).at(-1);
       const after = part.slice(token.index + token[0].length, tokens[i + 1]?.index);
       // “现用图（停用旧图）”仍须核验。停用词只约束紧跟的图号或明确标为“已停用”的前一图号。
       if (/(?:停用|弃用|禁挂|禁用|废弃|不再使用|退回)(?:[：:旧原版图件\s]|穿帮)*$/u.test(before)
           || /^\s*[（(【]?\s*(?:已)?(?:停用|弃用|禁挂|禁用|废弃|不再使用|退回)(?=$|[，,）)】])/u.test(after)) continue;
       const label = link && !/\.(?:png|jpe?g|webp)$/iu.test(link.label) ? link.label.replace(pattern, '') : '';
-      const usage = link ? after : after.replace(/^_\S+?\.(?:png|jpe?g|webp)/iu, '');
-      const role = framePosition(label + ' ' + usage.split(/[,，]/u)[0]) || framePosition(before);
-      for (const id of link?.ids || [token[0]]) refs.push({ id: id.toUpperCase(), target: link?.target, named: link?.named, role });
+      const rawUsage = link ? after : after.replace(/^_\S+?\.(?:png|jpe?g|webp)/iu, '');
+      const afterSegments = rawUsage.split(/[,，、/|｜]|(?:\s*(?:与|和|兼|及|配)\s*)/u);
+      const usage = i + 1 < tokens.length
+        ? (afterSegments.length > 1
+          ? afterSegments.slice(0, -1).join('，')
+          : rawUsage.replace(/(?:^|\s)(?:首帧|起始帧|起幅|首幅|尾帧|末帧|尾幅|(?:start|first|end|last)(?:[_ -]?frame)?)\s*$/iu, ''))
+        : rawUsage;
+      const idsForToken = link?.ids || [token[0]];
+      const isLayoutToken = idsForToken.some(id => /^REF_LAYOUT_/iu.test(id));
+      const rawRoleText = label + ' ' + usage.split(/[,，]/u)[0];
+      const hasExplicitLayoutUsage = /布局参考|构图参考|过程参考/u.test(rawRoleText);
+      const layoutLockConflict = isLayoutToken && (
+        frameUse(rawRoleText).locked || frameUse(usage).locked
+        || (!(i > 0 && hasExplicitLayoutUsage) && frameUse(before).locked)
+      );
+      const role = layoutLockConflict ? '' : (isLayoutToken ? 'reference' : (framePosition(rawRoleText) || framePosition(before)));
+      for (const id of idsForToken) refs.push({ id: id.toUpperCase(), target: link?.target, named: link?.named, role, roleConflict: layoutLockConflict });
     }
   }
   return refs;
@@ -197,8 +213,9 @@ function directorShots(director) {
 
 const roleNames = { start: '起幅（start）', end: '尾幅（end）', reference: '过程参考（reference）' };
 function directorMismatch(binding, result, sheetRole, read, hasSource) {
-  const { line, seg, role, target, named } = binding;
+  const { line, seg, role, roleConflict, target, named } = binding;
   const where = '导演表 L' + line + ' ' + seg + ' ';
+  if (roleConflict) return where + 'REF_LAYOUT 布局图不得声明为起幅或尾幅，请改写为布局参考或构图参考';
   // 旧接口可只传一段无路径的表格，例如 [实图](旧图号.png) 用于镜号映射。
   if (target !== undefined) {
     if (/^(?:[\\/]|[a-z]+:)/iu.test(target)) return where + '仅支持项目内相对路径的图片';
@@ -359,12 +376,18 @@ export function 美术联检({ ctx, source, header, director = '', directorSourc
       const id = job.id || label;
       const role = label + ' ' + id;
       for (const binding of shotBindings.get(id.toUpperCase()) || [{ seg: id }]) {
-        const scopeError = directorMismatch(binding, result, framePosition(role), readDirector, !!directorSource);
+        const pos = framePosition(role);
+        const layoutTitleConflict = job.isLayoutRef && frameUse(role).locked;
+        if (layoutTitleConflict) {
+          review = { sha256: result.sha256, approved: false, validApproved: false, scopeError: 'REF_LAYOUT 布局图标题不得声明为首帧/起幅或尾帧/尾幅，请改写为布局参考或构图参考' };
+          break;
+        }
+        const scopeError = directorMismatch(binding, result, pos, readDirector, !!directorSource);
         if (scopeError) {
           review = { sha256: result.sha256, approved: false, validApproved: false, scopeError };
           break;
         }
-        review = 匹配静帧验收(reviews, result.sha256, { episode, seg: binding.seg, role, isKeyFrame: job.isKf }) || null;
+        review = 匹配静帧验收(reviews, result.sha256, { episode, seg: binding.seg, role, isKeyFrame: Boolean(job.isKf || (job.isLayoutRef && !pos)) }) || null;
         if (review?.scopeError) break;
       }
     }

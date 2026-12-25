@@ -127,4 +127,9 @@ test('声线：实采样本旧表头可核，多来源合写不猜单条音频',
   assert.equal(r.metrics.rows,1);
   assert.equal(r.metrics.matched,0);
   assert.match(r.warnings.join(),/未匹配/u);
+  const angled = auditVoiceTable({
+    markdown: table('[小汐](<../04 声音/小汐.wav>)'),
+    samples: [{ ...sample, file: '../04 声音/小汐.wav' }],
+  });
+  assert.deepEqual([angled.errors, angled.warnings, angled.metrics.matched], [[], [], 1]);
 });

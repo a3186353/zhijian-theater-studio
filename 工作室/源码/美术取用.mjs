@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { framePosition } from './参考图用途.mjs';
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { 精确版本 } from './资产.mjs';
@@ -315,22 +316,14 @@ const isMap = value => value !== null && typeof value === 'object' && !Array.isA
 const isDigest = value => typeof value === 'string' && /^[a-f0-9]{64}$/iu.test(value);
 
 function shotKey(episode, seg) {
-  const m = /^(?:(?:KF|IF)_)?(?:EP?(\d+)[_-])?S(\d+)([A-Z][A-Z0-9]*)?(?:_START|_END)?$/iu.exec(String(seg ?? '').trim());
+  const m = /^(?:(?:KF|IF|REF_LAYOUT)_)?(?:EP?(\d+)[_-])?S(\d+)((?:[A-Z][A-Z0-9]*)?(?:-[A-Z0-9]+)*)(?:_START|_END)?$/iu.exec(String(seg ?? '').trim());
   if (!m) return '';
   const ep = parseEpisodeNumber(episode) ?? Number(m[1]);
   if (!Number.isSafeInteger(ep) || ep < 1 || (m[1] && Number(m[1]) !== ep)) return '';
   return 'EP' + ep + '-S' + m[2].replace(/^0+(?=\d)/u, '').padStart(2, '0') + (m[3] || '').toUpperCase();
 }
 
-// 只看声明（出图单标题、镜号后缀或视频参考槽 role），不要用待验的图片文件名反推用途。
-export function framePosition(role) {
-  if (!hasText(role)) return '';
-  const found = [];
-  if (/首帧|起始帧|起幅|首幅|(?:^|[^a-z0-9])(?:start|first)(?:[_ -]?frame)?(?![a-z0-9])/iu.test(role)) found.push('start');
-  if (/尾帧|末帧|尾幅|(?:^|[^a-z0-9])(?:end|last)(?:[_ -]?frame)?(?![a-z0-9])/iu.test(role)) found.push('end');
-  if (/过程参考|中间帧|^reference$/iu.test(role)) found.push('reference');
-  return found.length === 1 ? found[0] : '';
-}
+export { framePosition, stripNegatedLockWords, inferRefIsKeyFrame } from './参考图用途.mjs';
 
 // 通用母版沿用摘要验收。关键帧换镜或改用首尾须另签，已停用的记录只留史实。
 export function 匹配静帧验收(reviews, sha, { episode, seg, role, isKeyFrame = false }) {
@@ -345,7 +338,7 @@ export function 匹配静帧验收(reviews, sha, { episode, seg, role, isKeyFram
   if (active && (active.size !== 1 || !active.has(sha))) {
     return block(key + ' 已有其他通过件，请核对摘要并将替换下来的原记录标为 retired:true');
   }
-  if (rec && !scopes && (isKeyFrame || position) && reviews.scopedShots.has(shot)) {
+  if (rec && !scopes && (isKeyFrame || position === 'start' || position === 'end') && reviews.scopedShots.has(shot)) {
     return block(shot + ' 关键帧须按实际首尾用途另审，不能沿用通用素材的结论');
   }
   if (!scopes) return rec;
@@ -436,7 +429,7 @@ export function 读取静帧验收记录(projectDir) {
       if (!item.retired) {
         const key = shot + ' ' + position;
         byUse.get(sha).set(key, { ...nextRec, episode: item.episode, shot, position });
-        if (explicit) {
+        if (explicit && position !== 'reference') {
           if (!activeSlots.has(key)) activeSlots.set(key, new Set());
           activeSlots.get(key).add(sha);
         }

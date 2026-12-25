@@ -745,7 +745,7 @@ async function compileProject(ctx, req, projDir, timelinePath, tx) {
         speed = Number(neededSpeed.toFixed(4));
       }
       if (speed < 0.80 && (shot.video?.retime || timeline.retime) !== 'optical_flow') {
-        compileWarnings.push(`慢镜光流建议 (${shot.id}): speed=${speed.toFixed(3)} < 0.80，已保留原片，建议开启 retime: "optical_flow" 防抽帧卡顿`);
+        compileWarnings.push(`慢镜提示 (${shot.id}): speed=${speed.toFixed(3)} < 0.80，已保留原片，建议原帧步进或重拍（retime: "optical_flow" 仅限历史 25→24fps 非突变段）`);
       }
     }
 

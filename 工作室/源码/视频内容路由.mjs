@@ -1,3 +1,5 @@
+import { layoutLockConflict, layoutConflictMessage } from './参考图用途.mjs';
+
 const CONTACT_MIN_SEC = 3;
 const CONTACT_MAX_SEC = 5;
 
@@ -107,6 +109,7 @@ export function inspectOiiModePlan(shot) {
     : mode === 'endframe2Video' || roles.includes('尾帧') ? 'endframe2Video'
       : mode === 'firstframe2Video' || roles.includes('首帧') ? 'firstframe2Video' : null;
   const errors = [];
+  if (refs.some(layoutLockConflict)) errors.push(layoutConflictMessage);
   if (contact) errors.push(...inspectDeclaredContact(shot).errors);
   if (required === 'endframe2Video' || mode === 'endframe2Video') {
     errors.push('HappyWan 90/91 不支持单尾帧 endframe2Video，需补首帧或改切点');

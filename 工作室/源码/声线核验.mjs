@@ -78,7 +78,8 @@ export function auditVoiceTable({ markdown, samples = [] } = {}) {
         if (!design) warn('未明确母版或 voice_id');
         continue;
       }
-      const linkPath = /^\[[^\]]*\]\((.+)\)$/u.exec(ref)?.[1];
+      const linkMatch = /^\[[^\]]*\]\(\s*(?:<([^<>\n]+)>|([^()\n]+))\s*\)$/u.exec(ref);
+      const linkPath = linkMatch ? (linkMatch[1] ?? linkMatch[2]).trim() : undefined;
       const labeledAudio = !linkPath && /(?:母版|定稿参考|主推母版|现场|通话|演播室无滤波直麦态|战略部电话滤波态|样本)\s*[:：]\s*([^\s（()）<>|]+?\.(?:wav|mp3|m4a))/iu.exec(ref)?.[1];
       const file = linkPath ?? labeledAudio ?? ref;
       const sample = id === undefined && index.get(key(file));

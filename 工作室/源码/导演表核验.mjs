@@ -5,7 +5,7 @@ import { parseEpisodeNumber } from './连戏与批处理门禁.mjs';
 
 const clean = s => String(s ?? '').replace(/\*\*|\x60/gu, '').normalize('NFKC').trim();
 function filled(s) {
-  const empty = /^(?:待定|待填(?:写)?|待补(?:充)?|[—-]+|\/)?$/u;
+  const empty = /^(?:待定|待填(?:写)?|待补(?:充)?|[—-]+|\/|左[:：]?\s*[|｜]\s*中[:：]?\s*[|｜]\s*右[:：]?)?$/u;
   // Markdown 可用尖括号包住带空格的文件路径。只取链接文字，继续核对文字和周围的模板占位。
   const value = clean(s).replace(/<br\s*\/?>/giu, ' ')
     .replace(/!?\[([^\]\n]*)\]\(\s*(?:<([^<>\n]*)>|([^()\n]*))\s*\)/gu, (_, label, angle, bare) => {
@@ -189,6 +189,7 @@ export function auditDirectorSheet({markdown,script,complex=false,items} = {}) {
       const sizeCol = cols.findIndex(c => /景别/u.test(c));
       const funcCol = cols.findIndex(c => /^功能$|镜头功能|视角.*功能/u.test(c));
       const causalCol = cols.findIndex(c => /因果接点|为何发生/u.test(c));
+      const routeDurCol = cols.findIndex(c => /分端与时长/u.test(c));
       const tableHasRhythm = viewCol >= 0 || sizeCol >= 0 || funcCol >= 0;
       if (tableHasRhythm) hasRhythmCols = true;
       for (const row of rows) {
@@ -202,6 +203,9 @@ export function auditDirectorSheet({markdown,script,complex=false,items} = {}) {
         if (!filled(sound)) warnings.push(at+'未识别声源，需发声时核对');
         if (causalCol >= 0 && !filled(clean(row.cells[causalCol]))) {
           warnings.push(at+'因果接点未填，建议补齐本镜为何发生');
+        }
+        if (routeDurCol >= 0 && !filled(clean(row.cells[routeDurCol]))) {
+          warnings.push(at+'分端与时长未填，建议写明内容类型、通道与生成→取用秒数');
         }
         const sceneText = sceneCol >= 0 ? clean(row.cells[sceneCol]) : '';
         const scene = sceneText.match(/场\s*0*(\d+[A-Za-z]?)/u)?.[1].toUpperCase() || null;

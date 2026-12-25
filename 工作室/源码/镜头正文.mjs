@@ -132,11 +132,12 @@ export function 统计提示词分段预算(text, policy = {}) {
   });
   const 短镜上沿 = (policy.短镜推荐甜区 ?? DEFAULT_PROMPT_POLICY.短镜推荐甜区 ?? [350, 800])[1];
   const 长镜上沿 = (policy.长镜推荐甜区 ?? DEFAULT_PROMPT_POLICY.长镜推荐甜区 ?? [900, 1600])[1];
+  const longPrompt = isLongDirectorPrompt(durationSec, text, policy);
   const 优化建议 = [];
   if (mode !== 'weighted_8') {
-    if (Number.isFinite(durationSec) && durationSec > 0 && durationSec < 20 && 正文UTF16 > 短镜上沿) {
+    if (Number.isFinite(durationSec) && durationSec > 0 && !longPrompt && 正文UTF16 > 短镜上沿) {
       优化建议.push(`短镜自然导演段（${durationSec}s）当前 ${正文UTF16} 字，建议精简至 ${短镜上沿} 字内以保焦点与动作张力（I2V 勿复述首帧静态外貌）。`);
-    } else if ((!Number.isFinite(durationSec) || durationSec >= 20) && 段数 === 1 && 正文UTF16 > 长镜上沿) {
+    } else if ((!Number.isFinite(durationSec) || longPrompt) && 段数 === 1 && 正文UTF16 > 长镜上沿) {
       优化建议.push(`长镜无分段单块当前 ${正文UTF16} 字，建议拆为「参考职责 + 按秒段动作流」简洁结构。`);
     }
   }
@@ -370,6 +371,14 @@ function actionChanges(visual) {
   return { primaryHits, changeCount };
 }
 
+// 接受剧本交接时沿用的声态标签，支持音色词写在槽后括号或含音色特征的短词中，只规范分析副本。
+export const INLINE_VOICE_DESC_SRC =
+  '(?:[ \\t　]*(?:的[ \\t　]*)?(?:音色|声线|嗓音))?'
+  + '(?:[ \\t　]*(?:[（(][^（）()\\n「」“”"]{1,48}[)）]|(?:(?!(?:例句|样音|作背景|背景音|环境音|环境声|音效|配乐|音乐|拟音|汽笛|钟声|风声|雨声|铃声|门声|脚步|伴随|播报))(?=[^\\s，,。；;：:！？!「」“”"\\[\\]〔〕（）()]{0,20}(?:女声|男声|童声|嗓音|声底|清脆|低沉|温润|沙哑|冷冽|轻柔|浑厚|急切|微带|克制|偏低|偏高))[^\\s，,。；;：:！？!「」“”"\\[\\]〔〕（）()]{2,24})))?';
+const DELIVERY_SLOT_RE = new RegExp(
+  '(?:以|用|取|绑定|参考)?\\s*(?:@音频\\d+|\\{\\{\\s*ref\\s+\\d+\\s*\\}\\})' + INLINE_VOICE_DESC_SRC + '(?=\\s*\\[画内开口\\])', 'giu',
+);
+
 const SPEAKER_DELIVERY_SUFFIX_RE =
   /(?:[，,\s]*(?:以\s*(?:@(?:音频|视频)\d+|\{\{\s*ref\s+\d+\s*\}\})[^，,。！？!；;\n\[]{0,20})?[，,\s]*(?:低声|沉声|轻声|高声|冷声|厉声|柔声|哑声|嘶声|缓声|大声|冷笑着?|哽咽着?|笑着|咬牙|怒喝|低语|喝道|说道|开口)?)+$/u;
 const NON_SPEAKER_TOKEN_RE =
@@ -426,7 +435,7 @@ function 估算画内开口净字数(raw, fallbackSpokenChars) {
       sawExplicitMode = true;
       continue;
     }
-    if (/\[画内开口\]|张嘴(?:开口)?说|开口说|开口道/u.test(before)) {
+    if (/\[画内开口\]|张嘴(?:开口)?说|开口说|开口道|(?<!闭口|无声)(?:说道|问道|答道|喊道|喝道|厉喝|怒喝|暴喝|冷声道|沉声说道|低声说道|高声喊道)/u.test(before)) {
       sawExplicitMode = true;
       onCamChars += inner.replace(/[\s\u3000，,。\.！!？?、；;：:—\-–…·]/gu, '').length;
     }
@@ -443,8 +452,10 @@ export function 扫描镜头导演信号({
   promptNoDlg = '',
   visual = visualText(promptNoDlg || prompt),
   doubleLock = false,
+  muteConflictBlocked = false,
   refs = [],
   duration = null,
+  mode = '',
   channel = '',
   modelLabel = '',
   spokenChars = 0,
@@ -538,14 +549,18 @@ export function 扫描镜头导演信号({
     warnings.push(`[男女声混绑串音风险] ${seg} 仅绑定女声参考音频但正文含男性群戏/开口 → 极易女声污染男群戏，建议拆镜隔离音色`);
     tags.push('[⚠️男女声串音]');
   }
-  if (DIR_MUTE_CLIP_RE.test(noDlg) && (audRefs.length > 0 || spokenChars > 0 || /\[(?:画外系统|闭口心声|画外公告|画内开口)\]/u.test(raw))) {
+  if (!muteConflictBlocked && DIR_MUTE_CLIP_RE.test(noDlg) && (audRefs.length > 0 || spokenChars > 0 || /\[(?:画外系统|闭口心声|画外公告|画内开口)\]/u.test(raw))) {
     warnings.push(`[声画指令自相矛盾] ${seg} 正文写「全程无人声/纯现场自然声」，却同时绑定参考音频或包含直出人声台词`);
     tags.push('[⚠️默片指令冲突]');
   }
-  const isExplicitI2v = refList.some(r => r.isKeyFrame)
-    || /(?:承接|基于)\s*(?:@图片\d+|\{\{ref\s+\d+\}\})\s*首帧|以\s*(?:@图片\d+|\{\{ref\s+\d+\}\})\s*为首帧/u.test(raw);
+  const isOmniNoStartLock = String(mode || '').trim().toLowerCase() === 'omni2video'
+    && !/(?:承接|基于)\s*(?:@图片\d+|\{\{ref\s+\d+\}\})\s*首帧|以\s*(?:@图片\d+|\{\{ref\s+\d+\}\})\s*为首帧/u.test(raw);
+  const isExplicitI2v = !isOmniNoStartLock && (
+    refList.some(r => r.isKeyFrame)
+    || /(?:承接|基于)\s*(?:@图片\d+|\{\{ref\s+\d+\}\})\s*首帧|以\s*(?:@图片\d+|\{\{ref\s+\d+\}\})\s*为首帧/u.test(raw)
+  );
   const staticAppHits = isExplicitI2v ? collectUniqueMatches(bodyNoDlg, DIR_STATIC_APPEARANCE_RE) : [];
-  if ((refList.some(r => r.isKeyFrame) && dur !== null && dur <= 12 && bodyNoDlg.length > 850) || staticAppHits.length >= 2) {
+  if (isExplicitI2v && ((refList.some(r => r.isKeyFrame) && dur !== null && dur <= 12 && bodyNoDlg.length > 850) || staticAppHits.length >= 2)) {
     warnings.push(`[I2V 静态复述偏重] ${seg} 已绑定首帧 KF 但正文仍复述静态外貌（${staticAppHits.length >= 2 ? staticAppHits.slice(0, 3).join('、') : `${bodyNoDlg.length} 字`}）→ I2V 严禁复述首帧静态外貌，专注首帧起跳后的动态变化`);
     tags.push('[⚠️I2V复述静貌]');
   }
@@ -554,7 +569,15 @@ export function 扫描镜头导演信号({
     warnings.push('[眼神转折待核] ' + seg + ' 纯背面看不清眼神转折，可在转折前转到能看见眼睛的一侧');
     tags.push('[眼神转折待核]');
   }
-  const onCamStats = 统计画内开口轮次与说话人(raw);
+  const speechQuotes = [];
+  const speechScanText = 剥离参考职责头(raw)
+    .replace(/【(?:声音|配音|音效|同期声|参考资产|参考职责|负面约束|限制|禁语)】[\s\S]*?(?=\n\s*【|$)/gu, '\n')
+    .replace(/[“"「『][^”"」』\n]*[”"」』]/gu, m => `\x01Q${speechQuotes.push(m) - 1}\x02`)
+    .replace(/(?:〔(?:画内)?开口〕|\[开口\])/gu, '[画内开口]')
+    .replace(DELIVERY_SLOT_RE, '')
+    .replace(/(?:严禁|禁止|不要|不得|避免|切勿|不可|不拍)[^，,。；;！？!\n]*/gu, ' ')
+    .replace(/\x01Q(\d+)\x02/gu, (_, i) => speechQuotes[Number(i)]);
+  const onCamStats = 统计画内开口轮次与说话人(speechScanText);
   const onCamTurns = Math.max((raw.match(/\[画内开口\]/gu) || []).length, onCamStats.turnCount);
   const onCamSpeakers = onCamStats.speakers;
   const onCamSpokenChars = 估算画内开口净字数(raw, spokenChars);
@@ -574,11 +597,13 @@ export function 扫描镜头导演信号({
   );
   const shortSweetMax = Number(DEFAULT_PROMPT_POLICY.短镜推荐甜区?.[1]) || 800;
   const shortWarnMax = Math.round(shortSweetMax * 1.1875);
-  if (dur !== null && dur >= 20) {
+  const longBenchSec = Number(DEFAULT_PROMPT_POLICY.分集镜数与碎度?.长段基准秒) || 12;
+  const isHappyWanHoloCall = isHappyWan && /全息(?:光幕|虚屏|视讯|连线)|跨界.*连线|视讯光窗/u.test(noDlg);
+  let hitLongFineHand = false;
+  if (dur !== null && dur >= longBenchSec) {
     // 接触词只提示核对可读性。已经明报的精确接触另由模式和时长校验。
     const longRedlines = [];
-    const isHappyWanHoloCall = isHappyWan && /全息(?:光幕|虚屏|视讯|连线)|跨界.*连线|视讯光窗/u.test(noDlg);
-    if (DIR_RIGID_COMBAT_LONG_RE.test(bodyNoDlg)) {
+    if (dur >= 20 && DIR_RIGID_COMBAT_LONG_RE.test(bodyNoDlg)) {
       warnings.push(`[长段接触待核] ${seg} 确认发力路径、接触和受力后果能看清。需要锁定终态再选刚体接触并核对前后镜。`);
     }
     const bodyRawForUi = 剥离参考职责头(raw);
@@ -589,6 +614,7 @@ export function 扫描镜头导演信号({
       longRedlines.push('拆短②实体牌匾或≥2卡带字UI');
     }
     const hasFineHand = DIR_LONG_FINE_HAND_RE.test(bodyNoDlg);
+    hitLongFineHand = hasFineHand;
     const hasThreePlusOnCam = onCamSpeakers.size >= 3 && !isHappyWanHoloCall;
     if (hasFineHand || hasThreePlusOnCam) {
       const details = [];
@@ -598,14 +624,19 @@ export function 扫描镜头导演信号({
     }
     if (longRedlines.length) {
       warnings.push(`[长段触发拆短红线] ${seg} (${dur}s) 命中 ${longRedlines.join('、')} → 评估单拆（实体牌匾/多卡 UI/精细手部拆 4–7s 稳镜，≥3 角开口拆 ≤2 人镜）`);
-      tags.push(`[⚠️20s触红线:${longRedlines.length}项]`);
+      tags.push(dur >= 20 ? `[⚠️20s触红线:${longRedlines.length}项]` : `[⚠️长段触红线:${longRedlines.length}项]`);
     }
-  } else {
-    if (DIR_FINE_INTERACT_RE.test(bodyNoDlg) && DIR_AGGRESSIVE_CAM_RE.test(visual)) {
+  }
+  if (dur === null || dur < 20) {
+    if (dur !== null && dur > 8 && dur < longBenchSec && onCamSpeakers.size >= 3 && !isHappyWanHoloCall) {
+      warnings.push(`[长段触发拆短红线] ${seg} (${dur}s) 命中 拆短③${onCamSpeakers.size}角开口防串音 → 建议拆 ≤2 人镜`);
+      tags.push('[⚠️长段触红线:1项]');
+    }
+    if (!hitLongFineHand && DIR_FINE_INTERACT_RE.test(bodyNoDlg) && DIR_AGGRESSIVE_CAM_RE.test(visual)) {
       warnings.push(`[精细交互非稳镜] ${seg} 含牌匾/全息大字或精细手部交互却配大幅动镜 → 建议改固定/极缓稳机位并单拆 4–7s 稳镜`);
       tags.push('[⚠️精细交互晃镜]');
     }
-    if ((uiRefs.length > 0 || DIR_FINE_INTERACT_RE.test(bodyNoDlg)) && onCamTurns >= 2 && onCamSpeakers.size >= 2) {
+    if (!hitLongFineHand && (uiRefs.length > 0 || DIR_FINE_INTERACT_RE.test(bodyNoDlg)) && onCamTurns >= 2 && onCamSpeakers.size >= 2) {
       warnings.push(`[精细交互混塞多角口型] ${seg} 同镜混塞带字 UI/精细手部交互与 ${onCamSpeakers.size} 角交替画内开口 → 极易糊字或穿模，须将精细交互单拆 4–7s 纯稳镜`);
       tags.push('[⚠️UI/手部混多角口型]');
     }
@@ -616,7 +647,7 @@ export function 扫描镜头导演信号({
         tags.push(`[⚠️动作过载:${hitMotorGroups.length}步]`);
       }
     }
-    if (dur !== null && dur < 20 && raw.length > shortWarnMax) {
+    if (dur !== null && !isLongDirectorPrompt(dur, noDlg) && raw.length > shortWarnMax) {
       warnings.push(`[短镜偏长] ${seg} (${dur}s) 正文 ${raw.length} 字超出短镜预警线 ${shortWarnMax} 字（推荐甜区 ≤ ${shortSweetMax} 字，建议删冗词保焦点）`);
     }
   }
@@ -672,7 +703,7 @@ export function 扫描镜头导演信号({
     }
   }
 
-  const subjectCount = onCamSpeakers.size >= 3 ? 统计画内开口轮次与说话人(visual).speakers.size : 0;
+  const subjectCount = onCamSpeakers.size >= 3 ? onCamSpeakers.size : 0;
   return { warnings, tags, uiRefCount: uiRefs.length, isMagi, subjectCount, ...actionChanges(visual) };
 }
 
@@ -680,6 +711,14 @@ const INTERNAL_CUT_TOKEN_PATTERN =
   '硬切|反打|切至|切入|骤切|切镜|穿屏|推入(?:大屏|主屏|屏幕|光幕)|匹配转场|Match\\s*Cut|快切|多镜头?|分拍|第一镜|第二镜|两拍|三拍|同场[^。！？\\n]{0,12}切';
 const NEGATED_INTERNAL_CUT_RE = new RegExp(`(?:禁止|严禁|不要|避免|不可|不得|不|无|零)\\s*(?:${INTERNAL_CUT_TOKEN_PATTERN})`, 'giu');
 export const INTERNAL_MULTI_SHOT_CUT_RE = new RegExp(INTERNAL_CUT_TOKEN_PATTERN, 'iu');
+
+// 12 秒起明确分拍的稿件按长段估算。无切点的长镜沿用原 20 秒界线。
+export function isLongDirectorPrompt(duration, text, policy = DEFAULT_PROMPT_POLICY) {
+  const min = Number(policy.分集镜数与碎度?.长段基准秒 ?? DEFAULT_PROMPT_POLICY.分集镜数与碎度?.长段基准秒) || 12;
+  return duration >= 20 || (duration >= min && hasIntentionalInternalCut(
+    String(text || '').replace(/[“「『"][^”」』"\n]*[”」』"]/gu, ''),
+  ));
+}
 
 export function hasIntentionalInternalCut(text) {
   const cleaned = String(text || '').replace(NEGATED_INTERNAL_CUT_RE, '');

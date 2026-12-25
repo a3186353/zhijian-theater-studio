@@ -280,7 +280,7 @@ function candidates(ctx, files, stage, parsed, policy, speakers, cards, notes, a
     const actor = f.kind === '图' && !f.isNonCharDir && silent.find(c => c.names.some(n => f.base.includes(n) || path.basename(path.dirname(f.rel)).includes(n)));
     const speaker = speakerFiles.has(f.base);
     if (!local && !speaker && !id && !actor && !sound) {
-      if (!keyword || /^(?:KF|IF)[_-]|临时缩略图|候选|旧版|^cand_|^test_/iu.test(f.base)) continue;
+      if (!keyword || /^(?:KF|IF|REF_LAYOUT)[_-]|临时缩略图|候选|旧版|^cand_|^test_/iu.test(f.base)) continue;
       if (f.kind === '图' && /角色定妆/u.test(f.rel) && !/脸部特写|净底|实体照片/u.test(f.base)) continue;
       if (f.kind === '片' && (/待验货|待验收|未采用/u.test(f.rel)
         || (!/场景|空景|环境|过场|空镜/u.test(f.rel) && ![...names].some(n => f.base.includes(n))))) continue;
@@ -365,17 +365,17 @@ export function 核对分集复用(ctx, { files, stage, parsed, policy, previous
   for (const hit of paths) {
     const old = scripts.对照.find(c => c.版本 === hit.目录版号);
     if (old && hit.场次.length) hit.对应旧稿变化场 = old.变化场.filter(scene => hit.场次.includes(scene));
-    if (old?.旧稿独有数字.length && /^(?:KF|IF|UI)/iu.test(path.basename(hit.路径))) {
+    if (old?.旧稿独有数字.length && /^(?:KF|IF|REF_LAYOUT|UI)/iu.test(path.basename(hit.路径))) {
       const name = path.parse(hit.路径).name;
       const named = readings({ scenes: [], endStateLines: [name], danmakuLayerLines: [] });
       const overlap = [...named.values()].flat().filter(x => old.旧稿独有数字.includes(x));
       if (overlap.length) {
         hit.旧数线索 = overlap;
-        notes.push(name.split('_').slice(0, 3).join('_') + ' 文件名命中旧数 ' + overlap.join('、') + '，核实卡面与现稿口播。');
+        notes.push(name.split('_').slice(0, /^REF_LAYOUT_/iu.test(name) ? 4 : 3).join('_') + ' 文件名命中旧数 ' + overlap.join('、') + '，核实卡面与现稿口播。');
       }
     }
   }
-  const unassigned = hits.filter(x => !x.场次.length && /^(?:KF|IF)[-_]/iu.test(path.basename(x.路径)));
+  const unassigned = hits.filter(x => !x.场次.length && /^(?:KF|IF|REF_LAYOUT)[-_]/iu.test(path.basename(x.路径)));
   if (unassigned.length) notes.push('未定位场次的旧帧，先看图核对：' + unassigned.map(x => path.parse(x.路径).name.split('_').slice(0, 4).join('_').slice(0, 23)).join('、'));
   const markers = continuity(parsed, previous, next);
   for (const mark of markers) {

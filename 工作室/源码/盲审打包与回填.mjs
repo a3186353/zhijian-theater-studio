@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { SHA, 文件摘要, 本地路径, 写入派生文稿, 安全输出路径, 解析项目输入路径, 读取项目同步规则 } from './存储.mjs';
 import { resolveMediaBinaries } from './后期/环境与锁.mjs';
+import { shotMode, inferRefIsKeyFrame, frameUse, framePosition, layoutLockConflict, extractLayoutStem, refCharacterIds } from './参考图用途.mjs';
 import { evidenceContract, reviewEvidence, evidenceHandoff, reviewHandoff, handoffNotes } from './审片交接核验.mjs';
 import {
   describeEffectiveEpisodeRouting,
@@ -59,7 +60,7 @@ import {
   wavDurationSeconds,
 } from './同步检查.mjs';
 import { extractSegFromLabel, orderIncomingEdges, resolveSourceOutput } from './分集派生与核验.mjs';
-import { DEFAULT_PROMPT_POLICY, 统计提示词分段预算, 扫描镜头导演信号 } from './镜头正文.mjs';
+import { DEFAULT_PROMPT_POLICY, 统计提示词分段预算, 剥离参考职责头, 扫描镜头导演信号 } from './镜头正文.mjs';
 import {
   scanConcreteTextDeadlines,
   scanConcreteVisualDeadlines,
@@ -1979,7 +1980,9 @@ export function 回填剧本Patch(ctx, r = {}) {
  * 提取视频提示词的直出有声台词字速（避开八段式【声音】复述双算，精准统计显式标注的画内开口/闭口心声/画外系统与公告，剔除无标签默念与牌匾/UI 引文，并计算分秒子区间局部峰值字速）。
  */
 export function analyzePromptSpeechRate(promptText, durationSec) {
-  const lf = normalizeLF(promptText);
+  const lf = normalizeLF(剥离参考职责头(promptText))
+    .replace(/〔(画内开口|开口|闭口心声|闭口\s*OS|OS|画外系统|画外公告|画外声源|画外)〕|\[开口\]/giu,
+      (_, m) => '[' + (!m || m === '开口' ? '画内开口' : m) + ']');
   // 若存在【时间线与动作】段落，仅扫描该段，避免【声音】段二次复述造成台词双倍计算
   let scanArea = lf;
   const timelineMatch = lf.match(/【时间线与动作】\s*\n([\s\S]*?)(?=\n【[^】]+】|\s*$)/u);
@@ -2152,14 +2155,14 @@ export function analyzePromptSpeechRate(promptText, durationSec) {
 
   const hasOnCam = spokenItems.some(x => x.isOnCam);
   const onCamSpokenChars = spokenItems.reduce((s, x) => s + (x.isOnCam ? x.pureLen : 0), 0);
-  const pauseMarksCount = spokenItems.reduce((s, x) => s + (x.pauseMarks || 0), 0);
+  const pauseMarksCount = spokenItems.reduce((s, x) => s + (x.isOnCam ? (x.pauseMarks || 0) : 0), 0);
   const pauseSec = Number((pauseMarksCount * pausePerMarkSec).toFixed(2));
   const reserveSec = hasOnCam ? Number((leadInSec + closeMarginSec).toFixed(2)) : 0;
   const effectiveWindowSec = Number.isFinite(dur) && dur > 0 && hasOnCam
     ? Number((dur - reserveSec - pauseSec).toFixed(2))
     : null;
-  const effectiveOnCamRate = hasOnCam && totalSpokenChars >= 10 && Number.isFinite(dur) && dur > 0
-    ? (effectiveWindowSec > 0 ? Number((totalSpokenChars / effectiveWindowSec).toFixed(2)) : Infinity)
+  const effectiveOnCamRate = hasOnCam && onCamSpokenChars >= 10 && Number.isFinite(dur) && dur > 0
+    ? (effectiveWindowSec > 0 ? Number((onCamSpokenChars / effectiveWindowSec).toFixed(2)) : Infinity)
     : null;
   const endsWithCommaCut = Boolean(spokenItems.length > 0 && spokenItems.at(-1).endsWithCommaCut);
 
@@ -2170,7 +2173,7 @@ export function analyzePromptSpeechRate(promptText, durationSec) {
   else if (hitOnCamTail) {
     const rateLabel = Number.isFinite(effectiveOnCamRate) ? `${effectiveOnCamRate}字/秒` : '净窗≤0s';
     warnings.push(`[画内净窗吞尾提醒 有效${effectiveWindowSec}s=${rateLabel}]`);
-  } else if (overallRate !== null && overallRate > speechNormalHigh) {
+  } else if (overallRate !== null && overallRate > speechWarnLimit) {
     warnings.push(`[全镜偏快提醒 ${overallRate}字/秒]`);
   }
   if (endsWithCommaCut) {
@@ -2179,8 +2182,6 @@ export function analyzePromptSpeechRate(promptText, durationSec) {
 
   if (peakSubWindow && peakSubWindow.rate > speechWarnLimit) {
     warnings.push(`[局部子窗偏快提醒 ${peakSubWindow.range} ${peakSubWindow.chars}字/${peakSubWindow.windowSec}s=${peakSubWindow.rate}字/秒]`);
-  } else if (peakSubWindow && peakSubWindow.rate > speechNormalHigh) {
-    warnings.push(`[局部子窗超窗预警 ${peakSubWindow.range} ${peakSubWindow.chars}字/${peakSubWindow.windowSec}s=${peakSubWindow.rate}字/秒]`);
   }
 
   return {
@@ -2340,7 +2341,7 @@ export function loadStoryboardItems(projectDir, sourceAbs, options = {}) {
           bytes,
           isClear4View: ref.mediaType === 'image' && isClear4ViewPath(ref.absPath || ref.name, syncPolicy.clear4ViewPatterns),
           isWebp: ref.mediaType === 'image' && /\.webp$/iu.test(ref.name),
-          isKeyFrame: /(?:^|[_-])(?:KF|IF)\d*(?:[_.-]|$)|(?:首帧|起始帧|定帧)/iu.test(ref.name),
+          isKeyFrame: inferRefIsKeyFrame({ file: ref.name, mediaType: ref.mediaType }),
           audioSec,
         };
       });
@@ -2393,6 +2394,7 @@ export function loadStoryboardItems(projectDir, sourceAbs, options = {}) {
       }
       const modelId = Array.isArray(modelTuple) ? (modelTuple[1] || modelTuple[0]) : String(modelTuple || 'Seedance 2.5');
       const refs = [];
+      const rawVideoMode = shotMode({ rawData: n.data });
       try {
         const ordered = orderIncomingEdges(n, parsed.edges || []);
         ordered.forEach((edge, idx) => {
@@ -2407,16 +2409,33 @@ export function loadStoryboardItems(projectDir, sourceAbs, options = {}) {
           if (slot.mediaType === 'audio' && abs && fs.existsSync(abs) && /\.(?:wav|mp3|m4a)$/iu.test(abs)) {
             try { audioSec = probeAudioDurationSeconds(abs); } catch { /* ignore */ }
           }
+          const characterIds = refCharacterIds({ characterIds: n.data?.refCharacterIds?.[idx] });
+          const refRole = Array.isArray(n.data?.refRoles) ? String(n.data.refRoles[idx] || '').trim() : '';
+          const refHasCharacter = Array.isArray(n.data?.refHasCharacters) && typeof n.data.refHasCharacters[idx] === 'boolean'
+            ? n.data.refHasCharacters[idx]
+            : undefined;
+
+          const isKeyFrame = inferRefIsKeyFrame({
+            role: refRole,
+            rel: slot.rel,
+            mode: rawVideoMode,
+            mediaType: slot.mediaType,
+          });
           refs.push({
             tag: `{{ref ${idx + 1}}}`,
             mediaType: slot.mediaType,
+            ...(refRole ? { role: refRole } : {}),
+            ...(characterIds.length ? { characterIds } : {}),
+            ...(typeof refHasCharacter === 'boolean' ? { hasCharacter: refHasCharacter } : {}),
             file: slot.rel ? path.basename(slot.rel) : slot.sourceLabel,
             rel: slot.rel,
+            sourceId: slot.sourceId,
+            ...(slot.mediaType === 'text' ? { textSha256: sha256Text(slot.text || '') } : {}),
             absPath: abs,
             bytes,
             isClear4View: slot.mediaType === 'image' && isClear4ViewPath(slot.rel || '', syncPolicy.clear4ViewPatterns),
             isWebp: slot.mediaType === 'image' && /\.webp$/iu.test(slot.rel || ''),
-            isKeyFrame: /(?:^|[_-])(?:KF|IF)\d*(?:[_.-]|$)|(?:首帧|起始帧|定帧)/iu.test(path.basename(slot.rel || '')),
+            isKeyFrame,
             audioSec,
           });
         });
@@ -2431,6 +2450,8 @@ export function loadStoryboardItems(projectDir, sourceAbs, options = {}) {
         modelLabel: `Toonflow ${modelId}`,
         duration,
         resolution,
+        ...(rawVideoMode ? { mode: rawVideoMode } : {}),
+        ...(n.data?.contentProfile ? { contentProfile: n.data.contentProfile } : {}),
         slotSyntax: '{{ref k}}',
         status,
         inFlight: life.inFlight,
@@ -2447,7 +2468,7 @@ export function loadStoryboardItems(projectDir, sourceAbs, options = {}) {
   if (Array.isArray(parsed.nodes)) {
     // 形态 B：OiiOii oiioii_composition.json（支持多层子目录向上定位工作区根）
     const dir = path.dirname(sourceAbs);
-    let toonsDir = path.dirname(dir);
+    let toonsDir = path.resolve(projectDir) === dir ? dir : path.dirname(dir);
     let probeDir = dir;
     for (let depth = 0; depth < 5; depth++) {
       if (fs.existsSync(path.join(probeDir, '04_声音')) || fs.existsSync(path.join(probeDir, '03_资产'))) {
@@ -2496,6 +2517,7 @@ export function loadStoryboardItems(projectDir, sourceAbs, options = {}) {
       );
       const refs = [];
       const counts = { image: 0, audio: 0, video: 0 };
+      const mode = shotMode({ mode: m?.mode, rawData: node }) || null;
       const localPaths = Array.isArray(m?.refLocalPaths) ? m.refLocalPaths : [];
       const rawRefs = Array.isArray(node.references) ? node.references : [];
       rawRefs.forEach((ref, idx) => {
@@ -2512,9 +2534,25 @@ export function loadStoryboardItems(projectDir, sourceAbs, options = {}) {
         if (mt === 'audio' && abs && fs.existsSync(abs) && /\.(?:wav|mp3|m4a)$/iu.test(abs)) {
           try { audioSec = probeAudioDurationSeconds(abs); } catch { /* ignore */ }
         }
+        const refRole = String(m?.refRoles?.[idx] || ref.role || '').trim();
+        const characterIds = refCharacterIds({ ...ref, characterIds: m?.refCharacterIds?.[idx] ?? ref.characterIds });
+        const refHasCharacter = Array.isArray(m?.refHasCharacters) && typeof m.refHasCharacters[idx] === 'boolean'
+          ? m.refHasCharacters[idx]
+          : (typeof ref.hasCharacter === 'boolean' ? ref.hasCharacter : undefined);
+        const isKeyFrame = inferRefIsKeyFrame({
+          role: refRole,
+          rel,
+          mode,
+          mediaType: mt,
+        });
         refs.push({
           tag,
           mediaType: mt,
+          ...(refRole ? { role: refRole } : {}),
+          ...(characterIds.length ? { characterIds } : {}),
+          sourceRole: String(ref.role || '').trim(),
+          sha256: m?.refSha256s?.[idx] || ref.sha256 || null,
+          ...(typeof refHasCharacter === 'boolean' ? { hasCharacter: refHasCharacter } : {}),
           file: path.basename(rel),
           rel,
           uri: ref.uri || '',
@@ -2522,7 +2560,7 @@ export function loadStoryboardItems(projectDir, sourceAbs, options = {}) {
           bytes,
           isClear4View: mt === 'image' && isClear4ViewPath(rel, syncPolicy.clear4ViewPatterns),
           isWebp: mt === 'image' && /\.webp$/iu.test(rel),
-          isKeyFrame: /(?:^|[_-])(?:KF|IF)\d*(?:[_.-]|$)|(?:首帧|起始帧|定帧)/iu.test(path.basename(rel)),
+          isKeyFrame,
           audioSec,
         });
       });
@@ -2538,6 +2576,8 @@ export function loadStoryboardItems(projectDir, sourceAbs, options = {}) {
           : (isMagi ? 'OiiOii Magi-2' : (isExplicitSeedance ? 'OiiOii Seedance 2.5' : `OiiOii ${modelVer || 'HappyWan'}`)),
         duration,
         resolution,
+        mode,
+        ...(m?.contentProfile ? { contentProfile: m.contentProfile } : {}),
         slotSyntax: '@图片k/@音频m',
         status,
         inFlight: isOiioiiActiveTaskStatus(status),
@@ -2554,13 +2594,44 @@ export function loadStoryboardItems(projectDir, sourceAbs, options = {}) {
 }
 
 function computeStoryboardItemsSha256(items) {
+  // 每次导出或回填独立读盘，同一参考只读一次。不要把本地绝对目录或文件正文写进盲审包。
+  const hashes = new Map();
+  const reference = ref => {
+    const file = ref.absPath;
+    if (file && !hashes.has(file)) {
+      const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+      hashes.set(file, stat?.isFile() ? 文件摘要(file).sha256 : null);
+    }
+    return {
+      tag: ref.tag, type: ref.mediaType, role: ref.role || '', file: ref.rel || ref.file || '',
+      sourceId: ref.sourceId || '', sourceRole: ref.sourceRole || '',
+      uri: ref.uri || '', declared: ref.sha256 || '', content: ref.textSha256 || hashes.get(file) || null,
+      hasCharacter: ref.hasCharacter ?? null, characterIds: ref.characterIds || [],
+    };
+  };
   const canonical = (items || []).map(it => ({
     seg: it.seg,
     duration: it.duration ?? null,
     resolution: it.resolution || '',
     promptSha256: sha256Text(normalizeLF(it.prompt || '').trim()),
+    channel: it.channel, model: it.modelLabel, mode: it.mode || '', profile: it.contentProfile || '',
+    configuredMode: shotMode({ rawData: it.rawData }),
+    refs: (it.refs || []).map(reference),
   }));
-  return sha256Text(JSON.stringify(canonical));
+  return sha256Text(JSON.stringify({ schema: 2, shots: canonical }));
+}
+
+function storyboardRefTag(ref) {
+  if (ref.mediaType !== 'image') return '';
+  const use = frameUse(ref.role);
+  if (layoutLockConflict(ref) || use.conflict) return '/用途冲突待核';
+  if (use.position === 'start') return '/首帧KF';
+  if (use.position === 'end') return '/尾帧KF';
+  if (use.isLayout || extractLayoutStem(ref.file)) return '/布局参考';
+  if (use.position === 'reference') return '/过程参考';
+  if (!ref.isKeyFrame) return '';
+  const pos = framePosition(ref.file);
+  return pos === 'end' ? '/尾帧KF' : pos === 'start' ? '/首帧KF' : '/关键帧待核';
 }
 
 /**
@@ -2645,6 +2716,7 @@ export function 导出分镜盲审包(ctx, r = {}) {
       prompt: it.prompt,
       promptNoDlg,
       refs: it.refs,
+      mode: it.mode,
       duration: it.duration,
       channel: it.channel,
       modelLabel: it.modelLabel,
@@ -2658,7 +2730,10 @@ export function 导出分镜盲审包(ctx, r = {}) {
 
     const refDesc = it.refs.length
       ? it.refs
-        .map(x => `${x.tag}(${x.mediaType}${x.isKeyFrame ? '/首帧KF' : ''}${x.audioSec !== null ? `/${x.audioSec.toFixed(2)}s` : ''}): ${x.file}`)
+        .map(x => {
+          const refTag = storyboardRefTag(x);
+          return `${x.tag}(${x.mediaType}${refTag}${x.audioSec !== null ? `/${x.audioSec.toFixed(2)}s` : ''}): ${x.file}`;
+        })
         .join('；')
       : '（未自动解析到独立参考表，请核对正文内标签）';
 
@@ -2873,13 +2948,22 @@ function validateShotPromptGuardrails({
     || (/oiioii/i.test(channel || '') && isHappyWanOiioiiPolicy(syncPolicy, `${channel || ''} ${seg || ''}`))
   );
   if (duration !== null && duration !== undefined) {
-    const minD = isHappyWanPatch ? 2 : 4;
-    const maxD = isHappyWanPatch ? 45 : 30;
+    const minD = isHappyWanPatch
+      ? Math.max(2, Number(syncPolicy.oiioiiMinDurationSec) || 2)
+      : 4;
+    const maxD = isHappyWanPatch
+      ? Math.min(45, Number(syncPolicy.oiioiiMaxDurationSec) || 45)
+      : 30;
     if (!Number.isFinite(duration) || duration < minD || duration > maxD) {
       errors.push(`${seg} duration=${duration}s 超出合法区间 [${minD}, ${maxD}]s。`);
     }
     if (/oiioii/i.test(channel) && !isHappyWanPatch && duration >= 20) {
       errors.push(`${seg} OiiOii 通道时长 ${duration}s >= 20s（>=20s 须走 HappyWan 45s 通道或 Toonflow Seedance 2.5）。`);
+    }
+    const patchSpeech = analyzePromptSpeechRate(剥离参考职责头(nextPrompt), duration);
+    const burstLimit = Number(DEFAULT_PROMPT_POLICY.语速档位字每秒?.爆窗阻断) || 7.5;
+    if (patchSpeech.overallRate !== null && patchSpeech.totalSpokenChars >= 10 && patchSpeech.overallRate > burstLimit) {
+      errors.push(`${seg} [全镜物理爆窗P0] 开口净字数 ${patchSpeech.totalSpokenChars} 字 / ${duration}s = ${patchSpeech.overallRate} 字/秒 > ${burstLimit} 字/秒`);
     }
   }
   const modelHint = /magi/i.test(channel) ? 'magi-2' : channel;

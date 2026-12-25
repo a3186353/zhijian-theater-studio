@@ -3,7 +3,9 @@ import fs from 'node:fs';
 import { isHeadlessMannequinAsset, parseEpisodeNumber } from './连戏与批处理门禁.mjs';
 import { markdownTables } from './卡片表格.mjs';
 import { checkRequiredRefs } from './声明参考核验.mjs';
-import { 美术联检, 挂图编号 } from './美术联检.mjs';
+import { 美术联检, directorRefs } from './美术联检.mjs';
+import { shotMode, refCharacterIds, frameUse, extractKfStem, extractLayoutStem, stripNegatedLockWords } from './参考图用途.mjs';
+export { extractKfStem, extractLayoutStem };
 import { 静帧对照页 } from './静帧对照页.mjs';
 import { commitFileBatchAtomically } from './分集派生与核验.mjs';
 import { orderIncomingEdges } from './Toonflow写前校验.mjs';
@@ -309,6 +311,142 @@ function checkCastImages(seg, cast, refs, errors, warnings) {
   }
 }
 
+export function isOmniReferenceMode(item) {
+  const raw = item?.rawData;
+  const mode = shotMode(item).toLowerCase();
+  if (['firstframe2video', 'frame2video', 'text2video', 'endframe2video', 'image2video'].includes(mode)) return false;
+  const channel = String(item?.channel || item?.targetChannel || raw?.channel || raw?.targetChannel || '').trim().toLowerCase();
+  const modelLabel = String(item?.modelLabel || '').trim().toLowerCase();
+  if ((channel.includes('magi') || modelLabel.includes('magi')) && mode !== 'omni2video') return false;
+  return true;
+}
+
+export function classifyOmniImageRef(ref) {
+  const role = stripNegatedLockWords(ref?.role).trim();
+  const rawPath = String(ref?.rel ?? ref?.path ?? ref?.file ?? '').trim();
+  const normPath = rawPath.replace(/\\/gu, '/');
+  const base = rawPath ? path.win32.basename(rawPath) : '';
+  const combined = `${role} ${base}`;
+  const isFaceCloseUp = /脸部特写|面部特写|头部特写|面特/u.test(role)
+    || /(?:脸部特写|面部特写|头部特写|面特|(?:^|[_-])face(?:[_.-]|$))/iu.test(base);
+  const isCharacterSheet = isFaceCloseUp
+    || /(?:^|[_-])CHAR[-_]?\d+|(?:正面|侧面|背面)全身|面部模糊|无五官|无脸(?:素面)?|送模四视图|清晰四视图|全身立绘|角色定妆/iu.test(base)
+    || /^(?:角色图?|人物图|角色定妆|脸部特写|[正侧背]面全身)$/u.test(role);
+  const hasExplicitCompositeSignal = ref?.isKeyFrame === true
+    || /(?:^|[_-])(?:KF|IF)\d*[_-]|(?:^|[_-])REF_LAYOUT[_-]|布局参考|构图参考|过程参考|定调图/iu.test(base)
+    || /布局参考|构图参考|过程参考|定调图|首帧|起始帧|尾帧/u.test(role);
+  const isPureNonCompositeRole = /^(?:纯)?(?:特效|声呐|局部道具|单品|UI|界面|卡片|界面单卡参考)$/iu.test(role);
+  const isEffectDir = /(?:^|\/)技能特效(?:关键帧|参考)?(?:\/|$)/iu.test(normPath);
+  const isEffectOrLocalProp = isPureNonCompositeRole
+    || isEffectDir
+    || (!hasExplicitCompositeSignal && /技能特效|声呐|PROP[-_]\d+|UI\d+/iu.test(base));
+  const isUnmannedLayout = ref?.hasCharacter === true || (ref?.hasCharacter !== false && refCharacterIds(ref).length > 0)
+    ? false
+    : (ref?.hasCharacter === false
+      || /(?:(?<!背景|后景|远处)(?:无人物|不含人物|无角色)|纯道具|纯桌面|桌面(?:道具)?布局|纯空景|空景布局|无人(?:纯)?(?:桌面|道具|场景|空景|布局))/u.test(combined)
+      || (/(?:^|[_-])REF_LAYOUT[_-]/iu.test(base) && /无人/u.test(combined) && !/独站|站立|人物|主角|角色/u.test(combined)));
+  const isDesktopLocalLayout = /纯道具|纯桌面|桌面(?:道具)?布局/u.test(combined);
+  const isCompositeRef = hasExplicitCompositeSignal && !isPureNonCompositeRole && !isEffectDir;
+  const roleForScene = role
+    .replace(/(?:纯?白|中性?灰|净底|纯色)背景/gu, '')
+    .replace(/^形象或场景参考$/u, '')
+    .trim();
+  const isEmptyScene = !isCompositeRef && !isEffectOrLocalProp && !isCharacterSheet && (
+    /空景|场景|背景|环境/u.test(roleForScene)
+    || /(?:^|[_-])LOC[_-]?[A-Z0-9]+|空景|建立图/iu.test(base)
+  );
+  return {
+    name: base || role || '未命名参考',
+    role,
+    base,
+    rawPath,
+    isFaceCloseUp,
+    isCharacterSheet,
+    isEffectOrLocalProp,
+    isUnmannedLayout,
+    isDesktopLocalLayout,
+    isCompositeRef,
+    isEmptyScene,
+  };
+}
+
+function sameOmniRefAsset(aRef, aInfo, bRef, bInfo) {
+  const sa = typeof aRef?.sha256 === 'string' ? aRef.sha256.trim().toLowerCase() : '';
+  const sb = typeof bRef?.sha256 === 'string' ? bRef.sha256.trim().toLowerCase() : '';
+  if (sa && sb) return sa === sb;
+  const pa = aInfo.rawPath.replace(/\\/g, '/').toLowerCase();
+  const pb = bInfo.rawPath.replace(/\\/g, '/').toLowerCase();
+  return Boolean(pa && pb && pa === pb);
+}
+
+/**
+ * 全能参考模式（omni2Video / 未显式锁帧）P1 预警：
+ * 1) 双场景打架：带背景合成参考 + 另一张独立空景
+ * 2) 小脸抢权：含人构图/合成参考 + 高清脸部特写
+ * 仅发 warning，不动 checkCastImages 既有跳过逻辑。
+ */
+export function auditOmniReferenceWarnings(items) {
+  const warnings = [];
+  const entries = [];
+  for (const [itemIndex, item] of (items ?? []).entries()) {
+    if (!item || !isOmniReferenceMode(item)) continue;
+    const seg = String(item.seg || item.id || 'SHOT').trim();
+    const rawRefs = item.rawData?.references;
+    const imageRefs = (item.refs ?? [])
+      .map((ref, idx) => ({ ref, idx }))
+      .filter(({ ref }) => ref?.mediaType === 'image')
+      .map(({ ref, idx }) => {
+        const role = String(ref.role ?? rawRefs?.[idx]?.role ?? '').trim();
+        const hydrated = { ...rawRefs?.[idx], ...ref, role };
+        return { ref: hydrated, info: classifyOmniImageRef(hydrated) };
+      });
+    if (imageRefs.length < 2) continue;
+
+    const composites = imageRefs.filter(({ info }) => info.isCompositeRef);
+    const scenes = imageRefs.filter(({ info }) => info.isEmptyScene);
+    const faces = imageRefs.filter(({ info }) => info.isFaceCloseUp);
+
+    let dualSceneHit = null;
+    for (const comp of composites) {
+      if (comp.info.isDesktopLocalLayout) continue;
+      const loc = scenes.find(scene => !sameOmniRefAsset(comp.ref, comp.info, scene.ref, scene.info));
+      if (loc) {
+        dualSceneHit = { comp: comp.info.name, loc: loc.info.name };
+        break;
+      }
+    }
+    if (dualSceneHit) {
+      const message = `[全能参考双场景提醒] ${seg} 同时绑定合成参考「${dualSceneHit.comp}」与独立空景「${dualSceneHit.loc}」，全能参考模式易致双场景空间冲突，建议仅保留单一背景锚点`;
+      warnings.push(message);
+      entries.push({ seg, itemIndex, message });
+    }
+
+    let candidate;
+    for (const comp of composites) {
+      if (comp.info.isUnmannedLayout) continue;
+      const ids = refCharacterIds(comp.ref);
+      for (const face of faces) {
+        if (face === comp || sameOmniRefAsset(comp.ref, comp.info, face.ref, face.info)) continue;
+        const faceIds = refCharacterIds(face.ref);
+        const matched = ids.some(id => faceIds.includes(id));
+        const isId = id => /(?:^|-)CHAR-\d+$/iu.test(id);
+        const all = [...ids, ...faceIds];
+        const comparable = ids.length && faceIds.length && (all.every(isId) || !all.some(isId));
+        if (comparable && !matched) continue;
+        if (!candidate || matched) candidate = { comp, face, matched };
+      }
+    }
+    if (candidate) {
+      const { comp, face, matched } = candidate;
+      const reason = matched ? '含同一角色，核查小脸是否抢权' : '身份未标全，请核对是否同一角色';
+      const message = '[全能参考小脸抢权提醒] ' + seg + ' 构图参考「' + comp.info.name + '」与脸特「' + face.info.name + '」' + reason + '，不需人物站位时可用无人布局图';
+      warnings.push(message);
+      entries.push({ seg, itemIndex, message });
+    }
+  }
+  return { warnings, entries };
+}
+
 export function auditBoundImageRefs(items) {
   const errors = [];
   const warnings = [];
@@ -342,6 +480,7 @@ export function auditBoundImageRefs(items) {
       }
     }
   }
+  warnings.push(...auditOmniReferenceWarnings(items).warnings);
   return { errors, warnings };
 }
 
@@ -1641,9 +1780,13 @@ function stripKfNonOnscreenText(prompt) {
     .replace(/[\u4e00-\u9fa5]{2,3}(?:特制|专属|同款)/gu, ' ');
 }
 
-const KF_STEM = /(?<![A-Z0-9])(?:KF|IF)_[A-Z0-9]+_[A-Z0-9]+(?:_START|_END)?(?![A-Z0-9])/giu;
-function extractKfStem(label) {
-  return String(label || '').match(KF_STEM)?.[0].toUpperCase() || '';
+function extractFrameOrLayoutStem(label) {
+  return extractKfStem(label) || extractLayoutStem(label);
+}
+function isLayoutRefLabel(label) {
+  const s = String(label || '');
+  if (!s.trim() || /(?:^|[^A-Z0-9])(?:KF|IF)[_-]/iu.test(s)) return false;
+  return frameUse(s).isLayout;
 }
 
 // 仅对导演点名的角色逐处区分。只处理紧邻该姓名的明确标记，不能用一句画外说明抹掉另一处正向描写。
@@ -1655,6 +1798,8 @@ function declaredKfPresence(text, tokens) {
     const after = text.slice(m.index + m[0].length).trimStart();
     if (/(?:没有|不画|不出现|不见|无|画外(?:音)?[：:的]?|只听见|只闻)\s*$/u.test(before)
       || /^(?:[〔（【(]?(?:只|仅)?(?:在|位于|留在)?(?:画外|镜外|镜头外)|(?:不|未)(?:入画|出镜|出现|在画面)|的?(?:主观视角|主观镜|第一人称|POV|画外音|声音|喊声))/iu.test(after)) continue;
+    if (/(?:留出|预留|空出|供)\s*$/u.test(before)
+      && /^(?:即将|待|后续|稍后|接下来)?(?:坐下|落座|站立|站位|入画|进入|使用|放置)?(?:的)?(?:空位|座位|位置|站位|空间|区域|桌前|席位)/u.test(after)) continue;
     if (/^的(?!正脸|侧脸|背影|面部|全身|半身)/u.test(after)) {
       result = 'unclear';
       continue;
@@ -1697,8 +1842,8 @@ function readKfDirector(header, projectDir, sourceAbs, errors, warnings, supplie
 }
 
 function kfShotKey(seg, episode) {
-  const m = /^(?:(?:KF|IF)_)?(?:EP?(\d+)[_-])?S?(\d+)([A-Z]?)(?:_START|_END)?$/iu.exec(seg);
-  return m ? 'E' + Number(m[1] || episode) + '-S' + Number(m[2]) + m[3].toUpperCase() : '';
+  const m = /^(?:(?:KF|IF|REF_LAYOUT)_)?(?:EP?(\d+)[_-])?S?(\d+)((?:[A-Z][A-Z0-9]*)?(?:-[A-Z0-9]+)*)(?:_START|_END)?$/iu.exec(seg);
+  return m ? 'E' + Number(m[1] || episode) + '-S' + Number(m[2]) + (m[3] || '').toUpperCase() : '';
 }
 
 function kfOutfitState(raw) {
@@ -1741,14 +1886,14 @@ function checkKfOutfit(seg, prompt, refs, errors, bound = []) {
   }
 }
 
-function kfVisibility(markdown, header, items, errors, onlyPending) {
+function kfVisibility(markdown, header, items, errors, onlyPending, projectDir) {
   const map = new Map();
   const scopes = [...header.replaceAll('**', '').matchAll(/^[-* \t]*核验范围[：:][ \t]*(.*)$/gmu)].map(m => m[1].trim());
   if (scopes.length > 1 || scopes.some(s => !['整单', '单项'].includes(s))) errors.push('[KF核验范围] 请唯一注明整单或单项');
   const full = scopes.includes('整单') && !onlyPending;
   if (full && !markdown) errors.push('[KF整单] 缺少导演分镜表，不能确认图号是否齐全');
   if (!markdown) return map;
-  const episodes = new Set(items.map(x => /(?:KF|IF)_EP?(\d+)_/iu.exec(x.id || x.label)?.[1]).filter(Boolean).map(Number));
+  const episodes = new Set(items.map(x => /(?:KF|IF|REF_LAYOUT)_EP?(\d+)_/iu.exec(x.id || x.label)?.[1]).filter(Boolean).map(Number));
   const boardEpisode = parseEpisodeNumber(markdown.split('\n')[0]);
   const sheetEpisode = parseEpisodeNumber(header) || (episodes.size === 1 ? [...episodes][0] : null);
   if (full && boardEpisode && sheetEpisode && boardEpisode !== sheetEpisode) errors.push('[KF整单] 导演表与出图单集号不一致');
@@ -1767,7 +1912,14 @@ function kfVisibility(markdown, header, items, errors, onlyPending) {
         for (const name of m[2].split(/[、,，]/u).map(s => s.trim()).filter(Boolean)) roles[m[1]].add(name);
       }
       // 片中镜号可与旧图号错位。写了图号只认所指图，区分首、尾；否则按集号和完整段号匹配。
-      const keys = 挂图编号(cell);
+      const bindings = directorRefs(cell);
+      const keys = [...new Set(bindings.map(b => b.id))];
+      // 已成图交美术联检逐图核对。出图前也要拦住导演表中互斥的职责。
+      for (const key of new Set(bindings.filter(b => b.roleConflict).map(b => b.id))) {
+        const item = items.find(i => !i.process && extractFrameOrLayoutStem(i.id || i.label) === key);
+        if ((!item && !full) || (onlyPending && item?.pending === false) || (projectDir && item?.output)) continue;
+        errors.push('[KF用途冲突] 导演表 L' + line + ' ' + key + ' REF_LAYOUT 布局图不得声明为起幅或尾幅，请改写为布局参考或构图参考');
+      }
       // 整单只数参考取舍中明确指定的本集图号。实际末帧接镜没有独立出图任务。
       if (full) for (const key of keys) {
         const ep = /_EP?(\d+)_/iu.exec(key);
@@ -1785,9 +1937,13 @@ function kfVisibility(markdown, header, items, errors, onlyPending) {
     }
   }
   if (full) {
-    if (!required.size) errors.push('[KF整单] 导演表参考取舍未识别到本集 KF/IF 图号，请核对依据');
+    const hasAnyFrameOrLayoutItem = items.some(i => !i.process && (
+      extractFrameOrLayoutStem(i.id || i.label) || i.isLayoutRef
+      || (i.isKf && !/(?:^|[^A-Z0-9])UI[_-]?\d|片内界面|私域浮卡|全息面板/iu.test(i.label || i.id))
+    ));
+    if (!required.size && hasAnyFrameOrLayoutItem) errors.push('[KF整单] 导演表参考取舍未识别到本集 KF/IF/REF_LAYOUT 图号，请核对依据');
     const ids = items.filter(i => !i.process && (i.prompt || i.output || (i.mode && i.refs?.length)))
-      .map(i => extractKfStem(i.id || i.label));
+      .map(i => extractFrameOrLayoutStem(i.id || i.label));
     for (const [key, line] of required) {
       const count = ids.filter(id => id === key).length;
       if (count !== 1) errors.push('[KF整单] 导演表 L' + line + ' 所需 ' + key + (count ? ' 重复列出' : ' 缺项'));
@@ -1799,6 +1955,7 @@ function kfVisibility(markdown, header, items, errors, onlyPending) {
 function isKfGenerationLabel(label) {
   const s = String(label || '');
   if (!s.trim()) return false;
+  if (isLayoutRefLabel(s)) return false;
   if (/四视图|常驻空景|空景[（(]|\bLOC[_-][A-Z0-9]+.*空景|单品母版|单兽净底|设定板/iu.test(s)) return false;
   if (/(?:^|[^A-Z0-9])(?:KF|IF|UI)[_-]?\d?/iu.test(s)) return true;
   if (/^(?:美术资产|片内界面|关键帧|战损参考)/iu.test(s)) return true;
@@ -1808,7 +1965,7 @@ function isKfGenerationLabel(label) {
 function isAnyArtGenerationLabel(label) {
   const s = String(label || '').trim();
   if (!s) return false;
-  if (isKfGenerationLabel(s)) return true;
+  if (isLayoutRefLabel(s) || isKfGenerationLabel(s)) return true;
   return /(?:^|[^A-Z0-9])(?:CHAR|PROP|LOC|EXT|GRP|UI)[_-]?[A-Z]?\d+/iu.test(s)
     || /定妆|空景|单品母版|单兽净底|战损|界面|卡片|轮盘|角标/u.test(s);
 }
@@ -1843,7 +2000,7 @@ function parseCanvasKfItems(canvasObj) {
       });
     }
     items.push({
-      id: extractKfStem(label) || label.split(/\s+/u)[0],
+      id: extractFrameOrLayoutStem(label) || label.split(/\s+/u)[0],
       label,
       prompt: String(node?.data?.prompt || ''),
       refs,
@@ -1857,6 +2014,7 @@ function parseCanvasKfItems(canvasObj) {
       mode: node.data?.制作方式,
       domain: node.data?.界面归属,
       isKf,
+      isLayoutRef: isLayoutRefLabel(label),
       tagStyle: 'toonflow',
     });
   }
@@ -1896,10 +2054,10 @@ function parseMarkdownKfItems(markdownText) {
     // 依据标题或实体字段（制作方式/遮罩/输出图/参考槽/工具用途）共同识别任务，不再因非标准标题漏检
     const hasOperationalFields = Boolean(mode || mask || output || refs.length > 0 || (codeMatch && (tool || model || use || domain || rawLimit !== undefined)));
     const isKnownHeading = isAnyArtGenerationLabel(heading)
-      && Boolean(codeMatch || output || mode || mask || refs.length > 0 || /(?:^|[^A-Z0-9])(?:KF|IF|UI|CHAR|PROP|LOC)[_-]?\d/iu.test(heading));
+      && Boolean(codeMatch || output || mode || mask || refs.length > 0 || extractFrameOrLayoutStem(heading) || /(?:^|[^A-Z0-9])(?:KF|IF|UI|CHAR|PROP|LOC)[_-]?\d/iu.test(heading));
     if (!hasOperationalFields && !isKnownHeading) continue;
     items.push({
-      id: extractKfStem(heading) || heading.trim().slice(0, 32),
+      id: extractFrameOrLayoutStem(heading) || heading.trim().slice(0, 32),
       label: heading.trim(),
       prompt: codeMatch?.[1].trim() || '',
       refs,
@@ -1908,6 +2066,7 @@ function parseMarkdownKfItems(markdownText) {
       limit: rawLimit === undefined ? undefined : Number(rawLimit),
       pending: !output,
       isKf: isKfGenerationLabel(heading),
+      isLayoutRef: isLayoutRefLabel(heading),
       tagStyle: 'oiioii',
     });
   }
@@ -1953,7 +2112,7 @@ export function auditKeyframeImageGenNodes({
 
   const effectiveCatalog = normalizeKfCatalog(catalog, projectDir);
   const { director, directorSource } = readKfDirector(header, projectDir, sourceAbs, errors, warnings, directorMarkdown);
-  const visibility = kfVisibility(director, header, rawItems, errors, onlyPending);
+  const visibility = kfVisibility(director, header, rawItems, errors, onlyPending, projectDir);
   const audited = [];
   const art = projectDir ? 美术联检({
     ctx: ctx || { dir: projectDir }, source: sourceAbs || path.join(projectDir, '出图单.md'),
@@ -2007,14 +2166,46 @@ export function auditKeyframeImageGenNodes({
 
     const posPrompt = stripKfNonOnscreenText(prompt);
 
-    // 3. 出镜具名角色「脸部特写 + 全身单图」双锁核查（仅关键帧整图生效；分层/套版/单品母版/空景不误拦）
-    const skipKfSemantic = item.isKf === false || ['分层', '套版', '原图复用'].includes(item.mode);
+    // 3. 出镜具名角色「脸部特写 + 全身单图」双锁核查（纯无人 REF_LAYOUT 豁免人物双锁与必见检查，保留道具母版核查）
+    const isLayoutRef = Boolean(item.isLayoutRef || isLayoutRefLabel(seg) || isLayoutRefLabel(item.label));
+    const titleUse = frameUse([item.label, seg].join(' '));
+    if (isLayoutRef && titleUse.locked && !(projectDir && item.output && !item.process)) {
+      errors.push(`[KF用途冲突] ${seg} REF_LAYOUT 布局图标题不得声明为首帧/起幅或尾帧/尾幅，请改写为布局参考或构图参考`);
+    }
+    if (titleUse.isLayout && extractKfStem(seg) && !item.process) {
+      errors.push(`[KF用途冲突] ${seg} 布局参考请用 REF_LAYOUT 图号，勿与 KF/IF 混用`);
+    }
+    const explicitCharRefRe = /(?:脸部特写|面特|(?:正面|侧面|背面)全身|单人净底|全身立绘|单人全身|全身净底|后期妆造|战损派生|(?:^|[_-])CHAR[-_]\d+)/iu;
+    const nonCharFallbackRe = /(?:画风锚点|风格锚点|材质锚点|画风基准|颜艺锚点|仅借|仅取|空景|建立图|区域消息|私域浮卡|全息面板|界面|弹幕|(?:^|[_/-])(?:PROP|LOC|UI)[_-]?\d+|REF_LAYOUT)/iu;
+    const matchesRefCharToken = (rt, tok) => {
+      if (!tok) return false;
+      if (/^[A-Za-z0-9_-]+$/u.test(tok)) {
+        return new RegExp(`(?<![A-Za-z0-9])${ESCAPE_RE(tok)}(?![A-Za-z0-9])`, 'iu').test(rt);
+      }
+      return rt.includes(tok);
+    };
+    const hasCharAssetRef = refTexts.some(rt => {
+      if (/(?:画风锚点|风格锚点|材质锚点|画风基准|(?:^|[_-])PROP[-_]\d+)/iu.test(rt)) return false;
+      if (explicitCharRefRe.test(rt)) return true;
+      if (nonCharFallbackRe.test(rt)) return false;
+      return effectiveCatalog.characters.some(ch => {
+        const charToks = Array.isArray(ch.matchTokens) && ch.matchTokens.length ? ch.matchTokens : [ch.name];
+        return charToks.some(tok => matchesRefCharToken(rt, tok));
+      });
+    });
+    const hasPresentCatalogChar = effectiveCatalog.characters.some(ch => {
+      const charToks = Array.isArray(ch.matchTokens) && ch.matchTokens.length ? ch.matchTokens : [ch.name];
+      return declaredKfPresence(posPrompt, charToks) === 'present';
+    });
+    const isUnmannedLayoutItem = isLayoutRef && !hasCharAssetRef && !hasPresentCatalogChar;
+    const skipKfSemantic = ['分层', '套版', '原图复用'].includes(item.mode) || (item.isKf === false && !isLayoutRef);
+    const skipCharChecks = skipKfSemantic || isUnmannedLayoutItem;
     // 美术联检按同一顺序筛选待生成项，散落交付物只追加在末尾。
-    if (!skipKfSemantic) checkKfOutfit(seg, posPrompt, refs, errors, art[audited.length]?.参考);
-    const stem = extractKfStem(seg) || extractKfStem(item.label);
-    const roles = !skipKfSemantic && stem && (visibility.get(stem) || visibility.get(kfShotKey(stem)));
+    if (!skipCharChecks) checkKfOutfit(seg, posPrompt, refs, errors, art[audited.length]?.参考);
+    const stem = extractFrameOrLayoutStem(seg) || extractFrameOrLayoutStem(item.label);
+    const roles = !skipCharChecks && stem && (visibility.get(stem) || visibility.get(kfShotKey(stem)));
     const unmatched = new Set(roles?.必见);
-    if (!skipKfSemantic) for (const ch of effectiveCatalog.characters) {
+    if (!skipCharChecks) for (const ch of effectiveCatalog.characters) {
       const cname = ch.name;
       if (!cname) continue;
       const charToks = Array.isArray(ch.matchTokens) && ch.matchTokens.length ? ch.matchTokens : [cname];
@@ -2041,7 +2232,8 @@ export function auditKeyframeImageGenNodes({
         }
       }
       const subjectRefMatches = refTexts.filter(rt =>
-        charToks.some(t => rt.includes(t)) && !/颜艺锚点|画风锚点|仅借|仅取/u.test(rt) && !/\bPROP-\d+/iu.test(rt));
+        charToks.some(t => matchesRefCharToken(rt, t))
+        && (explicitCharRefRe.test(rt) || !nonCharFallbackRe.test(rt)));
       const matchedPromptTok = charToks.find(t => posPrompt.includes(t)) || null;
       const mentionedInPrompt = Boolean(matchedPromptTok);
       if (!mentionedInPrompt && !subjectRefMatches.length) continue;

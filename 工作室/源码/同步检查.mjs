@@ -1182,16 +1182,22 @@ export function verifyAllSync({
   stageAssetRules = [],
   flashbackShots = null,
   ignoreMissingMediaFiles = new Set(),
+  episodeFilter = null,
   syncPolicy = {},
 } = {}) {
   const actualOiioiiDir = oiioiiDir || path.join(toonsDir, 'OiiOii短段手点入口');
   const resolvedActiveOiioii = path.resolve(actualOiioiiDir);
+  const filterEpNum = episodeFilter ? parseEpisodeNumber(episodeFilter) : null;
   const siblingManifestDirs = [];
   if (toonsDir && fs.existsSync(toonsDir)) {
     for (const ent of fs.readdirSync(toonsDir, { withFileTypes: true })) {
       if (!ent.isDirectory()) continue;
       if (/(?:归档|历史|旧版|退役|备份)/u.test(ent.name)) continue;
       if (/^(?:OiiOii|Magi)/iu.test(ent.name)) {
+        if (filterEpNum !== null) {
+          const dirEpNum = parseEpisodeNumber(ent.name);
+          if (dirEpNum !== null && dirEpNum !== filterEpNum) continue;
+        }
         const candidate = path.join(toonsDir, ent.name);
         if (path.resolve(candidate) !== resolvedActiveOiioii) {
           siblingManifestDirs.push(candidate);
@@ -2450,6 +2456,7 @@ export async function 同步检查(ctx, options = {}) {
     toonsDir,
     oiioiiDir: options.OiiOii目录 ? oiioiiDir : null,
     enableOiioii: effectiveEnableOiioii,
+    episodeFilter: options.集 || null,
     syncPolicy: effectiveSyncPolicy,
     requirePrimaryOiioiiManifest: !allAdoptedShotsUseToonflow,
     ...(episodeCanvasRegex ? { episodeCanvasRegex } : {}),

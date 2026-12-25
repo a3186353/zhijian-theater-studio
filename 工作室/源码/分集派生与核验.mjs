@@ -11,6 +11,7 @@ import { readAdoptedEditorialHandoff } from './后期/采用版剪辑交接.mjs'
 import { assertIndependentSnapshot, checkToonflowWriteGuard, orderIncomingEdges } from './Toonflow写前校验.mjs';
 export { parseReferenceOrderKey, orderIncomingEdges } from './Toonflow写前校验.mjs';
 import { matchesEpisodeFilter, naturalCompare, parseEpisodeNumber, parseStateLedger } from './连戏与批处理门禁.mjs';
+import { inferRefIsKeyFrame, refCharacterIds } from './参考图用途.mjs';
 import { inspectOiiModePlan, selectHappyWanContentRoute } from './视频内容路由.mjs';
 import { inspectTailFrame } from './Oii视频模式预检.mjs';
 import { collectDerivedOiioiiPlan } from './OiiOii派生计划.mjs';
@@ -441,10 +442,11 @@ export function prepareEpisodeShotVideoTarget(shot, syncPolicy = {}) {
   };
 }
 
-// 老稿中的单张首帧可仅作外观参考，不因其名称自动认定锁帧。
+// 老稿中的单张首帧可仅作外观参考，不因其名称自动认定锁帧；显式声明 mode 的非法用法不可吞错。
 function oiiFrameIntent(shot) {
   if (![90, 91].includes(shot.videoRoute.modelId)) return null;
   const plan = inspectOiiModePlan(shot);
+  if (shot.mode != null && plan.errors.length > 0) return plan;
   return plan.required && (shot.mode != null || shot.refs?.[0]?.from || plan.required !== 'firstframe2Video') ? plan : null;
 }
 
@@ -477,21 +479,24 @@ function normalizeManifestShot(rawShot, fallbackEp = null, ownerTag = '', defaul
   }
   const refs = (Array.isArray(rawShot.refs) ? rawShot.refs : []).map((ref, idx) => {
     const rel = normalizeSlash(ref.rel ?? ref.file ?? ref.path ?? '').replace(/^(?:\.\/)+/u, '');
+    const mediaType = referenceMediaType(ref.mediaType, rel, seg);
+    const characterIds = refCharacterIds(ref);
     return {
       slot: idx + 1,
-      mediaType: referenceMediaType(ref.mediaType, rel, seg),
+      mediaType,
       rel,
       sha256: ref.sha256 || null,
       asset_id: ref.asset_id || ref.assetId || null,
       version: ref.version || null,
       role: ref.role || null,
+      ...(characterIds.length ? { characterIds } : {}),
       ...(ref.from != null ? { from: ref.from } : {}),
       ...(ref.sourceVideo != null ? { sourceVideo: ref.sourceVideo } : {}),
-      isKeyFrame: Boolean(
-        ref.isKeyFrame
-        || ref.is_key_frame
-        || /首帧|起始帧|定帧|first[_-]?frame|key[_-]?frame/iu.test(String(ref.role || '')),
-      ),
+      ...(typeof ref.hasCharacter === 'boolean' ? { hasCharacter: ref.hasCharacter } : {}),
+      isKeyFrame: inferRefIsKeyFrame({
+        role: ref.role, rel, mode: rawShot.mode, mediaType,
+        isKeyFrame: ref.isKeyFrame || ref.is_key_frame,
+      }),
     };
   });
   const epNum = parseEpisodeNumber(seg) ?? parseEpisodeNumber(rawShot.ep ?? fallbackEp ?? '');
@@ -510,6 +515,7 @@ function normalizeManifestShot(rawShot, fallbackEp = null, ownerTag = '', defaul
     targetChannel: rawShot.targetChannel ?? rawShot.channel ?? null,
     contentProfile: rawShot.contentProfile ?? rawShot.拍摄重点 ?? null,
     ...(rawShot.mode != null ? { mode: rawShot.mode } : {}),
+    ...(Array.isArray(rawShot.onScreenCast) ? { onScreenCast: rawShot.onScreenCast } : {}),
     ...(rawShot.参考取舍 != null ? { 参考取舍: rawShot.参考取舍 } : {}),
     allowShortInToonflow: Boolean(rawShot.allowShortInToonflow || rawShot.allowShortSeedance),
     prompt,
@@ -1132,7 +1138,7 @@ export function verifyAdoptedShotsAgainstTargets({
       if (frameIntent) {
         const issues = [...frameIntent.errors];
         // 此入口只核画布，CLI 干跑回执不证明空稿的实际模式。
-        if (syncReport?.模式 !== 'offline') {
+        if (syncReport?.模式 !== 'offline' && frameIntent.required) {
           issues.push(`Oii 画布空草稿只有普通参考，无法证明已锁定 ${frameIntent.required}，禁止据此手点`);
         }
         for (const issue of issues) errors.push(`[Oii 锁帧阻断] ${shot.seg} ${issue}`);
@@ -1750,6 +1756,11 @@ export function 派生采用分集产物(ctx, r = {}) {
       delete oldData.allowShortSeedance;
       delete oldData.allowShortInToonflow;
       delete oldData.targetChannel;
+      delete oldData.videoMode;
+      delete oldData.contentProfile;
+      delete oldData.refRoles;
+      delete oldData.refHasCharacters;
+      delete oldData.refCharacterIds;
       const keepPrefixedLabel = Boolean(
         oldVg?.data?.label
         && /^[①②③④⑤⑥⑦⑧⑨⑩\d]/u.test(String(oldVg.data.label).trim())
@@ -1784,6 +1795,13 @@ export function 派生采用分集产物(ctx, r = {}) {
           other: oldData.other && typeof oldData.other === 'object' ? oldData.other : { resumeTaskId: '' },
           referenceOrder: { in: refOrderIn },
           ...(sh.targetChannel ? { targetChannel: sh.targetChannel } : {}),
+          ...(sh.mode != null ? { videoMode: sh.mode } : {}),
+          ...(sh.contentProfile ? { contentProfile: sh.contentProfile } : {}),
+          ...(sh.refs.some(r => r.role) ? { refRoles: sh.refs.map(r => r.role || null) } : {}),
+          ...(sh.refs.some(r => r.characterIds) ? { refCharacterIds: sh.refs.map(r => r.characterIds || null) } : {}),
+          ...(sh.refs.some(r => typeof r.hasCharacter === 'boolean')
+            ? { refHasCharacters: sh.refs.map(r => (typeof r.hasCharacter === 'boolean' ? r.hasCharacter : null)) }
+            : {}),
           ...(sh.allowShortInToonflow ? { allowShortSeedance: true } : {}),
           ...(sh.chapter !== undefined ? { chapter: sh.chapter } : {}),
           ...(sh.chRange !== undefined ? { chRange: sh.chRange } : {}),
@@ -1971,8 +1989,17 @@ export function 派生采用分集产物(ctx, r = {}) {
         },
         references,
       });
+      const {
+        mode: _oldOiMode,
+        contentProfile: _oldOiContentProfile,
+        model_id: _oldOiModelId,
+        refRoles: _oldOiRefRoles,
+        refHasCharacters: _oldOiRefHasCharacters,
+        refCharacterIds: _oldOiRefCharacterIds,
+        ...cleanPreservedOi
+      } = preservedOi || {};
       mapping.push({
-        ...(preservedOi || {}),
+        ...cleanPreservedOi,
         seg: sh.seg,
         client_id: cid,
         ep: epManifest.episode,
@@ -1981,11 +2008,16 @@ export function 派生采用分集产物(ctx, r = {}) {
         ratio: sh.ratio,
         model: oiModelSpec.modelName,
         ...(modelId ? { model_id: modelId } : {}),
+        ...(sh.mode != null ? { mode: sh.mode } : {}),
+        ...(sh.contentProfile ? { contentProfile: sh.contentProfile } : {}),
         routeReason: reason,
         resolution: sh.resolution,
         refUris,
         refLocalPaths: sh.refs.map(ref => ref.rel),
         refSha256s: sh.refs.map(ref => ref.sha256 || null),
+        refRoles: sh.refs.map(ref => ref.role || null),
+        ...(sh.refs.some(r => r.characterIds) ? { refCharacterIds: sh.refs.map(r => r.characterIds || null) } : {}),
+        refHasCharacters: sh.refs.map(ref => (typeof ref.hasCharacter === 'boolean' ? ref.hasCharacter : null)),
       });
     });
     const newEpisodeCidSet = new Set(newEpisodeCids);
@@ -2065,8 +2097,10 @@ export function 派生采用分集产物(ctx, r = {}) {
     if (needsSplit) mdLines.push('- **送前复核** 核对本镜是否要求锁定接触终态。已申报刚体接触须 3–5s、首尾实图与两侧接点一致。');
     const frameIntent = oiiFrameIntent(sh);
     if (frameIntent) {
-      mdLines.push(`- **禁止凭空稿手点** 需核实 \`${frameIntent.required}\`。画布普通参考无法证明锁帧。`,
-        ...frameIntent.errors.map(issue => '  - ' + issue));
+      const header = frameIntent.required
+        ? `- **禁止凭空稿手点** 需核实 \`${frameIntent.required}\`。画布普通参考无法证明锁帧。`
+        : '- **禁止凭空稿手点** 视频模式声明存在冲突，需先核实锁帧模式与参考槽。';
+      mdLines.push(header, ...frameIntent.errors.map(issue => '  - ' + issue));
     }
     sh.refs.forEach((ref, rIdx) => {
       const absMedia = path.resolve(toonsDir, ref.rel);

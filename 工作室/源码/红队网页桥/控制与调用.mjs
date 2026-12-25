@@ -1196,7 +1196,7 @@ async function launchDedicatedLoginBrowser() {
     profileDir,
     cdpPort: Number(cdpPort),
     url: DEFAULT_GEMINI_URL,
-    nextStep: '请在新弹出的独立浏览器窗口中登录 Google 账号并选好最强高配模型（如 4 Carbon / 4 Neon / Pro），登录完成后跑 status 验证即可。',
+    nextStep: '请在新弹出的独立浏览器窗口中登录 Google 账号并选好最强高配模型（如 4 Carbon / 4 Neon），登录完成后跑 status 验证即可。',
   };
 }
 
@@ -1255,13 +1255,6 @@ async function review(values) {
     storyboard: values['分镜'] ? readTextFile(values['分镜'], '分镜').text : '',
   });
   assertNoOutboundSecrets({ prompt: fullPrompt, filePaths, inlineSourcePaths });
-
-  if (values['思考深度'] && String(values['思考深度']).trim().toLowerCase() === 'low') {
-    console.error('[红队网页桥提醒] 当前 --思考深度 low 仅适合链路冒烟测试，正式盲审建议保持默认 high。');
-  }
-  if (values['模型'] && /^(?:4\s*argon|argon|4\s*hydrogen|hydrogen|3\.8\s*flash|flash|3\.5\s*flash-?lite|flash-?lite)$/iu.test(String(values['模型']).trim())) {
-    console.error(`[红队网页桥提醒] 当前选用轻量模型「${values['模型']}」，正式深度盲审建议使用主力强推理模型。`);
-  }
 
   const cooldownMs = parseNumericFlag(values['冷却'], '冷却', DEFAULT_COOLDOWN_MS, { min: 0 });
   const timeoutSec = parseNumericFlag(values['超时'], '超时', 300, { min: 20 });

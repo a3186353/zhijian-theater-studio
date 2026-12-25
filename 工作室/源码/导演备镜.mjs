@@ -441,7 +441,7 @@ export function scanProjectDirectorAssets(projectDir, speakers = [], explicitWor
 
   const bgAssets = imageFiles.filter(f => /(?:空景|场景|BG|LOC)/iu.test(f.base) || /场景|空景/u.test(f.rel));
   const propAssets = imageFiles.filter(f => /(?:道具|净底|单品|PROP|武器|怪物|巨兽)/iu.test(f.base) || /道具|怪物/u.test(f.rel));
-  const kfAssets = imageFiles.filter(f => /(?:^|[_-])(?:KF|IF)\d*[_-]/iu.test(f.base));
+  const kfAssets = imageFiles.filter(f => /(?:^|[_-])(?:KF|IF|REF_LAYOUT)\d*[_-]/iu.test(f.base));
   const reusableVideoDir = workspaceDir ? path.join(workspaceDir, '02_回片') : null;
   const reusableVideos = reusableVideoDir && fs.existsSync(reusableVideoDir)
     ? walkFilesFiltered(reusableVideoDir, 4).filter(f => /\.(?:mp4|mov|webm)$/iu.test(f))
@@ -557,7 +557,7 @@ export function 生成导演备镜包(ctx, r = {}) {
     `- **依据剧本**：\`${scriptRel}\``,
     `- **选模** ${describeEffectiveEpisodeRouting(syncPolicy)}`,
     `- **预算参考**　成片 ASL ${aslBand}、单集约 ${recShots[0]}–${recShots[1]} 镜。常态单镜生成 ${singleBand}，仅异声双人正反打、大屏直推、单卡 HUD 可精选打包 ${packBand} 原生多镜（内拍 3–6s）。分开估算生成与取用秒数，按戏调整。`,
-    `- **场次与体量**：共 **${parsed.totals.sceneCount}** 场 ｜ 正场有声台词 **${parsed.totals.dialogueCount}** 句 / **${parsed.totals.spokenChars}** 纯汉字 ｜ 有声公播弹幕 **${parsed.totals.voicedDanmakuCount}** 句 / **${parsed.totals.voicedDanmakuChars}** 纯汉字 ｜ 默演标记累计 **${parsed.totals.silentActionSec}s**`,
+    `- **场次与体量**：共 **${parsed.totals.sceneCount}** 场 ｜ 纯有声总计 **${parsed.totals.spokenTotalChars}** 字（正场有声台词 **${parsed.totals.dialogueCount}** 句 / **${parsed.totals.spokenChars}** 字 ＋ 有声公播弹幕 **${parsed.totals.voicedDanmakuCount}** 句 / **${parsed.totals.voicedDanmakuChars}** 字） ｜ 默演标记累计 **${parsed.totals.silentActionSec}s**`,
     `- **硬时长容量预估**：说话最低净窗 **${parsed.totals.minSpeechSec}s**（按策略常态中值 ${spPol.normalCps} 字/秒）＋ 默演与呼吸余量 ➔ 建议总成片落位 **${parsed.totals.estEpisodeSecRange[0]}–${parsed.totals.estEpisodeSecRange[1]}s**`,
     `- **本地资产扫描**：工作区 \`${assets.workspaceRel || '未发现 Toonflow 工作区'}\`（图 ${assets.totalImages}［空景 ${assets.bgAssetCount} / 道具怪物 ${assets.propAssetCount} / 关键帧 ${assets.kfAssetCount}］ / 音 ${assets.totalAudios} / UI ${assets.totalUiAssets} / 既有回片 ${assets.reusableVideoCount}）｜文件有疑点或未命中的角色 **${assets.speakerReadiness.filter(s => !s.ready).length}** 位`,
     ...(debutBadges.length > 0 ? [`- **🏷️ 本集新登场首秀人物铭牌（后期 \`char_badge\` 必挂）**：${debutBadges.map(b => `\`${b.name}｜${b.role}\``).join('、')}`] : []),
@@ -655,9 +655,9 @@ export function 生成导演备镜包(ctx, r = {}) {
     ...parsed.scenes.map(sc => `| 场 ${sc.index} | 待定 | | | | | |`),
     '',
     '### 6.2 分场空间平面与 180° 轴线契约',
-    '| 场次 | 画左固定地标 | 中景动线 | 画右目标/地标 | 主光来向 | 站位型（I/L/A/O）与观察侧 |',
-    '| :-: | :--- | :--- | :--- | :---: | :--- |',
-    ...parsed.scenes.map(sc => `| 场 ${sc.index} | | | | | |`),
+    '| 场次 | 场景与时段 | 固定地标（画左 / 中景 / 画右） | 主光来向 | 180° 观察侧与站位型（I/L/A/O） | 持久状态/伤损/核心道具（只累积不复原） | 允许跨轴重建方式 |',
+    '| :-: | :--- | :--- | :---: | :--- | :--- | :--- |',
+    ...parsed.scenes.map(sc => `| 场 ${sc.index} | | | | | | |`),
     '',
     '### 6.3 镜间连戏与送前合检',
     '- **景别与运镜**　建立、推进、反应、细节按戏选。视线清楚可同景别正反打，交代新方位或发现细节再动镜。方向或距离难辨时，用同框走位或全景回位。',
