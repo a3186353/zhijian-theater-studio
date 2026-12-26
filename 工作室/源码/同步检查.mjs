@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { imageHeader } from './图片头.mjs';
+import { requestWebFrames } from './网页锁帧核验.mjs';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { 文件摘要, 本地路径, 读取项目同步规则 } from './存储.mjs';
@@ -38,6 +39,7 @@ import {
   isOiioiiRetiredStatus,
   isPlaceholderOiioiiUri,
   loadAdoptedEpisodeManifests,
+  planOmniBatch,
   MAX_SHOT_DURATION_SEC,
   MIN_SHOT_DURATION_SEC,
   orderIncomingEdges,
@@ -236,7 +238,7 @@ export function isClear4ViewPath(filePath, patterns = DEFAULT_CLEAR_4VIEW_PATTER
   if (base.includes('清晰四视图') && !base.includes('送模四视图')) return true;
   // ② 合规“*_送模四视图”及拆出的四栏单图后缀不限目录名一律放行
   if (/_?送模四视图(?:[_.-][a-z0-9]+)?\.(?:png|jpe?g|webp)$/iu.test(base)) return false;
-  if (/_(?:脸部特写|正面全身|侧面全身|背面全身|face|front|side|back)(?:_面部模糊|_无五官(?:素面)?|_无脸(?:素面)?)?(?:_中性灰送模)?\.(?:png|jpe?g|webp)$/iu.test(base)) {
+  if (/_(?:脸部特写|正面全身|侧面全身|背面全身|face|front|side|back)(?:_面部模糊|_无五官(?:素面)?|_无脸(?:素面)?)?(?:_扩边送模|_中性灰送模)?\.(?:png|jpe?g|webp)$/iu.test(base)) {
     return false;
   }
   // ③ 其余按项目 clear4ViewPatterns 匹配
@@ -1039,6 +1041,7 @@ export function checkOiioiiManifestAndRemote({
 
     let remoteDur = null;
     let remotePromptHash = null;
+    let frameNode;
     let remoteMatched = true;
     if (liveById) {
       if (!live) {
@@ -1094,6 +1097,14 @@ export function checkOiioiiManifestAndRemote({
           const liveAuds = parseJsonArraySafe(md['agentGen.referenceAudios']);
           const liveVids = parseJsonArraySafe(md['agentGen.referenceVideos']);
           const liveRefs = [...liveImgs, ...liveAuds, ...liveVids];
+          if (['firstframe2Video', 'frame2Video'].includes(entry.mode)) {
+            frameNode = {
+              workspace: draftsResult.workspaceId, version: draftsResult.derivedFrom,
+              mode: entry.mode, hashes: entry.refSha256s, uris: liveRefs,
+              model: remoteModelFam, ratio: remoteRatio, resolution: remoteRes,
+              title: md.title, status: live.status,
+            };
+          }
           if (!findMatchingRefOrder(groupUrisByMediaType(expectedRefs), liveRefs)) {
             errors.push(`Remote ${segLabel} reference IDs/order mismatch (${liveRefs.length} vs ${expectedRefs.length})`);
             remoteMatched = false;
@@ -1110,6 +1121,7 @@ export function checkOiioiiManifestAndRemote({
       remoteDuration: remoteDur,
       promptHash: expectedPromptHash,
       remotePromptHash,
+      ...(frameNode ? { frameNode } : {}),
       refUrisCount: expectedRefs.length,
       audioSumSeconds: Number(audSum.toFixed(3)),
       matched: remoteMatched,
@@ -2157,8 +2169,8 @@ export function checkHandoffSheets(ctx, errors, warnings, passes, syncPolicy = {
           const sheetHead = text.split(/\r?\n/u).slice(0, 12).join('\n');
           const sheetCtx = inferEpisodeAndChapterContext({ scriptText: sheetHead, epHint: relSheet });
           const nearIdx = m.index || 0;
-          const prevChunk = text.slice(Math.max(0, nearIdx - 420), nearIdx);
-          const secMatches = [...prevChunk.matchAll(/###\s+([^\n]+)/gu)];
+          const prevChunk = text.slice(0, nearIdx);
+          const secMatches = [...prevChunk.matchAll(/^###\s+([^\n]+)/gmu)];
           const secTitle = secMatches.length ? secMatches[secMatches.length - 1][1] : '';
           const shotMeta = extractShotStageMetadata({ title: secTitle, canvasFile: relSheet });
           const effCtx = {
@@ -2291,12 +2303,13 @@ function liveCoverageError({ episodes, standaloneShots, episodeFilter }, reviewe
       if (numbers.size > 1) return `集号冲突 [${ep.ownerTag} :: ${label}]：${[...numbers].join('、')}，请核对分集与镜头归属。`;
     }
     const reviewed = reviewedByEpisode.get(ep.ownerTag);
-    for (const shot of ep.shots) {
+    const fullBoard = [...ep.shots, ...(ep.serialTailShots || [])];
+    for (const shot of fullBoard) {
       if (shot.epNum != null) numbers.add(shot.epNum);
       if (numbers.size > 1) return `集号冲突 [${ep.ownerTag} :: ${shot.seg}]：${[...numbers].join('、')}，请核对分集与镜头归属。`;
       if (!reviewed?.has(shot.seg)) return `导演体检未覆盖采用镜头 [${ep.ownerTag} :: ${shot.seg}]。`;
     }
-    if (reviewed?.size !== ep.shots.length) return `导演体检镜号重复或数量不符 [${ep.ownerTag}]。`;
+    if (reviewed?.size !== fullBoard.length) return `导演体检镜号重复或数量不符 [${ep.ownerTag}]。`;
   }
 }
 
@@ -2450,6 +2463,14 @@ export async function 同步检查(ctx, options = {}) {
   const effectiveEnableOiioii = options.OiiOii目录 ? true : syncPolicy.enableOiiOii !== false;
   const effectiveSyncPolicy = { ...syncPolicy, enableOiiOii: effectiveEnableOiioii };
   const adoptedManifests = loadAdoptedEpisodeManifests(ctx, { episodeFilter: options.集 || null });
+  let webTicket;
+  if (options.批次 === '画布首批') {
+    if (options.offline || options.豁免清单 || !effectiveEnableOiioii) {
+      throw Error('画布首批只接受 Oii 在线逐镜回读，不能离线或合用豁免');
+    }
+    const scope = planOmniBatch(adoptedManifests, true);
+    webTicket = await requestWebFrames(adoptedManifests.episodes[0], scope.locked, options.readWebFrames);
+  }
   const allAdoptedShotsUseToonflow = adoptedManifests.allShots.length > 0
     && adoptedManifests.allShots.every(shot => resolveEpisodeShotVideoRoute(shot, effectiveSyncPolicy).platform === 'toonflow');
   const syncReport = verifyAllSync({
@@ -2499,6 +2520,8 @@ export async function 同步检查(ctx, options = {}) {
     ctx,
     totalAdoptedCount: adopted.length,
     manifests: adoptedManifests,
+    batch: options.批次,
+    webTicket,
     toonsDir,
     oiioiiDir,
     syncReport,
@@ -2560,7 +2583,14 @@ export async function 同步检查(ctx, options = {}) {
     }
   }
 
+  const waiting = adoptedManifests.episodes.flatMap(ep => ep.serialTailShots.map(s => ({
+    镜号: s.seg, 上游: s.refs[0].from, 采用版本: ep.ownerTag, 状态: '待实尾，禁止送出',
+  })));
   const allErrors = [...errors, ...syncReport.错误, ...adoptedShotCheck.errors];
+  if (waiting.length && options.豁免清单) allErrors.push('串行实尾分批须按完整剧本核对，禁止与补拍豁免混用。');
+  if (waiting.length && !options.批次 && syncReport.模式 !== 'offline') {
+    allErrors.push('仍有串行实尾待取，不能签发整集。请指定 --集 与 --批次 全能首批 或 --批次 画布首批。');
+  }
   const allWarnings = [...new Set([...warnings, ...(syncReport.warnings || syncReport.警告 || [])])];
   const allPasses = [
     ...ssotPasses,
@@ -2685,6 +2715,14 @@ export async function 同步检查(ctx, options = {}) {
     允许手点: paidReady,
     送生成交接结论: handoffConclusion,
     导演体检摘要: directorSummary,
+    ...(waiting.length ? { 串行待取: waiting } : {}),
+    ...(options.批次 ? {
+      批次: options.批次,
+      仅限镜号: ok && directorReady ? adoptedShotCheck.verifiedShots.map(s => s.seg) : [],
+      ...(adoptedShotCheck.webFrames ? { 网页锁帧核验: adoptedShotCheck.webFrames } : {}),
+      批外锁帧镜头: adoptedShotCheck.excludedLocks || [],
+      整集放行: false,
+    } : {}),
     项目编号: ctx.id,
     模式: syncReport.模式,
     主源规则: '项目数据库.sqlite + 冻结快照 为唯一主源；Toonflow 画布、OiiOii 远端、净稿清单均为单向编译产物，禁止反向写回',

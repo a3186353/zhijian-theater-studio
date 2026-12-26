@@ -55,7 +55,10 @@ function frameHashes(file, tail) {
 
 export function inspectTailFrame(shot, { director = '', upstream, resolve, errors, pending = errors }) {
   const first = shot.refs?.[0];
-  const ref = frameRole(first?.role) === '首帧' ? first : null;
+  // 实尾作全能图一仍须比对原片，不能因未锁帧而跳过串行检查。
+  const omniTail = shot.mode === 'omni2Video' && /实尾/u.test(first?.role || '');
+  const ref = frameRole(first?.role) === '首帧' || omniTail ? first : null;
+  if (omniTail && !first.from) return pending.push('[实尾接镜] ' + shot.seg + ' 全能图一须注明上镜 from');
   const decision = [director, shot.参考取舍].join('；');
   const cue = decision.replace(/[*\x60\s]/gu, '')
     .replace(/实际(?:末|尾)帧|实拍尾帧|实尾帧/gu, '实尾')

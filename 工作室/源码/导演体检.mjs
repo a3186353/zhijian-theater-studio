@@ -372,7 +372,7 @@ function checkShotImageRoles(body, seg, refs, warnings) {
     const role = String(ref.role || '').trim();
     const file = path.win32.basename(String(ref.file || ref.rel || ''));
     if (role ? /^(?:角色图?|人物图|角色定妆|脸部特写|[正侧背]面全身)$/u.test(role)
-      : /_(?:脸部特写|[正侧背]面全身)(?:_面部模糊|_无五官(?:素面)?|_无脸(?:素面)?)?(?:_中性灰送模)?\.(?:png|jpe?g)$/iu.test(file)) characters++;
+      : /_(?:脸部特写|[正侧背]面全身)(?:_面部模糊|_无五官(?:素面)?|_无脸(?:素面)?)?(?:_扩边送模|_中性灰送模)?\.(?:png|jpe?g)$/iu.test(file)) characters++;
     if (offscreen && (role ? role === '活兽母版' : /(?:^|[_-])活兽母版\.(?:png|jpe?g)$/iu.test(file))) {
       warnings.push('[活兽母版待核] ' + seg + ' 本镜明确不拍兽体或正面，请核对 ' + (ref.tag || file || role) + ' 是否需要保留');
     }
@@ -1259,7 +1259,7 @@ export function auditSequenceDirecting(shotReports, items, { retainedShotSet = n
   // 10. 同集已建道具/生物参考疑似漏挂预警（仅从道具/生物资产文件名提取实体核心词，排除场景/UI/关键帧与同集人名，零剧目硬编码）
   const NON_PROP_ASSET_RE = /^(?:LOC|CHAR|UI|KF|IF|SC|BG|L\d+)[-_0-9]|(?:^|[\\/_-])REF_LAYOUT[-_0-9]|^\d+秒_|(?:空景|内景|外景|全景|远景|四机位|场景|无人净底|取火净底|鉴别(?:卡|框|面板)?|鉴定(?:卡|框)?|扫描卡|全息(?:卡|面板|界面)|字卡|界面|定妆|角色|面部|音色|样音|线稿)/iu;
   const PROP_OR_CREATURE_SIGNAL_RE = /(?:^|[\\/_-])(?:PROP|MON|MOB|BEAST|P\d+)[-_0-9A-Za-z]*|(?:^|[\\/])(?:道具|怪物|异兽|单品)(?:[\\/]|$)|(?:道具|单品|活兽|异兽|巨兽|猛兽|凶兽|野兽|怪物)(?:母版|参考|三视图|四视图|正背图|净底)?/iu;
-  const GENERIC_ASSET_TOKEN_RE = /^(?:道具|净底|母版|单品|怪物|异兽|巨兽|猛兽|生物|野兽|凶兽|空景|场景|背景|首帧|尾帧|起始帧|定妆|送模|四视图|三视图|正背图|正面|侧面|背面|特写|全身|中性灰|高光|全息|面板|界面|标牌|牌匾|卡片|图片|视频|音频|总成|阶段|参考|参考图|定版|定稿|原版|高清|候选|轻修|块茎|物资|组套|照片)$/u;
+  const GENERIC_ASSET_TOKEN_RE = /^(?:道具|净底|母版|单品|怪物|异兽|巨兽|猛兽|生物|野兽|凶兽|空景|场景|背景|首帧|尾帧|起始帧|定妆|送模|四视图|三视图|正背图|正面|侧面|背面|特写|全身|扩边|中性灰|高光|全息|面板|界面|标牌|牌匾|卡片|图片|视频|音频|总成|阶段|参考|参考图|定版|定稿|原版|高清|候选|轻修|块茎|物资|组套|照片)$/u;
   const knownCharTokens = new Set();
   for (const it of activeItems) {
     for (const ref of (it?.refs || [])) {
@@ -1267,7 +1267,7 @@ export function auditSequenceDirecting(shotReports, items, { retainedShotSet = n
       const meta = `${base} ${ref?.rel || ''} ${ref?.role || ''}`;
       if (ref?.mediaType === 'audio' || /^(?:CHAR)[-_0-9]|(?:角色|人物|定妆|音色|样音)/iu.test(meta)) {
         const cleanedChar = base
-          .replace(/(?:送模四视图|四视图|三视图|正背图|定妆|面部特写|特写|精裁音色|音色|样音|原声|母版|中性灰)/gu, ' ')
+          .replace(/(?:送模四视图|四视图|三视图|正背图|定妆|面部特写|特写|精裁音色|音色|样音|原声|母版|扩边|中性灰)/gu, ' ')
           .replace(/[A-Za-z0-9_-]+/gu, ' ');
         for (const seg of cleanedChar.split(/[\s、，,。；;（()）【】\[\]｜|]+/u)) {
           const t = seg.trim();
@@ -1287,7 +1287,7 @@ export function auditSequenceDirecting(shotReports, items, { retainedShotSet = n
     const hasCreatureViewSuffix = /(?:送模四视图|[三四]视图|正背图|单品母版|无字净底|净底母版)/u.test(baseName) && !/CHAR|角色|人物|定妆/iu.test(signalHaystack);
     if (!hasExplicitPropSignal && !hasCreatureViewSuffix) return [];
     let cleaned = baseName
-      .replace(/(?:无字净底|净底母版|三视图定版|四视图定版|无獠牙|送模四视图|中性灰送模|单品母版|活兽母版|三视图|四视图|正背图|母版|净底|单品|定版|道具|总成|满载|原版|高清|写实|专属|特制|自制|古法|圆锥|极地|异星巨型|异星|巨型|含鞘|实体|块茎|阶段\d+|候选\d+)/gu, ' ')
+      .replace(/(?:无字净底|净底母版|三视图定版|四视图定版|无獠牙|送模四视图|扩边送模|中性灰送模|单品母版|活兽母版|三视图|四视图|正背图|母版|净底|单品|定版|道具|总成|满载|原版|高清|写实|专属|特制|自制|古法|圆锥|极地|异星巨型|异星|巨型|含鞘|实体|块茎|阶段\d+|候选\d+)/gu, ' ')
       .replace(/[A-Za-z0-9_-]+/gu, ' ');
     for (const charName of knownCharTokens) {
       cleaned = cleaned.replaceAll(charName, ' ');
@@ -2077,10 +2077,14 @@ export function loadAdoptedEpStoryboardItems(ctx, { assetId, version = null, syn
   const sourceRefs = new Map((frozen.refs ?? []).map(ref => [ref.asset_id + '@' + ref.version, ref]));
   const toonsDir = discoverToonflowWorkspace(ctx.dir) || path.join(ctx.dir, '生产过程', '制作准备', 'Toonflow工作区');
   const items = [];
-  for (const [index, adoptedShot] of ep.shots.entries()) {
+  const storyboard = ep.shots.map((shot, i) => [shot, frozen.data?.shots?.[i]]);
+  for (const [i, waiting] of ep.serialTailShots.entries()) {
+    const pos = storyboard.findIndex(([s]) => s.seg === waiting.refs[0].from);
+    storyboard.splice(pos + 1, 0, [waiting, frozen.data.serialTailShots[i]]);
+  }
+  for (const [adoptedShot, inline] of storyboard) {
     if (epFilter && !matchesEpisodeFilter(adoptedShot.seg, ep.episode || '', epFilter)) continue;
     const ref = sourceRefs.get(adoptedShot.ownerTag);
-    const inline = frozen.data?.shots?.[index];
     const inlineSeg = String(inline?.seg ?? inline?.镜号 ?? inline?.段号 ?? '').trim();
     const shotSnap = ref ? 精确版本(ctx, ref.asset_id, ref.version) : null;
     const source = shotSnap ? shotSnap.body.data

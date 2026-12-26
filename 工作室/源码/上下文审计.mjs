@@ -425,6 +425,25 @@ function verifyLimitedReads(events, root, issues) {
   }
 }
 
+const MANUAL_SKILL = 'drama-sharpen';
+
+function manualOnlyHeader(body, fm) {
+  const header = body.split(/\r?\n---/u, 1)[0];
+  return fm['disable-model-invocation'] === 'true' &&
+    /^metadata:\r?\n  version: "\d+\.\d+\.\d+"[ \t]*\r?$/mu.test(header);
+}
+
+// 实读凭据只认本库五列路由。日志只提供待核的名称、行号和摘要，不能指定实际读取位置。
+function registeredReadVersions(root, issues) {
+  const agents = join(root, '.agents'), skills = join(agents, 'skills');
+  const index = join(skills, 'SKILL-INDEX.md');
+  if (![agents, skills].every(p => lstatSync(p).isDirectory())) throw Error();
+  const st = lstatSync(index);
+  if (!st.isFile() || st.nlink !== 1) throw Error();
+  const dirs = readdirSync(skills, {withFileTypes:true}).filter(d => d.isDirectory()).map(d => d.name);
+  return readSkillTable(readFileSync(index,'utf8'), dirs, issues);
+}
+
 function verifiedReads(events, root, issues) {
   verifyLimitedReads(events,root,issues);
   // 只访问受信根目录中的现役 Skill，绝不按日志提供的路径打开文件。
@@ -439,24 +458,32 @@ function verifiedReads(events, root, issues) {
       const name = match[1].toLowerCase();
       const expected = '.agents/skills/'+name+'/skill.md';
       const keys = [expected,posix.join(resolve(root).replaceAll('\\','/').toLowerCase(),expected)];
-      if (!keys.includes(key.toLowerCase()) || !REQUIRED_SKILLS.includes(name)) { issues.push('未登记的 Skill 实读记录'); continue; }
+      if (!keys.includes(key.toLowerCase()) || (!REQUIRED_SKILLS.includes(name) && name !== MANUAL_SKILL)) { issues.push('未登记的 Skill 实读记录'); continue; }
       if (!loaded.has(name)) loaded.set(name,[]);
       loaded.get(name).push(h);
     }
   }
+  if (!loaded.size) return [];
+  let routes;
+  try { routes = registeredReadVersions(root, issues); }
+  catch { issues.push('Skill 索引路径或文件无法核实'); return []; }
   const result = [];
   for (const [name,hits] of loaded) {
+    const row = routes.get(name);
+    if (!row) { issues.push('未登记的 Skill 实读记录'); continue; }
     try {
       let file = root;
       for (const segment of ['.agents','skills',name,'SKILL.md']) {
         file = join(file,segment);
-        if (lstatSync(file).isSymbolicLink()) throw Error();
+        const st = lstatSync(file);
+        if (segment === 'SKILL.md' ? (!st.isFile() || st.nlink !== 1) : !st.isDirectory()) throw Error();
       }
       const body = readFileSync(file,'utf8'), fm = parseFrontmatter(body);
       const hash = createHash('sha256').update(body).digest('hex');
       const lines = new Set(hits.flatMap(h => h.lines));
       const length = body.split(/\r?\n/u).length;
-      if (!fm.version || fm.name !== name || hits.some(h => h.sha !== hash) ||
+      if (!fm.version || fm.version !== row[1] || fm.name !== name ||
+          (name === MANUAL_SKILL && !manualOnlyHeader(body, fm)) || hits.some(h => h.sha !== hash) ||
           [...lines].some(n => !Number.isSafeInteger(n) || n < 1 || n > length)) throw Error();
       result.push({name,version:fm.version,lines:lines.size});
     } catch { issues.push(name+' 实读版本、摘要或行号无法核实'); }
@@ -569,7 +596,11 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
       issues.push(`Skill 目录缺少 SKILL.md: ${dir}`);
       continue;
     }
-    const fm = parseFrontmatter(readFileSync(skillMdPath, 'utf8'));
+    const skillBody = readFileSync(skillMdPath, 'utf8');
+    const fm = parseFrontmatter(skillBody);
+    if (dir === MANUAL_SKILL && !manualOnlyHeader(skillBody, fm)) {
+      issues.push('drama-sharpen 须禁自动调用并使用两空格缩进的 metadata.version');
+    }
     if (!fm.name) issues.push(`${dir}/SKILL.md 缺少 frontmatter name`);
     if (!fm.version) issues.push(`${dir}/SKILL.md 缺少 frontmatter version`);
     if (fm.name && fm.name !== dir) issues.push(dir + '/SKILL.md Skill 名称与目录不符');

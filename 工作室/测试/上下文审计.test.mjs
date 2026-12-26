@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { auditContextGovernance, auditProjectAssetParity, checkWebHelperThresholds } from '../源码/上下文审计.mjs';
+import { auditContextGovernance, auditProjectAssetParity, auditReadTrace, checkWebHelperThresholds } from '../源码/上下文审计.mjs';
 import { 刷新画布预览 } from '../源码/画布预览.mjs';
 import { DEFAULT_PROMPT_POLICY } from '../源码/镜头正文.mjs';
 
@@ -88,6 +88,38 @@ test('核对版本只查本机固定 Skill，回传摘要匹配才归入实读�
     assert.equal(badReport.ok,false);
     assert.deepEqual(badReport.skills,[]);
   }
+});
+
+test('五岗仍必检，手动磨刀须经实际路由、版本、只读标记和摘要核实', t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-manual-skill-'));
+  t.after(() => fs.rmSync(tmp,{recursive:true,force:true}));
+  const skills = path.join(tmp,'.agents','skills');
+  fs.cpSync(path.join(ROOT,'.agents','skills'),skills,{recursive:true});
+  const index = path.join(skills,'SKILL-INDEX.md'), original = fs.readFileSync(index,'utf8');
+  const rel = '.agents/skills/drama-sharpen/SKILL.md', file = path.join(tmp,rel);
+  const body = fs.readFileSync(file,'utf8');
+  const version = body.match(/^  version: "([0-9.]+)"\r?$/mu)?.[1];
+  assert.ok(version);
+  const check = (extra={}) => auditReadTrace([{hits:[{p:rel,sha:createHash('sha256').update(fs.readFileSync(file)).digest('hex'),
+    lines:[1,2,4,5,6],...extra}]}],tmp);
+  assert.deepEqual(check().skills,[{name:'drama-sharpen',version,lines:5}]);
+  assert.equal(check({lines:[999999]}).ok,false);
+  assert.equal(check({sha:'b'.repeat(64)}).ok,false);
+  assert.equal(check({p:'伪造/'+rel}).ok,false);
+  assert.equal(check({p:rel.replace('drama-sharpen','fake')}).ok,false);
+  for (const fake of [body.replace('invocation: true','invocation: false'),body.replace('name: drama-sharpen','name: fake'),
+    body.replace('  version:','    version:')]) {
+    fs.writeFileSync(file,fake);
+    assert.equal(check().ok,false);
+  }
+  fs.writeFileSync(file,body);
+  for (const changed of [original.replace(/^.*\[drama-sharpen\].*$/mu,''), original.replace('drama-sharpen/SKILL.md) | '+version,'drama-sharpen/SKILL.md) | 9.9.9')]) {
+    fs.writeFileSync(index,changed);
+    assert.equal(check().ok,false);
+  }
+  fs.writeFileSync(index,original);
+  fs.linkSync(file,path.join(tmp,'linked.md'));
+  assert.equal(check().ok,false);
 });
 
 test('制作基线覆盖已暂存、未跟踪及改名删除，避坑池只准向待消化表尾追加六列',t=>{

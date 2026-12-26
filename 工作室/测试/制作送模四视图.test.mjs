@@ -214,7 +214,7 @@ test('CODE-12② 制作送模四视图：像素差分门禁失败时立即清理
   }
 });
 
-test('制作送模四视图：--neutral-bg 暗场18%中性灰衬底拆分与输入输出同路径防自毁保护', () => {
+test('制作送模四视图：已弃用 --neutral-bg 兼容拆分、弃用警告与输入输出同路径防自毁保护', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), '4v-neutral-'));
   try {
     const inImg = path.join(tmp, '暗场角色_清晰四视图.png');
@@ -235,12 +235,13 @@ test('制作送模四视图：--neutral-bg 暗场18%中性灰衬底拆分与输�
     assert.equal(res.ok, true);
     assert.equal(fs.existsSync(res.split.files.face), true);
     assert.equal(fs.existsSync(res.split.neutralFiles.face), true);
+    assert.ok(res.warnings.some(w => /--neutral-bg 已弃用/u.test(w)), '应发出 --neutral-bg 弃用警告');
     const { ffmpeg } = resolveMediaTools();
     const rgb = decodeRgb24(res.split.neutralFiles.face, ffmpeg);
     assert.ok(rgb.length > 0);
-    // 左上角白底区域应被转为 18% 中性灰（不再是 255 刺眼纯白）
+    // 连通纯白外底区域应被转为 #7F7F7F（8-bit 50% 灰，兼容历史行为）
     const cornerAvg = (rgb[0] + rgb[1] + rgb[2]) / 3;
-    assert.ok(cornerAvg < 220, `暗场中性灰衬底角落像素应明显低于纯白，实际 ${cornerAvg}`);
+    assert.ok(cornerAvg < 220, `兼容灰底副本角落像素应明显低于纯白，实际 ${cornerAvg}`);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -291,10 +292,127 @@ test('单视角全身打码 makeVideoSafeSingleView (--single)：仅模糊头部
   assert.equal(res.diff.lowerBodyMaxDiff, 0);
   assert.ok(res.diff.faceChanged > 100);
   assert.ok(res.neutralOutput && fs.existsSync(res.neutralOutput));
+  assert.ok(res.warnings.some(w => /--neutral-bg 已弃用/u.test(w)), '单视角传 neutralBg 也应发出弃用警告');
 
   const backIn = path.join(dir, '胡帆_战略部指挥服_背面全身.png');
   fs.copyFileSync(singleIn, backIn);
   assert.throws(() => makeVideoSafeSingleView({ inputPath: backIn }), /背面全身无需面部模糊/u);
+});
+
+test('--pad-bg 无损原底色扩边（四视图拆分与单视角）：偶数尺寸、原画芯 0 像素改动', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), '4v-padbg-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const { ffmpeg } = resolveMediaTools();
+
+  const fourIn = path.join(dir, '测试角色_清晰四视图.png');
+  makeSyntheticFourView(fourIn, { sideFacing: 'right', width: 1024, height: 576 });
+  assert.throws(() => makeVideoSafeFourView({ inputPath: fourIn, padBg: true }), /--pad-bg.*--split.*--single/u);
+  assert.deepEqual(fs.readdirSync(dir), [path.basename(fourIn)]);
+  const fourRes = makeVideoSafeFourView({ inputPath: fourIn, split: true, padBg: true });
+  assert.deepEqual(Object.keys(fourRes.split.paddedFiles).sort(), ['back', 'face', 'front', 'side']);
+  assert.ok(!fourRes.warnings.some(w => /已弃用/u.test(w)));
+  for (const [key, paddedFile] of Object.entries(fourRes.split.paddedFiles)) {
+    const srcFile = fourRes.split.files[key];
+    const srcSize = fourRes.split.sizes[key];
+    const padSize = fourRes.split.paddedSizes[key];
+    assert.ok(padSize.width % 2 === 0 && padSize.height % 2 === 0);
+    assert.ok(padSize.width >= Math.ceil(srcSize.height * 0.65 / 2) * 2);
+    const srcRgb = decodeRgb24(srcFile, ffmpeg);
+    const padRgb = decodeRgb24(paddedFile, ffmpeg);
+    const ox = Math.floor((padSize.width - srcSize.width) / 2);
+    const oy = Math.floor((padSize.height - srcSize.height) / 2);
+    // 原画芯逐像素零改动
+    let maxDiff = 0;
+    for (let y = 0; y < srcSize.height; y++) {
+      for (let x = 0; x < srcSize.width; x++) {
+        const sp = (y * srcSize.width + x) * 3;
+        const dp = ((y + oy) * padSize.width + (x + ox)) * 3;
+        const d = Math.max(
+          Math.abs(srcRgb[sp] - padRgb[dp]),
+          Math.abs(srcRgb[sp + 1] - padRgb[dp + 1]),
+          Math.abs(srcRgb[sp + 2] - padRgb[dp + 2]),
+        );
+        if (d > maxDiff) maxDiff = d;
+      }
+    }
+    assert.equal(maxDiff, 0, `${key} 扩边后原画芯应 0 像素漂移`);
+    // 扩边角落应保留原底色（纯白 255）
+    assert.deepEqual([...padRgb.subarray(0, 3)], [255, 255, 255], `${key} 扩边角落应保持原底色`);
+  }
+
+  // 单视角非纯白浅灰底 + 内部纯白块：无损扩边保留浅灰底且内部纯白零改动
+  const singleIn = path.join(dir, '灰底角色_正面全身.png');
+  const boxes = [
+    'drawbox=x=180:y=40:w=140:h=130:color=0x2a2420:t=fill',
+    'drawbox=x=208:y=78:w=84:h=82:color=0xe0b899:t=fill',
+    'drawbox=x=150:y=174:w=200:h=780:color=0x334455:t=fill',
+    'drawbox=x=210:y=420:w=80:h=80:color=0xffffff:t=fill',
+  ].join(',');
+  execFileSync(ffmpeg, [
+    '-y', '-v', 'error', '-f', 'lavfi', '-i', 'color=c=0x888888:s=500x1000:r=1',
+    '-vf', boxes, '-frames:v', '1', singleIn,
+  ]);
+  const singleRes = makeVideoSafeSingleView({ inputPath: singleIn, padBg: true });
+  assert.ok(singleRes.paddedOutput && path.basename(singleRes.paddedOutput).endsWith('_扩边送模.png'));
+  assert.ok(singleRes.paddedSize.width >= 650 && singleRes.paddedSize.width % 2 === 0);
+  const sPadRgb = decodeRgb24(singleRes.paddedOutput, ffmpeg);
+  assert.deepEqual([...sPadRgb.subarray(0, 3)], [0x88, 0x88, 0x88], '单视角扩边应沿用实测原底色');
+  const ox = Math.floor((singleRes.paddedSize.width - 500) / 2);
+  const innerWhiteIdx = (460 * singleRes.paddedSize.width + ox + 250) * 3;
+  assert.deepEqual([...sPadRgb.subarray(innerWhiteIdx, innerWhiteIdx + 3)], [255, 255, 255], '内部纯白像素应完好无损');
+  const retry = () => makeVideoSafeSingleView({ inputPath: singleIn, padBg: true });
+  assert.doesNotThrow(retry);
+  const main = singleRes.paddedOutput.replace(/_扩边送模\.png$/u, '.png');
+  fs.unlinkSync(main);
+  fs.writeFileSync(singleRes.paddedOutput, '手修扩边');
+  assert.throws(retry, /禁止覆盖/u);
+  assert.equal(fs.readFileSync(singleRes.paddedOutput, 'utf8'), '手修扩边');
+  assert.equal(fs.existsSync(main), false, '扩边冲突时不得写入半套新图');
+  fs.writeFileSync(main, '手修消权');
+  assert.throws(retry, /禁止覆盖/u);
+  assert.throws(() => makeVideoSafeSingleView({ inputPath: singleIn }), /禁止覆盖/u);
+  assert.equal(fs.readFileSync(main, 'utf8'), '手修消权');
+});
+
+test('已弃用 --neutral-bg 安全回归：禁止全局掏洞击穿内部纯白且拒绝非亮白底强抠', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), '1v-neutral-safe-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const { ffmpeg } = resolveMediaTools();
+
+  // 1) 白底图 + 躯干内部纯白块（模拟脸特眼白/牙齿或全身白衬衫，y >= 0.35 * h）
+  const whiteBgIn = path.join(dir, '白衣角色_正面全身.png');
+  const whiteBoxes = [
+    'drawbox=x=300:y=40:w=168:h=150:color=0x2a2420:t=fill',
+    'drawbox=x=334:y=82:w=100:h=96:color=0xe0b899:t=fill',
+    'drawbox=x=250:y=194:w=268:h=790:color=0x334455:t=fill',
+    'drawbox=x=330:y=420:w=108:h=120:color=0xffffff:t=fill',
+  ].join(',');
+  execFileSync(ffmpeg, [
+    '-y', '-v', 'error', '-f', 'lavfi', '-i', 'color=c=white:s=768x1024:r=1',
+    '-vf', whiteBoxes, '-frames:v', '1', whiteBgIn,
+  ]);
+  const whiteRes = makeVideoSafeSingleView({ inputPath: whiteBgIn, neutralBg: true });
+  assert.ok(whiteRes.warnings.some(w => /--neutral-bg 已弃用/u.test(w)));
+  const nRgb = decodeRgb24(whiteRes.neutralOutput, ffmpeg);
+  assert.deepEqual([...nRgb.subarray(0, 3)], [127, 127, 127], '外围连通白底仍兼容替换');
+  const innerIdx = (480 * whiteRes.neutralSize.width + 384) * 3;
+  assert.deepEqual([...nRgb.subarray(innerIdx, innerIdx + 3)], [255, 255, 255], '内部非连通纯白严禁被掏灰');
+
+  // 2) 非亮底图（RGB 80,80,80 < 195）必须抛错拦截，防止产出双色套框
+  const darkBgIn = path.join(dir, '暗底角色_正面全身.png');
+  const darkBoxes = [
+    'drawbox=x=300:y=40:w=168:h=150:color=0x2a2420:t=fill',
+    'drawbox=x=334:y=82:w=100:h=96:color=0xe0b899:t=fill',
+    'drawbox=x=250:y=194:w=268:h=790:color=0x334455:t=fill',
+  ].join(',');
+  execFileSync(ffmpeg, [
+    '-y', '-v', 'error', '-f', 'lavfi', '-i', 'color=c=0x505050:s=768x1024:r=1',
+    '-vf', darkBoxes, '-frames:v', '1', darkBgIn,
+  ]);
+  assert.throws(
+    () => makeVideoSafeSingleView({ inputPath: darkBgIn, neutralBg: true }),
+    /非亮白底|双色套框/u,
+  );
 });
 
 test('关键帧生图防漏门禁 auditKeyframeImageGenNodes：拦截漏脸特、漏全身、漏道具、四视图直喂与槽位悬空', () => {

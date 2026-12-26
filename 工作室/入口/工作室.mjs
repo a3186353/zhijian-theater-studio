@@ -8,9 +8,11 @@ import { 初始化, 运行项目 } from '../源码/项目.mjs';
 import { 采用版本, 项目状态, 登记, 保存, 精确版本 } from '../源码/资产.mjs';
 import { 导入, 核验原文, 选章, 校验章节, 导出分章 } from '../源码/原文.mjs';
 import { 同步检查 } from '../源码/同步检查.mjs';
+import { readWebFrames } from '../源码/网页锁帧核验.mjs';
 import { 生成备稿包, 同步设定入库, 导出设定快照 } from '../源码/编剧备稿.mjs';
 import { 刷新画布预览, 构建原片索引 } from '../源码/画布预览.mjs';
 import { 检查OpenFilm工程, 核验平台发布包 } from '../源码/OpenFilm体检.mjs';
+import { 定稿封存, 封存核验 } from '../源码/定稿封存.mjs';
 import { 生成导演备镜包 } from '../源码/导演备镜.mjs';
 import { 派生采用分集产物 } from '../源码/分集派生与核验.mjs';
 import { 检查分镜工程 } from '../源码/导演体检.mjs';
@@ -105,6 +107,8 @@ const actions = {
   '质检 关键帧出图': [false, '来源 仅待生成 输出', 检查关键帧出图],
   '质检 分镜工程': [false, '来源 资产 版本 剧本 豁免清单 集 仅待生成 输出', 检查分镜工程],
   '质检 发布核验': [false, '视频 工程 集 画幅 标题 简介 签发单 审片代理 正式母版 输出', 核验平台发布包],
+  '质检 封存核验': [false, '集', 封存核验],
+  '制片 定稿封存': [true, '依据 条目 演练', 定稿封存],
   '制片 原片索引': [false, '目录 工作区 演练 输出', 构建原片索引],
   '后期 起稿': [false, '工程 来源工程 来源HTML 音频目录 底片目录 采用清单 帧率 画幅 比例 保留原声 静音底片 输出 档位 分集资产', 起稿时间线],
   '后期 排雷': [false, '工程 首窗 尾窗 仅待排', 排查可用带],
@@ -137,10 +141,11 @@ const builtins = {
   '接入 读取版本': ['资产','版本'],
   '质检 章节正文': ['资产','版本'],
   '环境自检': [],
-  sync: ['check','offline','工作区','OiiOii目录','集','豁免清单'],
+  sync: ['check','offline','工作区','OiiOii目录','集','豁免清单','批次'],
 };
-const jsonOnly = new Set(['接入 原文预演','接入 导入原文','接入 核验原文','接入 建立章节','接入 登记资产','接入 保存版本','质检 采用']);
+const jsonOnly = new Set(['接入 原文预演','接入 导入原文','接入 核验原文','接入 建立章节','接入 登记资产','接入 保存版本','质检 采用','制片 定稿封存']);
 const aliases = {
+  '制片 定稿封存': { 演练:'演练' },
   '接入 同步设定': { 幂等键:'幂等键' },
   '接入 导出分章': { 导入:'导入编号', 输出:'输出目录' },
 };
@@ -148,8 +153,9 @@ const flags = new Set(['正式定稿','备审片证据','正式母版','帮助',
 const commands = new Map(Object.entries(builtins).map(([name, keys]) => [name, { keys }]));
 for (const [name, [, fields]] of Object.entries(actions)) {
   const request = fields.split(' ');
-  if (!name.startsWith('后期 ')) request.push('幂等键');
-  const keys = jsonOnly.has(name) ? [] : aliases[name] ? Object.keys(aliases[name])
+  // 封存按集唯一，复用时必须重新读取实物，不能返回请求缓存。
+  if (!name.startsWith('后期 ') && name !== '制片 定稿封存') request.push('幂等键');
+  const keys = aliases[name] ? Object.keys(aliases[name]) : jsonOnly.has(name) ? []
     : fields.split(' ').filter(k => name !== '导演 派生分集' || !['资产编号','版本号'].includes(k));
   commands.set(name, { keys: ['请求', ...keys], request });
 }
@@ -185,6 +191,8 @@ async function command() {
       工作区: values.工作区,
       OiiOii目录: values.OiiOii目录,
       集: values.集,
+      批次: values.批次,
+      readWebFrames,
       豁免清单: values.豁免清单,
     }));
     return result;
@@ -217,7 +225,7 @@ async function command() {
     const projCtx = 运行项目(root, id, false, c => ({ dir: c.dir, id: c.id, name: c.name, uuid: c.uuid }));
     return await handler(projCtx, readRequest(projCtx.dir));
   }
-  return 运行项目(root,id,write,c => {
+  return 运行项目(root,id,write && !(action === '制片 定稿封存' && values.演练),c => {
     const request = readRequest(c.dir);
     if (action === '接入 登记资产') 文字(request.幂等键, '登记幂等键');
     if (!write || request.幂等键 === undefined) return handler(c, request);

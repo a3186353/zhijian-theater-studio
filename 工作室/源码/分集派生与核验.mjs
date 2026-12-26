@@ -10,10 +10,11 @@ import { 当前引用, 精确版本 } from './资产.mjs';
 import { readAdoptedEditorialHandoff } from './后期/采用版剪辑交接.mjs';
 import { assertIndependentSnapshot, checkToonflowWriteGuard, orderIncomingEdges } from './Toonflow写前校验.mjs';
 export { parseReferenceOrderKey, orderIncomingEdges } from './Toonflow写前校验.mjs';
-import { matchesEpisodeFilter, naturalCompare, parseEpisodeNumber, parseStateLedger } from './连戏与批处理门禁.mjs';
+import { matchesEpisodeFilter, naturalCompare, parseChapterSpecToRange, parseEpisodeNumber, parseStateLedger } from './连戏与批处理门禁.mjs';
 import { inferRefIsKeyFrame, refCharacterIds } from './参考图用途.mjs';
 import { inspectOiiModePlan, selectHappyWanContentRoute } from './视频内容路由.mjs';
 import { inspectTailFrame } from './Oii视频模式预检.mjs';
+import { verifyWebFrames } from './网页锁帧核验.mjs';
 import { collectDerivedOiioiiPlan } from './OiiOii派生计划.mjs';
 import { assertDraftCommand } from './草稿命令.mjs';
 
@@ -678,9 +679,37 @@ export function resolveShotAssetMediaRefs(ctx, sSnap, sData) {
   return out;
 }
 
-/**
- * 从 SQLite `采用` 表与 `冻结快照/` 读取当前已采用的分集（EP）与独立镜头（SHOT）清单。
- */
+// 仅供导演对账。串行镜的图一还不存在，不能进入派生、送出或已核镜头。
+export function readSerialTailShots(rows, shots, episode, owner, ratio) {
+  if (rows === undefined) return [];
+  if (!Array.isArray(rows)) throw Error(owner + ' serialTailShots 必须是数组');
+  const used = new Set(shots.map(s => s.seg.toUpperCase()));
+  const parents = new Set();
+  return rows.map(raw => {
+    const shot = normalizeManifestShot(raw, episode, owner, ratio);
+    const [first, ...rest] = shot.refs;
+    const parent = shots.filter(s => s.seg === first?.from);
+    const fail = msg => { throw Error('[串行实尾] ' + owner + ' ' + shot.seg + ' ' + msg); };
+    if (used.has(shot.seg.toUpperCase()) || !/^EP\d+-S\d+[A-Z0-9]*$/u.test(shot.seg)
+      || shot.epNum !== parseEpisodeNumber(episode) || shot.ep !== episode) fail('镜号重复或集号不符');
+    if (parent.length !== 1 || parents.has(first.from) || parent[0].epNum !== shot.epNum
+      || parent[0].ratio !== shot.ratio || parent[0].resolution !== shot.resolution) fail('上游镜号或画幅无效');
+    if (shot.mode !== 'omni2Video' || shot.targetChannel !== 'oiioii' || shot.model !== 'happywan'
+      || !Number.isInteger(shot.duration) || shot.duration < 2 || shot.duration > 45
+      || first.mediaType !== 'image' || first.rel || first.sha256 || first.sourceVideo || first.asset_id
+      || raw.refs[0].uri || !first.role?.includes('实尾') || !/@图片1(?!\d)/u.test(shot.prompt)
+      || inspectOiiModePlan(shot).errors.length) fail('须明确使用未取图的全能实尾参考');
+    if (!rest.length || rest.some(r => r.from || !r.rel || !/^[a-f0-9]{64}$/u.test(r.sha256)
+      || !shots.some(s => s.refs.some(a => a.rel === r.rel && a.sha256 === r.sha256 && a.mediaType === r.mediaType)))) {
+      fail('其余图音须复用本批已核实物及摘要');
+    }
+    used.add(shot.seg.toUpperCase());
+    parents.add(first.from);
+    return shot;
+  });
+}
+
+/** 从 SQLite 采用表与冻结快照读取分集（EP）与独立镜头（SHOT）清单。 */
 export function loadAdoptedEpisodeManifests(ctx, { episodeFilter = null } = {}) {
   const projectSyncPolicy = ctx?.dir ? 读取项目同步规则(ctx.dir) : {};
   const defaultRatio = String(projectSyncPolicy?.aspectRatio || '16:9').trim() || '16:9';
@@ -806,6 +835,8 @@ export function loadAdoptedEpisodeManifests(ctx, { episodeFilter = null } = {}) 
       epBindingErrors.push(`已采用分集 ${ownerTag} 未包含任何镜头清单（data.shots 为空且未引用已采用 SHOT 资产）`);
     }
 
+    const serialTailShots = readSerialTailShots(data.serialTailShots, shots, epLabel, ownerTag, defaultRatio);
+    for (const row of data.serialTailShots || []) remember(row, row.seg);
     bindingErrors.push(...epBindingErrors);
     episodes.push({
       assetId: er.资产编号,
@@ -818,6 +849,7 @@ export function loadAdoptedEpisodeManifests(ctx, { episodeFilter = null } = {}) 
       oiioiiDir: data.oiioii_dir ? normalizeSlash(data.oiioii_dir) : null,
       prevState: data.prev_state || null,
       script: scriptSpec,
+      serialTailShots,
       shots,
       bindingErrors: epBindingErrors,
     });
@@ -980,6 +1012,30 @@ function loadOiioiiPromptsBySeg(toonsDir, oiioiiDir) {
   return { byScoped, unscopedBySeg, allRecords, duplicateErrors };
 }
 
+// 先按冻结模式定范围，再逐镜验全量草稿。禁止从失败列表倒推一个能通过的批次。
+export function planOmniBatch(manifests, withFrames = false) {
+  const ep = manifests.episodes[0];
+  if (!manifests.episodeFilter || manifests.episodes.length !== 1 || manifests.standaloneShots.length
+    || (!withFrames && !ep?.serialTailShots?.length) || !ep.script?.sha256 || !ep.oiioiiDir) {
+    throw Error('首批须绑定单集冻结剧本和 Oii 目录，全能首批另须有串行实尾');
+  }
+  const included = new Set(), locked = new Set();
+  for (const shot of ep.shots) {
+    const plan = inspectOiiModePlan(shot);
+    if (shot.targetChannel !== 'oiioii' || shot.model !== 'happywan' || plan.errors.length
+      || shot.refs.some(r => r.from || r.sourceVideo || !r.rel || !r.sha256)
+      || included.has(shot.seg) || locked.has(shot.seg)) throw Error('全能首批镜头声明无效 ' + shot.seg);
+    if (shot.mode === 'omni2Video' && !plan.required) included.add(shot.seg);
+    else if (['firstframe2Video','frame2Video'].includes(shot.mode) && plan.required === shot.mode) locked.add(shot.seg);
+    else throw Error('全能首批模式不明确 ' + shot.seg);
+  }
+  if (withFrames) for (const seg of locked) included.add(seg);
+  if (!included.size || ep.serialTailShots.some(s => !included.has(s.refs[0].from))) {
+    throw Error('串行实尾上游必须在首批内');
+  }
+  return { included, locked };
+}
+
 /**
  * 从已采用版本的镜头清单起查，逐条核对每个镜头的实际平台去向、时长、提示词哈希与绑定素材；
  * 同时反向核验工作区不存在未登记采用的偷跑视频节点/分段。
@@ -992,8 +1048,21 @@ export function verifyAdoptedShotsAgainstTargets({
   oiioiiDir = null,
   syncReport,
   syncPolicy = {},
+  batch = null,
+  webTicket = null,
 }) {
+  const withFrames = batch === '画布首批';
+  if (batch != null && !withFrames && batch !== '全能首批') throw Error('未知同步批次 ' + batch);
+  const scope = batch ? planOmniBatch(manifests, withFrames) : null;
   const errors = [...(manifests.bindingErrors || [])];
+  let webFrames;
+  if (withFrames) {
+    try {
+      webFrames = verifyWebFrames(webTicket, manifests.episodes[0], scope.locked, syncReport);
+    } catch (err) {
+      errors.push(err.message);
+    }
+  }
   const verifiedShots = [];
 
   if (manifests.adoptedEpCount === 0 && manifests.adoptedShotCount === 0) {
@@ -1138,8 +1207,10 @@ export function verifyAdoptedShotsAgainstTargets({
       if (frameIntent) {
         const issues = [...frameIntent.errors];
         // 此入口只核画布，CLI 干跑回执不证明空稿的实际模式。
-        if (syncReport?.模式 !== 'offline' && frameIntent.required) {
-          issues.push(`Oii 画布空草稿只有普通参考，无法证明已锁定 ${frameIntent.required}，禁止据此手点`);
+        const excluded = batch === '全能首批' && scope.locked.has(shot.seg);
+        if (syncReport?.模式 !== 'offline' && frameIntent.required && !excluded
+          && webFrames?.get(shot.seg)?.required !== frameIntent.required) {
+          issues.push(`Oii 空草稿接口只返回参考列表，无法证明已锁定 ${frameIntent.required}，禁止据此手点`);
         }
         for (const issue of issues) errors.push(`[Oii 锁帧阻断] ${shot.seg} ${issue}`);
         if (issues.length) oiDrifted = true;
@@ -1179,12 +1250,13 @@ export function verifyAdoptedShotsAgainstTargets({
         errors.push(`已采用镜头参考附件漂移 [${shot.ownerTag} :: ${shot.seg}]：采用清单=[${expectedOiRels.join(', ')}] != OiiOii 清单=[${oiHit.refLocalPaths.join(', ')}]`);
         continue;
       }
-      verifiedShots.push({
+      if (!scope || scope.included.has(shot.seg)) verifiedShots.push({
         seg: shot.seg,
         采用版本: shot.ownerTag,
         去向: 'oiioii',
         画布或目录: oiHit.sourceDir,
-        ...(frameIntent ? { 待核锁帧模式: frameIntent.required } : {}),
+        ...(webFrames?.has(shot.seg) ? { 网页已核模式: webFrames.get(shot.seg).required }
+          : frameIntent ? { 待核锁帧模式: frameIntent.required } : {}),
         时长秒: shot.duration,
         提示词SHA256: oiHit.promptSha256,
       });
@@ -1227,6 +1299,20 @@ export function verifyAdoptedShotsAgainstTargets({
     }
   }
 
+  if (scope) {
+    const live = syncReport?.OiiOii明细 || [];
+    const ep = manifests.episodes[0];
+    for (const shot of ep.shots) {
+      const key = ep.oiioiiDir + '/' + shot.seg;
+      const details = live.filter(row => row.seg === key);
+      if (details.length !== 1 || !details[0].matched || details[0].status !== 'empty'
+        || (syncReport.模式 !== 'offline' && (!details[0].assetId || !details[0].remotePromptHash
+          || details[0].remotePromptHash !== details[0].promptHash))) errors.push(batch + '缺空草稿核对记录 ' + key);
+    }
+    if (verifiedShots.length !== scope.included.size || verifiedShots.some(s =>
+      s.去向 !== 'oiioii' || !scope.included.has(s.seg))) errors.push(batch + '实核镜头范围不一致');
+  }
+
   // 反向全覆盖核验：拦截工作区中未登记采用的活跃视频节点或 OiiOii 分段偷跑（无集号孤立项在 --集 筛选下同样拦截）
   const epFilter = manifests.episodeFilter;
   for (const vg of allTfRecords) {
@@ -1255,6 +1341,8 @@ export function verifyAdoptedShotsAgainstTargets({
     errors,
     verifiedVersions: manifests.verifiedVersions,
     verifiedShots,
+    ...(scope ? { excludedLocks: withFrames ? [] : [...scope.locked] } : {}),
+    ...(webFrames ? { webFrames: [...webFrames.values()] } : {}),
   };
 }
 
@@ -2092,7 +2180,11 @@ export function 派生采用分集产物(ctx, r = {}) {
   routedShots.forEach((sh, idx) => {
     const { platform, model, modelId, reason, needsSplit } = sh.videoRoute;
     const dest = platform === 'oiioii' ? 'OiiOii' : 'Toonflow';
-    mdLines.push(`### ${idx + 1}. \`${sh.seg}\`（${sh.duration}s · ${sh.resolution} · ${dest}）`,
+    const parsedRange = parseChapterSpecToRange(sh.chRange ?? sh.chapters ?? sh.chapter);
+    const chTag = parsedRange
+      ? (parsedRange[0] === parsedRange[1] ? ` [Ch${parsedRange[0]}]` : ` [Ch${parsedRange[0]}-Ch${parsedRange[1]}]`)
+      : '';
+    mdLines.push(`### ${idx + 1}. \`${sh.seg}\`${chTag}（${sh.duration}s · ${sh.resolution} · ${dest}）`,
       `- **选模** \`${model}\`${modelId ? `（${modelId}）` : ''} · ${reason}`);
     if (needsSplit) mdLines.push('- **送前复核** 核对本镜是否要求锁定接触终态。已申报刚体接触须 3–5s、首尾实图与两侧接点一致。');
     const frameIntent = oiiFrameIntent(sh);

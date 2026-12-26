@@ -245,7 +245,7 @@ function checkCastImages(seg, cast, refs, errors, warnings) {
     return;
   }
   const slots = [];
-  const view = /_(脸部特写|送模四视图|清晰四视图|[正侧背]面全身)(?:_面部模糊|_无五官(?:素面)?|_无脸(?:素面)?)?(?:_中性灰送模)?\.(?:png|jpe?g)$/iu;
+  const view = /_(脸部特写|送模四视图|清晰四视图|[正侧背]面全身)(?:_面部模糊|_无五官(?:素面)?|_无脸(?:素面)?)?(?:_扩边送模|_中性灰送模)?\.(?:png|jpe?g)$/iu;
   for (const ref of refs ?? []) {
     if (!ref || ref.isKeyFrame || ref.mediaType === 'audio' || ref.mediaType === 'video') continue;
     const id = resolveId(ref);
@@ -916,7 +916,7 @@ export function computeSplitCrops(cols, W, H) {
   return crops;
 }
 
-function planSplitFiles(input, output, { splitDir, splitPrefix, blurSplitFaces, neutralBg }) {
+function planSplitFiles(input, output, { splitDir, splitPrefix, blurSplitFaces, neutralBg, padBg }) {
   const prefix = stripFourViewTokens(splitPrefix) || cleanSplitPrefix(input);
   if (/[/\\]/u.test(prefix)) throw new Error('拆图前缀禁止包含目录分隔符');
   const outDir = path.resolve(splitDir || path.join(path.dirname(output), `${prefix}_单图送模`));
@@ -924,7 +924,13 @@ function planSplitFiles(input, output, { splitDir, splitPrefix, blurSplitFaces, 
   const specs = Object.entries(names).map(([key, name]) => {
     const blur = blurSplitFaces && (key === 'front' || key === 'side');
     const stem = path.join(outDir, `${prefix}_${name}${blur ? '_面部模糊' : ''}`);
-    return { key, src: blur ? output : input, file: stem + '.png', neutralFile: neutralBg ? stem + '_中性灰送模.png' : null };
+    return {
+      key,
+      src: blur ? output : input,
+      file: stem + '.png',
+      paddedFile: padBg ? stem + '_扩边送模.png' : null,
+      neutralFile: neutralBg ? stem + '_中性灰送模.png' : null,
+    };
   });
   return { outDir, prefix, specs };
 }
@@ -973,9 +979,42 @@ export function commitSplitImages(images, sheet) {
   commitFileBatchAtomically(writes);
 }
 
+const NEUTRAL_BG_DEPRECATION_WARNING = '--neutral-bg 已弃用（#7F7F7F 为 8-bit 50% 灰，非摄影 18% 灰 #767676，且阈值抠图易损伤白衣与浅色发丝）；默认请直挂无损原图，窄条扩边请改用 --pad-bg，暗场灰底须在生图阶段原生直出。';
+
+function exportPaddedImage(srcFile, dstFile, w, h, ffmpeg) {
+  // 按原图实测背景色无损扩边至偶数分辨率且满足 padW >= h * 0.65，零像素篡改原画芯。
+  const padW = Math.ceil(Math.max(w, h * 0.65) / 2) * 2;
+  const padH = Math.ceil(h / 2) * 2;
+  const ox = Math.floor((padW - w) / 2);
+  const oy = Math.floor((padH - h) / 2);
+  const rawRgb = execFileSync(ffmpeg, [
+    '-v', 'error', '-i', srcFile, '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1',
+  ], { maxBuffer: Math.max(16 * 1024 * 1024, w * h * 4) });
+  const bg = detectBackgroundColor(rawRgb, w, h);
+  const outRgb = Buffer.allocUnsafe(padW * padH * 3);
+  for (let i = 0; i < outRgb.length; i += 3) {
+    outRgb[i] = bg[0];
+    outRgb[i + 1] = bg[1];
+    outRgb[i + 2] = bg[2];
+  }
+  const rowBytes = w * 3;
+  for (let y = 0; y < h; y++) {
+    const srcStart = y * rowBytes;
+    const dstStart = ((y + oy) * padW + ox) * 3;
+    rawRgb.copy(outRgb, dstStart, srcStart, srcStart + rowBytes);
+  }
+  execFileSync(ffmpeg, [
+    '-y', '-v', 'error',
+    '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-s', `${padW}x${padH}`, '-i', 'pipe:0',
+    '-frames:v', '1',
+    dstFile,
+  ], { input: outRgb });
+  return { padW, padH, bg };
+}
+
 function exportNeutralGreyImage(srcFile, dstFile, w, h, ffmpeg) {
-  // 导出真 18% 中性灰底（#7F7F7F）、偶数分辨率且消除抗锯齿发丝白边的送模副本：
-  // 自适应识别单图实测亮底色，对连通背景及抗锯齿半透明白混色边缘做连续 alpha 去白边合成（不误伤人物眼白与面部内区）
+  // [已弃用] 仅作历史兼容：将连通亮白外底替换为 #7F7F7F（8-bit 50% 灰，非摄影 18% 灰 #767676）；
+  // 已移除无连通性全局掏洞并拦截非亮底强抠（防眼白/白衣穿孔与双色套框）。
   const padW = Math.ceil(Math.max(w, h * 0.65) / 2) * 2;
   const padH = Math.ceil(h / 2) * 2;
   const ox = Math.floor((padW - w) / 2);
@@ -985,8 +1024,10 @@ function exportNeutralGreyImage(srcFile, dstFile, w, h, ffmpeg) {
   ], { maxBuffer: Math.max(16 * 1024 * 1024, w * h * 4) });
   const bg = detectBackgroundColor(rawRgb, w, h);
   const bgMin = Math.min(bg[0], bg[1], bg[2]);
-  const useAdaptiveBg = bgMin >= 195;
-  const refBg = useAdaptiveBg ? bg : [255, 255, 255];
+  if (bgMin < 195) {
+    throw new Error(`输入图实测底色 RGB(${bg.join(',')}) 非亮白底，--neutral-bg 禁止对非亮底强抠（防双色套框）；请直接送原图或改用 --pad-bg 无损扩边。`);
+  }
+  const refBg = bg;
   const bgDist = (idx) => {
     const p = idx * 3;
     return Math.max(
@@ -1017,14 +1058,6 @@ function exportNeutralGreyImage(srcFile, dstFile, w, h, ffmpeg) {
     if (x + 1 < w) enqueue(x + 1, y);
     if (y > 0) enqueue(x, y - 1);
     if (y + 1 < h) enqueue(x, y + 1);
-  }
-  const safeHollowY = Math.floor(h * 0.28);
-  for (let y = safeHollowY; y < h; y++) {
-    const rowOff = y * w;
-    for (let x = 0; x < w; x++) {
-      const idx = rowOff + x;
-      if (!visited[idx] && bgDist(idx) <= 8) visited[idx] = 1;
-    }
   }
   const nearBgRing = new Uint8Array(w * h);
   for (let y = 0; y < h; y++) {
@@ -1091,6 +1124,8 @@ function splitFourViewOutputs({ outDir, prefix, specs }, cols, W, H, ffmpeg, ffp
   const images = [];
   const files = {};
   const sizes = {};
+  const paddedFiles = {};
+  const paddedSizes = {};
   const neutralFiles = {};
   const neutralSizes = {};
   for (const spec of specs) {
@@ -1106,6 +1141,14 @@ function splitFourViewOutputs({ outDir, prefix, specs }, cols, W, H, ffmpeg, ffp
     sizes[s.key] = measuredSplitSize(s.file, s.key, s.crop.w, s.crop.h, ffprobe);
     images.push({ targetPath: spec.file, content: fs.readFileSync(s.file) });
 
+    if (s.paddedFile) {
+      const pFile = path.join(tempDir, spec.key + '_padded.png');
+      const { padW, padH } = exportPaddedImage(s.file, pFile, s.crop.w, s.crop.h, ffmpeg);
+      paddedFiles[s.key] = spec.paddedFile;
+      paddedSizes[s.key] = measuredSplitSize(pFile, s.key, padW, padH, ffprobe);
+      images.push({ targetPath: spec.paddedFile, content: fs.readFileSync(pFile) });
+    }
+
     if (s.neutralFile) {
       const nFile = path.join(tempDir, spec.key + '_neutral.png');
       const { padW, padH } = exportNeutralGreyImage(s.file, nFile, s.crop.w, s.crop.h, ffmpeg);
@@ -1114,7 +1157,18 @@ function splitFourViewOutputs({ outDir, prefix, specs }, cols, W, H, ffmpeg, ffp
       images.push({ targetPath: spec.neutralFile, content: fs.readFileSync(nFile) });
     }
   }
-  return { images, info: { dir: outDir, prefix, crops, files, sizes, ...(Object.keys(neutralFiles).length ? { neutralFiles, neutralSizes } : {}) } };
+  return {
+    images,
+    info: {
+      dir: outDir,
+      prefix,
+      crops,
+      files,
+      sizes,
+      ...(Object.keys(paddedFiles).length ? { paddedFiles, paddedSizes } : {}),
+      ...(Object.keys(neutralFiles).length ? { neutralFiles, neutralSizes } : {}),
+    },
+  };
 }
 
 function buildCropPreview(origPath, outPath, previewPath, W, H, plan, ffmpeg) {
@@ -1160,6 +1214,7 @@ export function makeVideoSafeFourView({
   previewPath = null,
   split = false,
   blurSplitFaces = true,
+  padBg = false,
   neutralBg = false,
   splitDir = null,
   splitPrefix = null,
@@ -1169,11 +1224,14 @@ export function makeVideoSafeFourView({
   }
   const absIn = path.resolve(inputPath);
   const absOut = path.resolve(outputPath || defaultOutputPath(absIn));
+  if (padBg && !split && !splitDir) {
+    throw Error('--pad-bg 只用于单图。四视图请搭配 --split 或 --split-dir，独立单图请使用 --single。');
+  }
   const splitPlan = (split || splitDir)
-    ? planSplitFiles(absIn, absOut, { splitDir, splitPrefix, blurSplitFaces, neutralBg }) : null;
+    ? planSplitFiles(absIn, absOut, { splitDir, splitPrefix, blurSplitFaces, neutralBg, padBg }) : null;
   checkOutputPaths(absIn, [
     absOut, previewPath && path.resolve(previewPath),
-    ...(splitPlan?.specs.flatMap(s => [s.file, s.neutralFile]) || []),
+    ...(splitPlan?.specs.flatMap(s => [s.file, s.paddedFile, s.neutralFile]) || []),
   ]);
   const sheetHash = splitPlan && fs.existsSync(absOut) ? 文件摘要(absOut).sha256 : null;
   const { ffmpeg, ffprobe } = resolveMediaTools();
@@ -1235,8 +1293,9 @@ export function makeVideoSafeFourView({
   }
 
   const warnings = [];
+  if (neutralBg) warnings.push(NEUTRAL_BG_DEPRECATION_WARNING);
   if (Math.abs(W * 9 / (H * 16) - 1) > 0.01) warnings.push(`母版 ${W}×${H} 偏离 16:9，请核对版式。`);
-  if (Math.min(...plan.bg) < 245) warnings.push(`边角采样 RGB(${plan.bg.join(',')})，请核对母版白底。`);
+  if (Math.min(...plan.bg) < 245) warnings.push(`边角采样 RGB(${plan.bg.join(',')})，请核对母版底色是否符合本剧要求。原生灰底无需换白。`);
   if (plan.usedColumnFallback) {
     warnings.push('四栏投影存在粘连，已回退默认比例切分（请肉眼检查裁切边是否擦到手肘/发梢）');
   } else {
@@ -1261,6 +1320,7 @@ export function makeVideoSafeFourView({
     if (imageTooLarge(size.bytes)) warnings.push(`${name} 达到 10 MiB，不可送模。`);
   }
   for (const [key, size] of Object.entries(splitInfo?.sizes || {})) checkSize(splitInfo.files[key], size);
+  for (const [key, size] of Object.entries(splitInfo?.paddedSizes || {})) checkSize(splitInfo.paddedFiles[key], size);
   for (const [key, size] of Object.entries(splitInfo?.neutralSizes || {})) checkSize(splitInfo.neutralFiles[key], size);
   const bytes = fs.statSync(absOut).size;
   return {
@@ -1406,6 +1466,7 @@ export function makeVideoSafeSingleView({
   viewMode = 'auto',
   face = null,
   previewPath = null,
+  padBg = false,
   neutralBg = false,
 } = {}) {
   if (!inputPath || !fs.existsSync(inputPath)) {
@@ -1416,10 +1477,10 @@ export function makeVideoSafeSingleView({
   }
   const absIn = path.resolve(inputPath);
   const absOut = path.resolve(outputPath || defaultSingleOutputPath(absIn));
-  const neutralOut = neutralBg
-    ? path.join(path.dirname(absOut), `${path.basename(absOut, path.extname(absOut))}_中性灰送模.png`)
-    : null;
-  checkOutputPaths(absIn, [absOut, neutralOut, previewPath && path.resolve(previewPath)]);
+  const outStem = path.join(path.dirname(absOut), path.basename(absOut, path.extname(absOut)));
+  const paddedOut = padBg ? `${outStem}_扩边送模.png` : null;
+  const neutralOut = neutralBg ? `${outStem}_中性灰送模.png` : null;
+  checkOutputPaths(absIn, [absOut, paddedOut, neutralOut, previewPath && path.resolve(previewPath)]);
 
   const { ffmpeg, ffprobe } = resolveMediaTools();
   const { width: W, height: H } = probeImageSize(absIn, ffprobe);
@@ -1434,6 +1495,7 @@ export function makeVideoSafeSingleView({
   const tmpOut = path.join(path.dirname(absOut), `.tmp_1view_${process.pid}_${Date.now()}_${path.basename(absOut)}`);
   let lowerBodyMaxDiff = 0;
   let faceChanged = 0;
+  let paddedSize = null;
   let neutralSize = null;
   try {
     execFileSync(ffmpeg, ['-y', '-v', 'error', '-i', absIn, '-filter_complex', filterComplex, '-frames:v', '1', tmpOut]);
@@ -1465,20 +1527,28 @@ export function makeVideoSafeSingleView({
     if (faceChanged === 0) {
       throw new Error(`单图目标面部未生效! faceChanged=0`);
     }
-    if (neutralOut) {
-      const tmpNeutral = `${tmpOut}.neutral.png`;
+    if (paddedOut || neutralOut) {
+      const tmpPadded = paddedOut ? `${tmpOut}.padded.png` : null;
+      const tmpNeutral = neutralOut ? `${tmpOut}.neutral.png` : null;
       try {
-        const { padW, padH } = exportNeutralGreyImage(tmpOut, tmpNeutral, W, H, ffmpeg);
-        neutralSize = measuredSplitSize(tmpNeutral, 'single', padW, padH, ffprobe);
-        commitFileBatchAtomically([
-          { targetPath: absOut, content: fs.readFileSync(tmpOut) },
-          { targetPath: neutralOut, content: fs.readFileSync(tmpNeutral) },
-        ]);
+        const batch = [{ targetPath: absOut, content: fs.readFileSync(tmpOut) }];
+        if (paddedOut) {
+          const { padW, padH } = exportPaddedImage(tmpOut, tmpPadded, W, H, ffmpeg);
+          paddedSize = measuredSplitSize(tmpPadded, 'single', padW, padH, ffprobe);
+          batch.push({ targetPath: paddedOut, content: fs.readFileSync(tmpPadded) });
+        }
+        if (neutralOut) {
+          const { padW, padH } = exportNeutralGreyImage(tmpOut, tmpNeutral, W, H, ffmpeg);
+          neutralSize = measuredSplitSize(tmpNeutral, 'single', padW, padH, ffprobe);
+          batch.push({ targetPath: neutralOut, content: fs.readFileSync(tmpNeutral) });
+        }
+        commitSplitImages(batch);
       } finally {
-        fs.rmSync(tmpNeutral, { force: true });
+        if (tmpPadded) fs.rmSync(tmpPadded, { force: true });
+        if (tmpNeutral) fs.rmSync(tmpNeutral, { force: true });
       }
     } else {
-      fs.renameSync(tmpOut, absOut);
+      commitSplitImages([{ targetPath: absOut, content: fs.readFileSync(tmpOut) }]);
     }
   } finally {
     fs.rmSync(tmpOut, { force: true });
@@ -1491,16 +1561,28 @@ export function makeVideoSafeSingleView({
   const bytes = fs.statSync(absOut).size;
   const readiness = imageReadiness(W, H, bytes);
   const warnings = [];
-  if (Math.min(...plan.bg) < 245) warnings.push(`边角采样 RGB(${plan.bg.join(',')})，请核对单视角图纯白底。`);
+  if (neutralBg) warnings.push(NEUTRAL_BG_DEPRECATION_WARNING);
+  if (Math.min(...plan.bg) < 245) warnings.push(`边角采样 RGB(${plan.bg.join(',')})，请核对单图底色是否符合本剧要求。原生灰底无需换白。`);
   if (readiness.belowMinDim300) warnings.push(`${path.basename(absOut)} 短边 ${readiness.minEdgePx}px < 300px，不可送模。`);
   else if (readiness.belowPreferred768) warnings.push(`${path.basename(absOut)} 短边 ${readiness.minEdgePx}px，优先使用 ≥768px 独立单视角图。`);
   if (imageTooLarge(bytes)) warnings.push(`${path.basename(absOut)} 达到 10 MiB，不可送模。`);
+  const checkDerivedSize = (file, size) => {
+    if (!file || !size) return;
+    const name = path.basename(file);
+    if (size.belowMinDim300) warnings.push(`${name} 短边 ${size.minEdgePx}px < 300px，不可送模。`);
+    else if (size.belowPreferred768) warnings.push(`${name} 短边 ${size.minEdgePx}px，优先使用 ≥768px 独立单视角图。`);
+    if (imageTooLarge(size.bytes)) warnings.push(`${name} 达到 10 MiB，不可送模。`);
+  };
+  checkDerivedSize(paddedOut, paddedSize);
+  checkDerivedSize(neutralOut, neutralSize);
 
   return {
     ok: true,
     mode: 'single',
     input: absIn,
     output: absOut,
+    paddedOutput: paddedOut,
+    paddedSize,
     neutralOutput: neutralOut,
     neutralSize,
     width: W,
@@ -2349,6 +2431,7 @@ function runCli() {
       split: { type: 'boolean' },
       'blur-split-faces': { type: 'boolean' },
       'keep-clear-split': { type: 'boolean' },
+      'pad-bg': { type: 'boolean' },
       'neutral-bg': { type: 'boolean' },
       'split-dir': { type: 'string' },
       'split-prefix': { type: 'string' },
@@ -2360,7 +2443,8 @@ function runCli() {
 
   const wantHelp = Boolean(values.help || values.帮助);
   if (wantHelp || !values.input) {
-    console.log('用法: node 工作室/源码/制作送模四视图.mjs --input <图片路径> [--single [--face cx,cy,rx,ry] [--view-mode auto|front|side]] [--output <输出路径>] [--sigma <模糊半径>] [--side-dir auto|left|right] [--front cx,cy,rx,ry] [--side cx,cy,rx,ry] [--preview <对比拼图路径>] [--split [--keep-clear-split] [--split-dir <单图输出目录>] [--split-prefix <前缀>]] [--neutral-bg] [--json] [--帮助|-h]');
+    console.log('用法: node 工作室/源码/制作送模四视图.mjs --input <图片路径> [--single [--face cx,cy,rx,ry] [--view-mode auto|front|side]] [--output <输出路径>] [--sigma <模糊半径>] [--side-dir auto|left|right] [--front cx,cy,rx,ry] [--side cx,cy,rx,ry] [--preview <对比拼图路径>] [--split [--keep-clear-split] [--split-dir <单图输出目录>] [--split-prefix <前缀>]] [--pad-bg] [--json] [--帮助|-h]');
+    console.log('--pad-bg 仅用于 --single 单图或 --split / --split-dir 拆分的单图。已有不同内容的单图不会被覆盖。');
     process.exit(wantHelp ? 0 : 1);
   }
 
@@ -2373,6 +2457,7 @@ function runCli() {
       viewMode: values['view-mode'] || 'auto',
       face: parseEllipseArg(values.face, '--face'),
       previewPath: values.preview || null,
+      padBg: Boolean(values['pad-bg']),
       neutralBg: Boolean(values['neutral-bg']),
     });
     if (values.json) console.log(JSON.stringify(res, null, 2));
@@ -2399,6 +2484,7 @@ function runCli() {
     previewPath: values.preview || null,
     split: Boolean(values.split),
     blurSplitFaces,
+    padBg: Boolean(values['pad-bg']),
     neutralBg: Boolean(values['neutral-bg']),
     splitDir: values['split-dir'] || null,
     splitPrefix: values['split-prefix'] || null,

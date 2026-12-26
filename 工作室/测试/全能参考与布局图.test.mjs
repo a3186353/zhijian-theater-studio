@@ -517,6 +517,26 @@ test('P1 回归：isUnmannedLayoutItem 防标题短路、collapsed 过滤、NON_
   assert.match(diffPrimarySameLayout.warnings.join('\n'), /\[相邻镜复用带人构图参考提醒\]/u);
 });
 
+test('导演备镜保留历史路径，按停用起集过滤候选图', t => {
+  const root = tempDir(t);
+  const ws = path.join(root, '生产过程/制作准备/Toonflow工作区');
+  fs.mkdirSync(ws, { recursive: true });
+  fs.mkdirSync(path.join(root, '配置'));
+  const 图源 = {};
+  for (const [name, start] of [['旧副本', 1], ['旧道具', 3], ['现用', null]]) {
+    const file = path.join(ws, name + '.png');
+    fs.writeFileSync(file, name);
+    if (start) 图源[name] = { 路径: path.relative(root, file), sha256: SHA(Buffer.from(name)), 停用起集: start };
+  }
+  fs.writeFileSync(path.join(root, '配置/美术取用.json'), JSON.stringify({ 图源 }));
+  fs.copyFileSync(path.join(ws, '旧道具.png'), path.join(ws, '副本.png'));
+  fs.writeFileSync(path.join(ws, '同尺寸.png'), '新道具');
+  const scan = epNum => scanProjectDirectorAssets(root, [], ws, { epNum }, true).files.map(f => f.base).sort();
+  assert.deepEqual(scan(2), ['副本.png', '同尺寸.png', '旧道具.png', '现用.png']);
+  assert.deepEqual(scan(3), ['同尺寸.png', '现用.png']);
+  assert.equal(fs.readdirSync(ws).length, 5);
+});
+
 test('导演备镜 scanProjectDirectorAssets 与 核对分集复用 真实识别 REF_LAYOUT 前缀与旧数告警', t => {
   const root = tempDir(t);
   const pid = 'PJREF01';

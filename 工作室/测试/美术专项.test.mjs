@@ -522,12 +522,15 @@ test('OiiOii 缺上传缓存时仍核对待送清晰母版，已生成镜头和�
   assert.deepEqual(checkImageRef({ ...entry, refLocalPaths: ['甲_送模四视图.png'] }).errors, []);
 });
 
-test('四视图：中性灰送模单图与原拆图同等识别，未拆母版仍拦', () => {
+test('四视图：扩边与历史中性灰送模单图均与原拆图同等识别，未拆母版仍拦', () => {
   const patterns = ['甲_冬装'];
   for (const view of ['脸部特写', '正面全身', '侧面全身_面部模糊', '背面全身']) {
+    assert.equal(isClear4ViewPath('甲_冬装_' + view + '_扩边送模.png', patterns), false);
     assert.equal(isClear4ViewPath('甲_冬装_' + view + '_中性灰送模.png', patterns), false);
   }
+  assert.equal(isClear4ViewPath('甲_冬装_扩边送模.png', patterns), true);
   assert.equal(isClear4ViewPath('甲_冬装_中性灰送模.png', patterns), true);
+  assert.equal(isClear4ViewPath('甲_清晰四视图_正面全身_扩边送模.png', patterns), true);
   assert.equal(isClear4ViewPath('甲_清晰四视图_正面全身_中性灰送模.png', patterns), true);
 });
 

@@ -1,8 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { 写入派生文稿, 安全输出路径, 解析项目输入路径 } from './存储.mjs';
+import { 写入派生文稿, 安全输出路径, 解析项目输入路径, 文件摘要 } from './存储.mjs';
 import { 核对分集复用, 复用摘要 } from './分集复用核对.mjs';
 import { characterDebutIndex } from './人物首秀.mjs';
+import { 读取图源限制 } from './美术取用.mjs';
 import { DEFAULT_PROMPT_POLICY } from './镜头正文.mjs';
 import { discoverToonflowWorkspace, probeAudioDurationSeconds } from './同步检查.mjs';
 import { isClear4ViewPath, MAX_REF_AUDIO_SECONDS } from './同步检查.mjs';
@@ -18,14 +19,14 @@ import {
   parseEpisodeNumber,
 } from './连戏与批处理门禁.mjs';
 
-const UI_SIGNBOARD_RE = /光幕|全息|面板|鉴别(?:框|面板|字卡|光幕|结果|界面)|识别(?:框|面板|字卡|光幕|结果|界面)|牌匾|大匾|标牌|字样|大字|结算|抽奖|提示框|字幕卡/u;
+const UI_SIGNBOARD_RE = /片内界面|叙事界面|Diegetic UI|HUD|罗盘|浮卡|悬浮(?:字卡|卡片|卡)|危险感知|危机感知|导航(?:线|箭头|标记)?|目标标记|光幕|全息|面板|鉴别(?:框|面板|字卡|光幕|结果|界面)|识别(?:框|面板|字卡|光幕|结果|界面)|结算|抽奖|提示框|字幕卡/u;
 const FINE_HAND_PROP_RE = /执筷|夹起(?:菜|肉|鱼|饭|冷饭|饺|筷|丸|块|片|粒|豆|花生|果|炭|火炭|余烬)|夹菜|递上名片|递名片|签字|写字|藤扣|鞋带|解扣|(?:塞进|捏碎|按入|翻开|揭开|推过|推回|拨进|按住|压住)[^，。；\n]{0,8}(?:票|卡|纸|信|单|册|账|页|盒|瓶|盖|扣|栓|针|线|匙|钥匙|戒指|玉佩|徽章|芯片|引信|火折|竹签|药丸|果核)/u;
 const RIGID_WEAPON_IMPACT_RE = /(?:刺入|捅入|扎进|扎入|穿透|贯穿|劈断|撞断|崩断|折断|卡死在|卡滞在)[^。！？\n]{0,18}(?:咽喉|胸膛|肩胛|后臀|躯干|树干|岩壁|护盾|骨|甲|肉)|(?:硬木尖|枪尖|刀刃|剑刃)[^。！？\n]{0,12}(?:刺入|折断|崩断|贯穿)|拼刀|多回合搏杀/u;
-const FIGHT_CUE_RE = /打斗|搏杀|拼刀|格挡|招架|反击|追击|拦截|扑咬|挥砍|挥拳|出拳|出招|拆招|对打|攻防|缠斗|搏斗|追打|冲撞|围攻|混战|突刺|闪避|反杀|反扑|追杀|追逐|激战|近身交手/u;
+const FIGHT_CUE_RE = /伏击|扑杀|飞扑|扑袭|搭弓(?:射箭)?|搭箭(?:上弦)?|弯弓|拉弓|开弓|引弓|满弓|放箭|射箭|松弦|离弦|打斗|搏杀|拼刀|格挡|招架|反击|追击|拦截|扑咬|挥砍|挥拳|出拳|出招|拆招|对打|攻防|缠斗|搏斗|追打|冲撞|围攻|混战|突刺|闪避|反杀|反扑|追杀|追逐|激战|近身交手/u;
 const VFX_CUE_RE = /扫光|光柱|双螺旋|声呐|涟漪|波纹|流光|金幕|星环|法阵|预警微光|微光掠过|能量|星尘|闪电|火光暴涨/u;
 const CROWD_CHEER_RE = /欢呼|呐喊|相拥|沸腾|齐声|人群|官兵.*喊|群众|鼓掌/u;
 const B_TRACK_CUE_RE = /搏杀|智杀|猎杀|绝杀|高潮|对决|生死|爆发|奇观|闪回|断章|决裂|牺牲|反杀|核弹|重击|催泪|泪点|摊牌|情感锚点|诀别|离别|认亲|重逢|团聚|守夜|忍泪|暗涌|试探|博弈|抉择|两难|撕心|哭喊|生离死别|剥离|崩溃|狂欢|泪崩|嘶吼/u;
-const YANYI_SCENE_RE = /颜艺|翻白眼|石化|瞳孔地震|下巴脱臼|风火轮|崩颜|老六|破功|夸张.*表情|梦游/u;
+const YANYI_SCENE_RE = /(?:嘴角|唇角)(?:不由|忍不住|轻轻|轻微|微微|微|轻)?(?:抽|颤|一僵|绷不住)|(?:眼神|目光|双眼|两眼)(?:瞬间|一下子?|微微|一瞬)?(?:发直|直了|一滞|呆滞)|眉梢(?:一挑|微挑)|挑眉撇嘴|(?<!没有|没在|不曾|并未)(?:憋笑|忍笑|压住笑意)|颜艺|翻白眼|石化|瞳孔地震|下巴脱臼|风火轮|崩颜|老六|破功|夸张.*表情|梦游/u;
 
 const IGNORE_ASSET_DIRS = new Set(['02_回片', '已完结画布', '回收站', '.pipeline-cache', '废片', '备份', '淘汰', 'node_modules']);
 
@@ -50,7 +51,9 @@ function extractSceneActionSignalText(sc) {
     .replace(/《[^》\n]*》/gu, ' ')
     .replace(/“[^”\n]*”|「[^」\n]*」|『[^』\n]*』|"[^"\n]*"/gu, ' ');
   return stripped
-    .split(/[\n，。；！？]/u)
+    // “大屏上，……”后紧接的是转播内容。屏前的人物动作仍独立分句。
+    .replace(/((?:大屏幕?|背景屏|巨屏|主屏|显示屏|屏幕)(?:上|中|里|内|文字|字幕))[，,]\s*/gu, '$1')
+    .split(/[\n，,。；！？]/u)
     .map(part => part.trim())
     .filter(part => part && !NEGATED_CLAUSE_RE.test(part))
     .join('\n');
@@ -76,6 +79,7 @@ function suggestStaging(sc, signalText, onCamSpeakers, hasRigidImpact) {
     advice.push('心声透露盘算或误判时，画面给出依据或反差。按知情范围拍真实反应。');
   }
   if (hasRigidImpact || FIGHT_CUE_RE.test(signalText)) {
+    advice.push('晚进早出，4–6s 只留 1–2 个主动作节拍。生死主峰留在现场，禁插场外解说或无关切镜，长界面等脱险再接。');
     advice.push('按一回合交代距离与支点，拍清谁受阻、怎样变招或借力。接触时看清受力方向，前一招的余势如何带出下一招？');
   }
   if (hasRigidImpact) {
@@ -94,6 +98,10 @@ export function parseScriptForDirector(scriptText, syncPolicy = {}) {
 
   const analyzedScenes = base.scenes.map(sc => {
     const signalText = extractSceneActionSignalText(sc);
+    // 只排除屏内转播和屏上文字，保留同一场、屏前或后续分句的真实动作。
+    const actionText = signalText.replace(
+      /(?:背景屏|曲面屏|大屏幕|大屏(?!幕)|巨屏|主屏|显示屏|屏幕)(?!前|旁|边|外|下方)[^\n]*/gu, '',
+    );
     const bodyOnly = sc.bodyLines.join('\n');
     const sceneSpokenChars = sc.dialogues.reduce((s, d) => s + d.pureChars, 0);
     const sceneMinSpeechSec = Number(sc.dialogues.reduce((s, d) => s + d.minSecNormal, 0).toFixed(2));
@@ -103,21 +111,30 @@ export function parseScriptForDirector(scriptText, syncPolicy = {}) {
     const redlines = [];
     const longShotFit = [];
     const hardSplitPoints = [];
-    const isScreenOrHolo = /演播室|曲面屏|三联屏|主屏|大屏|全息|连线/u.test(`${sc.heading}\n${bodyOnly}`);
+    // 全息界面不等于实景大屏。同场牌匾不能吞掉独立界面的调度提示。
+    const hasScreen = /曲面屏|三联屏|主屏|大屏|实景屏幕/u.test(signalText);
     const hudCardHits = signalText.match(/鉴别(?:卡|框|面板)|鉴定(?:卡|框|面板)|识别(?:框|面板)|结算(?:卡|面板)|属性面板|扫描卡/gu) || [];
     const hasPhysicalPlaque = /牌匾|大匾|标牌/u.test(signalText);
+    const hasUi = UI_SIGNBOARD_RE.test(signalText) || (!hasPhysicalPlaque && /字样|大字/u.test(signalText));
     const hasFineHand = FINE_HAND_PROP_RE.test(signalText);
-    const hasRigidImpact = RIGID_WEAPON_IMPACT_RE.test(signalText);
-    const stagingAdvice = suggestStaging(sc, signalText, onCamSpeakers, hasRigidImpact);
+    const hasRigidImpact = RIGID_WEAPON_IMPACT_RE.test(actionText);
+    const stagingAdvice = suggestStaging(sc, actionText, onCamSpeakers, hasRigidImpact);
 
-    if (/[×↔→]/u.test(sc.heading) && isScreenOrHolo && onCamSpeakers.length <= 2) {
-      longShotFit.push(`演播室向屏直推＋硬切全屏同向快切（${packBand}，单子拍≥3–5s禁morph）`);
+    if (/[×↔→]/u.test(sc.heading) && hasScreen && onCamSpeakers.length <= 2) {
+      longShotFit.push(`实景大屏可向屏直推，同向硬切接下场（${packBand}，单子拍≥3–5s禁morph）`);
     }
-    if (hasPhysicalPlaque || new Set(hudCardHits).size >= 2) {
-      redlines.push('拆短②实体牌匾或 ≥2 卡带字 UI（单镜限 1 卡，逐张单拆 4–7s 稳镜）');
-      hardSplitPoints.push('实体牌匾或多张带字UI(逐张单拆4–7s)');
-    } else if (UI_SIGNBOARD_RE.test(signalText) && !hasRigidImpact && onCamSpeakers.length <= 1) {
-      longShotFit.push(`动作→单卡HUD亮3–5s柔收→主角决断一镜连拍 ${packBand}`);
+    if (hasPhysicalPlaque) {
+      redlines.push('拆短②实体牌匾稳机读字，保留环境参照');
+      hardSplitPoints.push('实体牌匾单拆');
+    }
+    if (new Set(hudCardHits).size >= 2) {
+      redlines.push('多张带字 UI 分次读清，每次只留一张，别切断主动作');
+      hardSplitPoints.push('多张带字 UI 随视线先后出现');
+    }
+    if (hasUi) {
+      const ui = '片内叙事界面（Diegetic UI）以单卡HUD随主角主观视线动态嵌入实景，保留前景与纵深，追踪目标后退净，单屏 ≤4 项、≤6s，不挡五官';
+      if (!hasRigidImpact && onCamSpeakers.length <= 1) longShotFit.push(ui + '，接回人物反应');
+      else stagingAdvice.push(ui);
     }
     if (hasFineHand || onCamSpeakers.length >= 3) {
       const reasons = [];
@@ -140,21 +157,22 @@ export function parseScriptForDirector(scriptText, syncPolicy = {}) {
     const hasYanYiWindow = YANYI_SCENE_RE.test(signalText);
 
     const directIo = [];
-    if (UI_SIGNBOARD_RE.test(signalText)) directIo.push('片内 UI/牌匾带字直出');
+    if (hasUi) directIo.push('片内 UI 嵌入实景直出');
+    if (hasPhysicalPlaque) directIo.push('实体牌匾稳机直出');
     if (VFX_CUE_RE.test(bodyOnly)) directIo.push('片内原生特效直出');
     if (sc.dialogues.some(d => d.category === '画外系统')) directIo.push('系统提示音直出');
     if (sc.dialogues.some(d => d.category === '闭口心声')) directIo.push('主角闭口 OS 直出');
     if (sc.dialogues.some(d => d.category === '画外公告')) directIo.push('世界广播/宏大公告直出');
     if (CROWD_CHEER_RE.test(bodyOnly)) directIo.push('群众中文欢呼/群戏现场人声直出（需中文台词时写明前景短句）');
 
-    const suggestedTrack = B_TRACK_CUE_RE.test(signalText) ? 'B 轨（高光反差）' : 'A 轨（快爽稳态）';
+    const suggestedTrack = B_TRACK_CUE_RE.test(actionText) ? 'B 轨（高光反差）' : 'A 轨（快爽稳态）';
     const recommendedCards = [];
     if (sc.index === 1) recommendedCards.push('卡51');
     if (CONTINUITY_HANDOFF_RE.test(signalText)) recommendedCards.push('卡61');
     if (/巨兽|凶兽|怪兽|巨蟒|巨熊|妖兽|兽潮|庞然(?:大物|巨兽)|(?:体长|身高)逾?[两三四五六七八九十\d]+\s*米|(?:千斤|百千克)[^。！？\n]{0,12}(?:兽|熊|蟒|鳄|鹰|狼|怪)/u.test(signalText)) {
       recommendedCards.push('卡41', '卡42');
     }
-    if (/突刺|挥砍|搏杀|猎杀|反杀|撞断|对决|绝杀|追杀|空袭|围攻|混战/u.test(signalText)) recommendedCards.push('卡40', '卡43');
+    if (FIGHT_CUE_RE.test(actionText) || /猎杀|撞断|对决|绝杀|空袭/u.test(actionText)) recommendedCards.push('卡40', '卡43');
     if (/对峙|谈判|试探|摊牌|逼选|博弈/u.test(signalText)) recommendedCards.push('卡13');
     if (/搜身|卸武|包扎|止血|窄舱|窄岩|贴耳|呼吸拂过|呼吸压迫|眼神拉丝|扣住手?腕/u.test(signalText)) recommendedCards.push('卡50');
     if (/倒计时|分钟内|时限|截标/u.test(signalText)) recommendedCards.push('卡46');
@@ -277,12 +295,27 @@ export function scanProjectDirectorAssets(projectDir, speakers = [], explicitWor
   const uiFiles = [];
 
   if (workspaceDir && fs.existsSync(workspaceDir)) {
+    // 已封存镜头的原路径要保留，备镜时按本集的取用范围排除已停用图。
+    const { policy, limits } = 读取图源限制(projectDir);
+    const retired = new Set(Object.values(policy.图源 ?? {})
+      .filter(ref => typeof ref?.路径 === 'string' && Number.isSafeInteger(ref.停用起集)
+        && ref.停用起集 <= (stageContext.epNum ?? 1))
+      .map(ref => path.resolve(projectDir, ref.路径)));
+    // 画布另存后图名、目录会改变。先按大小筛选，再核原图摘要。
+    const retiredSizes = new Set(Object.values(limits)
+      .filter(ref => retired.has(path.resolve(projectDir, ref.路径)))
+      .map(ref => fs.statSync(path.resolve(projectDir, ref.路径)).size));
     const allFiles = walkFilesFiltered(workspaceDir, 6);
     for (const abs of allFiles) {
+      if (retired.has(path.resolve(abs))) continue;
       const ext = path.extname(abs).toLowerCase();
       const rel = path.relative(workspaceDir, abs).replace(/\\/g, '/');
       const base = path.basename(abs);
       if (['.png', '.jpg', '.jpeg', '.webp'].includes(ext)) {
+        if (retiredSizes.size && retiredSizes.has(fs.statSync(abs).size)) {
+          const limit = limits[文件摘要(abs).sha256];
+          if (limit && limit.停用起集 <= (stageContext.epNum ?? 1)) continue;
+        }
         imageFiles.push({
           abs,
           rel,

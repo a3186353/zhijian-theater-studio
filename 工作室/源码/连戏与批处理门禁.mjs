@@ -907,7 +907,7 @@ export function isHeadlessMannequinAsset(filePathOrLabel) {
 
 const EXPLICIT_FLASHBACK_SHOT_TAG_RE = /(?:^|[【\[（(_\-\s|｜])(?:闪回(?:镜|镜头|段)?|FLASHBACK(?:[_-]?\d+)?)(?=$|[】\]）)_\-\s|｜])/iu;
 
-function parseChapterSpecToRange(spec) {
+export function parseChapterSpecToRange(spec) {
   if (spec === null || spec === undefined || spec === '') return null;
   if (typeof spec === 'number' && Number.isFinite(spec) && spec > 0) return [spec, spec];
   if (Array.isArray(spec) && spec.length > 0) {

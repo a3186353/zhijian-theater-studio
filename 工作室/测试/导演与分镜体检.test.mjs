@@ -133,7 +133,7 @@ test('导演备镜包：拆解戏眼/必拍因果/硬时长账/3类真拆短点�
     assert.equal(res.统计.breathExceededCount, 1, '老船长开口超 24 字须计入气口预警');
     assert.equal(res.场次拆解[0].建议轨别, 'B 轨（高光反差）');
     assert.ok(res.场次拆解[0].拆短红线.some(x => x.includes('拆短③精细小道具')));
-    assert.ok(res.场次拆解[0].长视频合拍范式.some(x => x.includes('演播室向屏直推')));
+    assert.doesNotMatch(res.场次拆解[0].长视频合拍范式.join(''), /向屏直推|硬切全屏/u, '雷达全息面板不能触发实景大屏转场');
     assert.ok(res.场次拆解[0].长视频合拍范式.some(x => x.includes('单卡HUD')));
     assert.ok(res.场次拆解[0].片内直出.some(x => x.includes('群众中文欢呼')));
 
