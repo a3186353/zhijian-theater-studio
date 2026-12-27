@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { SHA, JSON字节, 本地路径, 文件摘要, 发布文件组, 文字, 读JSON } from './存储.mjs';
 import { compareAssetIds } from './连戏与批处理门禁.mjs';
+import { assertReferenceInputLabels, hasNumberedInputLabel, referenceMediaType } from './参考图用途.mjs';
 
 function 查找项目媒体工作区(projectDir) {
   const prepDir = path.join(projectDir, '生产过程', '制作准备');
@@ -34,6 +35,64 @@ function 解析冻结媒体哈希(ctx, ref) {
   if (exact) return exact[1]?.sha256 || null;
   const byBase = fileEntries.filter(([k]) => path.posix.basename(k.replace(/\\/g, '/')) === wantBase);
   return byBase.length === 1 ? byBase[0][1]?.sha256 || null : null;
+}
+
+export function resolveShotAssetMediaRefs(ctx, sSnap, sData) {
+  // 内嵌与顶层的显式媒体槽按同一规则处理。未能解释的媒体留在原位，不能让后面的图音前移。
+  const rawRefs = Array.isArray(sData?.refs) ? sData.refs : Array.isArray(sSnap?.body?.refs) ? sSnap.body.refs : [];
+  const numbered = rawRefs.some(hasNumberedInputLabel);
+  const out = [];
+  for (const x of rawRefs) {
+    if (!x || typeof x !== 'object') continue;
+    if (numbered && String(x.mediaType || '').trim().toLowerCase() === 'text') {
+      const owner = sData?.seg || sData?.镜号 || '镜头';
+      referenceMediaType(x.mediaType, String(x.rel ?? x.file ?? x.path ?? '').trim(), owner);
+      if (hasNumberedInputLabel(x)) throw Error(owner + ' 文字依据不能使用媒体输入标签 ' + x.输入标签);
+      continue;
+    }
+    if (x.file || x.rel || x.path || (x.from && !x.asset_id)) {
+      out.push(x);
+      continue;
+    }
+    const asset = x.asset_id ?? x.assetId;
+    if (x.mediaType==='text' || !(x.输入标签 || x.mediaType || /-MEDIA-/iu.test(String(asset || '')))) continue;
+    if (asset && x.version && ctx?.db) {
+      try {
+        const snap = 精确版本(ctx,asset,x.version);
+        const meta = snap.body?.data || {};
+        const files = Object.entries(snap.files || {}).filter(([key]) => key !== 'asset.json');
+        const path = meta.rel || meta.file || meta.path;
+        const matches = x.sha256 ? files.filter(([,f])=>f.sha256===x.sha256)
+          : files.length===1 ? files : files.filter(([name])=>name===path);
+        if (matches.length===1) {
+          const [[file,entry]]=matches;
+          out.push({...x,file,mediaType:x.mediaType || meta.media_type || meta.mediaType,
+            sha256:entry.sha256 || x.sha256 || meta.sha256 || null});
+          continue;
+        }
+      } catch { /* 缺档与多解都留空槽。 */ }
+    }
+    out.push({...x,mediaType:x.mediaType||'image',sha256:null,role:x.role||x.输入标签});
+  }
+  return out;
+}
+
+function 核对镜头输入标签(ctx, body) {
+  const check = (shot, fallback) => {
+    const refs = Array.isArray(shot?.refs) ? shot.refs : fallback;
+    if (!refs?.some(hasNumberedInputLabel)) return;
+    const owner = body.asset_id + ' :: ' + (shot.seg || shot.镜号 || shot.段号 || '镜头');
+    assertReferenceInputLabels(resolveShotAssetMediaRefs(ctx, null, { refs, seg: owner }), owner);
+  };
+  if (body.type === 'SHOT') {
+    // data.refs 显式给出时（含空数组），顶层 refs 仅作版本依赖。
+    check(body.data, body.refs);
+  } else {
+    for (const rows of [body.data.shots, body.data.serialTailShots, body.data.deferredShots]) {
+      if (Array.isArray(rows)) for (const shot of rows) check(shot);
+    }
+    if (Array.isArray(body.data.separateBatches)) for (const item of body.data.separateBatches) check(item?.shot);
+  }
 }
 
 function 锁定镜头参考字节哈希(ctx, body) {
@@ -116,6 +175,7 @@ function 锁定镜头参考字节哈希(ctx, body) {
     );
     lockRefList(mediaTopRefs, cloned.asset_id);
   }
+  核对镜头输入标签(ctx, cloned);
   return cloned;
 }
 

@@ -7,7 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { 登记, 保存, 采用版本 } from '../源码/资产.mjs';
-import { loadAdoptedEpisodeManifests } from '../源码/分集派生与核验.mjs';
+import { loadAdoptedEpisodeManifests, normalizeManifestShot } from '../源码/分集派生与核验.mjs';
 import { 初始化, 运行项目 } from '../源码/项目.mjs';
 import { 同步设定入库, 提取按需知识卡 } from '../源码/编剧备稿.mjs';
 import { cleanEpisodeProjectResidue } from '../源码/后期/收尾清理.mjs';
@@ -527,4 +527,75 @@ test('冻结 SHOT 回读：单附件默认入槽，文字溯源不入槽，显�
     assert.deepEqual(mixed.refs.map(r=>r.mediaType),['image','audio','image','video']);
     for(const r of mixed.refs) assert.match(r.sha256,/^[a-f0-9]{64}$/u);
   });
+});
+
+test('参考输入标签按实际媒体顺序冻结，SHOT 顶层、正文及内嵌 EP 错位时不写版本或快照', t => {
+  const root = fixture(t)('.'), id = 'PJREFS', version = '1.0.0';
+  初始化(root, { 项目: id, 名称: '参考槽演练' });
+  运行项目(root, id, true, ctx => {
+    const make = (type, title) => 登记(ctx, { 类型: type, 标题: title }).资产编号;
+    const save = (asset_id, type, data, refs = [], 文件 = []) => 保存(ctx, {
+      资产编号: asset_id, 版本号: version, 文件,
+      资产正文对象: { project_id: id, asset_id, version, type, data, refs },
+    });
+    const media = name => {
+      const asset_id = make('MEDIA', name);
+      fs.writeFileSync(path.join(ctx.dir, name), 'fixture-' + name);
+      save(asset_id, 'MEDIA', {}, [], [{ 相对路径: name, 来源相对路径: name }]);
+      return { asset_id, version };
+    };
+    const source = { asset_id: make('WORLD', '地理依据'), version };
+    save(source.asset_id, 'WORLD', { 地点: '旧桥' });
+    const first = media('近岸.png'), second = media('远岸.png');
+    const voice = media('风声.wav'), video = media('旧桥.mp4');
+    const multi = { asset_id: make('MEDIA', '两岸待选'), version };
+    save(multi.asset_id, 'MEDIA', {}, [], ['近岸.png', '远岸.png'].map(name => ({ 相对路径: name, 来源相对路径: name })));
+    const dependencies = [source, first, voice, second, video];
+    const shot = make('SHOT', '渡河'), ep = make('EP', '第1集');
+    const row = { seg: 'EP01-S01', duration: 6, prompt: '@图片1 @音频1 @图片2 @视频1' };
+    const swapped = [{ ...first, 输入标签: '@图片2' }, { ...second, 输入标签: '@图片1' }];
+    assert.throws(() => save(shot, 'SHOT', row, swapped), /EP01-S01.*输入标签.*@图片2.*@图片1/);
+    for (const [ref, 输入标签, expected] of [
+      [first, '@视频1', /@视频1.*@图片1/], [voice, '@图片1', /@图片1.*@音频1/],
+      [video, '@视频0', /@视频0.*@视频1/], [voice, '@音频2', /@音频2.*@音频1/],
+    ]) {
+      assert.throws(() => save(shot, 'SHOT', { ...row, refs: [{ ...ref, 输入标签 }] }, dependencies), expected);
+    }
+    const duplicate = [source, first, voice, { ...second, 输入标签: '@图片1' }, video];
+    assert.throws(() => save(shot, 'SHOT', { ...row, refs: duplicate }, dependencies), /参考槽 3.*@图片1.*@图片2/);
+    const saveEp = refs => save(ep, 'EP', { episode: 'EP01', shots: [{ ...row, refs }] }, dependencies);
+    assert.throws(() => saveEp(swapped), /EP01-S01.*输入标签.*@图片2.*@图片1/);
+    assert.throws(() => saveEp([{ rel: '近岸.png' }, { path: '风声.wav', 输入标签: '@图片2' }]), /@图片2.*@音频1/);
+    assert.throws(() => saveEp([{ ...source, mediaType: 'text', 输入标签: '@图片1' }, first]), /文字依据.*@图片1/);
+    assert.throws(() => save(shot, 'SHOT', row, [multi, { ...first, 输入标签: '@图片1' }]), /参考槽 2.*@图片1.*@图片2/);
+    for (const asset of [shot, ep]) {
+      assert.equal(ctx.db.prepare('SELECT 1 FROM 版本 WHERE 资产编号=?').get(asset), undefined);
+      assert.equal(fs.existsSync(path.join(ctx.dir, '冻结快照', asset, version)), false);
+    }
+
+    // 同一版号可在修正后保存。文本不占槽，未填标签和旧说明仍占各自类型的槽位。
+    const valid = [source, { mediaType: 'text', rel: '文字依据.txt' }, { ...first, 输入标签: '图一' }, voice,
+      { ...second, 输入标签: '@图片2' }, { ...video, 输入标签: '@视频1' }];
+    save(shot, 'SHOT', { ...row, refs: valid }, dependencies);
+    saveEp(valid);
+    save(make('SHOT', '只存依赖'), 'SHOT', { ...row, refs: [] }, swapped);
+    for (const asset of [...dependencies.map(x => x.asset_id), shot, ep]) {
+      采用版本(ctx, { 资产编号: asset, 版本号: version, 依据: '测试' });
+    }
+    const manifest = loadAdoptedEpisodeManifests(ctx);
+    for (const s of [manifest.standaloneShots[0], manifest.episodes[0].shots[0]]) {
+      assert.deepEqual(s.refs.map(r => r.rel), ['近岸.png', '风声.wav', '远岸.png', '旧桥.mp4']);
+      assert.equal(s.toonflowPrompt, '{{ref 1}} {{ref 2}} {{ref 3}} {{ref 4}}');
+      assert.equal(s.oiioiiPrompt, row.prompt);
+    }
+  });
+});
+
+test('参考输入标签在旧镜头取用时再次核对，不依赖新版本保存', () => {
+  const read = refs => normalizeManifestShot({ seg: 'EP03-S02', duration: 6, prompt: '@图片1 @图片2', refs });
+  const first = { file: '船头.png' }, second = { file: '船尾.png' };
+  assert.throws(() => read([{ ...first, 输入标签: '@图片2' }, second]), /EP03-S02.*@图片2.*@图片1/);
+  assert.throws(() => read([first, { ...second, 输入标签: '背景 @图片1' }]), /参考槽 2.*@图片1.*@图片2/);
+  assert.throws(() => read([{ ...first, mediaType: 'text' }, { ...second, 输入标签: '@图片1' }]), /参考媒体类型无效/);
+  assert.equal(read([first, { ...second, 输入标签: '@图片2' }]).toonflowPrompt, '{{ref 1}} {{ref 2}}');
 });

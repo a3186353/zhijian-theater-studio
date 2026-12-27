@@ -7,12 +7,13 @@ import os from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { SHA, 安全输出路径, 本地路径, 文件摘要, 读取项目同步规则 } from './存储.mjs';
-import { 当前引用, 精确版本 } from './资产.mjs';
+import { 当前引用, 精确版本, resolveShotAssetMediaRefs } from './资产.mjs';
 import { readAdoptedEditorialHandoff } from './后期/采用版剪辑交接.mjs';
 import { assertIndependentSnapshot, checkToonflowWriteGuard, orderIncomingEdges } from './Toonflow写前校验.mjs';
 export { parseReferenceOrderKey, orderIncomingEdges } from './Toonflow写前校验.mjs';
 import { matchesEpisodeFilter, naturalCompare, parseChapterSpecToRange, parseEpisodeNumber, parseStateLedger } from './连戏与批处理门禁.mjs';
-import { inferRefIsKeyFrame, refCharacterIds } from './参考图用途.mjs';
+import { inferRefIsKeyFrame, refCharacterIds, referenceMediaType, assertReferenceInputLabels, hasNumberedInputLabel, referenceInputTagger } from './参考图用途.mjs';
+export { referenceMediaType, resolveShotAssetMediaRefs };
 import { inspectOiiModePlan, selectHappyWanContentRoute } from './视频内容路由.mjs';
 import { inspectTailFrame } from './Oii视频模式预检.mjs';
 import { verifyWebFrames } from './网页锁帧核验.mjs';
@@ -411,16 +412,13 @@ function sha256Str(text) {
 export function compileDualPlatformPrompts(rawPrompt, refs = []) {
   const normPrompt = String(rawPrompt ?? '').replace(/\r\n/g, '\n');
   const mediaRefs = (refs || []).filter(r => r && r.mediaType !== 'text');
-  const counts = { image: 0, audio: 0, video: 0 };
+  const nextTag = referenceInputTagger();
   const slotToTag = new Map();
   const tagToSlot = new Map();
-  const prefixByType = { image: '@图片', audio: '@音频', video: '@视频' };
 
   mediaRefs.forEach((r, idx) => {
     const slotNo = idx + 1;
-    const mType = r.mediaType === 'audio' ? 'audio' : (r.mediaType === 'video' ? 'video' : 'image');
-    counts[mType] += 1;
-    const tag = `${prefixByType[mType]}${counts[mType]}`;
+    const tag = nextTag(r.mediaType);
     slotToTag.set(slotNo, tag);
     tagToSlot.set(tag, `{{ref ${slotNo}}}`);
   });
@@ -458,19 +456,6 @@ function oiiFrameIntent(shot) {
   const plan = inspectOiiModePlan(shot);
   if (shot.mode != null && plan.errors.length > 0) return plan;
   return plan.required && (shot.mode != null || shot.refs?.[0]?.from || plan.required !== 'firstframe2Video') ? plan : null;
-}
-
-// 派生和同步只消费这一次归一化的类型。显式矛盾不能靠改扩展名或标签跳过图片检查。
-export function referenceMediaType(raw, rel, seg) {
-  const kind = /\.(?:wav|mp3|m4a|flac|ogg|aac|opus)$/iu.test(rel) ? 'audio'
-    : /\.(?:mp4|mov|webm|mkv|m4v|avi)$/iu.test(rel) ? 'video'
-      : /\.(?:png|jpe?g|webp|gif|bmp|avif|heic|tiff?)$/iu.test(rel) ? 'image' : null;
-  const declared = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
-  if (raw == null || raw === '') return kind || 'image';
-  const type = /^(image|video|audio)(?:\/[a-z0-9.+-]+)?$/u.exec(declared)?.[1]
-    || (declared === 'text' ? 'text' : null);
-  if (!type || (kind && type !== kind)) throw Error('镜头 ' + seg + ' 参考媒体类型无效或与文件冲突：' + rel);
-  return type;
 }
 
 // 相对路径优先，退到唯一同名或唯一文件。歧义时不猜，工作区的同名图片不能自证冻结版本。
@@ -524,7 +509,14 @@ export function manifestReference(ref,idx=0,mode,seg='') {
   };
 }
 
-export function normalizeManifestShot(rawShot, fallbackEp = null, ownerTag = '', defaultRatio = '16:9') {
+// 内嵌镜带编号时也按冻结附件解出媒体槽，剧情依据不占图音序号。
+export function resolveInlineShotMediaRefs(ctx, rawShot) {
+  const refs = Array.isArray(rawShot?.refs) ? rawShot.refs : [];
+  if (!refs.some(hasNumberedInputLabel)) return refs;
+  return resolveShotAssetMediaRefs(ctx, null, rawShot);
+}
+
+export function normalizeManifestShot(rawShot, fallbackEp = null, ownerTag = '', defaultRatio = '16:9', ctx = null) {
   if (!rawShot || typeof rawShot !== 'object') {
     throw Error(`采用镜头清单项须为对象 (${ownerTag})`);
   }
@@ -538,7 +530,9 @@ export function normalizeManifestShot(rawShot, fallbackEp = null, ownerTag = '',
   if (!prompt.trim()) {
     throw Error(`采用镜头 ${seg} (${ownerTag}) 提示词正文不能为空`);
   }
-  const refs = (Array.isArray(rawShot.refs) ? rawShot.refs : []).map((ref,i)=>manifestReference(ref,i,rawShot.mode,seg));
+  const inputs = resolveInlineShotMediaRefs(ctx, rawShot);
+  assertReferenceInputLabels(inputs, seg);
+  const refs = inputs.map((ref,i)=>manifestReference(ref,i,rawShot.mode,seg));
   const epNum = parseEpisodeNumber(seg) ?? parseEpisodeNumber(rawShot.ep ?? fallbackEp ?? '');
   const dual = compileDualPlatformPrompts(prompt, refs);
   const fallbackRatio = String(defaultRatio || '16:9').trim() || '16:9';
@@ -688,58 +682,34 @@ function validatePrevEpisodeStateBinding({
   return errors;
 }
 
-export function resolveShotAssetMediaRefs(ctx, sSnap, sData) {
-  // 内嵌与顶层的显式媒体槽按同一规则处理。未能解释的媒体留在原位，不能让后面的图音前移。
-  const rawRefs = Array.isArray(sData?.refs) ? sData.refs : Array.isArray(sSnap?.body?.refs) ? sSnap.body.refs : [];
-  const out = [];
-  for (const x of rawRefs) {
-    if (!x || typeof x !== 'object') continue;
-    if (x.file || x.rel || x.path || (x.from && !x.asset_id)) {
-      out.push(x);
-      continue;
-    }
-    const asset = x.asset_id ?? x.assetId;
-    if (x.mediaType==='text' || !(x.输入标签 || x.mediaType || /-MEDIA-/iu.test(String(asset || '')))) continue;
-    if (asset && x.version && ctx?.db) {
-      try {
-        const snap = 精确版本(ctx,asset,x.version);
-        const meta = snap.body?.data || {};
-        const files = Object.entries(snap.files || {}).filter(([key]) => key !== 'asset.json');
-        const path = meta.rel || meta.file || meta.path;
-        const matches = x.sha256 ? files.filter(([,f])=>f.sha256===x.sha256)
-          : files.length===1 ? files : files.filter(([name])=>name===path);
-        if (matches.length===1) {
-          const [[file,entry]]=matches;
-          out.push({...x,file,mediaType:x.mediaType || meta.media_type || meta.mediaType,
-            sha256:entry.sha256 || x.sha256 || meta.sha256 || null});
-          continue;
-        }
-      } catch { /* 缺档与多解都留空槽。 */ }
-    }
-    out.push({...x,mediaType:x.mediaType||'image',sha256:null,role:x.role||x.输入标签});
-  }
-  return out;
+// 首批和待取实尾仍要求显式选普通版。渠道别名由实际分流识别，不能把自动、跨端或 Prime 混入。
+function isFirstBatchHappyWan(shot, policy) {
+  const channel = String(shot.targetChannel ?? '').trim().toLowerCase();
+  if (!channel || channel === 'auto' || shot.model !== 'happywan') return false;
+  const route = resolveEpisodeShotVideoRoute(shot, policy);
+  return route.platform === 'oiioii' && route.modelId === 90;
 }
 
 // 仅供导演对账。串行镜的图一还不存在，不能进入派生、送出或已核镜头。
-export function readSerialTailShots(rows, shots, episode, owner, ratio) {
+export function readSerialTailShots(rows, shots, episode, owner, ratio, syncPolicy = {}, ctx = null) {
   if (rows === undefined) return [];
   if (!Array.isArray(rows)) throw Error(owner + ' serialTailShots 必须是数组');
   const used = new Set(shots.map(s => s.seg.toUpperCase()));
   const parents = new Set();
   return rows.map(raw => {
-    const shot = normalizeManifestShot(raw, episode, owner, ratio);
+    const shot = normalizeManifestShot(raw, episode, owner, ratio, ctx);
     const [first, ...rest] = shot.refs;
     const parent = shots.filter(s => s.seg === first?.from);
     const fail = msg => { throw Error('[串行实尾] ' + owner + ' ' + shot.seg + ' ' + msg); };
     if (used.has(shot.seg.toUpperCase()) || !isShotSegment(shot.seg)
       || shot.epNum !== parseEpisodeNumber(episode) || shot.ep !== episode) fail('镜号重复或集号不符');
     if (parent.length !== 1 || parents.has(first.from) || parent[0].epNum !== shot.epNum
-      || parent[0].ratio !== shot.ratio || parent[0].resolution !== shot.resolution) fail('上游镜号或画幅无效');
-    if (shot.mode !== 'omni2Video' || shot.targetChannel !== 'oiioii' || shot.model !== 'happywan'
+      || parent[0].ratio !== shot.ratio || resolveEpisodeShotVideoRoute(parent[0], syncPolicy).resolution !==
+        resolveEpisodeShotVideoRoute(shot, syncPolicy).resolution) fail('上游镜号或画幅无效');
+    if (shot.mode !== 'omni2Video' || !isFirstBatchHappyWan(shot, syncPolicy)
       || !Number.isInteger(shot.duration) || shot.duration < 2 || shot.duration > 45
       || first.mediaType !== 'image' || first.rel || first.sha256 || first.sourceVideo || first.asset_id
-      || raw.refs[0].uri || !first.role?.includes('实尾') || !/@图片1(?!\d)/u.test(shot.prompt)
+      || raw.refs.some(r => r?.from && r.uri) || !first.role?.includes('实尾') || !/@图片1(?!\d)/u.test(shot.prompt)
       || inspectOiiModePlan(shot).errors.length) fail('须明确使用未取图的全能实尾参考');
     if (!rest.length || rest.some(r => r.from || !r.rel || !/^[a-f0-9]{64}$/u.test(r.sha256)
       || !shots.some(s => s.refs.some(a => a.rel === r.rel && a.sha256 === r.sha256 && a.mediaType === r.mediaType)))) {
@@ -880,7 +850,7 @@ export function loadAdoptedEpisodeManifests(ctx, { episodeFilter = null } = {}) 
     for (const {raw,ref} of episodeShotRows(data,snap.body.refs)) {
       if (!ref) {
         remember(raw, raw.seg);
-        shots.push(normalizeManifestShot(raw, epLabel, ownerTag, defaultRatio));
+        shots.push(normalizeManifestShot(raw, epLabel, ownerTag, defaultRatio, ctx));
         continue;
       }
       if (!shotSnapById.has(ref.asset_id)) {
@@ -905,7 +875,7 @@ export function loadAdoptedEpisodeManifests(ctx, { episodeFilter = null } = {}) 
     }
 
     resolveFrozenDigests(ctx,shots,epBindingErrors);
-    const serialTailShots = readSerialTailShots(data.serialTailShots, shots, epLabel, ownerTag, defaultRatio);
+    const serialTailShots = readSerialTailShots(data.serialTailShots, shots, epLabel, ownerTag, defaultRatio, projectSyncPolicy, ctx);
     const scope = episodeScope(data, shots, epLabel);
     if (scope.repair) scope.speech=readDialogueScope(ctx.dir,data,scope);
     if (new Set(shots.map(sh=>sh.seg)).size!==shots.length) epBindingErrors.push(ownerTag+' 内嵌镜与引用镜重号');
@@ -1098,7 +1068,7 @@ function loadOiioiiPromptsBySeg(toonsDir, oiioiiDir, historical=()=>false) {
 }
 
 // 先按冻结模式定范围，再逐镜验全量草稿。禁止从失败列表倒推一个能通过的批次。
-export function planOmniBatch(manifests, withFrames = false) {
+export function planOmniBatch(manifests, withFrames = false, syncPolicy = {}) {
   const ep = manifests.episodes[0];
   if (ep?.scope?.repair) throw Error('返修分集只按返修批核验，不可当作首批');
   if (!manifests.episodeFilter || manifests.episodes.length !== 1 || manifests.standaloneShots.length
@@ -1108,7 +1078,7 @@ export function planOmniBatch(manifests, withFrames = false) {
   const included = new Set(), locked = new Set();
   for (const shot of ep.shots) {
     const plan = inspectOiiModePlan(shot);
-    if (shot.targetChannel !== 'oiioii' || shot.model !== 'happywan' || plan.errors.length
+    if (!isFirstBatchHappyWan(shot, syncPolicy) || plan.errors.length
       || shot.refs.some(r => r.from || r.sourceVideo || !r.rel || !r.sha256)
       || included.has(shot.seg) || locked.has(shot.seg)) throw Error('全能首批镜头声明无效 ' + shot.seg);
     if (shot.mode === 'omni2Video' && !plan.required) included.add(shot.seg);
@@ -1145,7 +1115,7 @@ export function loadHeldDrafts(ctx, manifests, toonsDir, syncPolicy, remoteHash)
     const [id, ver, extra] = item.version.split('@');
     if (id !== ep.assetId || !ver || extra !== undefined) throw Error('独立留置来源分集不符 ' + item.seg);
     const original = frozenEpisode(ctx,ep,ver);
-    const shot = prepareEpisodeShotVideoTarget(normalizeManifestShot(item.shot, ep.episode, item.version, syncPolicy.aspectRatio), syncPolicy);
+    const shot = prepareEpisodeShotVideoTarget(normalizeManifestShot(item.shot, ep.episode, item.version, syncPolicy.aspectRatio, ctx), syncPolicy);
     resolveFrozenDigests(ctx,[shot]);
     return bindHeldDraft({ ctx, ep, item, original, shot, toonsDir, remoteHash });
   }));
@@ -1186,7 +1156,7 @@ export function readUpstreamBatch(ctx,toonsDir,ep,s,shot,policy) {
   const old=data.shots?.filter(r=>r.seg===s.seg);
   const dir=s.sourceDir||data.oiioii_dir;
   if (old?.length!==1 || data.episode!==ep.episode || !dir || dir===ep.oiioiiDir) throw Error(s.seg+' 上游跨集、同批或镜号不唯一');
-  const ref=prepareEpisodeShotVideoTarget(normalizeManifestShot(old[0],ep.episode,owner,policy.aspectRatio),policy);
+  const ref=prepareEpisodeShotVideoTarget(normalizeManifestShot(old[0],ep.episode,owner,policy.aspectRatio,ctx),policy);
   resolveFrozenDigests(ctx,[ref]);
   const index=loadOiioiiPromptsBySeg(null,本地路径(toonsDir,dir));
   const matching=index.allRecords.filter(r=>r.seg===s.seg);
@@ -1228,17 +1198,20 @@ export function verifyAdoptedShotsAgainstTargets({
   heldDrafts = [],
 }) {
   const repair = batch === '返修批';
-  const scope = repair ? planRepairBatch(manifests, syncPolicy) : batch ? planOmniBatch(manifests, batch === '画布首批') : null;
+  const scope = repair ? planRepairBatch(manifests, syncPolicy) : batch ? planOmniBatch(manifests, batch === '画布首批', syncPolicy) : null;
   const withFrames = batch === '画布首批' || (repair && scope.locked.size > 0 && syncReport?.模式 !== 'offline');
   if (batch != null && !repair && !withFrames && batch !== '全能首批') throw Error('未知同步批次 ' + batch);
   const errors = [...(manifests.bindingErrors || [])];
   if (syncReport?.模式!=='offline')errors.push(...(manifests.pendingContinuity||[]));
   if (manifests.episodes?.some(e => e.scope?.repair) && !repair) errors.push('返修分集须按单集返修批核对');
   if (repair && heldDrafts.length !== manifests.episodes[0].scope.held.length) errors.push('独立留稿证据不完整');
+  // 锁帧回读和后面的逐镜核验必须看同一份派生值。冻结清单未写分辨率时，时长占位不代表项目实际档位。
+  const routedShots = manifests.allShots.map(shot => prepareEpisodeShotVideoTarget(shot, syncPolicy));
   let webFrames;
   if (withFrames) {
     try {
-      webFrames = verifyWebFrames(webTicket, manifests.episodes[0], scope.locked, syncReport);
+      // 画布首批、返修批都已限定单集且没有独立镜头。
+      webFrames = verifyWebFrames(webTicket, { ...manifests.episodes[0], shots: routedShots }, scope.locked, syncReport);
     } catch (err) {
       errors.push(err.message);
     }
@@ -1303,8 +1276,7 @@ export function verifyAdoptedShotsAgainstTargets({
     return hits.length === 1 ? hits[0] : null;
   };
 
-  for (const sourceShot of manifests.allShots) {
-    const shot = prepareEpisodeShotVideoTarget(sourceShot, { ...syncPolicy, enableOiiOii: enableOiioii });
+  for (const shot of routedShots) {
     const { platform: expectedTarget, model: expectedModel } = shot.videoRoute;
     if (expectedTarget === 'edit_pending') {
       errors.push(shot.seg + ' ' + shot.videoRoute.reason);
@@ -2441,12 +2413,11 @@ export function 派生采用分集产物(ctx, r = {}) {
         : '- **禁止凭空稿手点** 视频模式声明存在冲突，需先核实锁帧模式与参考槽。';
       mdLines.push(header, ...frameIntent.errors.map(issue => '  - ' + issue));
     }
+    const nextTag = referenceInputTagger();
     sh.refs.forEach((ref, rIdx) => {
       const absMedia = path.resolve(toonsDir, ref.rel);
       const relLink = path.relative(handoffDir, absMedia).replace(/\\/g, '/');
-      const labelPrefix = ref.mediaType === 'audio' ? '@音频' : (ref.mediaType === 'video' ? '@视频' : '@图片');
-      const perTypeNo = sh.refs.slice(0, rIdx + 1).filter(x => x.mediaType === ref.mediaType).length;
-      mdLines.push(`  ${rIdx + 1}. \`${labelPrefix}${perTypeNo}\`：[${path.posix.basename(ref.rel)}](<${relLink}>)`);
+      mdLines.push(`  ${rIdx + 1}. \`${nextTag(ref.mediaType)}\`：[${path.posix.basename(ref.rel)}](<${relLink}>)`);
     });
     mdLines.push('', '```text', platform === 'oiioii' ? sh.oiioiiPrompt : sh.toonflowPrompt, '```', '');
   });

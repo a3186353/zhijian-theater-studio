@@ -1208,12 +1208,22 @@ export function 解析主源设定文件列表(ctxOrDir, settingDirAbs, assetTyp
   }
 }
 
+function 冻结剧本原文({ body, dir, files }) {
+  const attachments = Object.keys(files).filter(p => /\.md$/iu.test(p));
+  return body.data?.content ?? (attachments.length === 1 ? fs.readFileSync(本地路径(dir, attachments[0]), 'utf8') : null);
+}
+
+function 备稿题头(ctx, row) {
+  const raw = 冻结剧本原文(精确版本(ctx, row.资产编号, row.版本号));
+  return typeof raw === 'string' ? raw.split('\n', 12).join('\n') : '';
+}
+
 // 编剧和导演共用集号、冻结正文和上集来源校验。章节号不能直接当集号。
 export function 读取冻结剧本(ctx, id, version, episode, policy = {}) {
-  const { body, dir, files } = 精确版本(ctx, id, version);
+  const snap = 精确版本(ctx, id, version);
+  const { body } = snap;
   if (body.project_id !== ctx.id || body.asset_id !== id || body.version !== version || body.type !== 'SC') throw Error('剧本快照身份不符');
-  const attachments = Object.keys(files).filter(p => /\.md$/iu.test(p));
-  const raw = body.data?.content ?? (attachments.length === 1 ? fs.readFileSync(本地路径(dir, attachments[0]), 'utf8') : null);
+  const raw = 冻结剧本原文(snap);
   if (typeof raw !== 'string' || !raw.trim()) throw Error('剧本正文不明');
   const parsed = parseScreenplayMarkdown(raw, { syncPolicy: policy });
   if (parseEpisodeNumber(parsed.title) !== episode) throw Error('剧本标题集号不符');
@@ -1226,31 +1236,62 @@ export function 分集剧本登记(ctx) {
 }
 
 // 只取已采用剧本的主改编范围，排除调序旁注。多集共用一章时由明确的上集消歧。
-function 备稿集号(ctx, chapter, plot, hint) {
+function 备稿集号(ctx, chapter, plot, prev, requested, endLine) {
   const from = Number(chapter.meta.start_line), to = Number(chapter.meta.end_line);
+  const adopted = 分集剧本登记(ctx).filter(row => row.版本号 && row.集号);
   const matches = new Set();
+  const sameChapter = [];
+  let laterOverlap = false;
   if (from > 0 && to >= from) {
-    for (const row of 分集剧本登记(ctx)) {
-      if (!row.版本号 || !row.集号) continue;
-      const { body } = 精确版本(ctx, row.资产编号, row.版本号);
-      const header = body.data?.content?.split('\n', 12).join('\n') || '';
+    for (const row of adopted) {
+      const header = 备稿题头(ctx, row);
       const range = headerRange(header);
       if (range && range[0] <= to && range[1] >= from) {
         if (parseEpisodeNumber(header.match(/^#\s+(.+)$/mu)?.[1]) !== row.集号) throw Error('采用稿标题与登记集号不符，无法定位本集。');
-        matches.add(row.集号);
+        sameChapter.push({ ep: row.集号, start: range[0], end: range[1] });
+        if (!requested || (range[0] <= requested[1] && range[1] >= requested[0])) matches.add(row.集号);
+      } else if (range && range[0] > to && range[0] <= endLine) {
+        laterOverlap = true;
       }
     }
+  }
+  // 同章续写时，裁掉的上集仍是承接依据。已采用的本集优先，未开写时才取指定章内的剩余行。
+  const [last, second] = sameChapter.filter(x => !requested || x.end < requested[0]).sort((a, b) => b.end - a.end);
+  const continueChapter = !requested && last && last.ep === prev && last.end < to
+    && !adopted.some(row => row.集号 === prev + 1) && sameChapter.every(x => x.ep <= prev);
+  if (requested && !matches.size && sameChapter.some(x => x.ep === prev && x.end >= requested[0])) {
+    throw Error('同章续写行号须在上集采用稿的取材范围之后，请核对 --上集 和 --行号。');
+  }
+  if (continueChapter || (last && requested && !matches.size)) {
+    if (last.end === second?.end || adopted.filter(row => row.集号 === last.ep).length !== 1) {
+      throw Error('上集采用稿范围有歧义，请核对剧本与行号。');
+    }
+    if (prev !== last.ep) throw Error(`上集集号不符，本章续写须核对 --上集 EP${last.ep}。`);
+    if (laterOverlap || adopted.some(row => row.集号 === prev + 1)) {
+      throw Error('本集取材与采用稿不符，请核对已采用的剧本与行号。');
+    }
+    const plan = 提取集数到起始章映射(plot);
+    const planned = plan.get(prev + 1);
+    if (planned !== undefined && planned !== chapter.chNo) throw Error('本集起始章与分集规划不符，请核对上集和取材行号。');
+    if (continueChapter && [...plan].some(([ep, ch]) => ep > prev + 1 && ch === chapter.chNo)) {
+      throw Error('本章还规划了后续集，请用 --行号 限定本集取材。');
+    }
+    return { episode: prev + 1, tail: continueChapter ? [last.end + 1, endLine] : null };
+  }
+  // 集号能消除共章歧义，不能据此把相邻两集的行段合成一段。两集复用的行须仍在本集范围内。
+  if (requested && (matches.size > 1 || (matches.size && laterOverlap))
+      && !sameChapter.some(x => x.ep === prev + 1 && x.start <= requested[0] && x.end >= requested[1])) {
+    throw Error('取材行号跨越多集采用稿，请用 --行号 限定在本集范围内。');
   }
   if (!matches.size) {
     for (const [ep, ch] of 提取集数到起始章映射(plot)) if (ch === chapter.chNo) matches.add(ep);
   }
-  if (matches.size === 1) return [...matches][0];
+  if (matches.size === 1) return { episode: [...matches][0] };
   if (matches.size > 1) {
-    const prev = parseEpisodeNumber(hint);
-    if (prev !== null && matches.has(prev + 1)) return prev + 1;
-    throw Error('目标章横跨多集，请用 --上集 明确本次承接的集号。');
+    if (prev !== null && matches.has(prev + 1)) return { episode: prev + 1 };
+    throw Error('目标章横跨多集，请用 --集 或 --上集 明确本次承接的集号。');
   }
-  return chapter.chNo === 1 ? 1 : null;
+  return { episode: chapter.chNo === 1 ? 1 : null };
 }
 
 
@@ -1345,14 +1386,23 @@ export function 生成备稿包(ctx, r) {
 
   const requested=sourceRange(r.行号);
   if(r.行号!=null && !requested)throw Error('取材范围待核，请按全书行号填写 --行号 L起-L止');
+  const firstChapter = { chNo: minCh, meta: { ...chEntries[0].meta } };
   restrictSource(chEntries,requested);
   const plotFiles = 解析主源设定文件列表(ctx, 本地路径(ctx.dir,'制作资料/剧情与设定'), 'PLOT', /^PLOT-.*\.md$/iu);
   const plotTexts = plotFiles.map(pf => pf.content ?? fs.readFileSync(pf.abs, 'utf8'));
-  const currentEp = 备稿集号(ctx, chEntries[0], plotTexts, r.上集);
-  if(!requested && currentEp) {
+  const target = parseEpisodeNumber(r.集);
+  if (r.集 != null && !(Number.isSafeInteger(target) && target > 0)) throw Error('目标集无效，请用 --集 EP03 这样的集号。');
+  const prev = parseEpisodeNumber(r.上集);
+  if (target && r.上集 != null && prev !== target - 1) throw Error('上集集号不符，请核对 --集 和 --上集。');
+  const { episode, tail } = 备稿集号(ctx, firstChapter, plotTexts, target ? target - 1 : prev, requested, chEntries.at(-1).meta.end_line);
+  if (target && episode && episode !== target) throw Error('目标集与取材范围或分集规划不符，请核对 --集 和 --行号。');
+  const currentEp = target ?? episode;
+  if (tail) restrictSource(chEntries, tail);
+  if (!tail && !requested && currentEp) {
     const matches=分集剧本登记(ctx).filter(x=>x.集号===currentEp && x.版本号);
+    if (matches.length > 1) throw Error('本集有多份采用稿，不能自动确定取材范围，请核对后显式指定 --行号。');
     if(matches.length===1) {
-      const row=matches[0],header=精确版本(ctx,row.资产编号,row.版本号).body.data?.content?.split('\n',12).join('\n');
+      const header = 备稿题头(ctx, matches[0]);
       const bound=headerRange(header);
       if(bound)restrictSource(chEntries,[Math.max(chEntries[0].meta.start_line,bound[0]),Math.min(chEntries.at(-1).meta.end_line,bound[1])]);
       else if (/原著(?:章段)?(?:起止)?行号/u.test(header))throw Error('采用稿原著范围待核，请显式指定 --行号');

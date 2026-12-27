@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { createHash } from 'node:crypto';
 import { requestWebFrames, verifyWebFrames } from '../源码/网页锁帧核验.mjs';
-import { planOmniBatch } from '../源码/分集派生与核验.mjs';
+import { normalizeManifestShot, planOmniBatch, verifyAdoptedShotsAgainstTargets } from '../源码/分集派生与核验.mjs';
 
 function fixture() {
   const version = 'PJ001-EP-001@1.0.1';
@@ -39,6 +43,54 @@ test('单首、双锁按资产编号核对，现场凭据只能消费一次', as
   assert.equal(f.verify(ticket).size,2);
   assert.throws(() => f.verify(ticket), /在线回读/);
   assert.throws(() => f.verify(f.reply), /在线回读/);
+});
+
+test('画布首批和返修批按派生分辨率核网页单首与双锁，不能采信网页或云端自行改档', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'web-frames-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  for (const [duration,project,explicit,expected] of [
+    [20,undefined,undefined,'1080p'], [4,'720p',undefined,'720p'], [4,'1080p','720p','720p'],
+  ]) {
+    const f=fixture(), {ep,rows,details,report}=f;
+    const syncPolicy={oiioiiResolution:project};
+    const other=expected==='720p'?'1080p':'720p';
+    ep.shots=ep.shots.map((s,i)=>{
+      rows[i].settings=['16:9',duration+'s',expected].join(' · ');
+      details[i].remoteDuration=duration;
+      details[i].frameNode.resolution=expected;
+      for (const ref of s.refs) {
+        fs.writeFileSync(path.join(dir,ref.rel),ref.rel);
+        ref.sha256=createHash('sha256').update(ref.rel).digest('hex');
+      }
+      details[i].frameNode.hashes=s.refs.map(r=>r.sha256);
+      return normalizeManifestShot({...s,prompt:'风吹树叶。',duration,resolution:explicit},'EP01',ep.ownerTag);
+    });
+    const original=structuredClone(ep.shots);
+    const manifests={episodeFilter:'EP01',episodes:[ep],standaloneShots:[],adoptedEpCount:1,allShots:ep.shots};
+    const write=(name,body)=>fs.writeFileSync(path.join(dir,name),JSON.stringify({derivedFrom:ep.ownerTag,...body}));
+    ep.oiioiiDir=path.basename(dir);
+    details.forEach((d,i)=>{ d.seg=ep.oiioiiDir+'/'+ep.shots[i].seg; });
+    write('oiioii_drafts_result.json',{mapping:ep.shots.map(s=>({seg:s.seg,client_id:s.seg,status:'empty',
+      duration,refLocalPaths:s.refs.map(r=>r.rel)}))});
+    write('oiioii_composition.json',{nodes:ep.shots.map(s=>({client_id:s.seg,prompt:s.prompt,
+      generation_config:{mcp_method_name:'generate_video_wan',model_version:'4.0',ratio:s.ratio,resolution:expected}}))});
+    for(const batch of ['画布首批','返修批']) {
+      ep.scope={repair:batch==='返修批',pending:[...f.locked],held:[],upstream:[]};
+      const check=async()=>verifyAdoptedShotsAgainstTargets({manifests,toonsDir:dir,oiioiiDir:dir,
+        batch,syncPolicy,syncReport:report,webTicket:await f.issue()});
+      const good=await check();
+      assert.deepEqual(good.errors,[]);
+      assert.equal(good.webFrames.length,2);
+      const settings=rows[0].settings;
+      rows[0].settings=settings.replace(expected,other);
+      assert.match((await check()).errors.join(),/网页锁帧/);
+      details[0].frameNode.resolution=other;
+      assert.match((await check()).errors.join(),/网页锁帧/);
+      details[0].frameNode.resolution=expected;
+      rows[0].settings=settings;
+      assert.deepEqual(ep.shots,original);
+    }
+  }
 });
 
 test('旧回读、非工作区网址、缺镜和无网页入口必须拒绝', async () => {

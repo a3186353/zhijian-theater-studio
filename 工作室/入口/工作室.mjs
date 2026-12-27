@@ -54,7 +54,7 @@ function assertSupportedNodeVersion() {
 
 const root = process.env.STUDIO_ROOT ? path.resolve(process.env.STUDIO_ROOT) : fileURLToPath(new URL('../../', import.meta.url));
 const actions = {
-  '编剧 备稿包': [false, '章 行号 上集 上集剧本 角色 挑卡 输出', 生成备稿包],
+  '编剧 备稿包': [false, '章 集 行号 上集 上集剧本 角色 挑卡 输出', 生成备稿包],
   '编剧 导出设定快照': [false, '最大章 输出', 导出设定快照],
   '导演 备镜包': [false, '剧本 上集 上集剧本 工作区 挑卡 输出', 生成导演备镜包],
   '导演 派生分集': [false, '资产 资产编号 版本 版本号 工作区 画布文件 OiiOii目录 输出交接单 内存画布 纯Toonflow 允许改已出片 允许覆盖已出片', 派生采用分集产物],

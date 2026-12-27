@@ -12,9 +12,9 @@ function fixture() {
     refs: [{ mediaType: 'image', role: '上镜实尾树干', from: a.seg }, actor] };
   const c = { ...a, seg: 'EP01-S03', mode: 'firstframe2Video', refs: [{ ...image, role: '首帧' }] };
   const shots = [a,c];
-  const read = () => readSerialTailShots([b], shots, a.ep, 'test', a.ratio);
-  const scope = () => planOmniBatch({ episodeFilter: a.ep, standaloneShots: [],
-    episodes: [{ shots, serialTailShots: read(), script: {sha256: 'c'.repeat(64)}, oiioiiDir: 'work' }] });
+  const read = policy => readSerialTailShots([b], shots, a.ep, 'test', a.ratio, policy);
+  const scope = (policy, withFrames = false) => planOmniBatch({ episodeFilter: a.ep, standaloneShots: [],
+    episodes: [{ shots, serialTailShots: read(policy), script: {sha256: 'c'.repeat(64)}, oiioiiDir: 'work' }] }, withFrames, policy);
   return { a,b,c,shots,read,scope };
 }
 
@@ -26,6 +26,40 @@ test('冻结全稿中接实尾镜头不进派生，锁帧和全能分开核对',
   assert.deepEqual([...scope().locked], [c.seg]);
   c.refs.push(a.refs[1]);
   assert.throws(scope, /声明无效/);
+});
+
+test('首批与串行实尾按实际分流接受 HappyWan 渠道别名，仍限显式普通版和项目时长', () => {
+  for (const alias of ['happywan', 'oiioii_happywan']) {
+    const {a,b,c,scope}=fixture();
+    a.targetChannel=b.targetChannel=c.targetChannel=alias;
+    assert.deepEqual([...scope().included], [a.seg]);
+    assert.deepEqual([...scope({},true).included], [a.seg,c.seg]);
+    assert.throws(()=>scope({enableOiiOii:false}), /串行实尾/);
+    assert.throws(()=>scope({oiioiiMaxDurationSec:4}), /串行实尾/);
+    b.duration=4;
+    assert.throws(()=>scope({oiioiiMaxDurationSec:4}), /首批镜头声明无效/);
+  }
+  for (const patch of [{targetChannel:'toonflow'}, {targetChannel:'unknown'}, {targetChannel:'auto'},
+    {targetChannel:null}, {model:'happywan-prime'}, {model:null}]) {
+    const {a,b,scope}=fixture();
+    Object.assign(a,patch);
+    assert.throws(()=>scope(), /首批镜头声明无效/);
+    Object.assign(b,patch);
+    assert.throws(()=>scope(), /串行实尾/);
+  }
+});
+
+test('串行实尾与上游按实际分辨率比较，文字依据不能掩盖有地址的伪实尾', () => {
+  const {a,b,read}=fixture();
+  a.resolutionExplicit=false;
+  a.resolution='1080p';
+  assert.doesNotThrow(()=>read({oiioiiResolution:'720p'}));
+  assert.throws(()=>read({oiioiiResolution:'1080p'}), /上游镜号或画幅/);
+  b.refs[0].输入标签='@图片1';
+  b.refs.unshift({mediaType:'text',role:'剧情依据'});
+  assert.doesNotThrow(()=>read({oiioiiResolution:'720p'}));
+  b.refs[1].uri='hogi://image/fake';
+  assert.throws(()=>read({oiioiiResolution:'720p'}), /实尾参考/);
 });
 
 test('错集、自指、混入首批、虚设实尾及其余素材漂移均阻断', () => {

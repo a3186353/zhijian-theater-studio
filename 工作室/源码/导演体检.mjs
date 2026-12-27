@@ -39,6 +39,7 @@ import {
   MAX_SHOT_DURATION_SEC,
   MIN_SHOT_DURATION_SEC,
   prepareEpisodeShotVideoTarget,
+  resolveInlineShotMediaRefs,
   resolveShotAssetMediaRefs,
   resolveOiioiiConfigModelFamily,
 } from './分集派生与核验.mjs';
@@ -2108,7 +2109,7 @@ export function loadAdoptedEpStoryboardItems(ctx, { manifests = null, assetId, v
     const shotSnap = ref ? 精确版本(ctx, ref.asset_id, ref.version) : null;
     const source = shotSnap ? shotSnap.body.data
       : adoptedShot.ownerTag === ep.ownerTag && inlineSeg === adoptedShot.seg ? inline : null;
-    const mediaRefs = shotSnap ? resolveShotAssetMediaRefs(ctx, shotSnap, source) : source?.refs;
+    const mediaRefs = shotSnap ? resolveShotAssetMediaRefs(ctx, shotSnap, source) : resolveInlineShotMediaRefs(ctx, source);
     const { hud, directing, overlays } = source ?? {};
     const sh = prepareEpisodeShotVideoTarget(adoptedShot, syncPolicy);
     const route = sh.videoRoute;

@@ -1,5 +1,55 @@
 import path from 'node:path';
 
+// 冻结、派生和同步共用类型判定。显式矛盾不能靠改扩展名或标签跳过图片检查。
+export function referenceMediaType(raw, rel, seg) {
+  const kind = /\.(?:wav|mp3|m4a|flac|ogg|aac|opus)$/iu.test(rel) ? 'audio'
+    : /\.(?:mp4|mov|webm|mkv|m4v|avi)$/iu.test(rel) ? 'video'
+      : /\.(?:png|jpe?g|webp|gif|bmp|avif|heic|tiff?)$/iu.test(rel) ? 'image' : null;
+  const declared = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (raw == null || raw === '') return kind || 'image';
+  const type = /^(image|video|audio)(?:\/[a-z0-9.+-]+)?$/u.exec(declared)?.[1]
+    || (declared === 'text' ? 'text' : null);
+  if (!type || (kind && type !== kind)) throw Error('镜头 ' + seg + ' 参考媒体类型无效或与文件冲突：' + rel);
+  return type;
+}
+
+// 只核输入标签中的媒体编号，旧稿的“图一”“角色定妆”等用途说明仍按实际顺序取槽。
+function numberedInputLabels(ref) {
+  const text = String(ref?.输入标签 ?? '').normalize('NFKC').trim();
+  const labels = text.match(/@(?:图片|音频|视频)\s*\d+/gu);
+  if (labels) return labels.map(label => label.replace(/\s+/gu, ''));
+  return /^(?:图片|音频|视频)\d+$/u.test(text) ? ['@' + text] : [];
+}
+export const hasNumberedInputLabel = ref => numberedInputLabels(ref).length > 0;
+
+// 每镜一个计数器，冻结预检和双端编译都只按实挂媒体类型生成标签。
+export function referenceInputTagger() {
+  const counts = { image: 0, audio: 0, video: 0 };
+  const prefixes = { image: '@图片', audio: '@音频', video: '@视频' };
+  return type => {
+    const key = type === 'audio' || type === 'video' ? type : 'image';
+    return prefixes[key] + (++counts[key]);
+  };
+}
+
+// 传入实挂顺序的媒体表。没有显式编号的媒体也占槽，图、声、视频分别从 1 起算。
+export function assertReferenceInputLabels(refs, owner) {
+  if (!Array.isArray(refs) || !refs.some(hasNumberedInputLabel)) return;
+  const nextTag = referenceInputTagger();
+  let slot = 0;
+  for (const ref of refs) {
+    const rel = String(ref.rel ?? ref.file ?? ref.path ?? '').trim();
+    const type = referenceMediaType(ref.mediaType, rel, owner);
+    if (type === 'text') continue;
+    slot++;
+    const expected = nextTag(type);
+    const labels = numberedInputLabels(ref);
+    if (labels.length && (labels.length !== 1 || labels[0] !== expected)) {
+      throw Error(owner + ' 参考槽 ' + slot + ' 输入标签 ' + ref.输入标签 + ' 与实挂顺序不符，应为 ' + expected);
+    }
+  }
+}
+
 // 拆镜后缀保留在镜号内，末尾的 _START 和 _END 留给帧用途。
 const stemBody = '[A-Z0-9]+(?:(?:-|_(?!(?:START|END)(?![A-Z0-9])))[A-Z0-9]+)*';
 const kf = '(?:KF|IF)_[A-Z0-9]+_' + stemBody + '(?:_START|_END)?';

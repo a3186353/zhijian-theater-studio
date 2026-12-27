@@ -202,6 +202,112 @@ test('编剧从采用稿行号确认集号，编导共用同一份上集依据�
   assert.equal(writer({ 上集: 'EP01' }).承接核对.版本, run().承接核对.版本);
 });
 
+function 共章备稿(t, chapter = 17, plan = '') {
+  const { write, setup, dir } = fixture(t);
+  const body = Array.from({ length: 50 }, (_, i) => '原文第' + (i + 50) + '行').join('\n');
+  write('制作资料/原著分章/正文/Ch' + String(chapter).padStart(3, '0') + '.md',
+    '---\nchapter_no: ' + chapter + '\ntitle: 站台\nstart_line: 50\nend_line: 99\n---\n<!-- ORIGINAL_BODY_START -->\n' + body);
+  const base = draft.replace('末班车', '末班车\n> 原著行号：L50–L80');
+  write('第二集.md', base);
+  setup(ctx => {
+    freeze(ctx, '第1集', { '1.0.0': previous });
+    freeze(ctx, '第2集', { '1.0.0': base });
+    if (!plan) return;
+    const key = 登记(ctx, { 类型: 'PLOT', 标题: '分集规划' }).资产编号;
+    保存(ctx, { 资产编号: key, 版本号: '1.0.0',
+      资产正文对象: { project_id: id, asset_id: key, type: 'PLOT', version: '1.0.0',
+        refs: [], data: { source_file: '制作资料/剧情与设定/PLOT-001.md', content: plan } } });
+    采用版本(ctx, { 资产编号: key, 版本号: '1.0.0', 依据: '测试规划' });
+  });
+  const writer = (options = {}) => 运行项目(path.dirname(path.dirname(dir)), id, false, ctx =>
+    生成备稿包(ctx, { 章: String(chapter), 上集: 'EP02', 上集剧本: '第二集.md', ...options }));
+  return { writer, setup, write };
+}
+
+test('共章续写从上集止行之后开始，显式行段可以进一步收窄', t => {
+  const { writer } = 共章备稿(t, 17, '| EP02 | 第17章 | 末班车 |');
+  const rest = writer();
+  assert.equal(rest.承接核对.上集, 'EP02');
+  assert.match(rest.备稿正文, /\[L81\] 原文第81行[\s\S]*\[L99\] 原文第99行/);
+  assert.doesNotMatch(rest.备稿正文, /原文第80行/);
+  const result = writer({ 行号: 'L81-L90' });
+  assert.equal(result.承接核对.上集, 'EP02');
+  assert.equal(result.承接核对.来源, '剧本暂接');
+  assert.match(result.备稿正文, /\[L81\] 原文第81行[\s\S]*\[L90\] 原文第90行/);
+  assert.doesNotMatch(result.备稿正文, /原文第(?:80|91|99)行/);
+  assert.throws(() => writer({ 行号: 'L80-L90' }), /上集集号不符/);
+  assert.throws(() => writer({ 行号: 'L81-L90', 上集剧本: '上集.md' }), /上集剧本集号不符/);
+  const old = writer({ 上集: 'EP01', 上集剧本: '上集.md' });
+  assert.match(old.备稿正文, /\[L80\] 原文第80行/);
+  assert.doesNotMatch(old.备稿正文, /原文第81行/);
+});
+
+test('显式目标集可选共章新集或旧集，不能覆盖上集和已采用的取材证据', t => {
+  const { writer } = 共章备稿(t);
+  const same = writer({ 集: 'EP03', 上集: undefined, 行号: 'L83-L90' });
+  assert.equal(same.承接核对.上集, 'EP2');
+  assert.match(same.备稿正文, /\[L83\] 原文第83行/);
+  assert.doesNotMatch(same.备稿正文, /原文第(?:82|91)行/);
+  assert.equal(writer({ 集: '2', 上集: undefined, 上集剧本: '上集.md' }).承接核对.上集, 'EP1');
+  assert.throws(() => writer({ 集: 'EP04' }), /上集集号不符/);
+  assert.throws(() => writer({ 集: 'EP03', 行号: 'L76-L78' }), /目标集/);
+  assert.throws(() => writer({ 集: 'EP00' }), /目标集/);
+});
+
+test('共章续写不得把其他上集、已采用本集或相冲突的规划当作未开写新集', t => {
+  const { writer, setup } = 共章备稿(t);
+  const options = { 行号: 'L81-L90' };
+  assert.throws(() => writer({ ...options, 上集: 'EP01', 上集剧本: '上集.md' }), /上集集号不符/);
+  assert.throws(() => writer({ ...options, 上集: undefined }), /--上集/);
+  assert.equal(writer(options).承接核对.上集, 'EP02');
+  setup(ctx => freeze(ctx, '第3集', { '1.0.0': later.replace('第3集', '第3集\n> 原著行号：L91–L99') }));
+  assert.throws(() => writer(options), /采用稿/);
+  assert.match(writer().备稿正文, /\[L91\] 原文第91行/);
+  setup(ctx => freeze(ctx, '第3集备选', { '1.0.0': later.replace('第3集', '第3集\n> 原著行号：L81–L92') }));
+  assert.throws(() => writer(), /多份采用稿.*--行号/);
+  const conflict = 共章备稿(t, 17, '| EP03 | 第18章 | 车库 |');
+  assert.throws(() => conflict.writer(options), /规划/);
+  assert.throws(() => conflict.writer(), /规划/);
+  const shared = 共章备稿(t, 17, '| EP03 | 第17章 | 去向 |\n| EP04 | 第17章 | 车库 |');
+  assert.throws(() => shared.writer(), /后续集.*--行号/);
+  assert.equal(shared.writer(options).承接核对.上集, 'EP02');
+});
+
+test('第 1 章也能跨集续写，明示新段后不回退为首集', t => {
+  const { writer } = 共章备稿(t, 1);
+  assert.equal(writer({ 行号: 'L82-L97' }).承接核对.上集, 'EP02');
+});
+
+test('共章续写跨到后章时不能碰撞后续采用稿', t => {
+  const { writer, setup, write } = 共章备稿(t);
+  write('制作资料/原著分章/正文/Ch018.md',
+    '---\nchapter_no: 18\ntitle: 车库\nstart_line: 100\nend_line: 102\n---\n<!-- ORIGINAL_BODY_START -->\n甲\n乙\n丙');
+  setup(ctx => freeze(ctx, '第4集', { '1.0.0': '# 第4集\n> 原著行号：L102–L105' }));
+  assert.throws(() => writer({ 章: '17-18' }), /采用稿/);
+  assert.throws(() => writer({ 章: '17-18', 行号: 'L81-L102' }), /采用稿/);
+  const ok = writer({ 章: '17-18', 行号: 'L81-L101' });
+  assert.match(ok.备稿正文, /\[L101\] 乙/);
+  assert.doesNotMatch(ok.备稿正文, /\[L102\]/);
+});
+
+test('共章本集只冻结了剧本附件时，按冻结行段截取，不能泄出章末正文', t => {
+  const { writer, setup, write } = 共章备稿(t);
+  write('第三集.md', later.replace('第3集', '第3集\n> 原著行号：L81–L90'));
+  setup(ctx => {
+    const key = 登记(ctx, { 类型: 'SC', 标题: '第3集' }).资产编号;
+    保存(ctx, { 资产编号: key, 版本号: '1.0.0',
+      资产正文对象: { project_id: id, asset_id: key, type: 'SC', version: '1.0.0', refs: [], data: {} },
+      文件: [{ 相对路径: '剧本.md', 来源相对路径: '第三集.md' }] });
+    采用版本(ctx, { 资产编号: key, 版本号: '1.0.0', 依据: '测试采用' });
+  });
+  write('第三集.md', later);
+  const result = writer();
+  assert.match(result.备稿正文, /\[L81\] 原文第81行[\s\S]*\[L90\] 原文第90行/);
+  assert.doesNotMatch(result.备稿正文, /原文第(?:80|91|99)行/);
+  assert.throws(() => writer({ 集: 'EP03', 行号: 'L80-L88' }), /跨越多集/);
+  assert.doesNotMatch(writer({ 集: 'EP03', 行号: 'L82-L88' }).备稿正文, /原文第(?:81|89)行/);
+});
+
 test('同名等长换图、音或片都更新依据，已有包自动提示，去重保留原路径，不额外写台账', t => {
   const { write, ws, run, dir } = fixture(t);
   const files = ['03_资产/道具/PROP-001_铜钥匙单品.png', '04_声音/音效/EP02_铜钥匙.wav', '02_回片/EP02-S01.mp4'];

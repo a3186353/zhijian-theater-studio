@@ -2522,7 +2522,7 @@ export async function 同步检查(ctx, options = {}) {
     if (options.offline || options.豁免清单 || !effectiveEnableOiioii) {
       throw Error('画布首批只接受 Oii 在线逐镜回读，不能离线或合用豁免');
     }
-    const scope = repairPlan || planOmniBatch(adoptedManifests, true);
+    const scope = repairPlan || planOmniBatch(adoptedManifests, true, effectiveSyncPolicy);
     webTicket = await requestWebFrames(adoptedManifests.episodes[0], scope.locked, options.readWebFrames);
   }
   const allAdoptedShotsUseToonflow = adoptedManifests.allShots.length > 0
