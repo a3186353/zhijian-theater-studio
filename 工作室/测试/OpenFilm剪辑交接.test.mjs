@@ -731,6 +731,15 @@ test('按帧清单经起稿编译和最终轨复核，9 帧短画、164 帧拼�
   const start=()=>f.read(ctx=>起稿时间线(ctx,req));
   assert.throws(()=>f.read(ctx=>起稿时间线(ctx,{...req,分集资产:f.assetId,采用清单:{fps:24,frameCuts}})),/剪辑凭证/);
   assert.throws(()=>f.read(ctx=>起稿时间线(ctx,{...req,采用清单:{...采用清单,fps:30}})),/帧率/);
+  // 尾镜原声与画面同长。让前一句先收声，单独验证关键声拍不能省略实听记录。
+  const last = frameCuts.at(-1), originalSound = last.sound;
+  bridge.sound.frames[1]=164;
+  bridge.sound.heardFrames[1]=164;
+  delete last.sound;
+  assert.throws(start,/关键声拍 hunt-response.*显式填写 sound.*heardFrames/u);
+  last.sound=originalSound;
+  start();
+  bridge.sound.frames[1]=168;
   bridge.sound.heardFrames=[0,1];
   assert.throws(start,/实听/);
   bridge.sound.heardFrames=[1,165];

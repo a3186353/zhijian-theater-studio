@@ -21,6 +21,7 @@ export function roughPass(items, ranges, fps) {
     if (start < 0 || start > end || names.lastIndexOf(from)!==start || names.lastIndexOf(to)!==end)
       throw Error('试排段镜号重复、缺失或次序颠倒');
     const group = items.slice(start,end+1);
+    if (group.some(shot=>shot.collapsed)) throw Error('试排段不能包含或跨越折叠镜头');
     const shots = group.map(shot=>{
       if (seen.has(shot.seg)) throw Error('高危段重复，合并为一段即可');
       seen.add(shot.seg);
@@ -38,6 +39,8 @@ export function recommendRoughPass(items,review,{partial=items.some(s=>s.rawData
   const present=value=>Array.isArray(value)?value.length>0:value && typeof value==='object'?Object.keys(value).length>0:Boolean(value);
   const choices=[];
   for (const [i,s] of items.entries()) {
+    // 在原序列上找邻镜，折叠镜只作为边界，不能入选或占用名额。
+    if (s.collapsed) continue;
     const raw=s.rawData ?? s, d=raw.directing ?? s.directing ?? {};
     const named=typeof d.risk==='string' && d.risk.trim();
     const contact=contacts.get(s.seg);

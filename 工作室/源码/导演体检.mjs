@@ -2521,7 +2521,7 @@ export function auditStoryboardDirecting({
     错误: errors,
     警告: warnings,
     ...(scriptReconcile ? { 剧本对账: scriptReconcile } : {}),
-    高危试排建议: recommendRoughPass(items.filter(s=>!s.collapsed),scriptReconcile?.actionReview),
+    高危试排建议: recommendRoughPass(items,scriptReconcile?.actionReview),
     逐镜明细: activeReports.map(r => ({
       seg: r.seg,
       duration: r.duration,

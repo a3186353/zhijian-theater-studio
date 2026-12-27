@@ -9,7 +9,7 @@ import { discoverToonflowWorkspace, probeAudioDurationSeconds } from './同步�
 import { isClear4ViewPath, MAX_REF_AUDIO_SECONDS } from './同步检查.mjs';
 import { 提取按需知识卡, 核对上集承接, 提取角色名称集合, 解析主源设定文件列表 } from './编剧备稿.mjs';
 import { loadProjectSyncPolicy } from './盲审打包与回填.mjs';
-import { estimateDurationRange, parseDialogueLine, parseScreenplayMarkdown } from './剧本解析.mjs';
+import { estimateDurationRange, parseDialogueLine, parseScreenplayMarkdown, SCENE_CODE_RE } from './剧本解析.mjs';
 import { describeEffectiveEpisodeRouting, isHappyWanOiioiiPolicy } from './分集派生与核验.mjs';
 import {
   extractChapterRanges,
@@ -24,6 +24,7 @@ const FINE_HAND_PROP_RE = /执筷|夹起(?:菜|肉|鱼|饭|冷饭|饺|筷|丸|�
 const RIGID_WEAPON_IMPACT_RE = /(?:刺入|捅入|扎进|扎入|穿透|贯穿|劈断|撞断|崩断|折断|卡死在|卡滞在)[^。！？\n]{0,18}(?:咽喉|胸膛|肩胛|后臀|躯干|树干|岩壁|护盾|骨|甲|肉)|(?:硬木尖|枪尖|刀刃|剑刃)[^。！？\n]{0,12}(?:刺入|折断|崩断|贯穿)|拼刀|多回合搏杀/u;
 const FIGHT_CUE_RE = /伏击|扑杀|飞扑|扑袭|搭弓(?:射箭)?|搭箭(?:上弦)?|弯弓|拉弓|开弓|引弓|满弓|放箭|射箭|松弦|离弦|打斗|搏杀|拼刀|格挡|招架|反击|追击|拦截|扑咬|挥砍|挥拳|出拳|出招|拆招|对打|攻防|缠斗|搏斗|追打|冲撞|围攻|混战|突刺|闪避|反杀|反扑|追杀|追逐|激战|近身交手/u;
 const VFX_CUE_RE = /扫光|光柱|双螺旋|声呐|涟漪|波纹|流光|金幕|星环|法阵|预警微光|微光掠过|能量|星尘|闪电|火光暴涨/u;
+const NEGATED_VFX_RE = new RegExp('(?:没有|并未|未见|未出现|无)(?:任何|出现|使用|明显的?)?(?:' + VFX_CUE_RE.source + ')+', 'gu');
 const CROWD_CHEER_RE = /欢呼|呐喊|相拥|沸腾|齐声|人群|官兵.*喊|群众|鼓掌/u;
 const B_TRACK_CUE_RE = /搏杀|智杀|猎杀|绝杀|高潮|对决|生死|爆发|奇观|闪回|断章|决裂|牺牲|反杀|核弹|重击|催泪|泪点|摊牌|情感锚点|诀别|离别|认亲|重逢|团聚|守夜|忍泪|暗涌|试探|博弈|抉择|两难|撕心|哭喊|生离死别|剥离|崩溃|狂欢|泪崩|嘶吼/u;
 const YANYI_SCENE_RE = /(?:嘴角|唇角)(?:不由|忍不住|轻轻|轻微|微微|微|轻)?(?:抽|颤|一僵|绷不住)|(?:眼神|目光|双眼|两眼)(?:瞬间|一下子?|微微|一瞬)?(?:发直|直了|一滞|呆滞)|眉梢(?:一挑|微挑)|挑眉撇嘴|(?<!没有|没在|不曾|并未)(?:憋笑|忍笑|压住笑意)|颜艺|翻白眼|石化|瞳孔地震|下巴脱臼|风火轮|崩颜|老六|破功|夸张.*表情|梦游/u;
@@ -68,8 +69,11 @@ const singleBand = durationBand(fastCut.单镜默认生成区间秒, '4–8s');
 const packBand = durationBand(fastCut.精选长段打包区间秒, '12–22s');
 
 function sceneLocationTag(heading) {
-  const parts = String(heading || '').split(/[｜|]/u);
-  return parts.length > 1 ? parts.slice(1).join('｜').replace(/\s+/g, ' ').trim() : '';
+  const text = String(heading || '').trim();
+  const location = SCENE_CODE_RE.test(text)
+    ? text.replace(SCENE_CODE_RE, '').replace(/^[\s】｜|:：、.-]+/u, '')
+    : text.split(/[｜|]/u).slice(1).join('｜');
+  return location.replace(/\s*[｜|]\s*/gu, '｜').replace(/\s+/gu, ' ').trim();
 }
 
 // 同一场可以兼有对话与打斗。剧本里的信号只用来提醒选拍法，不代替镜头的实际申报。
@@ -92,6 +96,7 @@ function suggestStaging(sc, signalText, onCamSpeakers, hasRigidImpact, opts = {}
   if (hasRigidImpact) {
     advice.push('核对接触前后的形变与位置。需精确锁定两端时评估单拆，明确申报刚体接触建议 3–5s，双锁须首尾实图。');
   }
+  // 同场优先核接触点可读性，再看光影、转场。细查最多两册。
   if (hasVfx) {
     advice.push('特效两给一不挡：加前景遮挡、打亮人物与地面环境回光，严禁光效烟雾遮死接触点（细查 07 核查卡）。');
   }
@@ -99,7 +104,9 @@ function suggestStaging(sc, signalText, onCamSpeakers, hasRigidImpact, opts = {}
     advice.push('电影感光影与纵深：守唯一物理主光源并敢压暗背景做冷暖对比，叠一层虚焦前景与空气介质，稳机为主、转折刹那再动（细查 01 光影分册）。');
   }
   if (hasSceneTransition) {
-    advice.push('跨场转场：优先用 J/L-Cut 声桥、动作/形状/光色 Match Cut、前景遮挡擦镜或反差硬切 Smash Cut，禁跨场硬变形（细查 04 转场分册）。');
+    advice.push(hasVfx && isBTrack
+      ? '跨场转场优先接声音或动作，禁跨场硬变形。'
+      : '跨场转场：优先用 J/L-Cut 声桥、动作/形状/光色 Match Cut、前景遮挡擦镜或反差硬切 Smash Cut，禁跨场硬变形（细查 04 转场分册）。');
   }
   if (!advice.length) advice.push('先让观众看清人物或环境的变化，静默能传意就停留。需要看清新的线索或位置时再动镜。');
   return advice;
@@ -135,7 +142,7 @@ export function parseScriptForDirector(scriptText, syncPolicy = {}) {
     const hasFineHand = FINE_HAND_PROP_RE.test(signalText);
     const hasRigidImpact = RIGID_WEAPON_IMPACT_RE.test(actionText);
     const isBTrack = B_TRACK_CUE_RE.test(actionText);
-    const hasVfx = VFX_CUE_RE.test(actionText);
+    const hasVfx = VFX_CUE_RE.test(actionText.replace(NEGATED_VFX_RE, ''));
     const prevTag = idx > 0 ? sceneLocationTag(base.scenes[idx - 1]?.heading) : '';
     const curTag = sceneLocationTag(sc.heading);
     const hasSceneTransition = Boolean(prevTag && curTag && prevTag !== curTag);
@@ -184,7 +191,7 @@ export function parseScriptForDirector(scriptText, syncPolicy = {}) {
     const directIo = [];
     if (hasUi) directIo.push('片内 UI 嵌入实景直出');
     if (hasPhysicalPlaque) directIo.push('实体牌匾稳机直出');
-    if (VFX_CUE_RE.test(bodyOnly)) directIo.push('片内原生特效直出');
+    if (hasVfx) directIo.push('片内原生特效直出');
     if (sc.dialogues.some(d => d.category === '画外系统')) directIo.push('系统提示音直出');
     if (sc.dialogues.some(d => d.category === '闭口心声')) directIo.push('主角闭口 OS 直出');
     if (sc.dialogues.some(d => d.category === '画外公告')) directIo.push('世界广播/宏大公告直出');

@@ -10,7 +10,7 @@ import { wavDurationSeconds } from './同步检查.mjs';
 import { loadAdoptedEpisodeManifests } from './分集派生与核验.mjs';
 import { parseEpisodeNumber, episodeTiming } from './连戏与批处理门禁.mjs';
 import { characterDebutIndex, debutEpisode, isDebutDeclaration } from './人物首秀.mjs';
-import { auditReleaseEncoding, classifyReleaseMaster, MASTER_ENCODE_ARGS } from './后期/交付编码.mjs';
+import { auditReleaseEncoding, classifyReleaseMaster, MASTER_ENCODE_ARGS, MASTER_CRF, NORMALIZED_CLIP_CRF } from './后期/交付编码.mjs';
 import { auditAudioReviewWindows } from './后期/声画动态.mjs';
 import { measureLoudnessAsync, probeMedia, resolveMediaBinaries } from './后期/环境与锁.mjs';
 import { auditChineseSubtitleAlignment, iterTimelineAudioTracks, probeFrameSignalStats, resolveSilenceDropTargetSections, SILENCE_DROP_TRACK_ALIASES, sourceEvidence, snapshotRenderEffects } from './后期/剪辑精修.mjs';
@@ -798,13 +798,16 @@ function auditCueAnchors(timeline, videoById, silenceDrops, warnings) {
   }
 }
 
-export function auditTimelineFilterAndSpeedHazards(timeline, { videoById, cueById = videoById, silenceDrops = timeline?.audioMix?.silenceDrops } = {}) {
+export function auditTimelineFilterAndSpeedHazards(timeline, { videoById, cueById = videoById, silenceDrops = timeline?.audioMix?.silenceDrops, tier = timeline?.tier } = {}) {
   const warnings = [];
   if (!timeline || typeof timeline !== 'object') return warnings;
   auditCueAnchors(timeline, cueById, silenceDrops, warnings);
   const crfVal = Number(timeline?.render?.crf ?? timeline?.encode?.crf ?? timeline?.crf);
-  if (Number.isFinite(crfVal) && crfVal > 14 && String(timeline?.tier || '').toLowerCase() !== 'draft') {
-    warnings.push(`[画质压缩风险C3] 编码 CRF=${crfVal} > 14，复杂场景易现马赛克糊块，正式成片建议 <= 14`);
+  const stage = String(tier ?? '').trim().toLowerCase();
+  const intermediate = stage === 'preview' || stage === 'intermediate';
+  const limit = intermediate ? NORMALIZED_CLIP_CRF : MASTER_CRF;
+  if (Number.isFinite(crfVal) && crfVal > limit && stage !== 'draft') {
+    warnings.push(`[画质压缩风险C3] ${intermediate ? '中间片' : '正式交付'} CRF=${crfVal} > ${limit}，复杂场景易出现压缩色块`);
   }
   for (const sh of timeline.shots || []) {
     const v = sh?.video || {};
@@ -2261,7 +2264,7 @@ export function auditOpenFilmProjectDir(
 
   // Pro Editing QC 5 (C2/C3/C4): 光流融脸/像素抖动/低码压黑与人声配乐信噪比门禁
   if (timeline) {
-    warnings.push(...auditTimelineFilterAndSpeedHazards(timeline, { videoById, silenceDrops }));
+    warnings.push(...auditTimelineFilterAndSpeedHazards(timeline, { videoById, silenceDrops, tier: tier === 'master' ? tier : timeline.tier ?? tier }));
   }
   if (checkVoiceLoudness && voiceItems.length > 0) {
     warnings.push(
@@ -3161,7 +3164,7 @@ export async function 核验平台发布包(ctx, r = {}) {
       if (signErrors.length > 0) {
         for (const se of signErrors) errors.push(`[签发单核验未通过P0] ${se}`);
       } else if (!errors.length && !encodingErrors.length) {
-        for (const report of fileReports) if (report.encoding.crfRecord === 'pending') report.encoding.crfRecord = 'batch_crf_15';
+        for (const report of fileReports) if (report.encoding.crfRecord === 'pending') report.encoding.crfRecord = 'batch_crf_' + MASTER_CRF;
         const approvals = Array.isArray(signDoc?.platformApprovals) ? signDoc.platformApprovals : [];
         signoffReceipt = {
           signedBy: String(signDoc.signedBy).trim(),

@@ -10,7 +10,7 @@ import { verifyAdoptedShotsAgainstTargets, loadAdoptedEpisodeManifests, loadHeld
 import { loadAdoptedEpStoryboardItems } from '../源码/导演体检.mjs';
 import { SHA } from '../源码/存储.mjs';
 import { isShotSegment,episodeScope, describeScope, bindHeldDraft, matchesHeldRecord,readDialogueScope } from '../源码/分集批次.mjs';
-import { planRepairBatch, planOmniBatch } from '../源码/分集派生与核验.mjs';
+import { planRepairBatch, planOmniBatch, 派生采用分集产物 } from '../源码/分集派生与核验.mjs';
 import { checkHandoffSheets, compileOiiOiiPromptTags, matchHeldRemote, checkOiioiiManifestAndRemote } from '../源码/同步检查.mjs';
 import { linkOutputs } from '../源码/分集核对.mjs';
 import {readAdoptedEditorialHandoff} from '../源码/后期/采用版剪辑交接.mjs';
@@ -155,6 +155,73 @@ test('单集返修把已回、待拍、留置、等待父镜分别投影，拒�
   const rows=[{seg:parent,change:'changed',linkedFrom:[]},{seg:child,change:'same',linkedFrom:[]}];
   linkOutputs(rows,new Map(data.shots.map(raw=>[raw.seg,{raw}])));
   assert.deepEqual(rows[1].linkedFrom,[parent]);
+});
+
+test('返修批按项目实际分流接受渠道别名，单端和越界镜仍阻断', t => {
+  const { ep, child } = fixture(t);
+  const shot = ep.shots.find(s => s.seg === child);
+  const plan = policy => planRepairBatch({ episodeFilter:'EP30', episodes:[ep], standaloneShots:[] }, policy);
+  for (const targetChannel of ['oiioii', 'happywan', 'oiioii_happywan']) {
+    shot.targetChannel = targetChannel;
+    assert.deepEqual([...plan({oiioiiPrimaryModel:'happywan-prime'}).included], [child]);
+    assert.throws(() => plan({enableOiiOii:false}), /返修批/);
+    assert.throws(() => plan({oiioiiMaxDurationSec:5}), /返修批/);
+  }
+  for (const targetChannel of ['toonflow', '未知渠道']) {
+    shot.targetChannel = targetChannel;
+    assert.throws(() => plan(), /返修批/);
+  }
+});
+
+test('返修批只在空目录或同版双台账派生，残缺、错版及写前变化均保留原件', t => {
+  const {dir:root} = fixture(t), project = 'PJREPAIR', seg = 'EP01-S02', name = 'OiiOii_EP01_fix';
+  初始化(root,{项目:project,名称:'旧桥'});
+  运行项目(root,project,true,ctx=>{
+    const {资产编号:id}=登记(ctx,{类型:'EP',标题:'第1集',幂等键:'repair'});
+    const script={path:'执行稿.md',sha256:SHA('旧桥')};
+    fs.writeFileSync(path.join(ctx.dir,script.path),'旧桥');
+    const data={episode:'EP01',script,oiioii_dir:name,pendingShots:[seg],
+      shots:[{seg,prompt:'屋檐滴水',duration:6,targetChannel:'oiioii_happywan',mode:'text2Video'}]};
+    保存(ctx,{资产编号:id,版本号:'1.0.0',资产正文对象:{project_id:project,asset_id:id,type:'EP',version:'1.0.0',refs:[],data}});
+    采用版本(ctx,{资产编号:id,版本号:'1.0.0',依据:'隔离测试'});
+    const derive = hook => 派生采用分集产物(ctx,{资产:id,_onBeforeCommitStep:hook});
+    const toonsDir=path.join(ctx.dir,'生产过程','制作准备','Toonflow工作区'), dir=path.join(toonsDir,name);
+    fs.mkdirSync(dir,{recursive:true});
+    const dr=path.join(dir,'oiioii_drafts_result.json'), comp=path.join(dir,'oiioii_composition.json');
+    const read = f=>JSON.parse(fs.readFileSync(f,'utf8'));
+    const verify=()=>verifyAdoptedShotsAgainstTargets({ctx,toonsDir,oiioiiDir:dir,batch:'返修批',
+      manifests:loadAdoptedEpisodeManifests(ctx,{episodeFilter:'EP01'}),
+      syncReport:{模式:'offline',OiiOii明细:[{seg:name+'/'+seg,status:'empty',matched:true}]}});
+    assert.equal(derive().OiiOii镜数,1);
+    assert.equal(derive().状态,'ready');
+    assert.deepEqual(verify().errors,[]);
+    const original=[read(dr),read(comp)];
+    const snapshot=()=>fs.readdirSync(dir).map(f=>[f,fs.readFileSync(path.join(dir,f),'utf8')]);
+    for (const [file,other] of [[comp,dr],[dr,comp]]) {
+      const value=read(file);
+      for (const patch of [{derivedFrom:'另一版'}, {derivedFrom:undefined}, file===dr ? {mapping:[]} : {nodes:[]}]) {
+        fs.writeFileSync(file,JSON.stringify({...value,...patch}));
+        const before=snapshot();
+        assert.throws(()=>derive(),/返修批目录/);
+        assert.deepEqual(snapshot(),before);
+        assert.equal(verify().ok,false);
+      }
+      fs.unlinkSync(file);
+      const before=snapshot();
+      assert.throws(()=>derive(),/返修批目录残缺/);
+      assert.ok(fs.existsSync(other));
+      assert.deepEqual(snapshot(),before);
+      fs.writeFileSync(file,JSON.stringify(value));
+    }
+    assert.throws(()=>derive(({targetPath})=>{
+      if (targetPath===dr) fs.writeFileSync(dr,'外部刚写入');
+    }),/返修批台账.*变化/);
+    assert.equal(fs.readFileSync(dr,'utf8'),'外部刚写入');
+    assert.deepEqual(read(comp),original[1]);
+    fs.unlinkSync(dr);
+    fs.unlinkSync(comp);
+    assert.throws(()=>derive(),/返修批目录残缺/);
+  });
 });
 
 test('独立留稿精确命中原目录或归档副本才可单列，云端陌生空稿仍拦',t=>{

@@ -2,9 +2,12 @@ import {aspectOf} from '../画幅.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 
+export const NORMALIZED_CLIP_CRF = 14;
+export const MASTER_CRF = 15;
+
 // 交付双母版共享的输出参数。旧技术回执没有这项时，不能追填为本次参数。
 export const MASTER_ENCODE_ARGS = Object.freeze([
-  '-c:v', 'libx264', '-profile:v', 'high', '-crf', '15', '-preset', 'medium',
+  '-c:v', 'libx264', '-profile:v', 'high', '-crf', String(MASTER_CRF), '-preset', 'medium',
   '-pix_fmt', 'yuv420p', '-color_range', 'tv', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709',
   '-movflags', '+faststart', '-c:a', 'aac', '-b:a', '192k',
 ]);
@@ -72,7 +75,7 @@ export function auditReleaseEncoding({ file, probe, formal = false, aspect } = {
   } catch (error) {
     errors.push(error instanceof BoxError ? error.message : '无法读取 MP4 顶层结构');
   }
-  warnings.push('CRF 15 待核，成片探测无法证明编码参数，请核对同批导出记录');
+  warnings.push(`CRF ${MASTER_CRF} 待核，成片探测无法证明编码参数，请核对同批导出记录`);
   return result;
 }
 

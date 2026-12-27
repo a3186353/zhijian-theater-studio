@@ -13,6 +13,7 @@ import {
 import { buildAtempoChain, iterTimelineAudioTracks } from './剪辑精修.mjs';
 import { computeTimelineMediaDigest } from './编译与分流.mjs';
 import { audioExtensionSeconds } from './剪辑帧计划.mjs';
+import { NORMALIZED_CLIP_CRF } from './交付编码.mjs';
 import { withOpenFilmWriteLock } from './原生工程.mjs';
 
 function loadManifest(manifestPath) {
@@ -516,7 +517,7 @@ async function normalizeSingleVideo({
     }
     ffArgs.push(
       '-vf', vf,
-      '-c:v', 'libx264', '-profile:v', bitDepth === 10 ? 'high10' : 'high', '-crf', '14', '-preset', 'fast',
+      '-c:v', 'libx264', '-profile:v', bitDepth === 10 ? 'high10' : 'high', '-crf', String(NORMALIZED_CLIP_CRF), '-preset', 'fast',
       '-g', String(targetFps), '-keyint_min', String(targetFps),
       '-pix_fmt', bitDepth === 10 ? 'yuv420p10le' : 'yuv420p',
       '-color_range', 'tv', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709',
@@ -739,8 +740,10 @@ async function normalizeProjectMedia(ctx, req, projDir) {
     音频跳过数: 0,
     缺失文件数: 0,
     超分片段数: 0,
-    低分720p片段: [],
+    低于目标尺寸片段: [],
   };
+  // 兼容旧调用方。这里从来都是按工程宽高判定，旧键名中的 720p 不是门槛。
+  stats.低分720p片段 = stats.低于目标尺寸片段;
   const resolvedRefs = { videos: {}, audios: {}, cutaways: {} };
 
   for (const shot of timeline.shots || []) {
@@ -767,7 +770,7 @@ async function normalizeProjectMedia(ctx, req, projDir) {
           if (res.didTopaz) stats.超分片段数++;
         }
         if (res.isLowRes) {
-          stats.低分720p片段.push(`${shot.id} (${res.srcDims})`);
+          stats.低于目标尺寸片段.push(`${shot.id} (${res.srcDims})`);
         }
         resolvedRefs.videos[shot.id] = res.entry;
       }
@@ -822,7 +825,7 @@ async function normalizeProjectMedia(ctx, req, projDir) {
         if (res.didTopaz) stats.超分片段数++;
       }
       if (res.isLowRes) {
-        stats.低分720p片段.push(`${cwKey} (${res.srcDims})`);
+        stats.低于目标尺寸片段.push(`${cwKey} (${res.srcDims})`);
       }
       resolvedRefs.cutaways[cwKey] = res.entry;
     }

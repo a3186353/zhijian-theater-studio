@@ -566,6 +566,10 @@ export function auditOpenFilmHandoff({ ctx, projDir, timeline, plan, html, forma
         if (channel==='sound' && (beat.listen===true || sourceFramesMode)) {
           const media=original.audio??original.video;
           const heard=media.heardFrames;
+          if (sourceFramesMode && !original.audio && !heard) {
+            issues.push('关键声拍 '+beat.beatId+' 即使原声随画也须在 frameCuts 的 '+binding.clipId+' 显式填写 sound.frames、heardFrames、heardBy、heardSha256，按实听保护尾字');
+            continue;
+          }
           const protectedSound=(beat.protectedSources??[]).filter(p=>p.channel==='sound');
           const heardWindow=validFrames(heard)?heard.map(f=>f/fps):null;
           if (!validFrames(heard)||media.heardSha256!==binding.sourceSha256||!editorialText(media.heardBy)

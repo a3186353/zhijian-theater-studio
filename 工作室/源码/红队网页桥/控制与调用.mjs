@@ -1,5 +1,6 @@
 import { verifiedWebReviewModel } from '../模型路由核验.mjs';
 import { checkBatchBudget } from './附件预算.mjs';
+import { readFirstLook } from './回执核验.mjs';
 import { probeMedia, resolveMediaBinaries } from '../后期/环境与锁.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -1216,6 +1217,26 @@ async function runDeleteChat(values) {
   );
 }
 
+// 网页桥两次调用都开新会话。首看只用中性说明和摘要，不把本机路径列表发进提示词。
+export function mediaReviewHeader(header, filePaths, { firstPass = false, firstReceipt } = {}) {
+  if (firstPass) {
+    const { kind, materialSha256, media } = JSON.parse(header);
+    if (!['static','proxy','original'].includes(kind) || !/^[a-f0-9]{64}$/u.test(materialSha256) ||
+        !Array.isArray(media) || !media.length || media.length !== filePaths.length ||
+        media.some((f,i) => f !== filePaths[i] || !/\.(?:png|jpe?g|mp4|mov|mkv|webm)$/iu.test(f)))
+      throw Error('首看只能按本批原顺序附纯媒体，不能混入对稿材料');
+    return '只根据附件复述你看懂的动作、变化和困惑。静帧不能判断运动和声音。' +
+      '只回传以下完整格式，摘要原样保留，first_look 填你的首看原话。\n' +
+      '<<<FIRST_LOOK_JSON>>>\n' + JSON.stringify({material_sha256:materialSha256,first_look:'<独立首看原话>'}) +
+      '\n<<<END_FIRST_LOOK_JSON>>>';
+  }
+  if (firstReceipt === undefined) return header;
+  const key = /^对稿单。顶层回传 material_sha256=([a-f0-9]{64})，/u.exec(header)?.[1];
+  const firstLook = readFirstLook(firstReceipt, key);
+  return header + '\n\n本批独立首看原话只作记录。请在回执顶层逐字保留以下字段。\n' +
+    JSON.stringify({first_look:firstLook});
+}
+
 async function review(values) {
   if (values['端口'] || values['并发']) {
     console.error('[红队盲审] 已切换至 @ferrianes/gemini-mcp 严格串行通道，旧 --端口 / --并发 参数已忽略。');
@@ -1229,16 +1250,22 @@ async function review(values) {
     throw new Error('请至少提供一句 --提示 / --提示文件，或通过 --剧本、--分镜、--备稿包、--原著、--附件 指定待审材料');
   }
 
-  const inlineSourcePaths = ['提示文件', '原著', '备稿包', '剧本', '分镜']
+  const firstPass = values['期望标记'] === '<<<FIRST_LOOK_JSON>>>';
+  if (firstPass && (hasMaterials || values['首看回执'] || values['中性说明'] || values['复用对话'] || values['笔记']))
+    throw Error('首看必须独立开窗，不能附对稿、旧回执或背景说明');
+  const inlineSourcePaths = ['提示文件', '原著', '备稿包', '剧本', '分镜', '首看回执']
     .map(k => values[k])
     .filter(Boolean)
     .map(p => path.resolve(String(p).trim()));
   // 先校验内联输入路径黑名单，防止 --原著 传入全本原稿或 --提示文件 传入敏感配置文件
   assertNoOutboundSecrets({ prompt: '', filePaths: [], inlineSourcePaths });
 
-  const header = values['提示文件']
+  const rawHeader = values['提示文件']
     ? readTextFile(values['提示文件'], '自定义提示词').text
     : (values['提示'] ? String(values['提示']).trim() : DEFAULT_REDTEAM_PROMPT);
+  const header = mediaReviewHeader(rawHeader, filePaths, {
+    firstPass, firstReceipt: values['首看回执'] === undefined ? undefined : readTextFile(values['首看回执'], '首看回执').text,
+  });
 
   const novelObj = values['原著'] ? readTextFile(values['原著'], '原著') : null;
   if (novelObj && novelObj.text.length > 150000) {
@@ -1345,6 +1372,7 @@ async function main() {
       分镜: { type: 'string' },
       提示: { type: 'string' },
       提示文件: { type: 'string' },
+      首看回执: { type: 'string' },
       附件: { type: 'string', multiple: true },
       gem: { type: 'string' },
       模型: { type: 'string' },
@@ -1377,7 +1405,7 @@ async function main() {
       示例: [
         'node 工作室/源码/红队网页桥/控制与调用.mjs login',
         'node 工作室/源码/红队网页桥/控制与调用.mjs status',
-        'node 工作室/源码/红队网页桥/控制与调用.mjs review --提示文件 <盲审包.md> [--附件 <文件1;文件2>] [--期望标记 "<<<MEDIA_AUDIT_JSON>>>"] [--片段标识 <clipId>] [--中性说明 <场次说明>] [--遇阻跳过] [--模型 neon] [--思考深度 high] [--自动清理] [--输出 <回执.md>]',
+        'node 工作室/源码/红队网页桥/控制与调用.mjs review --提示文件 <盲审包.md> [--附件 <文件1;文件2>] [--首看回执 <同批首看.md>] [--期望标记 "<<<MEDIA_AUDIT_JSON>>>"] [--片段标识 <clipId>] [--中性说明 <场次说明>] [--遇阻跳过] [--模型 neon] [--思考深度 high] [--自动清理] [--输出 <回执.md>]',
         'node 工作室/源码/红队网页桥/控制与调用.mjs delete --id <chat_id>',
       ],
     }, null, 2));

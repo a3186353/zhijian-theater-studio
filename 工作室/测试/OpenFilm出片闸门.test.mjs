@@ -352,7 +352,19 @@ test('知识卡 54–58 自动投影但保留工程手改，正文卡守卫阻�
   assert.ok(auditContextGovernance(root, { includeProjects: false }).issues.some(issue => /301 字符/u.test(issue)));
 });
 
-test('工作台先行门禁、HappyWan 原生1080p白名单、仅720p超分识别、exports误放回执提示与高增益预警', async t => {
+test('压缩提醒区分标准化中间片和正式交付，正式体检以实际档位为准', () => {
+  const check = (crf, tier, options) => auditTimelineFilterAndSpeedHazards({render:{crf},tier}, options);
+  assert.deepEqual(check(14, 'preview'), []);
+  assert.match(check(15, 'preview').join(), /中间片 CRF=15 > 14/u);
+  assert.deepEqual(check(15, 'preview', {tier:'master'}), []);
+  assert.deepEqual(check(15, 'master'), []);
+  assert.deepEqual(check(15), []);
+  assert.match(check(16, 'master').join(), /正式交付 CRF=16 > 15/u);
+  assert.match(check(16, 'draft', {tier:'master'}).join(), /正式交付/u);
+  assert.deepEqual(check(23, 'draft'), []);
+});
+
+test('工作台先行门禁、HappyWan 原生1080p白名单、按目标尺寸超分识别、exports误放回执提示与高增益预警', async t => {
   // 1) HappyWan 原生 1080p 纳入白名单保护
   const hwProbe = { width: 1920, height: 1080, videoBitRate: 3_000_000 };
   const hwCheck = detectFake1080p(hwProbe, '02_回片/EP10-S01_happywan_1080p.mp4');
@@ -399,6 +411,8 @@ test('工作台先行门禁、HappyWan 原生1080p白名单、仅720p超分识�
   const clip720 = path.join(projDir, 'raw_video', 'S02_seedance720.mp4');
   makeClip(clip1080, '1920x1080');
   makeClip(clip720, '1280x720');
+  makeClip(path.join(projDir, 'raw_video', 'S03.mp4'), '1600x900');
+  makeClip(path.join(projDir, 'raw_video', 'S04.mp4'), '1920x900');
 
   const argvLog = path.join(projDir, 'mock-openfilm-argv.jsonl');
   const fakeOpenfilm = path.join(workRoot, 'fake-openfilm.mjs');
@@ -440,6 +454,7 @@ test('工作台先行门禁、HappyWan 原生1080p白名单、仅720p超分识�
   const wb1 = await 送审工作台(ctx, { 工程: projDir, _bins: mockBins });
   assert.equal(wb1.状态, 'ready_for_workbench_review');
   assert.deepEqual(wb1.待超分720p片段, []);
+  assert.deepEqual(wb1.低于目标尺寸片段, []);
   assert.match(wb1.超分策略说明, /无需超分/u);
   assert.equal(wb1.工作台推送.opened, true);
   assert.equal(wb1.工作台地址, 'http://127.0.0.1:4747');
@@ -468,12 +483,14 @@ test('工作台先行门禁、HappyWan 原生1080p白名单、仅720p超分识�
   assert.ok(Math.abs(osEv.at - 0.35) < 1e-4, `Studio 挪动的 at=0.35 不应被 preview->master 升级重编译洗掉，实际=${osEv.at}`);
   assert.ok(Math.abs(osEv.volume - 0.75) < 1e-4, `Studio 调整的 volume=0.75 不应被升级重编译洗掉，实际=${osEv.volume}`);
 
-  // 4c) 混入 720p 片段改动 timeline.json -> 旧送审凭据自动失效拦截 -> 重跑送审台精准报出仅 S02 为 720p 待超分且不触碰 Topaz
+  // 4c) 720p、900p 及仅一边不足均列待超分。预览不会实际调用 Topaz。
   const tlMixed = {
     ...tl1080,
     shots: [
       ...tl1080.shots,
       { id: 'S02', duration: 1.0, video: { src: 'raw_video/S02_seedance720.mp4', in: 0, out: 1.0, muted: false } },
+      { id: 'S03', duration: 1.0, video: { src: 'raw_video/S03.mp4', in: 0, out: 1.0, muted: false } },
+      { id: 'S04', duration: 1.0, video: { src: 'raw_video/S04.mp4', in: 0, out: 1.0, muted: false } },
     ],
   };
   fs.writeFileSync(tlPath, JSON.stringify(tlMixed, null, 2), 'utf8');
@@ -481,7 +498,11 @@ test('工作台先行门禁、HappyWan 原生1080p白名单、仅720p超分识�
   assert.equal(verifyWorkbenchApproval(projDir, { timelineSha256: nextSha, confirmed: true }).ok, false);
   const wb2 = await 送审工作台(ctx, { 工程: projDir, _bins: mockBins });
   assert.equal(wb2.状态, 'ready_for_workbench_review');
-  assert.deepEqual(wb2.待超分720p片段, ['S02 (1280x720)']);
+  assert.deepEqual(wb2.低于目标尺寸片段, ['S02 (1280x720)', 'S03 (1600x900)', 'S04 (1920x900)']);
+  assert.deepEqual(wb2.待超分720p片段, wb2.低于目标尺寸片段);
+  assert.deepEqual(wb2.标准化.低分720p片段, wb2.低于目标尺寸片段);
+  assert.match(wb2.超分策略说明, /宽或高低于工程目标尺寸.*1600x900/u);
+  assert.doesNotMatch(wb2.超分策略说明, /720p/u);
   assert.equal(wb2.标准化.超分片段数, 0);
   assert.match(wb2.超分策略说明, /仅对这些低分片段定向超分/u);
 });

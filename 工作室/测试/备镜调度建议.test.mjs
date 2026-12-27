@@ -132,6 +132,27 @@ test('跨场转场、B轨电影感光影、打斗环境反馈与特效两给一�
 
   const vfx = scene('冰青扫光掠过树干。');
   assert.match(vfx.stagingAdvice.join(''), /特效两给一不挡/u);
-  assert.doesNotMatch(scene('**小兰〔开口〕**　刚才有扫光？').stagingAdvice.join(''), /特效两给一不挡/u);
-  assert.doesNotMatch(scene('本场不拍能量波纹。').stagingAdvice.join(''), /特效两给一不挡/u);
+  assert.match(vfx.directIo.join(''), /片内原生特效直出/u);
+  for (const line of ['**小兰〔开口〕**　刚才有扫光？','本场不拍能量波纹。','没有扫光。','背景屏回放闪电。','她翻开《星环》。']) {
+    const quiet = scene(line);
+    assert.doesNotMatch(quiet.stagingAdvice.join(''), /特效两给一不挡/u, line);
+    assert.doesNotMatch(quiet.directIo.join(''), /特效/u, line);
+  }
+  assert.match(scene('本场不拍能量波纹，闪电照亮树干。').directIo.join(''), /特效/u);
+  assert.match(scene('他没有躲过闪电。').directIo.join(''), /特效/u);
+});
+
+test('旧场头按地点识别转场，三册同时命中只细查特效与光影，转场仍给提示', () => {
+  const tips = parseScriptForDirector([
+    '# 第 1 集', '## 场 1 书房', '他推开窗。', '## 场 2 林道', '他踏进林道。',
+    '## 第 3 场｜林道', '他回头。', '### 场 4A 山门', '生死对决，闪电划过。',
+    '## 场 5｜城墙', '星环升起。', '## 场 6', '他停下。',
+  ].join('\n')).scenes.map(s => s.stagingAdvice.join(''));
+  assert.doesNotMatch(tips[0], /跨场转场/u);
+  assert.match(tips[1], /细查 04/u);
+  assert.doesNotMatch(tips[2], /跨场转场/u);
+  assert.deepEqual(tips[3].match(/细查 \d+/gu), ['细查 07','细查 01']);
+  assert.match(tips[3], /跨场转场.*声.*动作/u);
+  assert.deepEqual(tips[4].match(/细查 \d+/gu), ['细查 07','细查 04']);
+  assert.doesNotMatch(tips[5], /跨场转场/u);
 });

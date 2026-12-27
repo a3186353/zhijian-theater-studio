@@ -1731,7 +1731,7 @@ async function renderUnderLock(ctx, projDir, req) {
 
 /**
  * Submit an edited timeline to OpenFilm Studio workbench (standardize -> compile -> QC -> `openfilm open`) without rendering MP4 masters.
- * Defaults to `preview` tier so 1080p clips reuse `passthrough_norm` cache with zero upscaling, while any 720p clips defer Topaz upscaling until final master render.
+ * Preview defers Topaz until master for sources narrower or shorter than the target canvas.
  */
 export async function 送审工作台(ctx, req = {}) {
   const projDir = resolveTargetDir(ctx, req.工程, path.join('交付', 'OpenFilm工程', '新建后期工程'), { writable: true });
@@ -1748,10 +1748,10 @@ export async function 送审工作台(ctx, req = {}) {
       compileTier: tier,
       studioOpened: studioOpen.opened,
     });
-    const lowResClips = Array.isArray(stdRes.统计?.低分720p片段) ? stdRes.统计.低分720p片段 : [];
+    const lowResClips = stdRes.统计.低于目标尺寸片段;
     const upscaleHint = lowResClips.length
-      ? `本集含 ${lowResClips.length} 段 720p 及以下片段（${lowResClips.join('、')}），待主创满意进入 master 渲染时仅对这些低分片段定向超分，其余 1080p 零超分。`
-      : '本集全为原生 1080p 及以上底片，终渲染全程无需超分（0 次 Topaz 调用）。';
+      ? `本集有 ${lowResClips.length} 段宽或高低于工程目标尺寸（${lowResClips.join('、')}）。master 默认仅对这些低分片段定向超分，优先复用有效缓存。`
+      : '所有片段的宽和高均达到工程目标尺寸，默认无需超分。';
     return {
       状态: 'ready_for_workbench_review',
       项目编号: ctx.id,
@@ -1760,7 +1760,8 @@ export async function 送审工作台(ctx, req = {}) {
       总时长秒: compRes.总时长秒,
       总帧数: compRes.总帧数,
       标准化: stdRes.统计,
-      待超分720p片段: lowResClips,
+      低于目标尺寸片段: lowResClips,
+      待超分720p片段: lowResClips, // 保留旧接口
       超分策略说明: upscaleHint,
       分流统计: compRes.分流统计,
       交接包目录: compRes.交接包目录,

@@ -9,6 +9,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { resolveMediaBinaries } from '../源码/后期/环境与锁.mjs';
 import { 导出看片盲审包, 解析看片回执, MEDIA_CHECKS } from '../源码/盲审打包与回填.mjs';
+import { mediaReviewHeader } from '../源码/红队网页桥/控制与调用.mjs';
 
 const bins = resolveMediaBinaries();
 const run = args => execFileSync(bins.ffmpeg,['-v','error', ...args],{env:bins.env,windowsHide:true,maxBuffer:4*1024*1024});
@@ -170,6 +171,47 @@ test('疑似吞尾从所选音轨独立拆 WAV，保留画面结束后的声音�
   for (const p of points.slice(1)) assert.equal(p.media,undefined);
   fs.appendFileSync(source,'changed');
   assert.throws(() => parse([tail]),/源片指纹漂移/);
+});
+
+test('分批首看只送纯媒体，对稿核同批原话，回执中的网页信息不进入提示', t => {
+  const {dir,source} = fixture(t), ctx = {id:'PJ504',dir};
+  const storyboard = path.join(dir,'场次.md');
+  fs.writeFileSync(storyboard,'## 暗门\n窗台钥匙转手。');
+  const pack=导出看片盲审包(ctx,{视频:source,分镜:storyboard,场次说明:'钥匙转手',输出:'生产过程/制作准备/两步'});
+  const read = file=>fs.readFileSync(file,'utf8');
+  const {batches:[batch],metricsFile,storyboardFile} = JSON.parse(read(path.join(dir,pack.附件清单)));
+  const {firstFile,firstCommand,firstReceipt,compareFile,compareCommand,files,media,materialSha256}=batch;
+  assert.deepEqual(pack.推荐命令,[{批次:1,首看命令:firstCommand,对稿命令:compareCommand}]);
+  const attachments=cmd=>[...cmd.matchAll(/--附件 "([^"]+)"/gu)].map(m=>m[1]);
+  assert.deepEqual(attachments(firstCommand),media);
+  assert.deepEqual(attachments(compareCommand),[storyboardFile,metricsFile,...media]);
+  assert.ok(firstCommand.includes('--提示文件 "'+firstFile+'"') && firstCommand.endsWith('--输出 "'+firstReceipt+'"'));
+  assert.ok(compareCommand.includes('--提示文件 "'+compareFile+'"') && compareCommand.includes('--首看回执 "'+firstReceipt+'"'));
+  assert.doesNotMatch(firstCommand,/钥匙转手|中性说明|首看回执 "|体检表|分镜对照/u);
+  const first = input => mediaReviewHeader(read(firstFile),input,{firstPass:true});
+  assert.throws(()=>first(files),/纯媒体/);
+  assert.match(first(media),/FIRST_LOOK_JSON/);
+  assert.ok(!first(media).includes('钥匙转手') && !first(media).includes('PJ504'));
+  const words='伸手拿走钥匙，门后的影子没看清。';
+  const receipt=(key,raw)=>'来源页面：本机私有\n<<<FIRST_LOOK_JSON>>>'+
+    JSON.stringify({material_sha256:key,first_look:raw})+'<<<END_FIRST_LOOK_JSON>>>\n无关备注';
+  const compare=txt=>mediaReviewHeader(read(compareFile),files,{firstReceipt:txt});
+  const original=receipt(materialSha256,words);
+  assert.ok(compare(original).includes(words));
+  assert.doesNotMatch(compare(original),/本机私有|无关备注/u);
+  assert.throws(()=>compare(receipt('0'.repeat(64),words)),/本批材料/);
+  assert.throws(()=>compare(receipt(materialSha256,'已看。')),/首看原话/);
+  assert.throws(()=>compare(original+original),/唯一完整/);
+  fs.writeFileSync(firstReceipt,original);
+  const parse=raw=>{
+    const checks=Object.fromEntries(MEDIA_CHECKS.map(k=>[k,'unverified']));
+    const body={verdict:'PROVISIONAL',items:[{clip_id:'声画.mp4',tier:'1_keep',checks}],
+      material_sha256:materialSha256,first_look:raw,base_sha256:pack.底稿哈希};
+    fs.writeFileSync(path.join(dir,'回执.md'),'<<<MEDIA_AUDIT_JSON>>>'+JSON.stringify(body)+'<<<END_MEDIA_AUDIT_JSON>>>');
+    return 解析看片回执(ctx,{清单:pack.附件清单,回执:'回执.md'});
+  };
+  assert.throws(()=>parse('对稿后重写的答案'),/首看原话不符/);
+  assert.equal(parse(words).已核本批材料,true);
 });
 
 test('首看拼板只烧时间码。说明改动仅进入对稿，3B 提示不等于备料授权',t=>{

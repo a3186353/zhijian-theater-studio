@@ -2513,7 +2513,7 @@ export async function 同步检查(ctx, options = {}) {
   const effectiveEnableOiioii = options.OiiOii目录 ? true : syncPolicy.enableOiiOii !== false;
   const effectiveSyncPolicy = { ...syncPolicy, enableOiiOii: effectiveEnableOiioii };
   const batch = options.批次 ?? (repair && options.集 ? '返修批' : null);
-  const repairPlan = batch === '返修批' ? planRepairBatch(adoptedManifests) : null;
+  const repairPlan = batch === '返修批' ? planRepairBatch(adoptedManifests, effectiveSyncPolicy) : null;
   if (repair && options.豁免清单) throw Error('返修批不可与豁免混用');
   const heldDrafts = loadHeldDrafts(ctx, adoptedManifests, toonsDir, effectiveSyncPolicy,
     (prompt, refs) => sha256Text(compileOiiOiiPromptTags(prompt, refs)));

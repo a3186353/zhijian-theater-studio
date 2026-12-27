@@ -1,5 +1,5 @@
 import { MAX_WEB_ATTACHMENTS_PER_BATCH, MAX_WEB_SINGLE_FILE_BYTES, MAX_WEB_VIDEO_SECONDS_PER_BATCH } from './红队网页桥/附件预算.mjs';
-import { auditReviewReply, auditSceneChange, isDanmakuFooterTag, isEndStateTag } from './红队网页桥/回执核验.mjs';
+import { auditReviewReply, auditSceneChange, isDanmakuFooterTag, isEndStateTag, readFirstLook } from './红队网页桥/回执核验.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -4573,13 +4573,20 @@ export function 导出看片盲审包(ctx, r = {}) {
   const batchCommands = batches.map((b, idx) => {
     const batchNum = idx + 1;
     const receiptPath = path.join(outAbs, `网页看片回执_batch${batchNum}.md`);
-    const attachArg = b.files.join(';');
     const clipLabel = b.clips.join(',');
     const kind=includeVideo ? 'original' : includeProxyVideo ? 'proxy' : 'static';
     const media=b.files.filter(f=>!commonFiles.includes(f));
     const materialSha256=mediaScopeDigest(ctx.dir,baseSha256,batchNum,b.clips,kind,media,inspectedCapabilities,{...sourceScope,commonFiles});
     const firstFile=path.join(outAbs,'review_first_'+batchNum+'.json');
     const compareFile=path.join(outAbs,'review_compare_'+batchNum+'.txt');
+    const firstReceipt = path.join(outAbs, '网页首看回执_batch' + batchNum + '.md');
+    const review = 'node 工作室/源码/红队网页桥/控制与调用.mjs review';
+    const attachments = files => files.map(file => ' --附件 ' + psDq(file)).join('');
+    const firstCommand = review + ' --提示文件 ' + psDq(firstFile) + attachments(media) +
+      ' --期望标记 "<<<FIRST_LOOK_JSON>>>" --输出 ' + psDq(firstReceipt);
+    const compareCommand = review + ' --提示文件 ' + psDq(compareFile) + attachments(b.files) +
+      ' --首看回执 ' + psDq(firstReceipt) + ' --期望标记 "<<<MEDIA_AUDIT_JSON>>>" --片段标识 ' +
+      psDq(clipLabel) + ' --遇阻跳过' + neutralArg + ' --输出 ' + psDq(receiptPath);
     fs.writeFileSync(firstFile,JSON.stringify(firstMedia(kind,materialSha256,media),null,2)+'\n','utf8');
     fs.writeFileSync(compareFile,compareMedia(materialSha256,promptBody+'\n'),'utf8');
     return {
@@ -4593,7 +4600,7 @@ export function 导出看片盲审包(ctx, r = {}) {
       totalBytes: b.totalBytes,
       totalVideoSec: b.totalVideoSec,
       files: b.files,
-      recommendedCommand: `node 工作室/源码/红队网页桥/控制与调用.mjs review --提示文件 ${psDq(compareFile)} --附件 ${psDq(attachArg)} --期望标记 ${psDq('<<<MEDIA_AUDIT_JSON>>>')} --片段标识 ${psDq(clipLabel)} --遇阻跳过${neutralArg} --输出 ${psDq(receiptPath)}`,
+      firstReceipt, firstCommand, compareCommand, recommendedCommand: firstCommand,
     };
   });
 
@@ -4640,7 +4647,7 @@ export function 导出看片盲审包(ctx, r = {}) {
     高敏转本地清单: localDivertRel,
     混排稀释预警: dilutionWarnings,
     附件清单: path.relative(ctx.dir, manifestAbs).replace(/\\/g, '/'),
-    推荐命令: batchCommands.map(b => b.recommendedCommand),
+    推荐命令: batchCommands.map(b => ({批次:b.batch, 首看命令:b.firstCommand, 对稿命令:b.compareCommand})),
     硬指标明细: metrics,
   };
 }
@@ -5306,6 +5313,8 @@ export function 解析看片回执(ctx, r = {}) {
         read(b.firstFile)!==JSON.stringify(firstMedia(b.kind,parsed.materialSha256,b.media),null,2)+'\n')
       throw Error('本批送审附件、能力或片段发生变化，须回到实际审看材料');
     if (b.kind==='static' && hasContinuousVideo(manifest.inspectedCapabilities)) throw Error('静帧包不能声明已看动态');
+    if (b.firstReceipt && fs.existsSync(b.firstReceipt) && readFirstLook(read(b.firstReceipt), b.materialSha256) !== parsed.firstLook)
+      throw Error('对稿回执 first_look 与本批独立首看原话不符');
     scope=b.kind;
   }
   const handovers=parsed.items.map(it=>{

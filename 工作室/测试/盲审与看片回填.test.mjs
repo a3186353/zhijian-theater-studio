@@ -1342,7 +1342,15 @@ test('看片包端到端：960px 接触表、1:1 帧、连戏条、动态冻帧�
   assert.equal(mixedRun.status, 0, mixedRun.stderr || mixedRun.stdout);
   const mixedManifest = JSON.parse(fs.readFileSync(path.join(projDir, '生产过程/制作准备/盲审包/mixed/03_附件发送清单.json'), 'utf8'));
   assert.equal(mixedManifest.batches[0].mixDiluted, true);
-  assert.match(mixedManifest.batches[0].recommendedCommand, /--期望标记 "<<<MEDIA_AUDIT_JSON>>>"/);
+  const commands = JSON.parse(mixedRun.stdout).结果.推荐命令;
+  assert.equal(commands.length, mixedManifest.batches.length);
+  for (const [i, b] of mixedManifest.batches.entries()) {
+    assert.deepEqual(commands[i], {批次:b.batch, 首看命令:b.firstCommand, 对稿命令:b.compareCommand});
+    assert.equal(b.recommendedCommand, b.firstCommand);
+    assert.match(b.firstCommand, /--期望标记 "<<<FIRST_LOOK_JSON>>>"/);
+    assert.doesNotMatch(b.firstCommand, /中性说明|营地日常|体检表|分镜对照|MEDIA_AUDIT_JSON/);
+    assert.match(b.compareCommand, /--期望标记 "<<<MEDIA_AUDIT_JSON>>>"/);
+  }
 
   // prepareFlowFixPack：24s 长镜 18-22s 穿帮精准裁切 18-22s（不盲切 0-15s）
   const longVid = path.join(tmpRoot, 'EP02_S05_24s.mp4');

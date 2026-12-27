@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { recommendRoughPass } from '../源码/声画试排.mjs';
+import { recommendRoughPass, roughPass } from '../源码/声画试排.mjs';
 import { inspectDraft } from '../入口/专项预检.mjs';
 import { auditDirectorSheet } from '../源码/导演表核验.mjs';
-import { reconcileScriptWithStoryboard, auditSequenceDirecting } from '../源码/导演体检.mjs';
+import { reconcileScriptWithStoryboard, auditSequenceDirecting, auditStoryboardDirecting } from '../源码/导演体检.mjs';
 
 const script = '## 场 1｜码头\n**柳舟〔开口〕**　这是她留下的。\n船工看清针脚，收回右手。[动作默演约 2s]';
 const say = { seg: 'S01', duration: 4, prompt: '画外柳舟 [画内开口]：“这是她留下的。”' };
@@ -13,6 +13,21 @@ const audit = (...shots) => reconcileScriptWithStoryboard(script, shots);
 const fight = '## 场 1｜雨廊\n滑开半步，木棍落空，借势转身，压住手腕。[动作默演 3 秒]';
 const setup = { seg: 'S01', duration: 4, prompt: '滑开半步，木棍落空。', directing: { scriptBeats: [{ line: 2, step: 1, cues: ['滑开', '落空'] }] } };
 const answer = { seg: 'S02', duration: 3, prompt: '借势转身，压住手腕。', rawData: { directing: { scriptBeats: [{ line: 2, step: 2, cues: ['转身', '手腕'] }] } } };
+
+test('试排沿原镜序选段，折叠镜不入选、不能跨越，隔镜即使引用实尾也不连', () => {
+  const shots = [
+    { ...say, directing: { risk: '看清票角' } },
+    { ...look, collapsed: true, directing: { risk: '已拍' } },
+    { ...say, seg: 'S03', refs: [{from:'S01'}], directing: { risk: '手势' } },
+    { ...say, seg: 'S04' },
+  ];
+  const expected = [{from:'S01',to:'S01',reason:'看清票角'}, {from:'S03',to:'S04',reason:'手势'}];
+  assert.deepEqual(auditStoryboardDirecting({preloadedItems:shots}).高危试排建议, expected);
+  assert.deepEqual(recommendRoughPass(shots, {contacts:[{seg:'S02',line:3}]}), expected);
+  assert.deepEqual(recommendRoughPass(shots,null,{partial:true})[1], {...expected[1],to:'S03'});
+  assert.throws(()=>roughPass(shots,[{from:'S01',to:'S03'}]),/折叠/);
+  assert.deepEqual(roughPass(shots,expected).map(r=>r.shots.length),[1,2]);
+});
 
 test('文戏允许同义改写，台词齐全仍可发现默演没定位或反应抢在触发台词之前', () => {
   const good = audit(say, look);

@@ -1,4 +1,20 @@
 import { DANMAKU_H2_RE, resolveCanonicalSceneTarget } from '../剧本解析.mjs';
+import { observation } from '../审片交接核验.mjs';
+
+// 首看回执可能带网页地址和模型记录。对稿只传本批原话，不能把其他段落或指令一起带入。
+export function readFirstLook(text, materialSha256) {
+  const open = '<<<FIRST_LOOK_JSON>>>', close = '<<<END_FIRST_LOOK_JSON>>>';
+  const blocks = text.split(open);
+  if (blocks.length !== 2 || text.split(close).length !== 2 || !blocks[1].includes(close))
+    throw Error('首看回执须有唯一完整的 FIRST_LOOK_JSON');
+  let row;
+  try { row = JSON.parse(blocks[1].split(close)[0].trim()); }
+  catch { throw Error('首看回执 JSON 无效'); }
+  if (!/^[a-f0-9]{64}$/u.test(materialSha256) || row?.material_sha256 !== materialSha256)
+    throw Error('首看回执与本批材料摘要不符');
+  if (!observation(row.first_look)) throw Error('首看回执缺独立首看原话');
+  return row.first_look.trim();
+}
 
 export const isEndStateTag = value => /^(?:##\s*)?(?:[一二三四五六七八九十\d]+[、.．]\s*)?集末状态/u.test(String(value ?? '').trim());
 export const isDanmakuFooterTag = value => DANMAKU_H2_RE.test(String(value ?? '').trim().replace(/^##\s*/u, ''));

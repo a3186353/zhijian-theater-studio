@@ -185,7 +185,8 @@ export function commitFileBatchAtomically(writes, { onBeforeCommitStep = null } 
       }
       const existed = fs.existsSync(targetPath);
       const guarded = expectedSha256 !== undefined;
-      const conflict = () => Error('画布在写前核对后发生变化，请重新读回：' + targetPath);
+      const conflict = () => Error((path.basename(targetPath).startsWith('oiioii_') ? '返修批台账' : '画布') +
+        '在写前核对后发生变化，请重新读回：' + targetPath);
       if (guarded && (existed ? 文件摘要(targetPath).sha256 : null) !== expectedSha256) throw conflict();
       let backupPath = null;
       if (existed) {
@@ -1052,7 +1053,7 @@ function loadOiioiiPromptsBySeg(toonsDir, oiioiiDir, historical=()=>false) {
       const entryModel = String(m?.model ?? '').trim();
       const rec = {
         _key: `${dirName}::${m.client_id || seg}`,
-        workspace: dr.workspaceId, version: dr.derivedFrom, clientId: m.client_id,
+        workspace: dr.workspaceId, version: dr.derivedFrom, compositionVersion: comp?.derivedFrom, clientId: m.client_id,
         assetId: m.oiioiiAssetId, status: m.status, mode: m.mode, recordId: m.recordId,
         hashes: m.refSha256s, uris: m.refUris, downloadedSha256: m.downloadedSha256,
         seg,
@@ -1121,7 +1122,7 @@ export function planOmniBatch(manifests, withFrames = false) {
   return { included, locked };
 }
 
-export function planRepairBatch(manifests) {
+export function planRepairBatch(manifests, syncPolicy = {}) {
   const [ep] = manifests.episodes;
   if (!manifests.episodeFilter || manifests.episodes.length !== 1 || manifests.standaloneShots.length ||
       !ep?.scope?.repair || !ep.script?.sha256 || !ep.oiioiiDir || !ep.scope.pending.length) {
@@ -1131,7 +1132,7 @@ export function planRepairBatch(manifests) {
   for (const shot of ep.shots) {
     if (!included.has(shot.seg)) continue;
     const plan = inspectOiiModePlan(shot);
-    if (shot.targetChannel !== 'oiioii' || plan.errors.length ||
+    if (resolveEpisodeShotVideoRoute(shot, syncPolicy).platform !== 'oiioii' || plan.errors.length ||
         shot.refs.some(r => !r.rel || !r.sha256 || (r.from && (!r.sourceVideo ||
           !ep.scope.upstream.some(s => s.seg === r.from))))) throw Error('返修批模式、实尾上游或附件无效 ' + shot.seg);
     if (plan.required) locked.add(shot.seg);
@@ -1193,7 +1194,7 @@ export function readUpstreamBatch(ctx,toonsDir,ep,s,shot,policy) {
   checkUpstream(ctx,toonsDir,s,hit);
   const identity=r=>[r.oiioiiSha256,r.duration,r.mode,r.ratio,r.resolution,r.videoRoute.platform,
     r.videoRoute.model,r.refs.map(a=>[a.rel,a.sha256])];
-  if (matching.length!==1 || hit.version!==owner || hit.pending || hit.retry || hit.status!=='generated' ||
+  if (matching.length!==1 || hit.version!==owner || hit.compositionVersion!==owner || hit.pending || hit.retry || hit.status!=='generated' ||
       hit.promptSha256!==ref.oiioiiSha256 || hit.duration!==ref.duration || hit.mode!==ref.mode ||
       hit.ratio!==ref.ratio || hit.resolution!==ref.resolution ||
       !isDeepStrictEqual(hit.hashes,ref.refs.map(a=>a.sha256)) ||
@@ -1227,7 +1228,7 @@ export function verifyAdoptedShotsAgainstTargets({
   heldDrafts = [],
 }) {
   const repair = batch === '返修批';
-  const scope = repair ? planRepairBatch(manifests) : batch ? planOmniBatch(manifests, batch === '画布首批') : null;
+  const scope = repair ? planRepairBatch(manifests, syncPolicy) : batch ? planOmniBatch(manifests, batch === '画布首批') : null;
   const withFrames = batch === '画布首批' || (repair && scope.locked.size > 0 && syncReport?.模式 !== 'offline');
   if (batch != null && !repair && !withFrames && batch !== '全能首批') throw Error('未知同步批次 ' + batch);
   const errors = [...(manifests.bindingErrors || [])];
@@ -1324,7 +1325,8 @@ export function verifyAdoptedShotsAgainstTargets({
     if (repair) {
       const ep = manifests.episodes[0];
       const upstream = ep.scope.upstream.find(s => s.seg === shot.seg);
-      if ((!upstream?.sourceVersion && (oiHit?.sourceDir !== ep.oiioiiDir || oiHit?.version !== ep.ownerTag)) ||
+      if ((!upstream?.sourceVersion && (oiHit?.sourceDir !== ep.oiioiiDir || oiHit?.version !== ep.ownerTag ||
+          oiHit?.compositionVersion !== ep.ownerTag)) ||
           (scope.included.has(shot.seg) && (oiHit?.status !== 'empty' || oiHit.recordId || oiHit.file)))
         errors.push('返修批目录、版本或待拍空稿状态不一致 ' + shot.seg);
       if (upstream) {
@@ -1723,15 +1725,34 @@ export function 派生采用分集产物(ctx, r = {}) {
   const oiDrPath = path.join(oiDir, 'oiioii_drafts_result.json');
   const oiCompPath = path.join(oiDir, 'oiioii_composition.json');
   const oiDrExisted = fs.existsSync(oiDrPath);
+  const oiCompExisted = fs.existsSync(oiCompPath);
+  // 只有新目录或空目录能初始化。单边残留无法证明另一半属于谁，不能借本次派生补写。
+  if (epManifest.scope.repair && fs.existsSync(oiDir) && fs.readdirSync(oiDir).length &&
+      (!oiDrExisted || !oiCompExisted || !fs.lstatSync(oiDrPath).isFile() || !fs.lstatSync(oiCompPath).isFile())) {
+    throw Error('返修批目录残缺，需要同版 oiioii_drafts_result.json 与 oiioii_composition.json，请先核对旧台账或使用独立空目录');
+  }
   let existingOiDr = null;
   let existingOiComp = null;
+  let drSha = null, compSha = null;
   const existingOiBySeg = new Map();
   const preservedHistoryEntries = [];
   if (oiDrExisted) {
-    existingOiDr = JSON.parse(fs.readFileSync(oiDrPath, 'utf8'));
-    if (epManifest.scope.repair && existingOiDr?.derivedFrom!==epManifest.ownerTag)
-      throw Error('返修批目录已有其他版本，请改用该批独立目录，保留旧台账');
-    existingOiComp = fs.existsSync(oiCompPath) ? JSON.parse(fs.readFileSync(oiCompPath, 'utf8')) : null;
+    const drBytes = fs.readFileSync(oiDrPath);
+    const compBytes = oiCompExisted ? fs.readFileSync(oiCompPath) : null;
+    existingOiDr = JSON.parse(drBytes.toString('utf8'));
+    existingOiComp = compBytes ? JSON.parse(compBytes.toString('utf8')) : null;
+    if (epManifest.scope.repair) {
+      drSha = SHA(drBytes);
+      compSha = SHA(compBytes);
+      if (existingOiDr?.derivedFrom !== epManifest.ownerTag || existingOiComp?.derivedFrom !== epManifest.ownerTag)
+        throw Error('返修批目录已有其他版本或归属不明，请改用该批独立目录，保留旧台账');
+      const { mapping } = existingOiDr, { nodes } = existingOiComp;
+      const ids = rows => new Set(Array.isArray(rows) ? rows.map(row => row?.client_id) : []);
+      const mapped = ids(mapping), composed = ids(nodes);
+      if (!mapped.size || mapped.size !== mapping.length || composed.size !== nodes?.length ||
+          !isDeepStrictEqual(mapped, composed) || mapping.some(row => !row?.client_id || !row.seg))
+        throw Error('返修批目录残缺，映射与合成节点不能一一对应，请先核对旧台账');
+    }
     const oldCompByCid = new Map((existingOiComp?.nodes || []).map(n => [n?.client_id, n]));
     const nextOiBySeg = new Map(oiioiiShots.map(sh => [sh.seg, sh]));
     for (const m of existingOiDr?.mapping || []) {
@@ -2360,6 +2381,7 @@ export function 派生采用分集产物(ctx, r = {}) {
       : (/prime/i.test(String(syncPolicy?.oiioiiPrimaryModel || '')) ? 'happywan-prime' : 'happywan');
     stagedWrites.push({
       targetPath: oiCompPath,
+      expectedSha256: epManifest.scope.repair ? compSha : undefined,
       content: JSON.stringify({
         derivedFrom: epManifest.ownerTag,
         expectedModel: expectedPrimaryOiModel,
@@ -2369,6 +2391,7 @@ export function 派生采用分集产物(ctx, r = {}) {
     });
     stagedWrites.push({
       targetPath: oiDrPath,
+      expectedSha256: epManifest.scope.repair ? drSha : undefined,
       content: JSON.stringify({
         ...preservedDrTop,
         derivedFrom: epManifest.ownerTag,

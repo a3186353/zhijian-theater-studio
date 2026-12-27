@@ -64,7 +64,7 @@ export function verifyReview(root, receipt) {
   if (snapshot.repositories?.workbench.changed) {
     const tests=receipt.repositories.workbench.tests;
     if (typeof tests?.scope!=='string' || !tests.scope.trim() || !Number.isSafeInteger(tests.passed) ||
-        tests.passed<1 || tests.failed!==0 || (tests.skipped??0)!==0) {
+        tests.passed<1 || tests.failed!==0 || tests.skipped!==0) {
       throw Error('工作台有差异，回传本次实跑范围与结果 repositories.workbench.tests {scope,passed,failed,skipped}，不得用根仓用例代替。');
     }
   }

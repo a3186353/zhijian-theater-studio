@@ -27,7 +27,9 @@
 
 **同镜多条、旧头接新尾**。先运行 `node 工作室/入口/工作室.mjs 后期 取段 --项目 PJ001 --集 EP05 --json`，取结果对象，保留 `editorialIdentity`。旧片 `retainedClips[].frames` 须声明 `frameConvention` 为 `inclusive` 或 `halfOpen`，旧单明确“帧段含首尾”也可转换。已回片、已回上游或 `selectedTakes` 可自带 `seg`、`file` 或 `source` 和 `sourceFrames:[[0,48]]`。核实摘要后列成 `candidates`，只供选条。
 
-补 `fps` 及按播放顺序的 `frameCuts`，也可在采用版交接中已给出，起稿直接用 `--分集资产`。每段用项目相对路径、实际 SHA-256 和从零起的左闭右开源帧。同一镜号可重复。下例演示保声 52 帧、画面先切，下一段要给尾字留 4 帧。原声随画可省略 `sound`，纯过画填 `"mute"`。实听关键声拍后才填 `heard*`，换条重核。跨画面只调时间线 `atFrame`，同轨禁叠句。
+补 `fps` 及按播放顺序的 `frameCuts`，也可在采用版交接中已给出，起稿直接用 `--分集资产`。每段用项目相对路径、实际 SHA-256 和从零起的左闭右开源帧。同一镜号可重复。
+
+**关键声拍即使原声随画也要显式填写 `sound`。** `required` 或 `replaceable` 的声音落点须在 `sound` 内填 `frames`，实听后填 `heardFrames`、`heardBy`、`heardSha256`。声画同长可直接沿用画面帧窗，实听窗须覆盖保护声窗，换条重核。只有不承担关键声拍的随画原声才可省略 `sound`，纯过画填 `"mute"`。跨画面只调时间线 `atFrame`，同轨禁叠句。下例保声 52 帧、画面先切，下一段给尾字留 4 帧。
 
 ```json
 {"fps":24,"frameCuts":[

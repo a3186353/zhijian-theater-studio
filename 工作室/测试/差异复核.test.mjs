@@ -64,9 +64,16 @@ test('工作台独立仓改一行也失效，跨仓复核必须列各自摘要�
   assert.throws(()=>verifyReview(cwd,first),/送审/);
   assert.throws(()=>verifyReview(cwd,{...current,repositories:undefined}),/双仓/);
   assert.throws(()=>verifyReview(cwd,current),/实跑范围/);
-  current.repositories.workbench.tests={scope:'工作台前端夹具',passed:2,failed:1};
+  const tests=current.repositories.workbench.tests={scope:'工作台前端夹具',passed:2,failed:1,skipped:0};
   assert.throws(()=>verifyReview(cwd,current),/实跑范围/);
-  current.repositories.workbench.tests.failed=0;
+  tests.failed=0;
+  delete tests.skipped;
+  assert.throws(()=>verifyReview(cwd,current),/实跑范围/);
+  for (const value of [null,'','0',false,1]) {
+    tests.skipped=value;
+    assert.throws(()=>verifyReview(cwd,current),/实跑范围/);
+  }
+  tests.skipped=0;
   verifyReview(cwd,current);
   fs.writeFileSync(path.join(sub,'new.mjs'),'// 未跟踪\n');
   assert.throws(()=>verifyReview(cwd,current),/送审/);
