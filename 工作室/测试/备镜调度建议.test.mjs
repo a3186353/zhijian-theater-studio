@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { 生成导演备镜包, parseScriptForDirector } from '../源码/导演备镜.mjs';
+import { recommendScreenwriterCard } from '../源码/编剧备稿.mjs';
 
 function scene(...lines) {
   return parseScriptForDirector(['# 第 1 集', '## 场 1｜候车室', ...lines].join('\n')).scenes[0];
@@ -155,4 +156,44 @@ test('旧场头按地点识别转场，三册同时命中只细查特效与光�
   assert.match(tips[3], /跨场转场.*声.*动作/u);
   assert.deepEqual(tips[4].match(/细查 \d+/gu), ['细查 07','细查 04']);
   assert.doesNotMatch(tips[5], /跨场转场/u);
+});
+
+test('编剧荐卡与导演备镜消除单字截胡、UI词表分裂、模板误推与否定误判', t => {
+  // 编剧自动荐卡：非首章不因“夜/扑/刀”截胡
+  assert.equal(recommendScreenwriterCard('夜里，妹妹把半碗饭推给父亲。', { minCh: 3 })?.id, '32');
+  assert.equal(recommendScreenwriterCard('他收好刀，扑去接住落下的杯子。', { minCh: 3 }), null);
+  assert.equal(recommendScreenwriterCard('巨兽扑杀而来，猎手借力拆招。', { minCh: 3 })?.id, '43');
+  assert.equal(recommendScreenwriterCard('平凡的午后。', { minCh: 1 })?.id, '51');
+
+  // 导演备镜：鉴定卡统一归入片内 UI
+  const idCard = scene('鉴定卡，从眼前退净。');
+  assert.match(idCard.directIo.join(''), /片内 UI/u);
+  assert.match(idCard.longShotFit.join(''), /Diegetic UI.*退净/u);
+
+  // 同类 UI 异名刷新不误报多张；显式第二张才拆读
+  const sameClass = scene('鉴定卡亮起，识别框随之亮起。');
+  assert.equal(sameClass.redlines.length, 0);
+  const twoCards = scene('鉴定卡亮起。随后又出现一张鉴定卡。');
+  assert.match(twoCards.redlines.join(''), /多张带字 UI/u);
+
+  // 手部拆短与片内 UI 同场时保留先后提示
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'director-ui-overlap-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(dir, '剧本.md'), '# 第 1 集\n## 场 1｜柜台\n她在识别框边签字。');
+  const { 备镜包正文: md, 场次拆解: plans } = 生成导演备镜包({ dir, id: 'PJ861' }, { 剧本: '剧本.md' });
+  assert.match(plans[0].调度建议.join(''), /先定先读框还是先看手/u);
+  assert.match(md, /精细小道具.*同场含片内 UI：先定读框与手部\/对话先后/u);
+
+  // 模板占位词“承接上场结果”不误推卡 61；否定“包扎”不误推卡 50
+  const templateEye = parseScriptForDirector('# 第 2 集\n## 场 1｜屋内\n> **戏眼**：承接上场结果｜她开门。').scenes[0];
+  assert.ok(!templateEye.recommendedCards.includes('卡61'));
+  assert.ok(!scene('他没有包扎。').recommendedCards.includes('卡50'));
+  assert.ok(!scene('她没有替队友包扎。').recommendedCards.includes('卡50'));
+  assert.ok(scene('她替队友包扎。').recommendedCards.includes('卡50'));
+
+  // 群声直出：过滤屏息、禁令台词与否定语境，保留真实群戏发声
+  for (const silentCrowd of ['群众屏息。', '人群不再欢呼。', '屋里没人鼓掌。', '**教练〔开口〕**　谁也不许欢呼。']) {
+    assert.doesNotMatch(scene(silentCrowd).directIo.join(''), /群众中文欢呼/u, silentCrowd);
+  }
+  assert.match(scene('人群哗然议论，全场鼓掌欢呼。').directIo.join(''), /群众中文欢呼/u);
 });

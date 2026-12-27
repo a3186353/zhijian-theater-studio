@@ -150,6 +150,8 @@ export function inspectDraft(r, imageDir = null) {
         if (!parsed.scenes.length || parsed.danmakuIntrusionLines.length) break;
         const match = reconcileScriptWithStoryboard(r.script, r.items, r.syncPolicy, parsed);
         metrics.coveragePct = match.coveragePct;
+        metrics.hasScriptDialogues = match.hasScriptDialogues;
+        metrics.coverageSummary = match.coverageSummary;
         metrics.coverageScope = '只计正场台词，默演、触发与动作另看 actionReview';
         metrics.actionReview = match.actionReview;
         warnings.push(...match.actionReview.warnings);

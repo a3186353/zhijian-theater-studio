@@ -1412,7 +1412,9 @@ test('盲审穿透门禁：四端解析一致、截断/空回执/REJECT禁写/�
     '- 核心戏眼答案：第三场反转。',
     '## 二、按观看顺序分场剧本正文',
     '### 【场 1】外围雪坡 · 夜',
-    '**陆凛〔开口〕**　保持队形前进。',
+    '> 戏眼：未加粗戏眼答案须剥离',
+    '**戏眼**：漏写引用符的戏眼答案也须剥离',
+    '**陆凛〔开口〕**　保持队形前进，这场戏眼看就要收网了。',
     '### 【场 2】气密闸口 · 夜',
     '**苏璃〔开口〕**　密码锁已被焊死！',
     '## 三、集末状态',
@@ -1421,6 +1423,9 @@ test('盲审穿透门禁：四端解析一致、截断/空回执/REJECT禁写/�
   const stripped = stripScriptForBlindReview(wrappedScript);
   assert.equal(stripped.includes('内部审校备注'), false);
   assert.equal(stripped.includes('核心戏眼答案'), false);
+  assert.equal(stripped.includes('未加粗戏眼答案'), false);
+  assert.equal(stripped.includes('漏写引用符的戏眼答案'), false);
+  assert.equal(stripped.includes('这场戏眼看就要收网了'), true);
   const scriptFile = path.join(tmpDir, 'EP03_1.0.0.md');
   fs.writeFileSync(scriptFile, wrappedScript, 'utf8');
   const sceneReply = path.join(tmpDir, 'scene_reply.md');

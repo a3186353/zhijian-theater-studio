@@ -175,3 +175,18 @@ test('返修批不得把隔镜当作跳切，取用只按已知帧率换算',()=
   assert.match(audit().errors.join(),/相邻镜复用/);
   assert.equal(audit().metrics.coverage.planned,1);
 });
+
+test('无正场台词场显式标出 0/0，有台词但漏默演时摘要带出邻镜定位', () => {
+  const silentOnly = reconcileScriptWithStoryboard(fight, [setup, answer]);
+  assert.equal(silentOnly.hasScriptDialogues, false);
+  assert.equal(silentOnly.coveragePct, 100);
+  assert.match(silentOnly.coverageSummary, /无正场台词（0\/0）/u);
+
+  const missingBeat = audit(say);
+  assert.equal(missingBeat.hasScriptDialogues, true);
+  assert.match(missingBeat.coverageSummary, /正场台词 1\/1（100%）；剧本 L3（连看 S01） 默演未定位/u);
+
+  const precheck = inspectDraft({ 专项: '导演', script: fight, items: [setup, answer] });
+  assert.equal(precheck.指标.hasScriptDialogues, false);
+  assert.match(precheck.指标.coverageSummary, /无正场台词（0\/0）/u);
+});

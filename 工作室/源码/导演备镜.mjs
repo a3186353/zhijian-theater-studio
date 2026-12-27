@@ -19,13 +19,13 @@ import {
   parseEpisodeNumber,
 } from './连戏与批处理门禁.mjs';
 
-const UI_SIGNBOARD_RE = /片内界面|叙事界面|Diegetic UI|HUD|罗盘|浮卡|悬浮(?:字卡|卡片|卡)|危险感知|危机感知|导航(?:线|箭头|标记)?|目标标记|光幕|全息|面板|鉴别(?:框|面板|字卡|光幕|结果|界面)|识别(?:框|面板|字卡|光幕|结果|界面)|结算|抽奖|提示框|字幕卡/u;
+const UI_SIGNBOARD_RE = /片内界面|叙事界面|Diegetic UI|HUD|罗盘|浮卡|悬浮(?:字卡|卡片|卡)|危险感知|危机感知|导航(?:线|箭头|标记)?|目标标记|光幕|全息|面板|鉴别(?:卡|框|面板|字卡|光幕|结果|界面)|鉴定(?:卡|框|面板|字卡|光幕|结果|界面)|识别(?:卡|框|面板|字卡|光幕|结果|界面)|结算(?:卡|面板)|属性面板|扫描卡|抽奖|提示框|字幕卡/u;
 const FINE_HAND_PROP_RE = /执筷|夹起(?:菜|肉|鱼|饭|冷饭|饺|筷|丸|块|片|粒|豆|花生|果|炭|火炭|余烬)|夹菜|递上名片|递名片|签字|写字|藤扣|鞋带|解扣|(?:塞进|捏碎|按入|翻开|揭开|推过|推回|拨进|按住|压住)[^，。；\n]{0,8}(?:票|卡|纸|信|单|册|账|页|盒|瓶|盖|扣|栓|针|线|匙|钥匙|戒指|玉佩|徽章|芯片|引信|火折|竹签|药丸|果核)/u;
 const RIGID_WEAPON_IMPACT_RE = /(?:刺入|捅入|扎进|扎入|穿透|贯穿|劈断|撞断|崩断|折断|卡死在|卡滞在)[^。！？\n]{0,18}(?:咽喉|胸膛|肩胛|后臀|躯干|树干|岩壁|护盾|骨|甲|肉)|(?:硬木尖|枪尖|刀刃|剑刃)[^。！？\n]{0,12}(?:刺入|折断|崩断|贯穿)|拼刀|多回合搏杀/u;
 const FIGHT_CUE_RE = /伏击|扑杀|飞扑|扑袭|搭弓(?:射箭)?|搭箭(?:上弦)?|弯弓|拉弓|开弓|引弓|满弓|放箭|射箭|松弦|离弦|打斗|搏杀|拼刀|格挡|招架|反击|追击|拦截|扑咬|挥砍|挥拳|出拳|出招|拆招|对打|攻防|缠斗|搏斗|追打|冲撞|围攻|混战|突刺|闪避|反杀|反扑|追杀|追逐|激战|近身交手/u;
 const VFX_CUE_RE = /扫光|光柱|双螺旋|声呐|涟漪|波纹|流光|金幕|星环|法阵|预警微光|微光掠过|能量|星尘|闪电|火光暴涨/u;
 const NEGATED_VFX_RE = new RegExp('(?:没有|并未|未见|未出现|无)(?:任何|出现|使用|明显的?)?(?:' + VFX_CUE_RE.source + ')+', 'gu');
-const CROWD_CHEER_RE = /欢呼|呐喊|相拥|沸腾|齐声|人群|官兵.*喊|群众|鼓掌/u;
+const CROWD_CHEER_RE = /欢呼|呐喊|喝彩|起哄|哗然|鼎沸|沸腾|相拥(?:欢呼|而泣|庆祝)?|齐声|(?:人群|群众|众人|官兵|全场)[^，。；！？\n]{0,10}(?:喊|叫|呼|吼|唱|吵|嚷|议论|骚动|鼓掌)|鼓掌/u;
 const B_TRACK_CUE_RE = /搏杀|智杀|猎杀|绝杀|高潮|对决|生死|爆发|奇观|闪回|断章|决裂|牺牲|反杀|核弹|重击|催泪|泪点|摊牌|情感锚点|诀别|离别|认亲|重逢|团聚|守夜|忍泪|暗涌|试探|博弈|抉择|两难|撕心|哭喊|生离死别|剥离|崩溃|狂欢|泪崩|嘶吼/u;
 const YANYI_SCENE_RE = /(?:嘴角|唇角)(?:不由|忍不住|轻轻|轻微|微微|微|轻)?(?:抽|颤|一僵|绷不住)|(?:眼神|目光|双眼|两眼)(?:瞬间|一下子?|微微|一瞬)?(?:发直|直了|一滞|呆滞)|眉梢(?:一挑|微挑)|挑眉撇嘴|(?<!没有|没在|不曾|并未)(?:憋笑|忍笑|压住笑意)|颜艺|翻白眼|石化|瞳孔地震|下巴脱臼|风火轮|崩颜|老六|破功|夸张.*表情|梦游/u;
 
@@ -91,22 +91,22 @@ function suggestStaging(sc, signalText, onCamSpeakers, hasRigidImpact, opts = {}
   if (hasRigidImpact || FIGHT_CUE_RE.test(signalText)) {
     advice.push('晚进早出，4–6s 只留 1–2 个主动作节拍。生死主峰留在现场，禁插场外解说或无关切镜，长界面等脱险再接。');
     advice.push('按一回合交代距离与支点，拍清谁受阻、怎样变招或借力。接触时看清受力方向，前一招的余势如何带出下一招？');
-    advice.push('防过家家：禁长连招硬赌贴身互殴，拍三拍快切并写实环境反馈（裂皮、犁泥、雪落、震退）出重量。');
+    advice.push('防过家家：先看哪一步让他站不住，环境反馈（裂皮、犁泥、雪落、震退）跟着真实受力走；一口气看清就连，碰不到或看不出后果才沿接触拆。');
   }
   if (hasRigidImpact) {
     advice.push('核对接触前后的形变与位置。需精确锁定两端时评估单拆，明确申报刚体接触建议 3–5s，双锁须首尾实图。');
   }
   // 同场优先核接触点可读性，再看光影、转场。细查最多两册。
   if (hasVfx) {
-    advice.push('特效两给一不挡：加前景遮挡、打亮人物与地面环境回光，严禁光效烟雾遮死接触点（细查 07 核查卡）。');
+    advice.push('特效两给一不挡：用前景参照定距离，有真实照明才给环境回光（私域 UI 不照亮旁人），严禁光效烟雾遮死接触点（细查 07 核查卡）。');
   }
   if (isBTrack) {
-    advice.push('电影感光影与纵深：守唯一物理主光源并敢压暗背景做冷暖对比，叠一层虚焦前景与空气介质，稳机为主、转折刹那再动（细查 01 光影分册）。');
+    advice.push('电影感光影与纵深：先看物理主光从哪来、退路和手能否同时看清，按需叠前景纵深，稳机为主、关系转折再动（细查 01 光影分册）。');
   }
   if (hasSceneTransition) {
     advice.push(hasVfx && isBTrack
-      ? '跨场转场优先接声音或动作，禁跨场硬变形。'
-      : '跨场转场：优先用 J/L-Cut 声桥、动作/形状/光色 Match Cut、前景遮挡擦镜或反差硬切 Smash Cut，禁跨场硬变形（细查 04 转场分册）。');
+      ? '跨场转场先问要不要让观众提前听见，优先接声音或动作，禁跨场硬变形。'
+      : '跨场转场：先问要不要让观众提前听见，按需选 J/L-Cut 声桥、动作匹配或反差硬切，禁跨场硬变形（细查 04 转场分册）。');
   }
   if (!advice.length) advice.push('先让观众看清人物或环境的变化，静默能传意就停留。需要看清新的线索或位置时再动镜。');
   return advice;
@@ -159,14 +159,23 @@ export function parseScriptForDirector(scriptText, syncPolicy = {}) {
       redlines.push('拆短②实体牌匾稳机读字，保留环境参照');
       hardSplitPoints.push('实体牌匾单拆');
     }
-    if (new Set(hudCardHits).size >= 2) {
-      redlines.push('多张带字 UI 分次读清，每次只留一张，别切断主动作');
+    const hudCategories = new Set(hudCardHits.map(hit => {
+      if (/^(?:鉴别|鉴定|识别)/u.test(hit)) return 'identify';
+      if (/^结算/u.test(hit)) return 'settle';
+      if (/^属性/u.test(hit)) return 'attr';
+      if (/^扫描/u.test(hit)) return 'scan';
+      return hit;
+    }));
+    const explicitMultiHud = /(?:又|再|另)(?:出现|弹出|亮起|浮现)(?:一?张)?(?:鉴别|鉴定|识别|结算|属性|扫描)?(?:卡|框|面板)|第二张(?:鉴别|鉴定|识别|结算|属性|扫描)?(?:卡|框|面板)|两张(?:带字\s*UI|面板|鉴定卡|鉴别卡|识别框)/u.test(signalText);
+    if (hudCategories.size >= 2 || explicitMultiHud) {
+      redlines.push('多张带字 UI 分次读清（同卡刷新除外），每次只留一张，别切断主动作');
       hardSplitPoints.push('多张带字 UI 随视线先后出现');
     }
     if (hasUi) {
       const ui = '片内叙事界面（Diegetic UI）以单卡HUD随主角主观视线动态嵌入实景，保留前景与纵深，追踪目标后退净，单屏 ≤4 项、≤6s，不挡五官';
       if (!hasRigidImpact && onCamSpeakers.length <= 1) longShotFit.push(ui + '，接回人物反应');
       else stagingAdvice.push(ui);
+      if (hasFineHand) stagingAdvice.push('同场兼有片内 UI 与精细手部交互，先定先读框还是先看手，别抢同一拍。');
     }
     if (hasFineHand || onCamSpeakers.length >= 3) {
       const reasons = [];
@@ -195,18 +204,26 @@ export function parseScriptForDirector(scriptText, syncPolicy = {}) {
     if (sc.dialogues.some(d => d.category === '画外系统')) directIo.push('系统提示音直出');
     if (sc.dialogues.some(d => d.category === '闭口心声')) directIo.push('主角闭口 OS 直出');
     if (sc.dialogues.some(d => d.category === '画外公告')) directIo.push('世界广播/宏大公告直出');
-    if (CROWD_CHEER_RE.test(bodyOnly)) directIo.push('群众中文欢呼/群戏现场人声直出（需中文台词时写明前景短句）');
+    const hasCrowdVoice = actionText
+      .split(/[\n，,。；！？]/u)
+      .some(cl => CROWD_CHEER_RE.test(cl) && !/(?:不(?:再|许|准|敢|曾)|没(?:有|人)?|无人|停止|收住|屏息|死寂|鸦雀无声)/u.test(cl));
+    if (hasCrowdVoice) directIo.push('群众中文欢呼/群戏现场人声直出（需中文台词时写明前景短句）');
 
     const suggestedTrack = isBTrack ? 'B 轨（高光反差）' : 'A 轨（快爽稳态）';
     const recommendedCards = [];
     if (sc.index === 1) recommendedCards.push('卡51');
-    if (CONTINUITY_HANDOFF_RE.test(signalText)) recommendedCards.push('卡61');
+    const continuitySignal = signalText.replace(/承接〈?上(?:一)?(?:场|集)结果[^〉｜|，,。；;\n]*〉?(?=[｜|，,。；;\s]|$)/gu, '');
+    if (CONTINUITY_HANDOFF_RE.test(continuitySignal)) recommendedCards.push('卡61');
     if (/巨兽|凶兽|怪兽|巨蟒|巨熊|妖兽|兽潮|庞然(?:大物|巨兽)|(?:体长|身高)逾?[两三四五六七八九十\d]+\s*米|(?:千斤|百千克)[^。！？\n]{0,12}(?:兽|熊|蟒|鳄|鹰|狼|怪)/u.test(signalText)) {
       recommendedCards.push('卡41', '卡42');
     }
     if (FIGHT_CUE_RE.test(actionText) || /猎杀|撞断|对决|绝杀|空袭/u.test(actionText)) recommendedCards.push('卡40', '卡43');
     if (/对峙|谈判|试探|摊牌|逼选|博弈/u.test(signalText)) recommendedCards.push('卡13');
-    if (/搜身|卸武|包扎|止血|窄舱|窄岩|贴耳|呼吸拂过|呼吸压迫|眼神拉丝|扣住手?腕/u.test(signalText)) recommendedCards.push('卡50');
+    const intimacyClauses = signalText.split(/[\n，,。；！？]/u).map(s => s.trim()).filter(Boolean);
+    if (intimacyClauses.some(cl => !/(?:没有|没在|没去|没替|未曾|并未|不曾|拒绝)/u.test(cl)
+      && /搜身|卸武|包扎|止血|窄舱|窄岩|贴耳|呼吸拂过|呼吸压迫|眼神拉丝|扣住手?腕/u.test(cl))) {
+      recommendedCards.push('卡50');
+    }
     if (/倒计时|分钟内|时限|截标/u.test(signalText)) recommendedCards.push('卡46');
     if (/饥饿|挨饿|断粮|让粮|让食|空碗|半块干粮/u.test(signalText)) recommendedCards.push('卡32');
     else if (/遗物|旧照|信物|情感锚点|忍泪|相拥而泣/u.test(signalText)) recommendedCards.push('卡48');
@@ -623,11 +640,11 @@ export function 生成导演备镜包(ctx, r = {}) {
     `- **选模** ${describeEffectiveEpisodeRouting(syncPolicy)}`,
     `- **预算参考**　成片 ASL ${aslBand}、单集约 ${recShots[0]}–${recShots[1]} 镜。常态单镜生成 ${singleBand}，仅异声双人正反打、大屏直推、单卡 HUD 可精选打包 ${packBand} 原生多镜（内拍 3–6s）。分开估算生成与取用秒数，按戏调整。`,
     `- **场次与体量**：共 **${parsed.totals.sceneCount}** 场 ｜ 纯有声总计 **${parsed.totals.spokenTotalChars}** 字（正场有声台词 **${parsed.totals.dialogueCount}** 句 / **${parsed.totals.spokenChars}** 字 ＋ 有声公播弹幕 **${parsed.totals.voicedDanmakuCount}** 句 / **${parsed.totals.voicedDanmakuChars}** 字） ｜ 默演标记累计 **${parsed.totals.silentActionSec}s**`,
-    `- **硬时长容量预估**：说话最低净窗 **${parsed.totals.minSpeechSec}s**（按策略常态中值 ${spPol.normalCps} 字/秒）＋ 默演与呼吸余量 ➔ 建议总成片落位 **${parsed.totals.estEpisodeSecRange[0]}–${parsed.totals.estEpisodeSecRange[1]}s**`,
+    `- **硬时长容量预估**：已计对白最低净窗 **${parsed.totals.minSpeechSec}s**（按策略常态中值 ${spPol.normalCps} 字/秒）＋ 已标默演与呼吸余量 ➔ 预估落位 **${parsed.totals.estEpisodeSecRange[0]}–${parsed.totals.estEpisodeSecRange[1]}s**（未标纯动作、等反应及读数按实际取用再核）`,
     `- **本地资产扫描**：工作区 \`${assets.workspaceRel || '未发现 Toonflow 工作区'}\`（图 ${assets.totalImages}［空景 ${assets.bgAssetCount} / 道具怪物 ${assets.propAssetCount} / 关键帧 ${assets.kfAssetCount}］ / 音 ${assets.totalAudios} / UI ${assets.totalUiAssets} / 既有回片 ${assets.reusableVideoCount}）｜文件有疑点或未命中的角色 **${assets.speakerReadiness.filter(s => !s.ready).length}** 位`,
     ...(debutBadges.length > 0 ? [`- **🏷️ 本集新登场首秀人物铭牌（后期 \`char_badge\` 必挂）**：${debutBadges.map(b => `\`${b.name}｜${b.role}\``).join('、')}`] : []),
     ...(yanyiScenes.length > 0 ? [`- **反差表演**　${yanyiScenes.map(sc => `场 ${sc.index}`).join('、')} 让观众看清破功前后的神态，剧本已有的有声弹幕避开表演重音。`] : []),
-    ...(primaryCard ? [`- **外置知识卡按需路由**：推荐 \`--挑卡 ${primaryCard.slice(1)}\`（已调取：${pickedKb.picked.length ? pickedKb.picked.join('、') : '未显式传入'}）`] : []),
+    ...(primaryCard ? [`- **外置知识卡按需路由**：推荐 \`--挑卡 ${primaryCard.slice(1)}\`（已调取：${pickedKb.picked.length ? pickedKb.picked.join('、') : '未显式传入'}）｜按当前最难读的一拍至多取 1 张，场面已清楚或威胁已露面时不硬套首现模板`] : []),
     ...(parsed.totals.breathExceededCount > 0 ? [`- **⚠️ 气口预警**：剧本含 **${parsed.totals.breathExceededCount}** 句超气口长句（画内 >${spPol.onCamMaxChars} 字或画外/OS >${spPol.offCamMaxChars} 字），拆镜时须留气口或拆子拍防爆窗`] : []),
     ...(parsed.danmakuIntrusionLines.length > 0 ? [`- **⚠️ 弹幕格式纠偏**：检测到 **${parsed.danmakuIntrusionLines.length}** 句公播弹幕角色误写进正场对白（已自动隔离至第四节弹幕清单，请挪回剧本 \`> **后期公播弹幕层**\` 块）`] : []),
     ...(prevState ? [`- **${prevScript ? (proof.版本 ? '上集锁稿暂接' : '上集剧本暂接，锁稿待核') : '上集 STATE 结余'}（${prevStateLabel}｜来源：\`${prevStateSource}\`）**：${prevState}`] : []),
@@ -643,8 +660,14 @@ export function 生成导演备镜包(ctx, r = {}) {
 
   for (const sc of parsed.scenes) {
     const regularPlan = useContentRouting ? sc.longShotFit.join('、') : '按戏选切点，按指定通道核时长';
+    const hasUiOverlap = sc.redlines.length > 0
+      && sc.directIo.includes('片内 UI 嵌入实景直出')
+      && !sc.redlines.some(r => r.includes('UI'));
+    const splitPlan = sc.redlines.length
+      ? `${sc.redlines.join('；')}${hasUiOverlap ? '｜同场含片内 UI：先定读框与手部/对话先后' : ''}`
+      : regularPlan;
     lines.push(
-      `| 场 ${sc.index} | ${sc.suggestedTrack} | ${sc.dialogues.length}句 / ${sc.spokenChars}字 / ${sc.minSpeechSec}s | ${sc.silentActionSec}s | ${sc.estRangeSec[0]}–${sc.estRangeSec[1]}s | ${sc.directIo.length ? sc.directIo.join('；') : '常规同期声'} | ${sc.redlines.length ? sc.redlines.join('；') : regularPlan} |`,
+      `| 场 ${sc.index} | ${sc.suggestedTrack} | ${sc.dialogues.length}句 / ${sc.spokenChars}字 / ${sc.minSpeechSec}s | ${sc.silentActionSec}s | ${sc.estRangeSec[0]}–${sc.estRangeSec[1]}s | ${sc.directIo.length ? sc.directIo.join('；') : '常规同期声'} | ${splitPlan} |`,
     );
   }
 

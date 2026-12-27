@@ -24,7 +24,7 @@ function normalizeReadings(text,pattern) {
   const toArabic = word => parseZhOrArabicInt(word) ?? word;
   return text.normalize('NFKC').replace(/[*\x60]/gu, '')
     .replace(/\[动作默演[^\]]*\]|(?:[A-Z]+[-_])?\d+\.\d+\.\d+|\bL\d+(?:[–—-]L?\d+)?/giu, '')
-    .replace(pattern.zh, (w,i,raw)=> w==='一' && /^(?:把|个|发|只|次|支)/u.test(raw.slice(i+1)) && !/库存|剩|余|仅|最后|还/u.test(raw.slice(Math.max(0,i-3),i)) ? w : toArabic(w))
+    .replace(pattern.zh, (w,_digits,i,raw)=> w==='一' && /^(?:把|个|发|只|次|支)/u.test(raw.slice(i+1)) && !/库存|剩|余|仅|最后|还/u.test(raw.slice(Math.max(0,i-3),i)) ? w : toArabic(w))
     .replace(/(?<=余额|负债|奖励|库存|合计|结余)([零〇一二两三四五六七八九十百千]+)(?=[万亿，,。；;！!？?\s]|$)/gu, toArabic);
 }
 

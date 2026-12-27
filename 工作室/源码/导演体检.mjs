@@ -335,6 +335,8 @@ function checkDeclaredSequence(items, warnings, syncPolicy, adjacent) {
 }
 
 function checkHudWindows(hud, seg, errors, warnings) {
+  const timedCards = [];
+  let hasSingleCardOverLimit = false;
   for (const [i, card] of (Array.isArray(hud) ? hud : [hud]).entries()) {
     // OpenFilm 的公播壳层可跨镜，不是单屏信息卡。
     if (!card || ['live_hud', 'loc_badge', 'char_badge', 'sys_bar'].includes(card.type)) continue;
@@ -347,17 +349,37 @@ function checkHudWindows(hud, seg, errors, warnings) {
       errors.push('[单屏HUD冲突] ' + label + '两份字段列表项数不一致');
     if (Number.isFinite(time) && Number.isFinite(end) && Math.abs(end-start-time)>0.001)
       errors.push('[单屏HUD冲突] ' + label + '起止与持续时间不一致');
+    let validCount = 0;
     if (Array.isArray(fields)) {
       const count = fields.filter(f => typeof f === 'string' ? f.trim()
         : Number.isFinite(f) || (f && typeof f === 'object' && !Array.isArray(f) && Object.keys(f).length)).length;
-      if (count > 4) errors.push('[单屏HUD超项P0] ' + label + '有' + count + '项，单屏上限4项');
+      validCount = count;
+      if (count > 4) {
+        hasSingleCardOverLimit = true;
+        errors.push('[单屏HUD超项P0] ' + label + '有' + count + '项，单屏上限4项');
+      }
       if (count !== fields.length) warnings.push('[单屏HUD字段待核] ' + label + '含空项或无效项');
+    } else if (fields !== undefined && fields !== null) {
+      warnings.push('[单屏HUD字段待核] ' + label + '字段列表须为数组');
     }
     if (card.start === undefined && card.in === undefined && end === undefined) continue;
     if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start) {
       warnings.push('[单屏HUD时窗待核] ' + label + '起止秒无效');
-    } else if (end - start > 6 + 1e-9) {
-      errors.push('[单屏HUD超时P0] ' + label + '显示' + Number((end - start).toFixed(9)) + '秒，上限6秒');
+    } else {
+      if (end - start > 6 + 1e-9) {
+        errors.push('[单屏HUD超时P0] ' + label + '显示' + Number((end - start).toFixed(9)) + '秒，上限6秒');
+      }
+      if (validCount > 0 && validCount <= 4) timedCards.push({ start, end, count: validCount });
+    }
+  }
+  if (!hasSingleCardOverLimit && timedCards.length > 1) {
+    let maxOverlap = 0;
+    for (const { start: t } of timedCards) {
+      const sum = timedCards.reduce((acc, c) => (c.start <= t && t < c.end - 1e-9 ? acc + c.count : acc), 0);
+      if (sum > maxOverlap) maxOverlap = sum;
+    }
+    if (maxOverlap > 4) {
+      errors.push('[单屏HUD超项P0] ' + seg + ' 多张HUD同屏重叠达' + maxOverlap + '项，单屏上限4项');
     }
   }
 }
@@ -1021,7 +1043,7 @@ export function auditSequenceDirecting(shotReports, items, { retainedShotSet = n
   // 4. 首镜 0–3s 慢热黑屏淡入预警 & 跨镜微表演套话高频复读检测
   const firstPromptBody = 剥离参考职责头(stripDialogueQuotes(activeItems[0]?.prompt || ''));
   if (/黑屏渐显|从黑屏(?:缓缓)?淡入|缓慢淡入|画面(?:慢慢|渐渐)亮起/u.test(firstPromptBody.slice(0, 120))) {
-    warnings.push(`[首镜0–3s慢热起幅预警] ${active[0].seg} 开篇采用黑屏渐显/缓慢淡入，易损失前 3 秒留存 → 建议首帧直落危险、反常物证或事中动作`);
+    warnings.push(`[首镜0–3s慢热起幅预警] ${active[0].seg} 开篇采用黑屏渐显/缓慢淡入，前五秒不易看清人物处境 → 建议首帧直落危险、反常物证或正在做的事`);
   }
   const SEQ_CLICHE_PATTERNS = [
     ['下睑水膜', /下睑[^，。；\n]{0,6}水膜/u],
@@ -1039,7 +1061,7 @@ export function auditSequenceDirecting(shotReports, items, { retainedShotSet = n
       if (re.test(body)) hitSegs.push(active[idx].seg);
     }
     if (hitSegs.length >= 3) {
-      warnings.push(`[微表演套话复读预警] 本批共有 ${hitSegs.length} 条镜头重复「${label}」（${hitSegs.join('、')}）→ 核对每次反应由什么触发，关系变化清楚可保留，重复填充可改为停顿或删去`);
+      warnings.push(`[微表演套话复读预警] 本批共有 ${hitSegs.length} 条镜头重复「${label}」（${hitSegs.join('、')}）→ 每次由谁触发、后果有何不同？若关系递进清楚可保留，重复填词可改为停顿或删去`);
     }
   }
 
@@ -1970,21 +1992,36 @@ export function reconcileScriptWithStoryboard(scriptText, items, syncPolicy = {}
   }
 
   const total = allDialogues.length;
+  const hasScriptDialogues = total > 0;
   const coveragePct = total > 0 ? Number(((matched.length / total) * 100).toFixed(1)) : 100;
+  const actionReview = reviewScriptBeats(parsed, items, (i, scene) =>
+    isShotSceneCompatible(shotIndex[i].explicitScene, { sceneIndex: scene.index, sceneCode: scene.sceneCode, sceneNum: scene.sceneNum }), matched);
+  const contactByLine = new Map((actionReview.contacts || []).map(c => [c.line, c]));
+  const unlocatedDesc = (actionReview.unlocatedLines || []).map(lineNo => {
+    const c = contactByLine.get(lineNo);
+    return c?.seg ? `L${lineNo}（连看 ${c.seg}）` : `L${lineNo}`;
+  });
+  const unlocatedTail = unlocatedDesc.length
+    ? `；剧本 ${unlocatedDesc.join('、')} 默演未定位，无片先核文字安排`
+    : '';
+  const coverageSummary = total > 0
+    ? `正场台词 ${matched.length}/${total}（${coveragePct}%）${unlocatedTail}`
+    : `无正场台词（0/0），核受力与动作先后${unlocatedTail}`;
   return {
     scriptTitle: parsed.title,
     baseSha256: parsed.baseSha256,
     totalScriptDialogues: total,
+    hasScriptDialogues,
     spokenChars: parsed.totals.spokenChars,
     voicedDanmakuCount: parsed.totals.voicedDanmakuCount,
     voicedDanmakuChars: parsed.totals.voicedDanmakuChars,
     matchedCount: matched.length,
     missingCount: missing.length,
     coveragePct,
+    coverageSummary,
     coverageScope:'只计正场台词，默演与动作另核',
     missingDialogues: missing,
-    actionReview: reviewScriptBeats(parsed, items, (i, scene) =>
-      isShotSceneCompatible(shotIndex[i].explicitScene, { sceneIndex: scene.index, sceneCode: scene.sceneCode, sceneNum: scene.sceneNum }), matched),
+    actionReview,
     bodyOnlyHints,
     speakerMismatchHints,
     ...auditVoiceBindings(items, shotIndex, aliasMapBySpeaker),
@@ -2568,7 +2605,14 @@ function formatDirectorAuditMarkdown(report) {
   }
   if (report.剧本对账) {
     const sr = report.剧本对账;
-    lines.push(`## 剧本 ⇄ 分镜台词对账（覆盖率 ${sr.coveragePct}%｜${sr.matchedCount}/${sr.totalScriptDialogues}）`, '');
+    if (sr.totalScriptDialogues === 0) {
+      lines.push('## 剧本 ⇄ 分镜对账（无正场台词｜按默演与受力核对）', '', `- **对账摘要**：${sr.coverageSummary}`, '');
+    } else {
+      lines.push(`## 剧本 ⇄ 分镜台词对账（覆盖率 ${sr.coveragePct}%｜${sr.matchedCount}/${sr.totalScriptDialogues}）`, '');
+      if (sr.actionReview?.unlocatedLines?.length > 0 && sr.coverageSummary) {
+        lines.push(`- **对账摘要**：${sr.coverageSummary}`, '');
+      }
+    }
     const review = sr.actionReview;
     if (review?.silentLines.length || review?.markedLines.length) {
       const refs = lines => lines.map(n => 'L' + n).join('、') || '无';
@@ -2576,6 +2620,7 @@ function formatDirectorAuditMarkdown(report) {
         '- 剧本默演共 ' + review.silentLines.length + ' 行。分镜标注明确且找到画面词的正文行 ' + refs(review.markedLines),
         '- 仅发现相似画面词的默演行 ' + refs(review.candidateLines),
         '- 暂未定位的默演行 ' + refs(review.unlocatedLines),
+        ...(review.contacts?.length ? ['- 需连看的接点线索：' + review.contacts.map(c => `剧本 L${c.line} → ${c.seg}（${c.why}）`).join('；')] : []),
         '同义改写、跨镜接续和有意省略由导演核实。词序相符不能证明表演已完成。', '');
     }
     if (sr.missingDialogues.length) {

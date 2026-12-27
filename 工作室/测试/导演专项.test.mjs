@@ -307,6 +307,13 @@ test('导演：单屏 HUD 逐卡核 4/5 项与 6/6.01 秒，聚合报告定位�
   assert.match(failures[1], /S01.*第2.*6\.01秒/u);
   const raw = item('单卡', [], { rawData: { hud: { ...extra, end: 7.11 } } });
   assert.equal(analyzeShotDirectingRisks(raw).errors.filter(s => /单屏HUD/u.test(s)).length, 2);
+  const overlap = analyzeShotDirectingRisks(shot([
+    { fields: ['甲', '乙', '丙'], start: 0, end: 4 },
+    { fields: ['丁', '戊', '己'], start: 1, end: 3 },
+  ]));
+  assert.match(overlap.errors.join('\n'), /单屏HUD超项P0.*重叠达6项/u);
+  const nonArrayFields = analyzeShotDirectingRisks(shot({ fields: '甲,乙,丙', start: 0, end: 3 }));
+  assert.match(nonArrayFields.warnings.join('\n'), /单屏HUD字段待核.*数组/u);
 });
 
 test('导演：单屏 HUD 不从镜长、弹幕条数、公共叠层和无效时窗推算超限', () => {

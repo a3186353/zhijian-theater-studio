@@ -1364,6 +1364,22 @@ export function 提取上集剧本末态(ctxDir, prevScriptRel, expectedEpisode 
   };
 }
 
+export function recommendScreenwriterCard(combinedText, { minCh = null, currentEp = null } = {}) {
+  const text = String(combinedText || '');
+  if (minCh === 1 || currentEp === 1 || /开局|第\s*1\s*章|开篇变局|降临倒计时/u.test(text)) {
+    return { id: '51', name: '开篇 0–5 秒物理变局钩子五式', cue: '首章/开局变局' };
+  }
+  const rules = [
+    ['32', '克制写饥饿与亲情（藏饿让粮）', /(?:饥饿|挨饿|断粮|分食|让粮|让食)|(?:亲人|家人|妹妹|弟弟|父母|父亲|母亲)[^。！？\n]{0,16}(?:半碗|一碗|碗|粮|食|饿|推给|留给|让给)/u, '饥饿/让粮'],
+    ['03', '桌下炸弹（戏剧反讽与多方信息差）', /直播|演播|指挥|暗算|潜伏|对峙|隐瞒|不知情|隔墙/u, '多方信息差'],
+    ['43', '三拍攻防拆招（先吃亏→找破绽→借力逆转）', /巨兽|凶兽|怪兽|猎杀|反杀|扑杀|獠牙|搏杀|拼刀|格挡|拆招/u, '搏杀/拆招'],
+    ['02', '集尾高信息差反转与新危机悬念', /陷阱|悬念|反转|尾钩|脚步逼近|黑影逼近|新危机/u, '反转/新危机'],
+    ['51', '开篇 0–5 秒物理变局钩子五式', /降临|危机|逼近|倒计时/u, '物理变局'],
+  ];
+  const hit = rules.find(([, , re]) => re.test(text));
+  return hit ? { id: hit[0], name: hit[1], cue: hit[3] } : null;
+}
+
 export function 生成备稿包(ctx, r) {
   const chapters = 解析目标章列表(r.章);
   const minCh = chapters[0];
@@ -1639,17 +1655,9 @@ export function 生成备稿包(ctx, r) {
   }
 
   // 自动编剧知识卡推荐（与 00_index.md 精确对齐，全题材中性词，按本章文本信号自动荐卡）
-  const autoCardRules = [
-    ['51', '开篇 0–5 秒物理变局钩子五式', /开局|第\s*1\s*章|降临|危机|逼近|倒计时/u],
-    ['02', '集尾高信息差反转与新危机悬念', /夜|洞|陷阱|悬念|下一|脚步|逼近/u],
-    ['03', '桌下炸弹（戏剧反讽与多方信息差）', /直播|演播|观众|众人|指挥|暗算|潜伏|对峙/u],
-    ['32', '克制写饥饿与亲情（藏饿让粮）', /亲人|家人|妹妹|弟弟|父母|饥饿|断粮|分食/u],
-    ['43', '三拍攻防拆招（先吃亏→找破绽→借力逆转）', /巨兽|凶兽|猎杀|反杀|扑|獠牙|搏杀|刀|矛/u],
-  ];
-  const primaryCard = autoCardRules.find(([, , re]) => re.test(combinedText));
+  const primaryCard = recommendScreenwriterCard(combinedText, { minCh, currentEp });
   if (primaryCard) {
-    const [id, name] = primaryCard;
-    parts.push(`- **按需推荐编剧卡**：\`--挑卡 ${id}\`（${name}）`, '');
+    parts.push(`- **按需推荐编剧卡**：\`--挑卡 ${primaryCard.id}\`（${primaryCard.name}｜候选线索，场面已清楚就跳过）`, '');
   }
 
   const pickedKb = 提取按需知识卡(ctx.dir, r.挑卡, outDirAbs);

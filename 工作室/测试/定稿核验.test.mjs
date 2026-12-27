@@ -181,3 +181,27 @@ test('定稿核取材行、补桥与跨集去向，注释不掩盖越界，普�
     [full.replace('L1–L50','待商定'),/可核的全书行号/u]
   ])assert.match(marked(undefined,source).错误.join(),pattern);
 });
+
+test('原著对照表兼容 S3/L3 拍板词，并与改编清单双向防漏防降级', () => {
+  const s3Table = sample.replace('S2 剪', 'S3删').replace('L1因果修补', 'L3重构');
+  const s3Draft = marked(undefined, s3Table, false);
+  assert.doesNotMatch(s3Draft.警告.join(), /处理方式需核对/u);
+  assert.match(s3Draft.警告.join(), /S3拍板.*改编清单/u);
+  assert.match(s3Draft.警告.join(), /L3拍板.*改编清单/u);
+
+  const s3FinalMissing = marked(undefined, s3Table, true);
+  assert.match(s3FinalMissing.错误.join(), /S3拍板.*改编清单/u);
+  assert.match(s3FinalMissing.错误.join(), /L3拍板.*改编清单/u);
+
+  const s3FinalOk = marked([
+    { 分级: 'S3', 行号: 'L6–L9', 方案: ['留人', '留事'], 确认记录: '主创回执 201' },
+    { 分级: 'L3', 行号: 'L10', 方案: ['保规则', '改前提'], 确认记录: '主创回执 202', 复核依据: { 总纲: '第三节' } },
+  ], s3Table, true);
+  assert.deepEqual(s3FinalOk.错误, []);
+
+  // 防止同一区间把 S3 偷写成 S1删
+  const downgraded = marked([
+    { 分级: 'S3', 行号: 'L1–L5', 方案: ['留人', '留事'], 确认记录: '主创回执 203' },
+  ], sample, true);
+  assert.match(downgraded.错误.join(), /不可降级标为 S1删/u);
+});

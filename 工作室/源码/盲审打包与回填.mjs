@@ -203,7 +203,7 @@ const NON_SPOKEN_QUOTE_PREFIX_RE =
   /(?:显示|悬浮|呈现|写着|字样|牌匾|顶栏|标题|红点|卡片|光幕|面板|标牌|字幕|标识|徽章|授匾|授牌|挂牌|原厂|印着|刻着|标出|亮起|浮现|打出|写有|文字|状态条|进度条|名称|编号|词条|轻响|爆响|闷响|咬木|吹气|轻叩|挂断|来电|嘶响|脆响|摩擦|咔嚓|啪嗒|闭口|默念|心声|OS|内心|无台词|无对白|不出声|静默)[^。！？!\n]{0,14}$/iu;
 
 const NON_SPOKEN_QUOTE_SUFFIX_RE =
-  /^[^。！？!\n“"「『]{0,16}(?:六角框|字样|大字|按钮|牌匾|图标|光框|面板|标签|字条|功能栏|提示框|徽章|彩框|红点|双条|四字|两字|三字|标牌|光幕|全息面板|字卡|状态栏|鉴别卡|鉴定卡|印章|框|声(?:响|轻响|爆响|闷响|脆响)?\b)/u;
+  /^[^。！？!\n“"「『‘]{0,16}(?:六角框|字样|大字|按钮|牌匾|图标|光框|面板|标签|字条|功能栏|提示框|徽章|彩框|红点|双条|四字|两字|三字|标牌|光幕|全息面板|字卡|状态栏|鉴别卡|鉴定卡|印章|框|声(?:响|轻响|爆响|闷响|脆响)?\b)/u;
 
 const ONOMATOPOEIA_ONLY_RE =
   /^(?:嘀|啪|轰|咔嚓|嗤|咚|嗒|呼|嗷哼|沙沙|咕噜|当啷|滋|嗡|砰|哗啦|噼啪|嘶|哼|咔|嘭|哒|嗖|唰|咚咚|呼呼|噗通|哐当|咔哒|哐|叮咚|叮当|咯吱|嘎吱|咯噔|砰砰|唰唰)+$/u;
@@ -309,7 +309,7 @@ export function extractObjectiveScriptLocks(scriptText, sanitizationPairs = [], 
   return picked;
 }
 
-const SCENE_META_RE = /^>\s*\*\*(戏眼|项目专属戏剧锚点|本场戏眼|戏剧锚点|必拍因果(?:链)?)/u;
+const SCENE_META_RE = /^(?:>\s*\*\*|>\s*(?=(?:戏眼|项目专属戏剧锚点|本场戏眼|戏剧锚点|必拍因果(?:链)?)[^*〔\[（(\n]{0,16}\s*[：:|｜])|\*\*(?=(?:戏眼|项目专属戏剧锚点|本场戏眼|戏剧锚点|必拍因果(?:链)?)[^*〔\[（(\n]{0,16}\*\*\s*[：:|｜]))(戏眼|项目专属戏剧锚点|本场戏眼|戏剧锚点|必拍因果(?:链)?)/u;
 
 /**
  * 剥离本地底稿中的版本号/审校背书、顶部说明、场头元信息、对照表及挑卡复盘，生成纯净盲审稿副本（绝不修改磁盘底稿）。
@@ -2016,9 +2016,9 @@ export function analyzePromptSpeechRate(promptText, durationSec) {
   const performanceQuotes = [];
   const windowAgg = new Map(); // rangeKey -> { range, start, end, windowSec, chars, quotes[] }
 
-  for (const qm of scanArea.matchAll(/“([^”]+)”|"([^"]+)"|「([^」]+)」|『([^』]+)』/gu)) {
+  for (const qm of scanArea.matchAll(/“([^”]+)”|"([^"]+)"|「([^」]+)」|『([^』]+)』|‘([^’\n]+)’/gu)) {
     const fullQuote = qm[0];
-    const inner = (qm[1] ?? qm[2] ?? qm[3] ?? qm[4] ?? '').trim();
+    const inner = (qm[1] ?? qm[2] ?? qm[3] ?? qm[4] ?? qm[5] ?? '').trim();
     if (!inner) continue;
     const pureLen = countPureSpokenChars(inner);
     if (pureLen === 0) continue;
@@ -2026,6 +2026,7 @@ export function analyzePromptSpeechRate(promptText, durationSec) {
     const lineStart = scanArea.lastIndexOf('\n', qm.index) + 1;
     const fullLinePrefix = scanArea.slice(lineStart, qm.index);
     const sentencePrefix = fullLinePrefix.split(/[。；;！!？?]/u).at(-1) || '';
+    if (qm[5] && !/(?:开口|心声|默念|说|喊|问|答|道|播报|画外音|\bOS)[\]】〕：:\s]*$/iu.test(sentencePrefix)) continue;
     const prefix = scanArea.slice(Math.max(lineStart, qm.index - 40), qm.index);
     const localClausePrefix = prefix.split(/[，,。；;！!？?]/u).at(-1) || '';
     const suffix = scanArea.slice(qm.index + fullQuote.length, qm.index + fullQuote.length + 20);
@@ -2100,6 +2101,7 @@ export function analyzePromptSpeechRate(promptText, durationSec) {
       scanArea.lastIndexOf('”', qm.index - 1),
       scanArea.lastIndexOf('」', qm.index - 1),
       scanArea.lastIndexOf('』', qm.index - 1),
+      scanArea.lastIndexOf('’', qm.index - 1),
       scanArea.lastIndexOf('"', qm.index - 1),
     );
     const tailPrefix = scanArea.slice(Math.max(lineStart, qm.index - 56, lastQuoteClose + 1), qm.index);

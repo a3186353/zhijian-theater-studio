@@ -1242,3 +1242,14 @@ test('只算发声，重音和落字不重复计字，连续呼喊仍逐次计�
   assert.equal(calls.totalSpokenChars,2);
   assert.deepEqual(calls.performanceQuotes,[]);
 });
+
+test('单引号发声台词在对账和语速计字器里口径一致，牌匾与无标签默念仍计 0 字', () => {
+  const sqScript = '## 场 1｜渡口\n**周衡〔开口〕**　我验的。';
+  const sqPrompt = '0–3s 周衡低声问‘我验的。’';
+  const rec = reconcileScriptWithStoryboard(sqScript, [{ seg: 'S01', duration: 3, prompt: sqPrompt }]);
+  assert.equal(rec.matchedCount, 1);
+  assert.equal(analyzePromptSpeechRate(sqPrompt, 3).totalSpokenChars, 3);
+  assert.equal(analyzePromptSpeechRate('0–3s 周衡 [画内开口]‘我验的。’', 3).totalSpokenChars, 3);
+  assert.equal(analyzePromptSpeechRate('0–3s 牌匾写着‘渡口’。', 3).totalSpokenChars, 0);
+  assert.equal(analyzePromptSpeechRate('0–3s 陆凛默念‘别出声’。', 3).totalSpokenChars, 0);
+});

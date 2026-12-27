@@ -161,9 +161,11 @@ function auditSceneHeads(scenes, warnings) {
   }
 }
 
-const SOURCE_ACTIONS = ['保留', 'S1删', 'S2剪', 'L1因果修补', 'L2因果修补', 'L1–L2因果修补'];
+const SOURCE_ACTIONS = ['保留', 'S1删', 'S2剪', 'L1因果修补', 'L2因果修补', 'L1–L2因果修补', 'S3拍板', 'L3拍板'];
 const normalizeAction = action => action.replace(/\s/gu, '').replace(/[-—~～至]/gu, '–')
-  .toUpperCase().replace(/^L1–2/u, 'L1–L2').replace(/^S2压缩转场$/u,'S2剪').replace(/^L1逻辑微补$/u,'L1因果修补');
+  .toUpperCase().replace(/^L1–2/u, 'L1–L2').replace(/^S2压缩转场$/u,'S2剪').replace(/^L1逻辑微补$/u,'L1因果修补')
+  .replace(/^S3(?:删|删除|剪|挪|挪位|跨集挪位|拆合|拍板)?$/u, 'S3拍板')
+  .replace(/^L3(?:改|重构|因果重构|设定重构|核心设定|拍板)?$/u, 'L3拍板');
 const validSourceAction = action => SOURCE_ACTIONS.includes(normalizeAction(action));
 const sourceSpan = /^L([1-9]\d*)\s*(?:[-—–~～至]\s*L?([1-9]\d*))?$/iu;
 function rangeKey(m) {
@@ -201,6 +203,14 @@ function auditAdaptations(entries, rows, final, errors, warnings, sourceRange) {
         if (!expected[分级].includes(normalizeAction(row.action))) missing.push('与对照表 L'+row.line+' 处理不符');
         if (!filled(row.reason)) missing.push('缺理由');
         if (!filled(row.point)) missing.push('缺原著要点');
+      }
+    }
+    if ((分级 === 'S3' || 分级 === 'L3') && rows.has(key)) {
+      for (const row of rows.get(key)) {
+        const rowAct = normalizeAction(row.action);
+        if (rowAct !== '保留' && rowAct !== (分级 + '拍板')) {
+          missing.push('与对照表 L' + row.line + ' 处理不符（' + 分级 + ' 不可降级标为 ' + row.action.trim() + '）');
+        }
       }
     }
     if (单段快剪秒 !== undefined &&
@@ -424,7 +434,18 @@ export function auditScreenplayQuality(scriptText, { syncPolicy = {}, targetSec 
     for(const [key,group] of rows) {
       if(group.length>1) (final?errors:warnings).push('[原著对照] 同一行段重复，合并取舍 '+key);
       for(const row of group) {
-        if (!row.bridge || normalizeAction(row.action)==='保留') continue;
+        const normAct = normalizeAction(row.action);
+        if (normAct === 'S3拍板' || normAct === 'L3拍板') {
+          const reqGrade = normAct.slice(0, 2);
+          const matchedEntry = Array.isArray(adaptations) && adaptations.find(x =>
+            typeof x?.行号 === 'string' && rangeKey(plainField(x.行号).match(sourceSpan)) === key && x.分级 === reqGrade);
+          if (!matchedEntry) {
+            (final ? errors : warnings).push('[原著对照] L' + row.line + ' 标注 ' + normAct + '，'
+              + (final ? '正式定稿须在改编清单提供同区间 ' : '定稿前须在改编清单补齐同区间 ')
+              + reqGrade + ' 的两套方案与主创确认记录');
+          }
+        }
+        if (!row.bridge || normAct==='保留') continue;
         const cue=row.bridge.normalize('NFKC');
         const place='[原著对照] L'+row.line+' ';
         const refs=[...cue.matchAll(/(?:场\s*0*(\d+[A-Za-z]?)|第\s*0*(\d+)\s*场)/gu)];
@@ -624,7 +645,7 @@ export function auditScreenplayQuality(scriptText, { syncPolicy = {}, targetSec 
     const dlgSlops = collectUniqueMatches(d.spoken, DIALOGUE_AI_SLOP_RE);
     if (dlgSlops.length > 0) {
       slopHitCount += dlgSlops.length;
-      warnings.push(`[AI书面翻译腔] L${d.lineNo} ${d.speaker}台词含书面套话「${dlgSlops.join('、')}」→ 建议按角色口癖改为自然口语`);
+      warnings.push(`[AI书面翻译腔] L${d.lineNo} ${d.speaker}台词含书面套话「${dlgSlops.join('、')}」→ 这话说给谁、听完对方会做什么？若是角色故意念公文可保留并看听者损失，否则按口癖改为自然口语`);
     }
     if (d.category==='画外系统') {
       const nannyHits = collectUniqueMatches(d.spoken, SYSTEM_NANNY_RE);
@@ -688,7 +709,7 @@ export function auditScreenplayQuality(scriptText, { syncPolicy = {}, targetSec 
         const psychHits = collectUniqueMatches(cur.text, ACTION_PSYCH_SLOP_RE);
         if (psychHits.length > 0) {
           slopHitCount += psychHits.length;
-          warnings.push(`[不可拍心理套话] L${cur.lineNo}（场 ${sc.index}）含网文套话「${psychHits.join('、')}」→ 改写为具体视线落点与物理动作`);
+          warnings.push(`[不可拍心理套话] L${cur.lineNo}（场 ${sc.index}）含网文套话「${psychHits.join('、')}」→ 哪件正在做的事会因此发生变化？先写具体视线落点与手上动作，必要时保留一句真心话`);
         }
       } else if (cur.kind === 'dialogue') {
         const sp = cur.dlg.speaker;
@@ -806,7 +827,7 @@ export function auditScreenplayQuality(scriptText, { syncPolicy = {}, targetSec 
   for (const [label, re] of MICRO_ACT_CLICHE_PATTERNS) {
     const count = [...fullActionCorpus.matchAll(re)].length;
     if (count >= 4) {
-      warnings.push(`[微动作套话复读] 全集重复「${label}」达 ${count} 次 → 建议查《02_微表演信号与声气词典》按角色换差异化生理细节`);
+      warnings.push(`[微动作套话复读] 全集重复「${label}」达 ${count} 次 → 每次由谁触发、后果有何不同？若关系步步紧逼可保留，纯填词重复请撤去或换真实停手动作`);
     }
   }
 

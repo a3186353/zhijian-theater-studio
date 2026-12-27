@@ -50,4 +50,5 @@ test('世界规则占位只对本集明确依赖项阻断，换题材核实中�
   const units={readingUnits:['锭','(.+)']};
   assert.deepEqual(readingChanges(old,parse('20支箭，3包药，2把钥匙，3锭银。'),units).数值变化,[]);
   assert.deepEqual(readingChanges(old,parse('单箭，药包和钥匙都没了。'),units).旧稿独有数字,['20支','3包','2把','3锭']);
+  assert.deepEqual(readingChanges(parse('伸出一只手，握住一把刀，只剩一支木桨。'),parse('伸出一只手，握住一把刀，只剩1支木桨。'),units).数值变化,[]);
 });
