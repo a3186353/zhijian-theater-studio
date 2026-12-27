@@ -14,8 +14,11 @@ const complex = (a=arc(),s=space) => audit({markdown:[basic,a,s].join('\n\n'),co
 
 test('真实模板须填焦点，普通场保留示例、空表与空行不误报', () => {
   assert.match(audit({markdown:template}).errors.join(), /焦点/u);
-  const markdown=template.replace(/^\| \x60S01\x60 .*$/mu,'$&\n| S01 | 场 1 · A | 主角跟拍 | 全景 | 建立 | 小汐 | 由停到走 | 抬手动作匹配 | 承接上场决定 | 画内开口 | HappyWan 5s |\n| | | | | | | | | | | |');
-  assert.deepEqual(audit({markdown}),{errors:[],warnings:[],metrics:{shots:1,phases:0,peaks:0,spaces:0,rhythm:{establish:1,advance:0,reaction:0,detail:0,maxNonEstablishRun:0}}});
+  const markdown=template.replace(/^\| \x60S01\x60 .*$/mu,'$&\n| S01 | 小汐 | 由停到走 | 抬手动作匹配 |');
+  assert.deepEqual(audit({markdown}),{errors:[],warnings:[],metrics:{shots:1,phases:0,peaks:0,spaces:0}});
+  const expanded=markdown.replace('| <同上镜号> | <方位、声画、知情或状态易错处> | <谁在哪一侧，听到什么才动，物品如何交接，何时读完> |','| S01 | 换侧 | 从门左绕到右 |');
+  assert.deepEqual(audit({markdown:expanded,complex:true}).errors,[]);
+  assert.match(audit({markdown:expanded.replace('S01 | 换侧','S99 | 换侧')}).errors.join(),/展开镜号/);
 });
 
 test('整单按同集段号核对增减与倒序，不以台词匹配推定动作还在', () => {
@@ -155,6 +158,6 @@ test('快切三列核对视角/景别/功能，空间提醒看实际换位，长
   assert.match(rBad.warnings.join('\n'), /镜头功能未识别/u);
 
   // 4) 含「因果接点（为何发生）」列时，留空给温和提醒
-  const missingCausal = template.replace(/^\| \x60S01\x60 .*$/mu, '$&\n| S01 | 场 1 · A | 主角跟拍 | 全景 | 建立 | 小汐 | 由停到走 | 抬手动作匹配 | | 画内开口 | HappyWan 5s |');
+  const missingCausal = head.replace('机位·声源·参考取舍','因果接点（为何发生）') + '\n| S01 | 场 1 · A | 主角跟拍 | 全景 | 建立 | 小汐 | 由停到走 | 抬手动作匹配 | |';
   assert.match(audit({ markdown: missingCausal }).warnings.join('\n'), /因果接点未填/u);
 });

@@ -18,6 +18,20 @@ const sheet = (ids, scope = '整单') => [
 ].join('\n');
 const audit = (text, options) => auditKeyframeImageGenNodes({ text, directorMarkdown, ...options });
 
+test('短表的必见变化与按需展开共用实挂，交下一镜提到的旧图不算任务', () => {
+  const board = [
+    '# 第 9 集',
+    '| 镜号 | 观众看谁 | 必须看见什么变化 | 交给下一镜 |','|---|---|---|---|',
+    '| S01 | 山口 | 塔尖没入雾中。KF_E09_S01 起幅 | 下一镜注意 KF_E09_S03 |',
+    '| S02 | 桥面 | 木板断开 | 落水声 |','',
+    '| 镜号 | 展开依据 | 空间或声画起落 |','|---|---|---|',
+    '| S02 | 反向遮挡 | KF_E09_S02_END 尾幅 |',
+  ].join('\n');
+  assert.deepEqual(audit(sheet([start,end]),{directorMarkdown:board}).errors,[]);
+  assert.match(audit(sheet([start]),{directorMarkdown:board}).errors.join(),/S02_END 缺项/u);
+  assert.match(audit(sheet([end]),{directorMarkdown:board}).errors.join(),/S01 缺项/u);
+});
+
 test('整单按本集明确指定的图号核对，区分图号与镜号、首尾、停用图和上镜实末帧', () => {
   const text = sheet([start, end, later]);
   assert.deepEqual(audit(text).errors, []);

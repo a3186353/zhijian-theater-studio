@@ -5,14 +5,15 @@ import { pathToFileURL } from 'node:url';
 import { 精确版本 } from './资产.mjs';
 import { 本地路径, 读取项目同步规则 } from './存储.mjs';
 import { parseEpisodeNumber } from './连戏与批处理门禁.mjs';
-import { prepareEpisodeShotVideoTarget } from './分集派生与核验.mjs';
+import { shotSegment as segOf } from './镜号.mjs';
+import { shotAssetInput,manifestPrompt,prepareEpisodeShotVideoTarget } from './分集派生与核验.mjs';
 import { 关联制作证据 } from './分集核对证据.mjs';
+import { episodeScope,episodeShotRows } from './分集批次.mjs';
 
 const versionRe = /^\d+\.\d+\.\d+$/u;
 const sha = value => /^[a-f0-9]{64}$/iu.test(value || '');
 const changedKeys = (a, b) => [...new Set([...Object.keys(a), ...Object.keys(b)])]
   .filter(k => !equal(a[k], b[k]));
-const segOf = shot => shot.seg ?? shot.镜号 ?? shot.段号;
 const infoKeys = new Set(['title', '标题', 'note', 'notes', 'sceneCode', 'description', 'track', '轨道']);
 const refInput = ({ rel, ...rest }) => sha(rest.sha256) ? rest : { ...rest, rel };
 
@@ -56,15 +57,16 @@ function loadEpisode(ctx, id, version) {
   const { body: { data, refs = [] }, 清单SHA256: manifest } = snapshot(ctx, id, version, 'EP');
   const episode = parseEpisodeNumber(data.epNum) ?? parseEpisodeNumber(data.episode ?? data.ep);
   const shots = new Map();
-  if (!episode || !Array.isArray(data.shots) || !data.shots.length) throw Error('缺少分集镜头');
-  for (const item of data.shots) {
-    const assetId = typeof item === 'string' ? item : item.asset_id || item.assetId || item.shotAssetId;
+  const rows=episodeShotRows(data,refs);
+  if (!episode || !rows.length) throw Error('缺少分集镜头');
+  for (const {raw:item,ref} of rows) {
+    const assetId = ref?.asset_id;
     let raw = item, assetVersion = version;
     if (assetId) {
-      const ref = refs.find(r => r.asset_id === assetId);
-      assetVersion = item.version || ref?.version;
-      if (!assetVersion || (ref && ref.version !== assetVersion)) throw Error('镜头版本不明');
-      raw = snapshot(ctx, assetId, assetVersion, 'SHOT').body.data;
+      assetVersion = ref.version;
+      const snap=snapshot(ctx, assetId, assetVersion, 'SHOT');
+      const title=segOf(snap.body.data) || ctx.db.prepare('SELECT 标题 FROM 资产 WHERE 编号=?').get(assetId)?.标题;
+      raw=shotAssetInput(ctx,snap,title);
       const owner = raw.episodeAssetId || raw.episodeId || raw.所属集;
       if (owner && (owner.assetId || owner.id || owner) !== id) throw Error('镜头归属冲突');
     }
@@ -75,14 +77,30 @@ function loadEpisode(ctx, id, version) {
     }
     shots.set(seg, { raw, assetId: assetId || id, assetVersion });
   }
-  return { data, refs, episode, shots, manifest, version };
+  const scope = episodeScope(data, [...shots.keys()].map(seg => ({seg})),data.episode??data.ep??('EP'+String(episode).padStart(2,'0')));
+  for (const [seg, item] of shots) {
+    const source = scope.upstream.find(s => s.seg === seg);
+    if (source) {
+      item.role = '已回上游';
+      item.take = source.file.sha256;
+    } else if (scope.repair) item.role = '本批候选';
+  }
+  for (const [rows, role] of [[scope.completed,'已回片'],[scope.held,'独立留置'],[scope.waiting,'待实尾']]) {
+    for (const row of rows) {
+      const raw = role === '独立留置' ? row.shot : row;
+      if (!raw?.seg || shots.has(raw.seg)) throw Error('分集镜号缺失或重复');
+      shots.set(raw.seg,{raw,role,assetId:id,assetVersion:role === '独立留置'?row.version.split('@')[1]:version,
+        take:row.file?.sha256 || row.source?.sha256});
+    }
+  }
+  return { data, refs, episode, shots, scope, manifest, version };
 }
 
 function prepare(shot, policy) {
   try {
     const target = prepareEpisodeShotVideoTarget({
       ...shot, duration: Number(shot.duration ?? shot.时长 ?? shot.时长秒),
-      prompt: shot.prompt ?? shot.提示词 ?? '', refs: shot.refs || [],
+      prompt: manifestPrompt(shot), refs: shot.refs || [],
     }, policy);
     const { platform, model, resolution, reason } = target.videoRoute;
     return {
@@ -110,6 +128,7 @@ function diffRow(seg, before, after, comparing, policy) {
   const { route, promptHash } = prepare(raw, policy);
   const previous = before?.raw;
   const fields = before && after ? changedKeys(previous, raw) : [];
+  if (before && after && before.take !== after.take) fields.push('sourceTake');
   const slots = fields.includes('refs') ? refChanges(previous.refs, raw.refs) : [];
   const pathOnly = slots.length > 0 && slots.every(s => s.kind === '仅路径变化');
   const inputChanged = fields.some(k => !infoKeys.has(k) && !(k === 'refs' && pathOnly));
@@ -118,6 +137,7 @@ function diffRow(seg, before, after, comparing, policy) {
   const refs = raw.refs || [];
   return {
     seg, assetId, assetVersion, change, fields, pathOnly, slots, route,
+    batchRole:after?.role, previousRole:before?.role,
     promptChanged: !!(before && after && promptHash && prepare(previous, policy).promptHash !== promptHash),
     refCount: refs.length, incompleteRefs: refs.filter(r => !r?.mediaType || !sha(r.sha256)).length,
     linkedFrom: [], beats: [], windows: [], candidates: [], external: null,
@@ -125,11 +145,11 @@ function diffRow(seg, before, after, comparing, policy) {
 }
 
 // 仅追有明确来源的依赖，不把相邻镜号或共用场景当作接帧证据。
-function linkOutputs(rows, shots) {
+export function linkOutputs(rows, shots) {
   const downstream = new Map();
   for (const [seg, { raw }] of shots) {
     const parents = [raw.firstFrame, raw.lastFrame, ...(raw.refs || [])]
-      .flatMap(r => [r?.sourceSeg, r?.sourceShotId, r?.fromSeg]);
+      .flatMap(r => [r?.sourceSeg, r?.sourceShotId, r?.fromSeg, r?.from]);
     for (const key of [...parents, raw.continueFrom, raw.previousShotId]) {
       if (!key || key === seg) continue;
       if (!downstream.has(key)) downstream.set(key, []);
@@ -172,12 +192,14 @@ export function 查询分集核对(root, { projectId, episodeId, target = '', ba
   for (const row of rows) {
     row.bindingKey = row.assetId !== episodeId ? 'shot:' + row.assetId
       : 'shot:' + (single ? '' : episodeId + ':') + row.seg;
-    row.pendingRetake = !!current.data.retakePlan?.pending?.includes(row.seg);
+    row.pendingRetake = current.scope.repair ? current.scope.pending.includes(row.seg) :
+      !!current.data.retakePlan?.pending?.includes(row.seg);
   }
   linkOutputs(rows, current.shots);
   const dataFields = previous ? changedKeys(previous.data, current.data).filter(k => k !== 'shots') : [];
   const handoffChanged = dataFields.includes('editorialHandoff');
-  const orderChanged = !!previous && !equal([...current.shots.keys()], [...previous.shots.keys()]) &&
+  const orderChanged = !!previous && !equal(current.data.canonicalOrder || [...current.shots.keys()],
+    previous.data.canonicalOrder || [...previous.shots.keys()]) &&
     rows.every(r => !['added','removed'].includes(r.change));
   const counts = {};
   for (const row of rows) counts[row.change] = (counts[row.change] || 0) + 1;
@@ -187,6 +209,6 @@ export function 查询分集核对(root, { projectId, episodeId, target = '', ba
     historical: !!target, base, target: current.version, checkedAt: new Date().toISOString(),
     counts, rows, evidence, orderChanged, handoffChanged, dataFields,
     contextChanged: !!previous && !equal(previous.refs, current.refs),
-    editorialOnly: handoffChanged && dataFields.length === 1 && !orderChanged && counts.same === rows.length,
+    editorialOnly: handoffChanged && equal(previous.refs,current.refs) && dataFields.length === 1 && !orderChanged && counts.same === rows.length,
   };
 }

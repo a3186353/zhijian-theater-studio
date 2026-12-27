@@ -54,8 +54,7 @@ function fixture(t, { shots = [{ seg: 'EP01-S01' }], standalone = false, referen
 
 function assertBlocked(report, reason) {
   assert.equal(report.状态, 'blocked', report.送生成交接结论);
-  assert.equal(report.允许手点, false);
-  assert.equal(report.允许付费手点, false);
+  assert.equal(report.技术核验通过, false);
   assert.match(report.送生成交接结论, /^blocked_by_/);
   assert.match([...report.错误, ...report.导演体检摘要.阻断预览].join('\n'), reason);
 }
@@ -74,7 +73,7 @@ test('同步签发：STATE 续写不影响旧集，上集尾态改版后须重�
     保存(ctx, { 资产编号, 版本号, 资产正文对象: { ...body, ...patch, version: 版本号 } });
     采用版本(ctx, { 资产编号, 版本号, 基于版本, 依据: '复核后采用' });
   });
-  const ready = async () => assert.equal((await check({ 集: 'EP02' })).送生成交接结论, 'ready_for_paid_generation');
+  const ready = async () => assert.equal((await check({ 集: 'EP02' })).送生成交接结论, 'technical_verified');
   await ready();
   const appended = content + '\n| EP02 | 1.0.0 | 渡口 | 过河 | 地点未知 | 积分 40 | 冬装 |';
   revise(stateId, '1.0.0', '1.1.0', { data: { content: appended } });
@@ -91,11 +90,13 @@ test('同步签发：纯 Toonflow 的采用分集含引用 SHOT，在线可手�
   const { check, epId } = fixture(t, { referenced: true });
   const offline = await check({ offline: true, 集: 'EP1' });
   assert.equal(offline.送生成交接结论, 'local_verified_offline_only', JSON.stringify(offline.错误));
-  assert.equal(offline.允许手点, false);
-  assert.equal(offline.允许付费手点, false);
+  assert.equal(offline.技术核验通过, false);
   const live = await check({ 集: 'EP01' });
-  assert.equal(live.送生成交接结论, 'ready_for_paid_generation', JSON.stringify(live.错误));
-  assert.equal(live.允许付费手点, true);
+  assert.equal(live.送生成交接结论, 'technical_verified', JSON.stringify(live.错误));
+  assert.equal(live.技术核验通过, true);
+  assert.equal(live.付费授权, false);
+  assert.equal(live.允许付费手点, false);
+  assert.equal(live.允许手点, false);
   assert.deepEqual(live.导演体检摘要.已检采用版本, [epId + '@1.0.0']);
   assert.equal(live.已核镜头数, 2);
   assertBlocked(await check({ 集: 'EP10' }), /未命中任何已采用/);
@@ -116,7 +117,7 @@ for (const [label, options] of [
     const { check } = fixture(t, options);
     const offline = await check({ offline: true, 集: 'EP01' });
     assert.equal(offline.送生成交接结论, 'local_verified_offline_only', JSON.stringify(offline.错误));
-    assert.equal(offline.允许付费手点, false);
+    assert.equal(offline.技术核验通过, false);
     for (const query of [{ 集: 'EP01' }, {}]) {
       assertBlocked(await check(query), /未覆盖|集号冲突/);
     }
@@ -136,7 +137,7 @@ test('同步签发：核验期间另一连接采用同内容的新版本，旧�
   assertBlocked(stale, /采用版本.*变更/);
   const fresh = await check();
   assert.deepEqual(fresh.核验采用版本, [epId + '@1.1.0']);
-  assert.equal(fresh.送生成交接结论, 'ready_for_paid_generation');
+  assert.equal(fresh.送生成交接结论, 'technical_verified');
 });
 
 test('同步签发：单次同步对同一参考音频仅测一次时长，并在导演体检摘要直接透出 P1 预警预览免重跑', async t => {
@@ -190,7 +191,7 @@ test('同步签发：单次同步对同一参考音频仅测一次时长，并�
     oiioii: () => assert.fail('禁止外联'),
     durationReader: () => { probeCalls++; return 1.0; },
   }));
-  assert.equal(rep.送生成交接结论, 'ready_for_paid_generation', JSON.stringify(rep.错误));
+  assert.equal(rep.送生成交接结论, 'technical_verified', JSON.stringify(rep.错误));
   assert.equal(probeCalls, 1, '同一参考音频在交接单、画布同步与离线预检三处应复用同一次时长探测');
   assert.ok(rep.导演体检摘要.P1导演预警数 >= 1);
   assert.ok(Array.isArray(rep.导演体检摘要.预警预览) && rep.导演体检摘要.预警预览.some(w => w.includes('[碎秒拍提醒]')));

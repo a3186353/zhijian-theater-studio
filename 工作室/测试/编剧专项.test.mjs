@@ -72,9 +72,10 @@ test('剧本题头只核对明确声明的行号、时长和版次，留白及�
     ['目标时长：0s', /时长/], ['目标时长：〈待填〉', /时长/], ['版次：', /版次/]]) {
     assert.match(notes(inspect('# 晚渡\n> ' + field)), reason);
   }
+  assert.match(notes(inspect('# 晚渡\n> 原著：L5–L10，L1–L3；目标时长：90 秒')), /范围待核/);
   for (const head of ['# 晚渡', '# 旧稿\n> 依据原著 [第4章](Ch004.md)（L550–L554）改编。',
     '# 第 1 集《晚渡》\n> 原著行号：L1–L1｜目标时长：60s–90s｜版次：v1.2.0',
-    '# 晚渡\n> 目标时长：1分30秒；版次：导演修订稿', '# 晚渡\n> 原著：L5–L10，L1–L3；目标时长：90 秒']) {
+    '# 晚渡\n> 目标时长：1分30秒；版次：导演修订稿']) {
     assert.doesNotMatch(notes(inspect(head)), /题头/);
   }
 });
@@ -206,7 +207,7 @@ test('原著逐段对照核对行号、理由和模板处理栏，空标题不�
     assert.doesNotMatch(review(table + '| L15–L17 | 票\\|孔 | ' + label + ' | 保护画面反差 |'), /对照/);
   }
   assert.doesNotMatch(review(pre + 'L1–L4 见本场。'), /对照/);
-  assert.doesNotMatch(notes(auditScreenplayQuality(pre)), /对照/);
+  assert.match(notes(auditScreenplayQuality(pre)), /对照.*空/);
 });
 
 test('集末余额只核对明确的加减等式，定点小数不被误报，忽略日期和复杂算式', () => {

@@ -1,4 +1,4 @@
-import { auditModelRoute } from '../模型路由核验.mjs';
+import { reviewScopeErrors } from './终审材料.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { extractCanonicalShotKey, parseEpisodeNumber } from '../连戏与批处理门禁.mjs';
@@ -131,7 +131,7 @@ function checkBinding({ binding, original, beat, projDir, fps, aspect, hash, err
     errors.push(`${label} 片源缺失或 SHA-256 已漂移：${media.src}`);
     return false;
   }
-  const declaredKey = extractCanonicalShotKey(original?.shot?.adoptedShotId ?? original?.shot?.id ?? binding.adoptedShotId);
+  const declaredKey = extractCanonicalShotKey(original?.shot?.adoptedShotId ?? original?.shot?.id ?? media.adoptedShotId ?? binding.adoptedShotId);
   if (!beat.shotIds?.some(shot => extractCanonicalShotKey(shot) === declaredKey)) {
     errors.push(`${label} 未绑定导演交接的采用镜头：${declaredKey || '(空)'}`);
     return false;
@@ -208,6 +208,12 @@ function hasAudibleGain(clip, sourceWindow) {
   }
 }
 
+function solvedVideoClip(plan, original, clipId) {
+  return original.cutawayId
+    ? plan.solvedCutaways?.find(s => s.id === original.cutawayId)
+    : plan.solvedShots?.find(s => s.id === clipId);
+}
+
 function effectiveBinding({ binding, original, plan, clips, fps, errors }) {
   const { beatId, clipId, channel, frames, sourceWindowSec } = binding;
   const label = `节拍 ${beatId} / ${clipId}，成片帧 ${frameText(frames)}`;
@@ -224,16 +230,14 @@ function effectiveBinding({ binding, original, plan, clips, fps, errors }) {
     }
     return true;
   }
-  const shot = original.cutawayId
-    ? plan.solvedCutaways?.find(s => s.id === original.cutawayId)
-    : plan.solvedShots?.find(s => s.id === clipId);
+  const shot = solvedVideoClip(plan, original, clipId);
   const audio = plan.audioEvents?.find(event => event.id === clipId);
   const expected = original.audio ? audio : shot;
   const media = original.audio ?? original.video;
   const filmId = original.cutawayId ?? clipId;
   const baseline = plan.nativeClipBaseline?.[filmId];
   const expectedSrc = baseline?.attrs.src?.split('#')[0] ?? expected?.assetRel ?? expected?.srcRel;
-  if (!expectedSrc || expected.status === 'defect' || expected.mode === 'defect') {
+  if (!expected || !expectedSrc || expected.status === 'defect' || expected.mode === 'defect') {
     errors.push(`${label} 无有效编译片源；占位镜无法兑现剧情`);
     return false;
   }
@@ -451,6 +455,7 @@ export function auditOpenFilmHandoff({ ctx, projDir, timeline, plan, html, forma
     issues.push(`工程剪辑锁版与当前采用版不一致（工程=${identity?.episodeAssetId ?? '?'}@${identity?.episodeVersion ?? '?'}，采用=${truth.adopted?.episodeAssetId ?? '?'}@${truth.adopted?.episodeVersion ?? '?'}）`);
   }
   const byClip = getOriginalClips(timeline ?? {});
+
   if (!truth.editorial && truth.adoptedShots?.length) {
     const locators = [...byClip.values()].filter(clip => clip.video).flatMap(clip =>
       [clip.shot?.adoptedShotId, clip.shot?.id, clip.video.src].filter(editorialText).map(extractCanonicalShotKey));
@@ -476,6 +481,74 @@ export function auditOpenFilmHandoff({ ctx, projDir, timeline, plan, html, forma
     return hashes.get(target);
   };
   const clips = plan && html ? clipsInFilm(html) : [];
+  // 采用单优先。改工作副本的模式名、删一个字段或从旧 HTML 反推都不能解除已登记的源帧限制。
+  const marked=c=>c && (Object.hasOwn(c,'sourceFrames') || Object.hasOwn(c,'takeKey'));
+  const sourceFramesMode=truth.draft?.frameCuts!==undefined || timeline?.sourceMode==='frame_cuts' ||
+    [...byClip.values()].some(({shot,audio,video})=>marked(shot)||marked(video)||marked(audio));
+  const candidates=truth.draft?.candidates??[];
+  const registeredFor=(shot,media)=>{
+    if (shot?.adoptedShotId) {
+      const exact=candidates.filter(c=>c.seg===shot.adoptedShotId);
+      if (exact.length) return exact;
+      const key=extractCanonicalShotKey(shot.adoptedShotId);
+      return key ? candidates.filter(c=>extractCanonicalShotKey(c.seg)===key) : [];
+    }
+    const key=extractCanonicalShotKey(shot?.id);
+    const named=candidates.filter(c=>extractCanonicalShotKey(c.seg)===key ||
+      extractCanonicalShotKey(c.seg).replace(/^EP\d+-/u,'')===key);
+    if (named.length) return named;
+    const fallback=extractCanonicalShotKey(media?.src??'');
+    return candidates.filter(c=>extractCanonicalShotKey(c.seg)===fallback);
+  };
+  if (sourceFramesMode && truth.draft?.fps!==undefined && truth.draft.fps!==fps) issues.push('采用取段单与工程帧率不符');
+  for (const [id,original] of byClip) {
+    const {shot,audio,video}=original;
+    const media=audio||video;
+    const src=media?.src && path.resolve(projDir,media.src);
+    const registered=!audio && candidates.length ? registeredFor(shot,media) : [];
+    const legacyWindow=!sourceFramesMode && registered.length && media?.src;
+    if ((sourceFramesMode && !original.cutawayId && (!audio||marked(audio)||audio.adoptedShotId)) ||
+        registered.length || marked(audio) || marked(video)) {
+      const take=legacyWindow ? {adoptedShotId:registered[0].seg,sourceSha256:hash(src),
+        sourceFrames:[Number(media.in??0)*fps,media.out*fps].map(f=>Math.round(f))} : audio||shot;
+      if (!take?.adoptedShotId || !validFrames(take.sourceFrames) || !src || hash(src)!==take.sourceSha256 ||
+          !(Math.abs(Number(media.in??0)*fps-take.sourceFrames[0])<0.001) ||
+          !(Math.abs(media.out*fps-take.sourceFrames[1])<0.001)) issues.push('选条来源或帧段已变，请重核实际取段 '+id);
+      const seg=take?.adoptedShotId;
+      if (!truth.adoptedShots?.includes(seg)) issues.push('选条镜号不在本集采用版 '+id);
+      // 有逐帧登记时，正式画面可以再修短，不能私自越出留用区或换条。声音可跨画面，由独立实听窗保护。
+      if (!audio && plan && validFrames(take.sourceFrames)) {
+        const filmId=original.cutawayId??id;
+        const solved=solvedVideoClip(plan,original,id);
+        if (!solved) issues.push('最终轨缺已登记取段 '+id);
+        else if (!solved.nativeHidden && !solved.videoDisabled) {
+          const scale=solved.timeScale??1,offset=solved.sourceOffset??0;
+          const windows=[[solved.clipIn,solved.clipOut],...clips.filter(c=>c.visual && c.visible &&
+            (c.id===filmId || c.attrs['data-impact-group']===filmId)).map(c=>[c.in,c.out])];
+          // 工作台可以再收短。反算原片坐标，越过一个登记帧也不能靠仍覆盖剧情窄窗过关。
+          if (!(scale>0) || windows.some(pair=>!pair.every(Number.isFinite) || pair[0]>=pair[1] ||
+            !contains(take.sourceFrames,pair.map(v=>(v/scale+offset)*fps),0.002*fps))) {
+            issues.push('最终画面超出选定源帧，重核取段 '+id);
+          }
+        }
+      }
+      if (!audio && registered?.length && (!validFrames(take.sourceFrames) || !registered.some(c=>
+          c.source.sha256===take.sourceSha256 && contains(c.frames,take.sourceFrames)))) issues.push('画面超出本镜登记来源或帧段 '+id);
+    }
+    if (!audio?.heardFrames) continue;
+    const [a,b]=Array.isArray(audio.heardFrames)?audio.heardFrames:[];
+    if (!validFrames(audio.heardFrames) || !editorialText(audio.heardBy) || !src || !isEditorialSha(audio.heardSha256)
+        || hash(src)!==audio.heardSha256 || Number(audio.in||0)>a/fps || !(audio.out>=b/fps)
+        || audio.muted || !(Number(audio.volume??1)>0) || !Number.isFinite(audio.at)) {
+      issues.push('实听确认已过期或尾字被裁 '+id);
+      continue;
+    }
+    if (plan && html) {
+      const frames=[a,b].map(f=>Math.round((audio.at+(f/fps-Number(audio.in||0))/Number(audio.speed??1))*fps));
+      effectiveBinding({binding:{beatId:'实听尾字',clipId:id,channel:'sound',frames,sourceWindowSec:[a/fps,b/fps]},
+        original,plan,clips,fps,errors:issues});
+    }
+  }
   if (plan && !html) issues.push('缺少最终 film.html，无法核对实际轨道及声画开关');
   const bindings = Array.isArray(timeline?.beatBindings) ? timeline.beatBindings : [];
   const directorBeats = truth.editorial?.beats ?? [];
@@ -490,6 +563,20 @@ export function auditOpenFilmHandoff({ ctx, projDir, timeline, plan, html, forma
       for (const binding of selections) {
         const original = byClip.get(binding.clipId);
         if (!checkBinding({ binding, original, beat, projDir, fps, aspect, hash, errors: issues })) continue;
+        if (channel==='sound' && (beat.listen===true || sourceFramesMode)) {
+          const media=original.audio??original.video;
+          const heard=media.heardFrames;
+          const protectedSound=(beat.protectedSources??[]).filter(p=>p.channel==='sound');
+          const heardWindow=validFrames(heard)?heard.map(f=>f/fps):null;
+          if (!validFrames(heard)||media.heardSha256!==binding.sourceSha256||!editorialText(media.heardBy)
+            || !contains(binding.sourceWindowSec,heardWindow,0.0005)
+            || (protectedSound.length
+              ? !protectedSound.some(p=>p.sha256===binding.sourceSha256 && contains(heardWindow,p.windowSec,0.0005))
+              : !contains(heardWindow,binding.sourceWindowSec,0.0005))) {
+            issues.push('关键声拍 '+beat.beatId+' 需绑定实际听到的源帧窗、片源摘要和听者，保住尾字');
+            continue;
+          }
+        }
         if (plan && !effectiveBinding({ binding, original, plan, clips, fps, errors: issues })) continue;
         verified.push(binding);
       }
@@ -508,7 +595,8 @@ export function auditOpenFilmHandoff({ ctx, projDir, timeline, plan, html, forma
   };
 }
 
-export function auditOpenFilmReleaseEvidence({ projDir, handoff, outputs, receipt, receiptFile = 'final_review.json', signedBy }) {
+export function auditOpenFilmReleaseEvidence({ projDir, handoff, outputs, receipt, receiptFile = 'final_review.json', signedBy,
+  batchKey, totalFrames, stems, archive }) {
   const errors = [];
   const receiptPath = path.join(projDir, receiptFile);
   let receiptSha256;
@@ -534,7 +622,10 @@ export function auditOpenFilmReleaseEvidence({ projDir, handoff, outputs, receip
   if (receipt && Object.hasOwn(receipt, 'rootSha256') && !isEditorialSha(receipt.rootSha256)) {
     errors.push('终审回执归档副本的 rootSha256 摘要格式无效');
   }
-  if (receipt && Object.hasOwn(receipt, 'modelRoute')) errors.push(...auditModelRoute(receipt.modelRoute, '成片终审').errors);
+  // 只对既有 v2 归档原字节保留兼容。新工作回执和内存传入的对象都走当前契约。
+  const legacy = receiptFile==='exports/final_review.json' && archive?.schemaVersion===2 && !!receiptSha256 &&
+    archive.finalReview?.receiptSha256===receiptSha256 && archive.batchKey===batchKey && archive.editorialHandoff?.digest===handoff?.digest;
+  errors.push(...reviewScopeErrors({batchKey,totalFrames,outputs,stems,handoff,receipt,legacy}));
   if (handoff?.status !== 'passed' || receipt?.handoffSha256 !== handoff?.digest) errors.push('终审回执未绑定当前通过的节拍、剪辑窗和采用版本');
   if (!editorialText(receipt?.reviewedBy) || (signedBy !== undefined && (!editorialText(signedBy) || receipt.reviewedBy.trim() === signedBy.trim()))
     || !Number.isFinite(Date.parse(receipt?.reviewedAt))
@@ -553,27 +644,28 @@ export function auditOpenFilmReleaseEvidence({ projDir, handoff, outputs, receip
     errors.push('纯净母版与硬字幕发布版必须分别验收');
   }
   for (const beat of handoff?.beats ?? []) {
-    const item = receipt?.beats?.find(candidate => candidate.beatId === beat.beatId);
-    if (item?.verdict !== 'PASS' || !editorialText(item.evidence) || !beat.bindings.every(binding =>
-      item.windows?.some(window => validFrames(window.frames) && window.channel === binding.channel && contains(window.frames, binding.frames)))) {
+    const item = Array.isArray(receipt?.beats) && receipt.beats.find(candidate => candidate?.beatId === beat.beatId);
+    if (item?.verdict !== 'PASS' || !editorialText(item.evidence) || !Array.isArray(item.windows) || !beat.bindings.every(binding =>
+      item.windows.some(window => validFrames(window?.frames) && window.channel === binding.channel && contains(window.frames, binding.frames)))) {
       errors.push(`终审节拍 ${beat.beatId}「${beat.fact}」缺少有效画音帧窗和证据`);
     }
   }
   for (const comment of handoff?.comments ?? []) {
-    const item = receipt?.comments?.find(candidate => candidate.commentId === comment.commentId);
+    const item = Array.isArray(receipt?.comments) && receipt.comments.find(candidate => candidate?.commentId === comment.commentId);
     if (item?.verdict !== 'PASS' || !validFrames(item.textFrames) || !contains(item.textFrames, comment.textFrames)
       || !editorialText(item.evidence) || (comment.voiceFrames && (item.dryAudio !== 'PASS' || item.mixedAudio !== 'PASS'
         || !validFrames(item.voiceFrames) || !contains(item.voiceFrames, comment.voiceFrames)))
       || ((comment.reason || item.reason) && (item.disposition !== 'text-only' || item.reason !== comment.reason))
       || (comment.reactionWindows?.length && !comment.reactionWindows.every(reaction =>
         Array.isArray(item.reactionWindows) && item.reactionWindows.some(window => window?.shotId === reaction.shotId
-          && validFrames(window.frames) && contains(window.frames, reaction.frames))))) {
+          && validFrames(window?.frames) && contains(window.frames, reaction.frames))))) {
       errors.push(`终审弹幕 ${comment.commentId} 缺少字卡/实景反应帧窗、逐条干声/混音验收或降级回执`);
     }
   }
   return { errors, status: errors.length ? 'blocked' : 'passed', review: errors.length ? null : {
     reviewedBy: receipt.reviewedBy, reviewedAt: receipt.reviewedAt, receiptSha256: receiptSha256 ?? SHA(JSON.stringify(receipt)),
     ...(isEditorialSha(receipt?.rootSha256) ? { rootSha256: receipt.rootSha256 } : {}),
-    handoffSha256: handoff.digest, masters: receipt.masters,
+    handoffSha256: handoff.digest, masters: receipt.masters, batchKey,
+    materialSha256: receipt.firstLook?.materialSha256 ?? null, routeStatus: legacy && !receipt.modelRoute ? '历史未核' : '字段一致',
   } };
 }

@@ -1,3 +1,5 @@
+import {sourceRange as parseScope} from './取材范围.mjs';
+import {adoptedCastIndex} from './编剧备稿.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { collectUniqueMatches, 写入派生文稿, 安全输出路径, 解析项目输入路径, 本地路径, 读JSON } from './存储.mjs';
@@ -6,17 +8,19 @@ import {
   countPureSpokenChars,
   normalizeLF,
   parseScreenplayMarkdown,
+  publicDisplayRisks,
   PUNCT_AND_SPACE_RE,
   SCENE_CODE_RE,
   SOURCE_MAP_H2_RE,
 } from './剧本解析.mjs';
 import {
+  parseLineRangeSpecs,
   loadProjectSyncPolicy,
   resolveBlindReviewRedactions,
   SCRIPT_ENGINEERING_LEAK_RE,
 } from './盲审打包与回填.mjs';
 import { DEFAULT_PROMPT_POLICY } from './镜头正文.mjs';
-import { isPrivateVoiceMode, parseEpisodeNumber } from './连戏与批处理门禁.mjs';
+import { isPrivateVoiceMode, parseEpisodeNumber, episodeTiming } from './连戏与批处理门禁.mjs';
 import { scanConcreteTextDeadlines } from './合规刻度2026.mjs';
 
 // AI 书面翻译腔、公文红头文件腔与网文空泛心理总结词（不挂 /g 标志，防 .test() 有状态 lastIndex 跨调用污染）
@@ -26,7 +30,7 @@ const DIALOGUE_AI_SLOP_RE =
 const ACTION_PSYCH_SLOP_RE =
   /眼神(?:中|里)?闪过一丝|眼中闪过一抹|眸中闪过一丝|嘴角勾起一抹(?:弧度|冷笑|邪笑|玩味)|心中暗自?想道|心里(?:飞快)?盘算着|内心深处明白|思绪万千|心中五味杂陈|在心里默默告诉自己|不禁陷入了?沉思|倒吸了一?口凉气|浑身散发着[^，。；\n]{1,10}气场/u;
 
-// 系统/向导越界下主观胜算结论或保姆令（不挂 /g 标志）
+// 系统声源越界下主观胜算结论或保姆令（不挂 /g 标志）
 const SYSTEM_NANNY_RE =
   /建议宿主|请宿主(?:立刻|马上|尽快)|你不是(?:它|他|她|对方)的对手|胜算(?:为零|不足|渺茫)|快逃|赶紧撤退|切勿轻举妄动/u;
 
@@ -98,9 +102,9 @@ function auditDraftHeader(parsed, warnings, explicitTarget) {
         warnings.push('[剧本题头] ' + key + '未填');
       } else if (key.startsWith('原著')) {
         if (key === '原著' && !/^L/iu.test(value)) continue;
-        const span = value.match(/^L?(\d+)\s*[-—–~至]\s*L?(\d+)$/iu);
-        if (!span) continue;
-        const start = Number(span[1]), end = Number(span[2]);
+        const span=parseScope(value);
+        if (!span) {warnings.push('[剧本题头] 原著范围待核');continue;}
+        const [start,end]=span;
         if (start < 1 || end < 1 || !Number.isSafeInteger(start) || !Number.isSafeInteger(end)) warnings.push('[剧本题头] 原著行号无效');
         else if (start > end) warnings.push('[剧本题头] 原著行号逆序');
         else ranges.push([start, end]);
@@ -118,6 +122,7 @@ function auditDraftHeader(parsed, warnings, explicitTarget) {
       }
     }
   }
+  if(ranges.length>1)warnings.push('[剧本题头] 原著范围不唯一，待核');
   return ranges.length === 1 ? ranges[0] : null;
 }
 
@@ -199,19 +204,20 @@ function auditAdaptations(entries, rows, final, errors, warnings, sourceRange) {
       }
     }
     if (单段快剪秒 !== undefined &&
-        (分级 !== 'S2' || !Number.isFinite(单段快剪秒) || 单段快剪秒 < 3 || 单段快剪秒 > 12)) {
-      missing.push('S2 单段快剪应为 3–12 秒');
+        (分级 !== 'S2' || !Number.isFinite(单段快剪秒) || 单段快剪秒 <= 0)) {
+      missing.push('S2 单段快剪秒数应为正数');
     }
+    if (Number.isFinite(单段快剪秒) && 单段快剪秒>0 && (单段快剪秒<3 || 单段快剪秒>12)) warnings.push(label+'快剪超过常用范围，试排确认能读懂且不拖沓');
     if (改幅百分比 !== undefined && (!Number.isFinite(改幅百分比) || 改幅百分比 < 0 || 改幅百分比 > 100)) {
       errors.push(label+'改幅百分比应为 0 到 100 的数字');
     }
     if (分级 === 'L3') {
       const chapters = 复核依据?.后续章;
-      const valid = Array.isArray(chapters) && chapters.length >= 3 && chapters.length <= 5 &&
+      const valid = Array.isArray(chapters) && chapters.length>0 &&
         chapters.every((n,k) => Number.isSafeInteger(n) && n > 0 && (k === 0 || n === chapters[k-1]+1));
-      if (!cited(复核依据?.总纲) && !valid) missing.push('复核依据缺少总纲定位或后续 3–5 章');
+      if (!cited(复核依据?.总纲) && !valid) missing.push('复核依据缺少总纲定位或获准核对的连续后续章号');
     }
-    if (分级 === 'S3' || 分级 === 'L3' || (Number.isFinite(改幅百分比) && 改幅百分比 > 20)) {
+    if (分级 === 'S3' || 分级 === 'L3' || entry.跨集挪位===true || entry.改核心设定===true || entry.删灵魂金句===true) {
       if (!Array.isArray(方案) || new Set(方案.filter(filled).map(clean)).size < 2) missing.push('缺两套不同方案');
       if (!cited(确认记录)) missing.push('缺主创确认记录');
       warnings.push(label+'人工核对复核依据、主创确认及适用版本');
@@ -232,6 +238,7 @@ export function draftScreenplayHandoff(script, syncPolicy = {}) {
 }
 
 function auditSourceTable(text, warnings, sourceRange, unresolved = null, rows = null, finalDraft = false) {
+  const vacant=x=>unfilled(x) || /^(?:无|略|同上|待定|待核|待补.*|待填写|不详|暂无|TBD|N\/?A|[.。…\s_—–-]+)$/iu.test(plainField(x)) || !/[\p{L}\p{N}]/u.test(x);
   const lines = text.split('\n');
   const i = lines.findIndex(line => SOURCE_MAP_H2_RE.test(line.trim()));
   if (i < 0) {
@@ -279,28 +286,28 @@ function auditSourceTable(text, warnings, sourceRange, unresolved = null, rows =
     if (rows && rangeKey(m)) {
       const key = rangeKey(m);
       if (!rows.has(key)) rows.set(key, []);
-      rows.get(key).push({line:j+1, action, reason, point});
+      rows.get(key).push({line:j+1, action, reason, point,bridge});
     }
     if (!m) issues.push('行号需核对');
     else if (m[2] && +m[2] < +m[1]) issues.push('行号逆序');
     else if (sourceRange && (+m[1] < sourceRange[0] || +(m[2] ?? m[1]) > sourceRange[1])) {
       issues.push('行号超出题头 L' + sourceRange.join('–L'));
     }
-    if (!point) issues.push('缺原著要点');
+    if (vacant(point)) issues.push('缺原著要点');
     if (!validSourceAction(action)) {
       issues.push('处理方式需核对');
       unresolved?.push({ 行: j + 1, 列: columns[2] + 1, 理由列: columns[3] + 1, 原处理: action, 原理由: reason });
     } else if (!/^保留$/u.test(action.trim())) {
       if (bridge === null) hasNonKeepWithoutBridgeCol = true;
-      else if (unfilled(bridge) || /^无$/u.test(plainField(bridge))) issues.push('缺补桥落点');
+      else if (vacant(bridge)) issues.push('缺补桥落点');
     }
-    if (!reason) issues.push('缺理由');
+    if (vacant(reason)) issues.push('缺理由');
     if (issues.length) warnings.push('[原著对照] L' + (j + 1) + ' ' + issues.join('、'));
   }
   if (finalDraft && table && hasNonKeepWithoutBridgeCol) {
-    warnings.push('[原著对照] 含删改行但未设「补桥落点」列 → 正式定稿建议升级为 5 列表写明承接落点');
+    warnings.push('[原著对照] 含删改行但未设「补桥落点」列 → 正式定稿须复用原表补上承接落点');
   }
-  if (!content || (table && !count)) warnings.push('[原著对照] 对照表为空');
+  if (!content || (table && !count) || (finalDraft && !table && !sawPipe)) warnings.push('[原著对照] 对照表为空');
   if (sawPipe && !table) warnings.push('[原著对照] 未识别表头');
 }
 
@@ -359,7 +366,7 @@ function auditEndBalance(lines, warnings) {
 /**
  * 基于唯一剧本解析器确定性检查纯戏剧工程隔离、合规死线与可计算的台词净窗（零磁盘写操作；不含首屏关键词考分与脱水率评分）。
  */
-export function auditScreenplayQuality(scriptText, { syncPolicy = {}, targetSec = null, finalDraft = false, adaptations, scriptPath = null } = {}) {
+export function auditScreenplayQuality(scriptText, { syncPolicy = {}, targetSec = null, finalDraft = false, adaptations, cast, scriptPath = null } = {}) {
   const lf = normalizeLF(scriptText);
   const parsed = parseScreenplayMarkdown(lf, { syncPolicy });
   const redactions = resolveBlindReviewRedactions(syncPolicy);
@@ -407,14 +414,30 @@ export function auditScreenplayQuality(scriptText, { syncPolicy = {}, targetSec 
   if (finalDraft === true && !supplied) errors.push('[目标时长P0] 正式定稿必须显式传入目标时长（秒）');
   const sourceRange = auditDraftHeader(parsed, warnings, explicitTarget);
   auditSceneHeads(parsed.scenes, warnings);
-  if (adaptations !== undefined) {
-    const rows = new Map();
-    auditSourceTable(lf, warnings, sourceRange, null, rows, finalDraft === true);
-    auditAdaptations(adaptations, rows, finalDraft === true, errors, warnings, sourceRange);
-  } else if (syncPolicy.requireSourceMap === true || finalDraft === true) {
-    if (syncPolicy.requireSourceMap === true || SOURCE_MAP_H2_RE.test(lf)) {
-      auditSourceTable(lf, warnings, sourceRange, null, null, finalDraft === true);
+  const rows=new Map(),final=finalDraft===true;
+  if (adaptations!==undefined || syncPolicy.requireSourceMap===true || final || SOURCE_MAP_H2_RE.test(lf)) {
+    const diagnostics=[];
+    auditSourceTable(lf,diagnostics,sourceRange,null,rows,final);
+    (final?errors:warnings).push(...diagnostics);
+    if (final && !sourceRange) errors.push('[原著取材] 题头缺唯一可核的全书行号范围');
+    const known=new Set(parsed.scenes.map(c=>String(c.sceneCode || c.index).replace(/^0+/u,'')));
+    for(const [key,group] of rows) {
+      if(group.length>1) (final?errors:warnings).push('[原著对照] 同一行段重复，合并取舍 '+key);
+      for(const row of group) {
+        if (!row.bridge || normalizeAction(row.action)==='保留') continue;
+        const cue=row.bridge.normalize('NFKC');
+        const place='[原著对照] L'+row.line+' ';
+        const refs=[...cue.matchAll(/(?:场\s*0*(\d+[A-Za-z]?)|第\s*0*(\d+)\s*场)/gu)];
+        const cross=/(?:交|移|挪|转|延|推|留|并|挪至|放)(?:到|给|至|入|往|在)?\s*(?:EP\s*\d+|下(?:一)?集|第\s*\d+\s*集)/iu.test(cue);
+        if(cross) {
+          const entry=Array.isArray(adaptations) && adaptations.find(x=>typeof x?.行号==='string' && rangeKey(plainField(x.行号).match(sourceSpan))===key);
+          if (!entry || !(entry.跨集挪位===true || ['S3','L3'].includes(entry.分级))) (final?errors:warnings).push(place+'跨集挪位须关联原行号的两案和主创确认记录');
+        } else if (refs.some(m=>!known.has(m[1]||m[2]))) (final?errors:warnings).push(place+'补桥指向不存在的场次');
+        else if (/^场\s*(?:X|\d+)[\s。]*$/iu.test(cue)) (final?errors:warnings).push(place+'补桥只写了场号，缺可见动作或原句');
+        else if (!refs.length && !/开[场头篇]|集末|结尾|起幅|尾镜|末场|[「“]/u.test(cue)) warnings.push(place+'未定位补桥场句，对稿核承接');
+      }
     }
+    if (adaptations!==undefined) auditAdaptations(adaptations, rows, final, errors, warnings, sourceRange);
   }
   const endStateLines = parsed.endStateLines.join('\n').replace(/<!--[\s\S]*?-->/gu, '')
     .split('\n').map(line => line.trim()).filter(Boolean);
@@ -448,6 +471,11 @@ export function auditScreenplayQuality(scriptText, { syncPolicy = {}, targetSec 
         : (ev.raw || ev.text || '');
       const lineNo = ev.lineNo;
 
+      if (ev.kind === 'action') {
+        const {exposed,uncertain} = publicDisplayRisks(rawText,redactions.privateSystemLeakRe);
+        if (exposed.length) errors.push('[私域画面泄密P0] L'+lineNo+' 公开展示私域词 '+exposed.join('、'));
+        if (uncertain.length) warnings.push('[画面受众待核] L'+lineNo+' 核谁能看见 '+uncertain.join('、'));
+      }
       const main = originalLines[lineNo-1].split(/\*\*[^*〔\n]{1,24}〔(?:有声|无声)弹幕[^〕\n]*〕\*\*/u,1)[0];
       if (hasDiagnosticCode(main)) errors.push('[诊断标记P0] L'+lineNo+' 正文残留写后功能码');
 
@@ -473,8 +501,7 @@ export function auditScreenplayQuality(scriptText, { syncPolicy = {}, targetSec 
         if (
           redactions.privateSystemLeakRe
           && !isPrivateVoiceMode(dlg.mode)
-          && !/系统|向导/u.test(dlg.speaker)
-          && !redactions.publicExemptSet.has(dlg.speaker)
+          && !(['画外系统','画外声源'].includes(dlg.category) && redactions.publicExemptSet.has(dlg.speaker))
           && redactions.privateSystemLeakRe.test(dlg.spoken)
         ) {
           const leakHits = collectUniqueMatches(dlg.spoken, redactions.privateSystemLeakRe);
@@ -541,18 +568,11 @@ export function auditScreenplayQuality(scriptText, { syncPolicy = {}, targetSec 
   }
   const estMin = parsed.totals.estEpisodeSecRange?.[0] ?? 0;
   const estMax = parsed.totals.estEpisodeSecRange?.[1] ?? 0;
-  const baseApprovedMaxSec = Number(syncPolicy?.approvedMaxDurationSec) || null;
-  let approvedMaxSec = baseApprovedMaxSec;
-  if (baseApprovedMaxSec && syncPolicy?.durationWaivers && typeof syncPolicy.durationWaivers === 'object') {
-    const epNum = parseEpisodeNumber(parsed.title || '') ?? parseEpisodeNumber(scriptPath || '');
-    if (epNum !== null) {
-      const waiver = syncPolicy.durationWaivers[String(epNum)]
-        ?? syncPolicy.durationWaivers[`EP${String(epNum).padStart(2, '0')}`]
-        ?? syncPolicy.durationWaivers[`EP${epNum}`];
-      const wMax = Number(typeof waiver === 'number' ? waiver : waiver?.maxSec);
-      if (Number.isFinite(wMax) && wMax > 0) approvedMaxSec = wMax;
-    }
-  }
+  const epNum=parseEpisodeNumber(parsed.title || '') ?? parseEpisodeNumber(scriptPath || '');
+  const {maxSec:approvedMaxSec,minSec,preferredMax}=episodeTiming(syncPolicy,epNum);
+  if (epNum && minSec && estMax>0 && estMax<minSec) warnings.push('[集长待核] 估时上沿 '+estMax+'s 低于项目正片底线 '+minSec+'s，先试读，发行按实测核');
+  if (epNum && preferredMax && (explicitTarget || estMin)>preferredMax)
+    warnings.push('[集长取舍] 目标或估时超过项目建议区间 '+preferredMax+'s，核自然接点，拆集仍须主创拍板');
   if (approvedMaxSec && estMin > approvedMaxSec) {
     warnings.push(`[集长超单剧上限预警] 预估成片时长 ${estMin}–${estMax}s 超出单剧设定上限 ${approvedMaxSec}s → 建议压实过场前置`);
   } else if (explicitTarget && explicitTarget > 0 && estMin > explicitTarget * 1.15) {
@@ -606,7 +626,7 @@ export function auditScreenplayQuality(scriptText, { syncPolicy = {}, targetSec 
       slopHitCount += dlgSlops.length;
       warnings.push(`[AI书面翻译腔] L${d.lineNo} ${d.speaker}台词含书面套话「${dlgSlops.join('、')}」→ 建议按角色口癖改为自然口语`);
     }
-    if (/系统|向导|提示/u.test(d.speaker)) {
+    if (d.category==='画外系统') {
       const nannyHits = collectUniqueMatches(d.spoken, SYSTEM_NANNY_RE);
       if (nannyHits.length > 0) {
         warnings.push(`[系统越界保姆令] L${d.lineNo} ${d.speaker}含主观胜算结论或指令「${nannyHits.join('、')}」→ 系统只报客观硬指标，抉择归主角`);
@@ -621,20 +641,20 @@ export function auditScreenplayQuality(scriptText, { syncPolicy = {}, targetSec 
   }
 
   const osChainLimit = Number(DEFAULT_PROMPT_POLICY.对白气口上限?.闭口心声连写) || 45;
-  const STUDIO_TITLE_RE = /(?:主持|解说|评论员|专家|教授)/u;
+  const STUDIO_TITLE_RE = /(?:主持|解说|评论员)/u;
   const STUDIO_LOC_RE = /(?:演播室|演播厅|解说台|直播室)/u;
-  const FIELD_RETURN_RE = /(?:切回|镜头一转|与此同时|另一边|异星|寒林|密林|雪林|洞内|山洞|熊洞|溪畔|湖畔|林间|雪地)/u;
+  const FIELD_RETURN_RE = /(?:切回|镜头一转|与此同时|另一边|回到现场)/u;
   const TIME_PHASE_BREAK_RE = /(?:次日|翌日|半小时后|数小时后|入夜|深夜|零点|天亮|破晓|片刻后)/u;
   const PREMATURE_RELIEF_RE = /(?:得亏|幸亏|亏得|还好|好在)[^。！？\n]{0,14}(?:提前躲|躲在?树后|躲进|避开|藏好|机灵|跑得快|没被发现|没事|安全了)/u;
-  const ONGOING_THREAT_RE = /(?:巨鹰|巨鸟|巨蟒|巨熊|巨兽|猛兽|凶兽|狼群|扑杀|腾空|俯冲|咆哮|追击|嘶吼|袭来)/u;
-  const SYS_OR_COSMIC_RE = /系统|向导|宇宙意志|公告/u;
+  const ONGOING_THREAT_RE = /(?:逼近|追杀|开火|逼来|扑杀|腾空|俯冲|咆哮|追击|嘶吼|袭来)/u;
+  const isBroadcast = d => d.category==='画外系统' || d.category==='画外公告';
   const customStudioSpeakers = Array.isArray(syncPolicy?.studioCommentatorSpeakers)
     ? syncPolicy.studioCommentatorSpeakers.map(s => String(s || '').trim()).filter(Boolean)
     : [];
   const soloProtagonists = Array.isArray(syncPolicy?.soloProtagonistSpeakers)
     ? syncPolicy.soloProtagonistSpeakers.map(s => String(s || '').trim()).filter(Boolean)
     : [];
-  const isNamedCommentator = sp => STUDIO_TITLE_RE.test(sp) || customStudioSpeakers.some(n => sp === n || sp.includes(n));
+  const isNamedCommentator = sp => customStudioSpeakers.includes(sp) || (syncPolicy.hasPublicLivestreamShell===true && STUDIO_TITLE_RE.test(sp));
   const allActionTextParts = [];
   let prevSceneFieldTail = [];
   for (const sc of parsed.scenes) {
@@ -672,7 +692,7 @@ export function auditScreenplayQuality(scriptText, { syncPolicy = {}, targetSec 
         }
       } else if (cur.kind === 'dialogue') {
         const sp = cur.dlg.speaker;
-        const isSys = SYS_OR_COSMIC_RE.test(sp);
+        const isSys = isBroadcast(cur.dlg);
         const isProtagonist = soloProtagonists.some(n => sp === n || sp.includes(n));
         if (isNamedCommentator(sp)) {
           inStudioBlock = true;
@@ -711,14 +731,14 @@ export function auditScreenplayQuality(scriptText, { syncPolicy = {}, targetSec 
 
         // 系统/公告紧邻下一句 OS/开口同义复读检测（允许中间隔 1 条 ≤45 字纯生理/微表情短反应行）
         let nearSysEvt = null;
-        if (prev && prev.kind === 'dialogue' && SYS_OR_COSMIC_RE.test(prev.dlg.speaker)) {
+        if (prev && prev.kind === 'dialogue' && isBroadcast(prev.dlg)) {
           nearSysEvt = prev;
         } else if (
           k >= 2
           && prev?.kind === 'action'
           && String(prev.text || '').replace(/\[动作默演[^\]]*\]/gu, '').trim().length <= 45
           && evs[k - 2]?.kind === 'dialogue'
-          && SYS_OR_COSMIC_RE.test(evs[k - 2].dlg.speaker)
+          && isBroadcast(evs[k - 2].dlg)
         ) {
           nearSysEvt = evs[k - 2];
         }
@@ -763,7 +783,7 @@ export function auditScreenplayQuality(scriptText, { syncPolicy = {}, targetSec 
             for (const nxt of evs.slice(k + 1, k + 5)) {
               const txt = String(nxt.text || '');
               if (nxt.kind === 'action' && TIME_PHASE_BREAK_RE.test(txt)) break;
-              if (nxt.kind === 'dialogue' && SYS_OR_COSMIC_RE.test(nxt.dlg.speaker)) continue;
+              if (nxt.kind === 'dialogue' && isBroadcast(nxt.dlg)) continue;
               nearFollowParts.push(txt);
             }
             if (ONGOING_THREAT_RE.test(nearFollowParts.join('\n'))) {
@@ -772,7 +792,7 @@ export function auditScreenplayQuality(scriptText, { syncPolicy = {}, targetSec 
           }
         }
       }
-      const isSysDlg = cur.kind === 'dialogue' && SYS_OR_COSMIC_RE.test(cur.dlg.speaker);
+      const isSysDlg = cur.kind === 'dialogue' && isBroadcast(cur.dlg);
       if (!inStudioBlock && !isSysDlg) {
         curSceneFieldTexts.push(String(cur.text || '').replace(/\[动作默演[^\]]*\]/gu, ''));
       }
@@ -806,16 +826,37 @@ export function auditScreenplayQuality(scriptText, { syncPolicy = {}, targetSec 
     tailWindowText
     && /(?:安然入睡|安心睡下|平静地睡去|一切恢复了?平静|圆满结束|开心地笑了|各自回房休息|先(?:去|回)[^。！!\n]{0,10}(?:找点吃的|歇息|休息|看看)|背影(?:缓缓)?(?:消失|走入|没入)(?:在)?(?:林雾|夜色|远方))$/u.test(tailWindowText)
   ) {
-    warnings.push('[集末缺反转或新危机悬念] 尾场落在平淡日常或软性转场收束 → 单集结尾必落高信息差反转或新危机悬念（参 `--挑卡 02`）');
+    warnings.push('[集末缺反转或新危机悬念] 尾场落在平淡日常或软性转场收束 → 核对结尾是否兑现本集承诺并留住下一集的吸引力（参 `--挑卡 02`）');
   }
 
   // 非侵入式说话人声口分布与零积分可拍性提醒（不污染纯戏剧正文）
-  const speakerStats = {};
+  const speakerStats = Object.create(null);
   for (const d of parsed.dialogueLines) {
     if (!speakerStats[d.speaker]) speakerStats[d.speaker] = { count: 0, chars: 0, osCount: 0 };
     speakerStats[d.speaker].count += 1;
     speakerStats[d.speaker].chars += d.pureChars;
     if (d.category === '闭口心声') speakerStats[d.speaker].osCount += 1;
+  }
+  const castGaps=[];
+  if (cast!==undefined) {
+    const named=cast?.required??[], minor=cast?.incidental??[];
+    if (!Array.isArray(cast?.cards) || cast.cards.some(a=>!Array.isArray(a)||!a.length||a.some(k=>typeof k!=='string'||!k.trim()))
+      || [named,minor].some(xs=>!Array.isArray(xs)||xs.some(k=>typeof k!=='string'||!k.trim()))) {
+      errors.push('[角色对照] 需要 cards（每卡一组姓名和别名）、required 与 incidental（姓名数组）');
+    } else {
+      const registered = (Array.isArray(syncPolicy.characterDebuts?.entries)?syncPolicy.characterDebuts.entries:[])
+        .filter(e=>!e?.exclude && (e?.episode || e?.waitForFace)).flatMap(e=>[e.name,...(Array.isArray(e.aliases)?e.aliases:[])]);
+      const people=parsed.dialogueLines.filter(d=>!isBroadcast(d)).map(d=>d.speaker);
+      for (const name of new Set([...people,...named])) {
+        const matches=cast.cards.filter(row=>row.includes(name)).length;
+        if (matches===1) continue;
+        const known=named.includes(name) || registered.includes(name) || soloProtagonists.includes(name);
+        if (!known && minor.includes(name)) continue;
+        const reason=matches?'同名多卡':'未匹配当前章已采用卡';
+        castGaps.push(name);
+        (final && known?errors:warnings).push('[角色对照] '+name+' '+reason+(known?'，具名或复现者先核卡':'，核称呼、群声或一次性路人'));
+      }
+    }
   }
   const soloSpeakers = new Set(
     (Array.isArray(syncPolicy?.soloProtagonistSpeakers) ? syncPolicy.soloProtagonistSpeakers : [])
@@ -827,7 +868,7 @@ export function auditScreenplayQuality(scriptText, { syncPolicy = {}, targetSec 
     : 0.65;
   for (const [sp, st] of Object.entries(speakerStats)) {
     const threshold = soloSpeakers.has(sp) ? Math.max(defaultOsRatioThreshold, 0.92) : defaultOsRatioThreshold;
-    if (st.count >= 8 && st.osCount / st.count >= threshold && !/系统|向导|宇宙意志/u.test(sp)) {
+    if (st.count >= 8 && st.osCount / st.count >= threshold && !parsed.dialogueLines.every(d=>d.speaker!==sp || isBroadcast(d))) {
       warnings.push(`[高比例报幕OS预警] 角色「${sp}」本集 ${st.osCount}/${st.count} 句（${Math.round(st.osCount / st.count * 100)}%）为闭口心声，建议区分“信息差算计/情感刀子”与“流水账动作播报”，砍掉后者`);
     }
   }
@@ -930,7 +971,7 @@ export function auditScreenplayQuality(scriptText, { syncPolicy = {}, targetSec 
   };
   for (const sc of parsed.scenes) {
     for (const ev of sc.events) {
-      if (ev.kind === 'dialogue' && (ev.dlg.category === '画外系统' || isPrivateVoiceMode(ev.dlg.mode) || /系统|向导/u.test(ev.dlg.speaker))) {
+      if (ev.kind === 'dialogue' && (ev.dlg.category === '画外系统' || isPrivateVoiceMode(ev.dlg.mode))) {
         collectPrivateMeasures(ev.dlg.spoken, ev.lineNo);
       } else if (ev.kind === 'action' && /私域|系统面板|鉴别卡|鉴定卡|扫描卡|结算卡|属性面板/u.test(ev.text)) {
         collectPrivateMeasures(ev.text, ev.lineNo);
@@ -960,7 +1001,7 @@ export function auditScreenplayQuality(scriptText, { syncPolicy = {}, targetSec 
       }
     };
     for (const d of parsed.dialogueLines) {
-      if (isPrivateVoiceMode(d.mode) || SYS_OR_COSMIC_RE.test(d.speaker) || soloSpeakers.has(d.speaker) || redactions.publicExemptSet.has(d.speaker)) {
+      if (isPrivateVoiceMode(d.mode) || isBroadcast(d) || soloSpeakers.has(d.speaker)) {
         continue;
       }
       checkPublicTextMeasures(d.spoken, d.lineNo, `场 ${d.sceneIndex}`, d.speaker);
@@ -1025,6 +1066,8 @@ export function auditScreenplayQuality(scriptText, { syncPolicy = {}, targetSec 
     底稿哈希: parsed.baseSha256,
     指标: {
       ...(finalDraft === true && explicitTarget ? {定稿目标秒:explicitTarget} : {}),
+      角色对照:cast===undefined?'未提供名录':{待核:castGaps},
+      取材行号:sourceRange, 取舍段数:rows.size,
       场次数: parsed.totals.sceneCount,
       台词总句数: parsed.totals.dialogueCount,
       纯汉字总数: parsed.totals.spokenChars,
@@ -1081,7 +1124,10 @@ export function 检查剧本工程(ctx, r = {}) {
   const scriptText = fs.readFileSync(scriptAbs, 'utf8');
   const syncPolicy = loadProjectSyncPolicy(ctx.dir);
 
+  const chapters=parseLineRangeSpecs(scriptText,null,{bodyDir:path.join(ctx.dir,'制作资料','原著分章','正文')});
+  const maxChapter=Math.max(0,...chapters.map(s=>s.chapterNo));
   const report = auditScreenplayQuality(scriptText, {
+    cast:{cards:adoptedCastIndex(ctx,maxChapter)},
     syncPolicy,
     targetSec: r.目标时长 ?? null,
     finalDraft: r.正式定稿,

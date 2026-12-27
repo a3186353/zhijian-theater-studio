@@ -147,10 +147,10 @@ test('清单02：缺定稿剧本时，分镜质检、离线同步与在线同步
   assert.equal(syncOffJson.结果.送生成交接结论, 'blocked_by_director_qa');
   assert.ok(syncOffJson.结果.导演体检摘要.阻断预览.some(s => s.includes('[缺少对账剧本P0]')));
 
-  // 3) 在线同步（纯 Toonflow 无需远端 OiiOii）-> 同样阻断，严禁签发 ready_for_paid_generation
+  // 3) 在线同步（纯 Toonflow 无需远端 OiiOii）-> 同样阻断，严禁签发 technical_verified
   const syncOnlineBlocked = await 运行项目(tmpRoot, 'CHK02', false, ctx => 同步检查(ctx, { offline: false }));
   assert.equal(syncOnlineBlocked.状态, 'blocked');
-  assert.equal(syncOnlineBlocked.允许付费手点, false);
+  assert.equal(syncOnlineBlocked.技术核验通过, false);
   assert.equal(syncOnlineBlocked.送生成交接结论, 'blocked_by_director_qa');
 
   // 4) 补齐剧本绑定后 -> 全部恢复通过
@@ -183,8 +183,8 @@ test('清单02：缺定稿剧本时，分镜质检、离线同步与在线同步
   assert.equal(runCli(tmpRoot, ['质检', '分镜工程', '--项目', 'CHK02', '--资产', epId, '--json']).status, 0);
   assert.equal(runCli(tmpRoot, ['sync', '--check', '--offline', '--项目', 'CHK02', '--json']).status, 0);
   const syncOnlineOk = await 运行项目(tmpRoot, 'CHK02', false, ctx => 同步检查(ctx, { offline: false }));
-  assert.equal(syncOnlineOk.允许付费手点, true);
-  assert.equal(syncOnlineOk.送生成交接结论, 'ready_for_paid_generation');
+  assert.equal(syncOnlineOk.技术核验通过, true);
+  assert.equal(syncOnlineOk.送生成交接结论, 'technical_verified');
 });
 
 test('清单03：20 句定稿漏拍 1 句（95%）必须逐句硬阻断并在同步结果中指出缺句，20/20 与合法豁免放行', (t) => {
@@ -319,6 +319,10 @@ test('清单05：新剧初始化默认 9:16 与 HappyWan 2–45s 按内容分流
   assert.equal(resolveEpisodeShotVideoRoute({ duration: 25, prompt: '纯即梦长镜' }, ruleSeedance).platform, 'toonflow');
   assert.throws(() => 初始化(tmpRoot, { 项目: 'CHK05D', 名称: '错模型', 主力模型: 'HappWan' }), /不支持的主力模型参数/);
   assert.throws(() => 初始化(tmpRoot, { 项目: 'CHK05E', 名称: '错画幅', 画幅: 'wide' }), /无效画幅参数/);
+  for(const ratio of ['1:1','4:3','3:4']){
+    assert.throws(()=>初始化(tmpRoot,{项目:'CHK05F',名称:'非标准画幅',画幅:ratio}),/无效画幅参数/);
+    assert.equal(fs.existsSync(path.join(tmpRoot,'项目','CHK05F')),false);
+  }
   const pinnedShot = resolveEpisodeShotVideoRoute({ duration: 12, targetChannel: 'toonflow', model: 'seedance2.5', resolution: '720p', prompt: '指定通道' }, ruleDef);
   assert.equal(pinnedShot.platform, 'toonflow');
   assert.equal(pinnedShot.model, 'seedance2.5');
@@ -483,6 +487,8 @@ test('清单16与17：看片回执强制卡静态能力与全量源片哈希，�
   ], { input: JSON.stringify({ id:'static', 专项:'审片', manifest }), encoding:'utf8', windowsHide:true }));
   assert.equal(draft.状态, 'draft');
   assert.equal(draft.草稿.base_sha256, manifest.baseSha256);
+  assert.equal(draft.草稿.material_sha256,manifest.batches[0].materialSha256);
+  assert.equal(draft.草稿.first_look,'');
   assert.deepEqual(draft.草稿.items.map(v => v.clip_id), manifest.batches[0].clips);
   assert.equal(draft.草稿.items[0].tier, null);
   assert.ok(!JSON.stringify(draft).includes(projDir));
@@ -490,7 +496,7 @@ test('清单16与17：看片回执强制卡静态能力与全量源片哈希，�
 
   const writeReceipt = (name, payload) => {
     const p = path.join(projDir, '生产过程', '制作准备', '盲审包', 'static_pack', name);
-    fs.writeFileSync(p, `<<<MEDIA_AUDIT_JSON>>>\n${JSON.stringify({ base_sha256: manifest.baseSha256, ...payload }, null, 2)}\n<<<END_MEDIA_AUDIT_JSON>>>\n`, 'utf8');
+    fs.writeFileSync(p, `<<<MEDIA_AUDIT_JSON>>>\n${JSON.stringify({ base_sha256: manifest.baseSha256, material_sha256:draft.草稿.material_sha256, ...payload }, null, 2)}\n<<<END_MEDIA_AUDIT_JSON>>>\n`, 'utf8');
     return p;
   };
 
@@ -536,6 +542,8 @@ test('清单16与17：看片回执强制卡静态能力与全量源片哈希，�
   });
   assert.equal(解析看片回执({ id: 'CHK16', dir: projDir }, { 回执: okStatic }).状态, 'ok');
 
+  const mismatch=writeReceipt('r_mismatch.md',{...JSON.parse(fs.readFileSync(okStatic,'utf8').split('>>>')[1].split('<<<')[0]),material_sha256:'0'.repeat(64)});
+  assert.throws(()=>解析看片回执({id:'CHK16',dir:projDir},{回执:mismatch}),/material_sha256/);
   // 替换本地源片字节后，哪怕普通 1_keep 回读（不走 Flow 备料）也必须拦截！
   execFileSync(bins.ffmpeg, [
     '-y', '-hide_banner', '-loglevel', 'error',

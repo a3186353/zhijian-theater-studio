@@ -1,3 +1,6 @@
+import {签发依据} from './签发线索.mjs';
+import {分章复核器} from './原文.mjs';
+import {sourceRange,headerRange,restrictSource} from './取材范围.mjs';
 import fs from 'node:fs';
 import { rawTableCells, ledgerLines } from './卡片表格.mjs';
 import path from 'node:path';
@@ -621,6 +624,18 @@ function 统计角色去重出场次数(aliases, combinedText, isCreatureCard = 
   return [...combinedText.matchAll(unionRe)].length;
 }
 
+// 只交回当前章内可认出的名字。体检不展开卡片正文，更不能凭文件名猜人。
+export function adoptedCastIndex(ctx,maxCh) {
+  const dir=本地路径(ctx.dir,'制作资料/剧情与设定/角色');
+  return 解析主源设定文件列表(ctx,dir,'CHAR',/\.md$/iu).flatMap(({name,content,abs})=>{
+    const text=content??fs.readFileSync(abs,'utf8');
+    const chapter=提取角色首现章号(text);
+    if (chapter===Infinity || (chapter && chapter>maxCh)) return [];
+    const names=显式匹配名(name,text);
+    return names.length ? [names] : [];
+  });
+}
+
 function 筛选出场角色卡(roleEntries, combinedText, explicitRoles, maxCh = Infinity) {
   const entries = roleEntries.map(e => ({ ...e, content: String(e.content ?? '').trim() }))
     .sort((a,b) => a.name.localeCompare(b.name));
@@ -727,12 +742,12 @@ function 清洗角色卡正文(raw, maxCh = Infinity, { forScreenwriter = false,
   return out.join('\n').trim();
 }
 
-function 提取索引卡(indexDirAbs, chapters) {
+function 提取索引卡(indexDirAbs, chapters, partial=new Set()) {
   if (!fs.existsSync(indexDirAbs)) return [];
   const target = new Set(chapters);
   const minCh = chapters[0], maxCh = chapters.at(-1);
   const windowMin = Math.max(1, minCh - 1);
-  const windowMax = maxCh + 2;
+  const windowMax = maxCh;
   const cards = [];
   const splitHeadingRe = new RegExp(`(?=^ {0,3}###\\s*第\\s*${ZH_OR_ARABIC_NUM_PATTERN}\\s*章)`, 'gmu');
   const matchHeadingRe = new RegExp(`^ {0,3}###\\s*第\\s*(${ZH_OR_ARABIC_NUM_PATTERN})\\s*章(.*)$`, 'mu');
@@ -756,18 +771,14 @@ function 提取索引卡(indexDirAbs, chapters) {
       }
       const ch = parseZhOrArabicInt(hm[1]);
       if (ch === null) continue;
+      if (partial.has(ch)) continue;
       if (ch < windowMin) {
         foldedPastCount++;
       } else if (ch <= windowMax) {
-        const isNext = !target.has(ch) && (target.has(ch - 1) || target.has(ch - 2));
-        if (!target.has(ch) && !target.has(ch + 1) && !isNext) continue;
+        if (!target.has(ch) && !target.has(ch + 1)) continue;
         chNos.push(ch);
-        const clipBullet = s => (s.length > 220 ? `${s.slice(0, 218)}…` : s);
-        if (isNext) {
-          const restLines = sec.slice(hm[0].length).trim().split(/\r?\n/u).filter(Boolean).slice(0, 2).map(clipBullet);
-          const briefRest = restLines.length ? `\n${restLines.join('\n')}` : '';
-          kept.push(`### 第${hm[1]}章${hm[2]}【下集衔接防撞车预警：严禁提前写出或透支道具】${briefRest}`);
-        } else if (!target.has(ch)) {
+        const clipBullet = s => (s.length > 220 ? s.slice(0, 218)+'…' : s);
+        if (!target.has(ch)) {
           const restLines = sec.slice(hm[0].length).trim().split(/\r?\n/u).filter(Boolean).slice(0, 2).map(clipBullet);
           const briefRest = restLines.length ? `\n${restLines.join('\n')}` : '';
           const label = ch < minCh ? '上集已拍前情锚点' : '相邻章前情参考';
@@ -1223,8 +1234,8 @@ function 备稿集号(ctx, chapter, plot, hint) {
       if (!row.版本号 || !row.集号) continue;
       const { body } = 精确版本(ctx, row.资产编号, row.版本号);
       const header = body.data?.content?.split('\n', 12).join('\n') || '';
-      const range = /原著起止行号\s*[：:]\s*L?(\d+)\s*[—\-–~至]\s*L?(\d+)/u.exec(header);
-      if (range && Number(range[1]) <= to && Number(range[2]) >= from) {
+      const range = headerRange(header);
+      if (range && range[0] <= to && range[1] >= from) {
         if (parseEpisodeNumber(header.match(/^#\s+(.+)$/mu)?.[1]) !== row.集号) throw Error('采用稿标题与登记集号不符，无法定位本集。');
         matches.add(row.集号);
       }
@@ -1242,24 +1253,6 @@ function 备稿集号(ctx, chapter, plot, hint) {
   return chapter.chNo === 1 ? 1 : null;
 }
 
-function 签发依据(ctx, ep, notes) {
-  if (!ctx.db || !ep) return [];
-  const refs = [];
-  const rows = ctx.db.prepare("SELECT 资产编号,版本号,标题 FROM 采用 JOIN 资产 ON 编号=资产编号 WHERE 类型='REPORT'").all();
-  for (const row of rows.filter(x => parseEpisodeNumber(x.标题) === ep)) {
-    const ref = row.资产编号 + '@' + row.版本号;
-    try {
-      const { body } = 精确版本(ctx, row.资产编号, row.版本号);
-      const release = body.data?.release;
-      if (!release?.signoff) continue;
-      const bytes = fs.readFileSync(本地路径(ctx.dir, release.signoff));
-      const doc = JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/u, ''));
-      if (SHA(bytes) !== release.signoffSha256 || parseEpisodeNumber(doc.episode) !== ep) throw Error();
-      refs.push({ 版本: ref, 摘要: release.signoffSha256 });
-    } catch { notes.push(ref + ' 上集回执或签发单无法核实，复核后再沿用。'); }
-  }
-  return refs;
-}
 
 export function 核对上集承接(ctx, r, currentEpNum, minCh) {
   const explicit = String(r.上集 ?? '').trim();
@@ -1294,7 +1287,8 @@ export function 核对上集承接(ctx, r, currentEpNum, minCh) {
   const signoff = 签发依据(ctx, expected, notes);
   if (script && signoff.length) throw Error('上集已有签发单，缺少有效 STATE 时不能用剧本代替成片结余。');
   const proof = {
-    上集: hint, 来源: row ? 'STATE' : script ? '剧本暂接' : '首集',
+    上集: hint, 来源: row ? 'STATE' : script ? '剧本暂接' : expected===0 ? '首集' : '待核',
+    成片依据:expected===0?'首集': signoff.length===1 && signoff[0].终审 ? '已定位签发工程' : signoff.length || notes.length ? '签发线索待核' : '未见已核签发',
     版本: row ? ledger.entry.assetId + '@' + ledger.entry.version : locked,
     摘要: row ? SHA(row.raw) : script?.sha256 ?? null, 签发: signoff, 待核: notes,
   };
@@ -1340,17 +1334,33 @@ export function 生成备稿包(ctx, r) {
   const bodyDirAbs = 本地路径(ctx.dir, splitRootRel + '/正文');
   if (!fs.existsSync(bodyDirAbs)) throw Error('未找到可读分章目录，请先执行：接入 导出分章');
 
+  const verify=分章复核器(ctx);
   const chEntries = chapters.map(chNo => {
     const rel = `${splitRootRel}/正文/Ch${String(chNo).padStart(3, '0')}.md`;
     const abs = 本地路径(ctx.dir, rel);
     if (!fs.existsSync(abs)) throw Error(`找不到第 ${chNo} 章文件（${rel}），请确认章号或重新导出分章。`);
     const parsed = 解析分章正文文件(abs);
-    return { chNo, rel, ...parsed };
+    return { chNo, rel, ...parsed, verified:verify(chNo,parsed.meta,parsed.body) };
   });
 
+  const requested=sourceRange(r.行号);
+  if(r.行号!=null && !requested)throw Error('取材范围待核，请按全书行号填写 --行号 L起-L止');
+  restrictSource(chEntries,requested);
+  const plotFiles = 解析主源设定文件列表(ctx, 本地路径(ctx.dir,'制作资料/剧情与设定'), 'PLOT', /^PLOT-.*\.md$/iu);
+  const plotTexts = plotFiles.map(pf => pf.content ?? fs.readFileSync(pf.abs, 'utf8'));
+  const currentEp = 备稿集号(ctx, chEntries[0], plotTexts, r.上集);
+  if(!requested && currentEp) {
+    const matches=分集剧本登记(ctx).filter(x=>x.集号===currentEp && x.版本号);
+    if(matches.length===1) {
+      const row=matches[0],header=精确版本(ctx,row.资产编号,row.版本号).body.data?.content?.split('\n',12).join('\n');
+      const bound=headerRange(header);
+      if(bound)restrictSource(chEntries,[Math.max(chEntries[0].meta.start_line,bound[0]),Math.min(chEntries.at(-1).meta.end_line,bound[1])]);
+      else if (/原著(?:章段)?(?:起止)?行号/u.test(header))throw Error('采用稿原著范围待核，请显式指定 --行号');
+    }
+  }
   const combinedText = chEntries.map(c => c.body).join('\n');
   const indexDirAbs = 本地路径(ctx.dir, splitRootRel + '/索引卡');
-  const indexCards = 提取索引卡(indexDirAbs, chapters);
+  const indexCards = 提取索引卡(indexDirAbs, chapters,new Set(chEntries.filter(c=>c.partial).map(c=>c.chNo)));
 
   const settingDirAbs = 本地路径(ctx.dir, '制作资料/剧情与设定');
   const worldFiles = 解析主源设定文件列表(ctx, settingDirAbs, 'WORLD', /^WORLD-.*\.md$/iu);
@@ -1367,8 +1377,6 @@ export function 生成备稿包(ctx, r) {
   const adoptedRoleFiles = 解析主源设定文件列表(ctx, roleDirAbs, 'CHAR', /\.md$/iu);
   const { selected: roleCards, allNames: availableRoles } = 筛选出场角色卡(adoptedRoleFiles, combinedText, r.角色, maxCh);
 
-  const plotFiles = 解析主源设定文件列表(ctx, settingDirAbs, 'PLOT', /^PLOT-.*\.md$/iu);
-  const plotTexts = plotFiles.map(pf => pf.content ?? fs.readFileSync(pf.abs, 'utf8'));
   const warnings = [];
   for (let idx = 0; idx < plotFiles.length; idx++) {
     const pf = plotFiles[idx];
@@ -1382,7 +1390,6 @@ export function 生成备稿包(ctx, r) {
     }
   }
 
-  const currentEp = 备稿集号(ctx, chEntries[0], plotTexts, r.上集);
   const { script: prevScriptFallback, ledger: prevStateResolved, proof } = 核对上集承接(ctx, r, currentEp, minCh);
   const inferredPrevEpHint = proof.上集;
   const stateSnippets = [];
@@ -1420,7 +1427,8 @@ export function 生成备稿包(ctx, r) {
     `- **衔接上集**：${prevScriptFallback ? `${r.上集 || prevScriptFallback.title}（只读直取 \`${prevScriptFallback.rel}\` 集末状态）` : (inferredPrevEpHint || '首集，无上集')}`,
     '- **承接与兑现**　先核上集留下的动作、持物与知情范围，在本集改变处标出原因和可见结果，未兑现的接点沿用集末结余。并行锁稿只作暂接，待成片后复核。',
     ...proof.待核.map(s => '- **待核**　' + s),
-    ...proof.签发.map(x => '- **上集签发单已核对**　' + x.版本 + '，另核收尾实帧和声音。'),
+    '- **上集成片**　'+proof.成片依据,
+    ...proof.签发.map(x => '- '+[x.版本,x.路径,x.终审,x.终审范围,x.末镜?'末镜 '+x.末镜:x.末个保护画面?'末个保护画面 '+x.末个保护画面+'，片尾待核':''].filter(Boolean).join(' · ')+'，另核收尾实帧和声音。'),
     `- **命中角色卡（${roleCards.length}）**：${roleCards.length ? roleCards.map(c => c.aliases[0]).join('、') : '未自动命中'}`,
     `- **防剧透屏蔽（>${maxCh}章规则）**：${blockedWorldChapters.length ? blockedWorldChapters.join('、') : '无'}`,
     '',
@@ -1509,9 +1517,8 @@ export function 生成备稿包(ctx, r) {
     parts.push(locSnippets.join('\n\n'), '');
   }
 
-  parts.push(`## ${hasLoc ? '六' : '五'}、卷级逐章事实与伏笔索引卡（截取至第 ` + (maxCh + 2) + ' 章）', '');
+  parts.push(`## ${hasLoc ? '六' : '五'}、已取材章索引卡（部分取材章略去整章摘要）`, '');
   if (indexCards.length) {
-    parts.push(`> ⚠️ 注意：第 ${maxCh + 1}–${maxCh + 2} 章索引仅供下集衔接防撞车，严禁在本集提前写出或透支道具！`, '');
     for (const ic of indexCards) {
       parts.push(`### ${ic.file}（Ch${ic.range[0]}–Ch${ic.range[1]}）`, '', 重写嵌入相对链接(ic.content, indexDirAbs, outDirAbs), '');
     }
@@ -1521,6 +1528,7 @@ export function 生成备稿包(ctx, r) {
 
   parts.push(`## ${hasLoc ? '七' : '六'}、目标章节无损原文（含原著精确行号）`, '');
   for (const ch of chEntries) {
+    if (!ch.verified)parts.push('> 本地分章未登记原文，只供草拟，待核来源。','');
     parts.push(`### 第 ${ch.chNo} 章｜${ch.meta.title ?? ''}（原著行号 L${ch.meta.start_line}–L${ch.meta.end_line}｜来源：\`${ch.rel}\`）`, '');
     const startLine = Number(ch.meta.start_line ?? 1);
     const numbered = ch.body.trimEnd().split(/\r?\n/u).map((line, idx) =>
@@ -1564,6 +1572,7 @@ export function 生成备稿包(ctx, r) {
     foreshadowEntries = 解析主源设定文件列表(ctx, settingDirAbs, 'PLOT', foreshadowPattern);
   } catch (err) {
     if (!(err instanceof 未登记设定错误)) throw err;
+    parts.push('> 伏笔表未登记为采用资产，仅作查找线索，须对照原著或采用记录。','');
     foreshadowEntries = 匹配文件前缀(settingDirAbs, foreshadowPattern).sort((a, b) => naturalCompare(a.name, b.name));
   }
   if (foreshadowEntries.length > 0) {
@@ -1607,6 +1616,7 @@ export function 生成备稿包(ctx, r) {
   return {
     项目编号: ctx.id,
     目标章节: chapters,
+    取材范围:chEntries.map(c=>({章:c.chNo,起:c.meta.start_line,止:c.meta.end_line,已验源:c.verified})),
     承接核对: proof,
     最大章号: maxCh,
     命中角色: roleCards.map(c => c.aliases[0] ?? c.file),

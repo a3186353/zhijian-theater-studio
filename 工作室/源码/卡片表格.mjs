@@ -21,6 +21,25 @@ function tableCells(text) {
   return rawTableCells(text).map(s => s.replace(/\\\|/gu, '|').replaceAll('\x60','').trim());
 }
 
+// 三个入口共读同一格。旧长表只读专列，避免把旁注的弃图当成实挂。
+export function *directorReferenceRows(markdown) {
+  for (const {headers, rows} of markdownTables(markdown)) {
+    const names = headers.map(h=>h.replaceAll('**','').trim());
+    const id = names.findIndex(h=>/^(段号|镜号|镜头编号)$/u.test(h));
+    if (id < 0) continue;
+    const old = names.findIndex(h=>h.includes('参考取舍'));
+    const detail = names.includes('展开依据');
+    const selected = old >= 0 ? [old] : names.flatMap((h,i) =>
+      (detail ? /^(?:展开依据|空间或声画起落)$/u : /看谁|^(?:视觉)?主体$|可见变化|看见什么变化/u).test(h) ? [i] : []);
+    if (!selected.length) continue;
+    for (const {cells,line} of rows) {
+      const seg = cells[id]?.replaceAll('**','').trim();
+      if (!seg || /[<〈]/u.test(seg)) continue;
+      yield {seg, line, detail, value:selected.map(i=>cells[i]).filter(Boolean).join('；')};
+    }
+  }
+}
+
 export function markdownTables(markdown) {
   const lines = markdown.replace(/^\uFEFF/u, '').split(/\r\n?|\n/u);
   const tables = [];

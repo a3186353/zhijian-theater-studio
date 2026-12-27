@@ -1,5 +1,7 @@
+import {signedFilesOf,wrongProject} from './后期/交付清单.mjs';
+import { isShotSegment } from './镜号.mjs';
 import fs from 'node:fs';
-import { framePosition } from './参考图用途.mjs';
+import { framePosition, frameUse } from './参考图用途.mjs';
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { 精确版本 } from './资产.mjs';
@@ -69,17 +71,19 @@ export function 屏上读数(text) {
 function previousCut(ctx, episode, proof, notes) {
   if (!proof?.签发?.length) return null;
   if (proof.签发.length !== 1) { notes.push('上集签发记录不唯一，须核对版本。'); return null; }
-  const { 版本, 摘要 } = proof.签发[0];
+  const { 版本, 摘要, 路径, 纯净母版, 终审, 末镜, 批次 } = proof.签发[0];
   try {
     const { body } = 精确版本(ctx, ...版本.split('@'));
-    const bytes = fs.readFileSync(本地路径(ctx.dir, body.data.release.signoff));
+    const signoff=body.data.release?.signoff ?? body.data.release?.signoffPath ?? body.data.archive?.item?.签发单;
+    if (!signoff || (路径 && 路径!==signoff) || !纯净母版 || !终审) throw Error();
+    const bytes = fs.readFileSync(本地路径(ctx.dir, signoff));
     const doc = JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/u, ''));
-    if (body.project_id !== ctx.id || body.type !== 'REPORT' || SHA(bytes) !== 摘要 ||
+    if (body.project_id !== ctx.id || wrongProject(doc,ctx.id) || body.type !== 'REPORT' || SHA(bytes) !== 摘要 ||
         parseEpisodeNumber(doc.episode) !== episode - 1) throw Error();
-    const videos = doc.files.filter(x => /\.mp4$/iu.test(x.file));
-    const video = videos.find(x => /纯净|clean/iu.test(x.file)) || videos[0];
+    const videos = signedFilesOf(doc.files).filter(x => /\.mp4$/iu.test(x.file));
+    const video = videos.find(x => x.file.replaceAll('\\','/')===纯净母版.路径 && x.sha256===纯净母版.sha256);
     if (文件摘要(本地路径(ctx.dir, video.file)).sha256 !== video.sha256) throw Error();
-    return { 签发: 版本, 路径: video.file, sha256: video.sha256, 秒数: doc.durationSec };
+    return { 签发: 版本, 路径: video.file, sha256: video.sha256, 秒数: doc.durationSec, 终审,末镜,批次, 终审范围:proof.签发[0].终审范围 };
   } catch { notes.push('上集签发实片无法核实，暂停沿用跨集画面。'); return null; }
 }
 
@@ -290,7 +294,7 @@ export function 读取美术取用(ctx, episode, notes, scriptHash, proof) {
         list.承接 = p;
         list.上集实片 = previousCut(ctx, episode, p, list.待核);
       }
-    } catch { /* 上集尚未成片或独立单查时不强制阻断通用检查 */ }
+    } catch (e) { list.待核.push('上集承接待核，未借用任何片源。'+e.message); }
   }
 
   return { list, classify, media, policy };
@@ -316,34 +320,53 @@ const isMap = value => value !== null && typeof value === 'object' && !Array.isA
 const isDigest = value => typeof value === 'string' && /^[a-f0-9]{64}$/iu.test(value);
 
 function shotKey(episode, seg) {
-  const m = /^(?:(?:KF|IF|REF_LAYOUT)_)?(?:EP?(\d+)[_-])?S(\d+)((?:[A-Z][A-Z0-9]*)?(?:-[A-Z0-9]+)*)(?:_START|_END)?$/iu.exec(String(seg ?? '').trim());
+  const stem=String(seg??'').trim().replace(/^((?:KF|IF)_EP?\d+_)(?=\d)/iu,'$1S').replace(/_(START|END)$/iu,'');
+  const m = /^(?:(?:KF|IF|REF_LAYOUT)_)?(?:EP?(\d+)[_-])?S(\d+)(.*)$/iu.exec(stem);
   if (!m) return '';
   const ep = parseEpisodeNumber(episode) ?? Number(m[1]);
   if (!Number.isSafeInteger(ep) || ep < 1 || (m[1] && Number(m[1]) !== ep)) return '';
+  if (!isShotSegment('EP'+ep+'-S'+m[2]+m[3].toUpperCase())) return '';
   return 'EP' + ep + '-S' + m[2].replace(/^0+(?=\d)/u, '').padStart(2, '0') + (m[3] || '').toUpperCase();
 }
 
 export { framePosition, stripNegatedLockWords, inferRefIsKeyFrame } from './参考图用途.mjs';
 
+const reviewOrder = new WeakMap();
 // 通用母版沿用摘要验收。关键帧换镜或改用首尾须另签，已停用的记录只留史实。
-export function 匹配静帧验收(reviews, sha, { episode, seg, role, isKeyFrame = false }) {
+export function 匹配静帧验收(reviews, sha, { episode, seg, role, isKeyFrame = false, frame, stateIntent,
+  comparisonSha256, comparisonGenerated = false } = {}) {
   const rec = reviews.bySha256.get(sha);
-  if (rec && !rec.validApproved) return rec;
-  const shot = shotKey(episode, seg), position = framePosition(role);
+  const shot = shotKey(episode, seg), declared = frameUse(role);
+  const position = framePosition(frame) || declared.position || (stateIntent ? 'reference' : '');
   const key = shot && position ? shot + ' ' + position : '';
   const active = reviews.activeSlots?.get(key);
   const scopes = reviews.byUse?.get(sha);
+  const signed=scopes?.get(key);
+  // 旧清单可能先写一行全图待审，再按用途追加结论。倒序和全图退回均不豁免。
+  if(rec && !rec.validApproved && !(rec.verdict==='pending' && !rec.conflict && signed?.validApproved &&
+      reviewOrder.get(signed)>reviewOrder.get(rec) && !(Date.parse(signed.reviewedAt)<Date.parse(rec.reviewedAt)))) return rec;
   const block = scopeError => ({ sha256: sha, approved: false, validApproved: false, scopeError });
+  if (declared.conflict || (frame && declared.position && position !== declared.position)) return block('首尾用途缺失或冲突，请核对实际槽位');
+  if (stateIntent != null && !hasText(stateIntent)) return block('状态要求须为非空文本');
+  if (comparisonSha256 != null && !isDigest(comparisonSha256)) return block('对照摘要须为 SHA-256');
   if (scopes?.size === 0) return block('此图已停用，只保留原验收记录，禁止取用');
   if (active && (active.size !== 1 || !active.has(sha))) {
     return block(key + ' 已有其他通过件，请核对摘要并将替换下来的原记录标为 retired:true');
   }
-  if (rec && !scopes && (isKeyFrame || position === 'start' || position === 'end') && reviews.scopedShots.has(shot)) {
+  if (rec && !scopes && (isKeyFrame || position === 'start' || position === 'end' || stateIntent)) {
     return block(shot + ' 关键帧须按实际首尾用途另审，不能沿用通用素材的结论');
   }
-  if (!scopes) return rec;
-  return scopes.get(key) || block('验收仅适用于 ' + [...scopes.keys()].join('、') +
+  const match = scopes ? scopes.get(key) : rec;
+  if (scopes && !match) return block('验收仅适用于 ' + [...scopes.keys()].join('、') +
     '，当前为 ' + (shot || '集号或镜号不明') + ' ' + (position || '首尾用途缺失或冲突') + '，改用须另审');
+  if (!match || !match.validApproved) return match || null;
+  // 旧件仍可证明看过同一张图。显式带状态/对照的用途绝不退回通用通过。
+  if ((stateIntent || match.stateIntent) && stateIntent?.trim() !== match.stateIntent) return block('入口状态或动作与审图记录不符，仅复用盲看，须重对稿');
+  if (comparisonSha256 || match.comparisonSha256) {
+    if (comparisonGenerated && !match.comparisonSha256 && !stateIntent) return { ...match, legacyComparison: true };
+    if (match.comparisonSha256 !== comparisonSha256?.toLowerCase()) return block('对照摘要缺失或已变，仅复用盲看，须重对稿');
+  }
+  return match;
 }
 
 export function 读取静帧验收记录(projectDir) {
@@ -402,14 +425,19 @@ export function 读取静帧验收记录(projectDir) {
     if ('retired' in item && typeof item.retired !== 'boolean') return invalid('retired 须为布尔值。');
     const explicit = 'shot' in item || 'position' in item;
     // 迁移前的 scope 仅识别明确标注的单镜和首尾，避免把母版的文字备注当成镜号。
-    const legacy = hasText(item.scope) ? [...item.scope.matchAll(/(?<![A-Z0-9])S\d+[A-Z0-9]*(?![A-Z0-9])/giu)] : [];
+    const legacy = hasText(item.scope) ? [...item.scope.matchAll(/(?<![A-Z0-9])(?:EP\d+[-_])?S\d+[A-Z0-9]*(?:[-_][A-Z0-9]+)*(?![A-Z0-9_-])/giu)] : [];
     const shot = shotKey(item.episode, explicit ? item.shot : legacy.length === 1 ? legacy[0][0] : '');
     const position = explicit ? item.position : framePosition(item.scope);
     if (explicit && (!(hasText(item.episode) || Number.isInteger(item.episode)) || !parseEpisodeNumber(item.episode)
         || !hasText(item.shot) || !shot || !['start', 'end', 'reference'].includes(position))) {
       return invalid('关键帧须完整填写 episode、shot（如 S04）和 position（start/end/reference），集号不得冲突。');
     }
+    const comparison = item.comparisonSha256 ?? item.对照摘要;
+    if (comparison != null && (!isDigest(comparison) || (item.对照摘要 && comparison !== item.对照摘要))) return invalid('对照摘要缺失、无效或冲突。');
+    if (item.stateIntent != null && (!explicit || !hasText(item.stateIntent) || !comparison)) return invalid('状态图须填写镜位、用途、stateIntent 与对照摘要。');
     const nextRec = {
+      ...(comparison ? {comparisonSha256: comparison.toLowerCase()} : {}),
+      ...(item.stateIntent ? {stateIntent: item.stateIntent.trim()} : {}),
       sha256: sha,
       status,
       verdict,
@@ -423,28 +451,34 @@ export function 读取静帧验收记录(projectDir) {
       note,
       reviewedAt,
     };
-    if (explicit) scopedShots.add(shot);
-    if (item.retired || (validApproved && shot && position)) {
-      if (!byUse.has(sha)) byUse.set(sha, new Map());
-      if (!item.retired) {
-        const key = shot + ' ' + position;
-        byUse.get(sha).set(key, { ...nextRec, episode: item.episode, shot, position });
-        if (explicit && position !== 'reference') {
-          if (!activeSlots.has(key)) activeSlots.set(key, new Set());
-          activeSlots.get(key).add(sha);
-        }
+    if (explicit && !item.retired) scopedShots.add(shot);
+    // 一张图允许分别审首、尾和过程。全图退回仍能拦全部用途。
+    if ((shot && position || item.retired) && !byUse.has(sha)) byUse.set(sha,new Map());
+    if (item.retired) continue;
+    reviewOrder.set(nextRec,i);
+    const scoped=!!(shot && position);
+    const target=scoped?byUse.get(sha):bySha256;
+    const key=scoped?shot+' '+position:sha;
+    const prev=target.get(key);
+    if (scoped) {
+      Object.assign(nextRec,{episode:item.episode,shot,position});
+      if (validApproved && prev?.validApproved &&
+          (prev.comparisonSha256!==nextRec.comparisonSha256 || prev.stateIntent!==nextRec.stateIntent))
+        return invalid('同一镜位存在多份有效对照，请将旧用途标为 retired:true。');
+      if (validApproved && explicit && position!=='reference') {
+        if (!activeSlots.has(key)) activeSlots.set(key,new Set());
+        activeSlots.get(key).add(sha);
       }
     }
-    const prev = bySha256.get(sha);
     // 允许同一记录表先登记待审、后追加结论。两种终审结论相反时始终阻断。
     const outOfOrder = prev && Date.parse(reviewedAt) < Date.parse(prev.reviewedAt);
     if (!prev || (!prev.conflict && prev.verdict === 'pending' && !outOfOrder)) {
-      bySha256.set(sha, nextRec);
+      target.set(key, nextRec);
     } else if (prev.conflict || prev.verdict !== nextRec.verdict) {
       const detail = prev.conflict
         ? prev.conflictDetail
         : `${prev.verdict}(${prev.reviewedAt || '无时间'}) 与 ${nextRec.verdict}(${nextRec.reviewedAt || '无时间'})`;
-      bySha256.set(sha, {
+      target.set(key, {
         ...nextRec,
         approved: false,
         validApproved: false,
@@ -454,7 +488,7 @@ export function 读取静帧验收记录(projectDir) {
       });
     } else if (prev.validApproved && !nextRec.validApproved) {
       // 重复的通过记录中有一条缺项，不能靠数组前后顺序隐藏。
-      bySha256.set(sha, nextRec);
+      target.set(key, nextRec);
     }
   }
   return { exists: true, bySha256, byUse, activeSlots, scopedShots, raw, error: null };

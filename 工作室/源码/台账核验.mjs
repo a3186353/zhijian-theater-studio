@@ -6,8 +6,13 @@ const missing = s => !s || /^(?:<[^>]+>|〈[^〉]+〉|待补(?:充)?|待填(?:�
 const num = ZH_OR_ARABIC_NUM_PATTERN;
 const zhSpan = new RegExp('^第\\s*('+num+')\\s*章?\\s*[-—–~至]\\s*第?\\s*('+num+')\\s*章$', 'u');
 
-export function auditWorldStages({markdown} = {}) {
+export function auditWorldStages({markdown,requiredChapters=[]} = {}) {
   const errors = [], warnings = [], metrics = {stages:0};
+  const stages=[];
+  if (!Array.isArray(requiredChapters) || requiredChapters.some(n=>!Number.isSafeInteger(n)||n<1)) {
+    errors.push('requiredChapters 须为本集依赖的规则起始章号数组');
+    requiredChapters=[];
+  }
   for (const {line,headers,rows} of markdownTables(markdown ?? '')) {
     const idx = headers.findIndex(s => /^起始章(?:节)?(?:$|[（(])/u.test(s) || (s === '时点' && headers.includes('生效规则与限制')));
     if (idx < 0) continue;
@@ -28,10 +33,16 @@ export function auditWorldStages({markdown} = {}) {
       if (n < previous) errors.push('L'+line+' 世界观起始章倒序');
       if (n === previous) warnings.push('L'+line+' 同章生效，请核对是否合并');
       previous = n;
-      metrics.stages++;
+      const rule=headers.findIndex(h=>/规则|限制|内容|生效项/u.test(h));
+      const fields=rule>=0 ? [cells[rule]] : cells.filter((_,i)=>i!==idx);
+      const blank=!fields.some(value=>!missing(clean(value)));
+      if (blank) (requiredChapters.includes(n)?errors:warnings).push('L'+line+' 第'+n+'章生效规则空白或占位');
+      else metrics.stages++;
+      stages.push(n);
     }
   }
-  if (!metrics.stages) errors.push('未找到有效的起始章记录');
+  for (const n of new Set(requiredChapters)) if (!stages.includes(n)) errors.push('本集依赖的规则缺起始章 '+n);
+  if (!stages.length) errors.push('未找到有效的起始章记录');
   return {errors,warnings,metrics};
 }
 
@@ -105,7 +116,7 @@ function collectUses(items, records, errors, warnings) {
         return !frame(r) && ((asset && (record.master === asset || ids.includes(asset))) || (file && record.master.replaceAll('\\','/') === file));
       });
       if (direct && combined) warnings.push(at+'已合首帧，单品图可能重复占槽');
-      record.uses.push(direct || combined);
+      record.uses.push({seg, direct, combined});
     }
   });
 }
@@ -117,12 +128,16 @@ export function auditPropLedger({ markdown, items } = {}) {
   collectUses(items,records,errors,warnings);
   const metrics = {props:records.size,required:0,bound:0};
   for (const {prefix,master,required,uses} of records.values()) {
-    const needed = required || uses.length >= 2;
-    if (needed) metrics.required++;
-    if (missing(master)) (needed ? errors : warnings).push(prefix+'道具母版待补');
-    else if (needed && uses.some(Boolean)) metrics.bound++;
-    else if (needed) warnings.push(prefix+'未见单品图或已合首帧的对应实绑，请核对');
+    if (required) metrics.required++;
+    if (missing(master)) (required ? errors : warnings).push(prefix+(required ? '核心道具母版待补' : '可沿用场景或首帧，按需补母版'));
+    if (!required && uses.length < 2) continue;
+    for (const {seg,direct,combined} of uses) {
+      if (!direct && !combined) warnings.push(prefix+seg+' 未见单品图或已合首帧的对应实绑，请核对本镜');
+      if (combined && !direct) warnings.push(prefix+seg+' 仅声明已合首帧，实图中的物件及状态待看');
+    }
+    if (required && !missing(master) && uses.length && uses.every(u=>u.direct)) metrics.bound++;
+    if (required && !uses.length) warnings.push(prefix+'未核核心道具实际出镜位置');
   }
-  if (items === undefined) warnings.push('未提供分镜清单，未核跨镜道具');
+  if (!items?.length) warnings.push('未提供分镜清单，未核跨镜道具');
   return {errors,warnings,metrics};
 }

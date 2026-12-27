@@ -3,6 +3,8 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { imageHeader } from './图片头.mjs';
 import { requestWebFrames } from './网页锁帧核验.mjs';
+import { describeScope,handoffPath } from './分集批次.mjs';
+import { isDeepStrictEqual } from 'node:util';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { 文件摘要, 本地路径, 读取项目同步规则 } from './存储.mjs';
@@ -50,6 +52,7 @@ import {
   runOiioii,
   SHORT_SHOT_THRESHOLD_SEC,
   verifyAdoptedShotsAgainstTargets,
+  loadHeldDrafts, planRepairBatch, registeredTake,
 } from './分集派生与核验.mjs';
 
 export { canonicalizeVideoModelFamily, resolveOiioiiConfigModelFamily };
@@ -60,7 +63,7 @@ export { canonicalizeVideoModelFamily, resolveOiioiiConfigModelFamily };
 export const MAX_REF_AUDIO_SECONDS = Number(DEFAULT_PROMPT_POLICY.参考音频总长上限秒) || 15.0;
 
 export const PROMPT_LENGTH_LIMITS = Object.freeze({
-  创作硬顶: DEFAULT_PROMPT_POLICY.创作硬顶 ?? 4000,
+  创作提醒线: DEFAULT_PROMPT_POLICY.创作提醒线 ?? 4000,
   目标长度上限: DEFAULT_PROMPT_POLICY.目标长度上限 ?? 4500,
   本地长度上限: DEFAULT_PROMPT_POLICY.本地长度上限 ?? 5000,
 });
@@ -72,14 +75,14 @@ export function validatePromptLength(label, promptText, errors, warnings, limits
   const rawLen = report.长度.正文UTF16;
   const jsonLen = report.长度.JSON字段UTF16;
   const totalLen = Math.max(rawLen, jsonLen);
-  const creationCap = limits.创作硬顶 ?? 4000;
+  const creationCap = limits.创作提醒线 ?? 4000;
   const targetCap = limits.目标长度上限 ?? 4500;
   if (report.状态 === 'blocked') {
     errors.push(格式化分段超限明细(report, label));
   } else if (totalLen > targetCap) {
-    warnings.push(`${label} 提示词序列化长度 ${totalLen} 字符（正文 ${rawLen} 字 / JSON ${jsonLen} 字符）超出序列化目标上限 ${targetCap}（超出创作硬顶 ${creationCap} 字，硬阻断 ${report.长度.上限}）。`);
+    warnings.push(`${label} 提示词序列化长度 ${totalLen} 字符（正文 ${rawLen} 字 / JSON ${jsonLen} 字符）超出序列化目标上限 ${targetCap}（超出创作提醒线 ${creationCap} 字，硬阻断 ${report.长度.上限}）。`);
   } else if (rawLen > creationCap) {
-    warnings.push(`${label} 提示词正文长度 ${rawLen} 字（JSON 序列化 ${jsonLen} 字符）超出创作硬顶 ${creationCap} 字。`);
+    warnings.push(`${label} 提示词正文长度 ${rawLen} 字（JSON 序列化 ${jsonLen} 字符）超出创作提醒线 ${creationCap} 字。`);
   }
   if (Array.isArray(tips) && Array.isArray(report.优化建议) && report.优化建议.length) {
     for (const tip of report.优化建议) tips.push(`${label}: ${tip}`);
@@ -722,6 +725,8 @@ export function checkOiioiiManifestAndRemote({
 
   const compByClient = new Map(composition.nodes.map(n => [n.client_id, n]));
   const liveById = liveAssets ? new Map(liveAssets.map(a => [a.assetId || a.id, a])) : null;
+  if (liveById && (liveById.size!==liveAssets.length || [...liveById.keys()].some(id=>!id)))
+    errors.push(pfx+'云端节点标识缺失或重复，不能以最后一条认定空稿');
   const normMd = typeof checklistMarkdown === 'string' ? checklistMarkdown.replace(/\r\n/g, '\n') : null;
   const mdByAssetId = new Map();
   if (normMd !== null) {
@@ -764,7 +769,8 @@ export function checkOiioiiManifestAndRemote({
 
     if (isOiioiiRetiredEmptyStatus(entry.status)) {
       const retiredPrompt = entry.routingRetired && String(live?.metadata?.['agentGen.prompt'] || '').trim();
-      if (liveById && live && (live.status !== 'empty' || live.uri)) {
+      const changed=live && (live.status!=='empty' || live.uri || isNodeNonEmptyOrSubmitted(live).nonEmpty);
+      if (changed) {
         errors.push(`Retired empty node ${segLabel} (${entry.oiioiiAssetId}) unexpectedly changed: status=${live.status}`);
       }
       if (retiredPrompt) {
@@ -776,7 +782,7 @@ export function checkOiioiiManifestAndRemote({
         status: entry.status,
         duration: entry.duration,
         refUrisCount: (entry.refUris || []).length,
-        matched: !liveById || !live || (live.status === 'empty' && !live.uri && !retiredPrompt),
+        matched: !changed && !retiredPrompt,
       });
       continue;
     }
@@ -1049,7 +1055,7 @@ export function checkOiioiiManifestAndRemote({
         remoteMatched = false;
       } else {
         const remoteState = isNodeNonEmptyOrSubmitted(live);
-        if (live.status !== 'empty' && remoteState.nonEmpty) {
+        if (remoteState.nonEmpty) {
           const outUri = typeof live.uri === 'string' && live.uri.trim() ? ` (${live.uri.trim()})` : '';
           errors.push(
             `Remote ${segLabel} (${entry.oiioiiAssetId}) 已出片或已提交${outUri}，本地 oiioii_drafts_result.json 仍标为 status="empty"，请同步更新台账状态`,
@@ -1097,10 +1103,10 @@ export function checkOiioiiManifestAndRemote({
           const liveAuds = parseJsonArraySafe(md['agentGen.referenceAudios']);
           const liveVids = parseJsonArraySafe(md['agentGen.referenceVideos']);
           const liveRefs = [...liveImgs, ...liveAuds, ...liveVids];
-          if (['firstframe2Video', 'frame2Video'].includes(entry.mode)) {
+          if (entry.mode) {
             frameNode = {
               workspace: draftsResult.workspaceId, version: draftsResult.derivedFrom,
-              mode: entry.mode, hashes: entry.refSha256s, uris: liveRefs,
+              mode: entry.mode, hashes: entry.refSha256s, uris: expectedRefs,
               model: remoteModelFam, ratio: remoteRatio, resolution: remoteRes,
               title: md.title, status: live.status,
             };
@@ -1121,7 +1127,7 @@ export function checkOiioiiManifestAndRemote({
       remoteDuration: remoteDur,
       promptHash: expectedPromptHash,
       remotePromptHash,
-      ...(frameNode ? { frameNode } : {}),
+      ...(frameNode ? (['firstframe2Video', 'frame2Video'].includes(entry.mode) ? { frameNode } : { draftNode: frameNode }) : {}),
       refUrisCount: expectedRefs.length,
       audioSumSeconds: Number(audSum.toFixed(3)),
       matched: remoteMatched,
@@ -1136,7 +1142,13 @@ export function checkOiioiiManifestAndRemote({
       if (knownIds.has(remoteId)) continue;
       const rStatus = String(remoteAsset.status || '').toLowerCase();
       const rPrompt = String(remoteAsset.metadata?.['agentGen.prompt'] || '').trim();
-      if (rStatus === 'empty' && rPrompt.length > 0) {
+      if (remoteAsset.type && remoteAsset.type!=='video') continue;
+      const completed=['generated','completed','succeeded','success','done'].includes(rStatus) &&
+        !!(remoteAsset.uri || remoteAsset.hasVideo || remoteAsset.has_result || remoteAsset.resultUrl || remoteAsset.result_url);
+      if (completed) continue;
+      if (isNodeNonEmptyOrSubmitted(remoteAsset).nonEmpty) {
+        errors.push(`${pfx}Unmanaged remote OiiOii video has task or conflicting status: ${remoteId}`);
+      } else if (rPrompt.length > 0) {
         errors.push(`${pfx}Unmanaged remote OiiOii empty node with non-empty prompt: ${remoteId}`);
       }
     }
@@ -1173,8 +1185,26 @@ export function pickOiioiiChecklistMarkdowns(names) {
   return preferred.length ? [...preferred, ...md.filter(f => !f.includes('清单'))] : md;
 }
 
+// 只认经冻结版和回执双重定位的空节点。既不能按镜号豁免，也不能把旧批当作已核候选。
+export function matchHeldRemote(item, assets) {
+  const matches = assets?.filter(a => (a.assetId || a.id) === item.assetId);
+  if (matches?.length !== 1) return false;
+  const live = matches[0], md = live.metadata || {};
+  const refs = ['Images','Audios','Videos'].flatMap(k => parseJsonArraySafe(md['agentGen.reference' + k]));
+  return live.status === 'empty' && !live.uri && !isNodeNonEmptyOrSubmitted(live).nonEmpty &&
+    (!live.type || live.type === 'video') && (!live.workspaceId || live.workspaceId === item.workspace) &&
+    md.title === item.title && Number(md['agentGen.duration']) === item.duration &&
+    (md['agentGen.aspectRatio'] ?? md['agentGen.ratio']) === item.ratio &&
+    String(md['agentGen.resolution']).toLowerCase() === item.resolution.toLowerCase() &&
+    resolveOiioiiConfigModelFamily(md['agentGen.mcpMethodName'], md['agentGen.modelVersion'] ?? md['agentGen.model']) === item.model &&
+    sha256Text(String(md['agentGen.prompt'] || '')) === item.remoteHash &&
+    isDeepStrictEqual(groupUrisByMediaType(item.uris), refs);
+}
+
 export function verifyAllSync({
   toonsDir,
+  heldDrafts = [],
+  historicalTake = null,
   oiioiiDir = null,
   enableOiioii = undefined,
   requirePrimaryOiioiiManifest = true,
@@ -1351,6 +1381,9 @@ export function verifyAllSync({
       if (!m || typeof m !== 'object') continue;
       if (isOiioiiRetiredStatus(m.status)) continue;
       const s = String(m.seg || '').trim();
+      if (historicalTake?.({seg:s,hasGenerated:isOiioiiGeneratedEntry(m),pending:isOiioiiPendingEntry(m),
+        assetId:m.oiioiiAssetId,recordId:m.recordId,status:m.status,downloadedSha256:m.downloadedSha256,
+        file:m.adoptedLocalFile||m.downloadedLocalFile||m.localPath,sourceDir:path.basename(bundle.dir),version:dr.derivedFrom})) continue;
       if (s) {
         const mEp = parseEpisodeNumber(s) ?? parseEpisodeNumber(m.ep || '') ?? parseEpisodeNumber(m.toonflowCanvas || '') ?? parseEpisodeNumber(m.client_id || '');
         if (mEp !== null) {
@@ -1438,6 +1471,17 @@ export function verifyAllSync({
     }
   }
 
+  for (const held of heldDrafts) {
+    const ws = knownIdsByWs.get(held.workspace);
+    const local = manifestBundles.flatMap(b => (b.draftsResult?.mapping || [])
+      .filter(m => m.oiioiiAssetId === held.assetId).map(m => ({ m, doc: b.draftsResult })));
+    if (!ws || local.length > 1 || local.some(({ m, doc }) => doc.workspaceId !== held.workspace ||
+      doc.derivedFrom !== held.version || m.seg !== held.seg || m.status !== 'empty') ||
+      (!offline && !matchHeldRemote(held, liveAssetsByWs.get(held.workspace)))) {
+      remoteErrors.push('独立留稿节点丢失、重复、已提交或内容漂移 ' + held.seg);
+    } else ws.add(held.assetId);
+  }
+
   let oiioiiCheck;
   if (!shouldCheckOiioii) {
     oiioiiCheck = { ok: true, errors: [], warnings: [], passes: ['已跳过 OiiOii 校验（未启用 OiiOii短段手点入口/）。'], segDetails: [] };
@@ -1478,7 +1522,7 @@ export function verifyAllSync({
       combinedErrors.push(...singleRes.errors);
       combinedWarnings.push(...singleRes.warnings);
       combinedPasses.push(...singleRes.passes.map(p => (bundle.labelPrefix ? `${bundle.labelPrefix}${p}` : p)));
-      combinedSegDetails.push(...singleRes.segDetails);
+      combinedSegDetails.push(...singleRes.segDetails.map(row => ({ ...row, sourceDir: path.basename(bundle.dir) })));
     }
     oiioiiCheck = {
       ok: manifestParseErrors.length === 0 && combinedErrors.length === 0,
@@ -1502,8 +1546,9 @@ export function verifyAllSync({
   const result = {
     状态: ok ? 'checked' : 'blocked',
     本地核对通过: ok,
-    允许付费手点: paidReady,
-    允许手点: paidReady,
+    技术核验通过: paidReady,
+    允许付费手点: false,
+    允许手点: false,
     模式: offline ? 'offline' : 'live',
     工作区目录: toonsDir,
     远端空间ID: draftsResult?.workspaceId || null,
@@ -2121,10 +2166,11 @@ function walkHandoffMarkdowns(dir) {
   return out.sort();
 }
 
-export function checkHandoffSheets(ctx, errors, warnings, passes, syncPolicy = {}, audioDurationReader = probeAudioDurationSeconds) {
+export function checkHandoffSheets(ctx, errors, warnings, passes, syncPolicy = {}, audioDurationReader = probeAudioDurationSeconds, repairEp = null) {
   const scriptDir = path.join(ctx.dir, '制作资料', '剧本');
   const prepDir = path.join(ctx.dir, '生产过程', '制作准备');
-  const sheets = [...new Set([...walkHandoffMarkdowns(scriptDir), ...walkHandoffMarkdowns(prepDir)])].sort();
+  const sheets = repairEp ? [本地路径(ctx.dir,handoffPath(repairEp))].filter(p=>fs.existsSync(p))
+    : [...new Set([...walkHandoffMarkdowns(scriptDir), ...walkHandoffMarkdowns(prepDir)])].sort();
   if (!sheets.length) return;
   const effectiveMetaRe = buildLeakedMetaRegex(DEFAULT_LEAKED_META_RE, syncPolicy.extraLeakedMetaPatterns || []);
   let refsChecked = 0;
@@ -2303,7 +2349,8 @@ function liveCoverageError({ episodes, standaloneShots, episodeFilter }, reviewe
       if (numbers.size > 1) return `集号冲突 [${ep.ownerTag} :: ${label}]：${[...numbers].join('、')}，请核对分集与镜头归属。`;
     }
     const reviewed = reviewedByEpisode.get(ep.ownerTag);
-    const fullBoard = [...ep.shots, ...(ep.serialTailShots || [])];
+    const fullBoard = ep.scope?.repair ? ep.shots.filter(s=>ep.scope.pending.includes(s.seg))
+      : [...ep.shots, ...(ep.serialTailShots || [])];
     for (const shot of fullBoard) {
       if (shot.epNum != null) numbers.add(shot.epNum);
       if (numbers.size > 1) return `集号冲突 [${ep.ownerTag} :: ${shot.seg}]：${[...numbers].join('、')}，请核对分集与镜头归属。`;
@@ -2393,7 +2440,10 @@ export async function 同步检查(ctx, options = {}) {
   };
 
   // 1b. Independent handoff checklists, standalone Magi-2 clean prompts & project supplement current refs
-  checkHandoffSheets(ctx, errors, warnings, ssotPasses, syncPolicy, effectiveDurationReader);
+  const adoptedManifests = loadAdoptedEpisodeManifests(ctx, { episodeFilter: options.集 || null });
+  const repair = adoptedManifests.episodes.some(e => e.scope.repair);
+  checkHandoffSheets(ctx, errors, warnings, ssotPasses, syncPolicy, effectiveDurationReader,
+    repair && options.集 && adoptedManifests.episodes.length===1 ? adoptedManifests.episodes[0] : null);
   checkSupplementCurrentRefs(ctx, errors);
 
   // 2. Discover Toonflow + OiiOii compilation workspace
@@ -2462,19 +2512,25 @@ export async function 同步检查(ctx, options = {}) {
 
   const effectiveEnableOiioii = options.OiiOii目录 ? true : syncPolicy.enableOiiOii !== false;
   const effectiveSyncPolicy = { ...syncPolicy, enableOiiOii: effectiveEnableOiioii };
-  const adoptedManifests = loadAdoptedEpisodeManifests(ctx, { episodeFilter: options.集 || null });
+  const batch = options.批次 ?? (repair && options.集 ? '返修批' : null);
+  const repairPlan = batch === '返修批' ? planRepairBatch(adoptedManifests) : null;
+  if (repair && options.豁免清单) throw Error('返修批不可与豁免混用');
+  const heldDrafts = loadHeldDrafts(ctx, adoptedManifests, toonsDir, effectiveSyncPolicy,
+    (prompt, refs) => sha256Text(compileOiiOiiPromptTags(prompt, refs)));
   let webTicket;
-  if (options.批次 === '画布首批') {
+  if (batch === '画布首批' || (repairPlan?.locked.size && !options.offline)) {
     if (options.offline || options.豁免清单 || !effectiveEnableOiioii) {
       throw Error('画布首批只接受 Oii 在线逐镜回读，不能离线或合用豁免');
     }
-    const scope = planOmniBatch(adoptedManifests, true);
+    const scope = repairPlan || planOmniBatch(adoptedManifests, true);
     webTicket = await requestWebFrames(adoptedManifests.episodes[0], scope.locked, options.readWebFrames);
   }
   const allAdoptedShotsUseToonflow = adoptedManifests.allShots.length > 0
     && adoptedManifests.allShots.every(shot => resolveEpisodeShotVideoRoute(shot, effectiveSyncPolicy).platform === 'toonflow');
   const syncReport = verifyAllSync({
     toonsDir,
+    heldDrafts,
+    historicalTake:repairPlan?hit=>registeredTake(ctx,toonsDir,adoptedManifests.episodes[0],hit):null,
     oiioiiDir: options.OiiOii目录 ? oiioiiDir : null,
     enableOiioii: effectiveEnableOiioii,
     episodeFilter: options.集 || null,
@@ -2520,7 +2576,7 @@ export async function 同步检查(ctx, options = {}) {
     ctx,
     totalAdoptedCount: adopted.length,
     manifests: adoptedManifests,
-    batch: options.批次,
+    batch, heldDrafts,
     webTicket,
     toonsDir,
     oiioiiDir,
@@ -2545,6 +2601,7 @@ export async function 同步检查(ctx, options = {}) {
         catch { return null; }
       };
       for (const shot of adoptedManifests.allShots) {
+        if (repairPlan && !repairPlan.included.has(shot.seg)) continue;
         const seg = shot?.seg || shot?.镜号 || 'SHOT';
         for (const ref of shot?.refs || []) {
           if (ref.mediaType !== 'image') continue;
@@ -2560,7 +2617,10 @@ export async function 同步检查(ctx, options = {}) {
             errors.push('[静帧验收阻断] ' + seg + ' 引用图片「' + name + '」' + stop);
             continue;
           }
-          const rec = 匹配静帧验收(stillReviews, sha, { episode, seg, role: ref.role, isKeyFrame: ref.isKeyFrame });
+          const frame = shot.mode === 'frame2Video' ? ['首帧','尾帧'][ref.slot - 1]
+            : shot.mode === 'firstframe2Video' && ref.slot === 1 ? '首帧' : '';
+          const rec = 匹配静帧验收(stillReviews, sha, { episode, seg, role: ref.role, isKeyFrame: ref.isKeyFrame, frame,
+            stateIntent: ref.stateIntent, comparisonSha256: ref.comparisonSha256 });
           if (rec) {
             if (rec.scopeError) {
               errors.push('[静帧验收阻断] ' + seg + ' 引用图片「' + name + '」' + rec.scopeError);
@@ -2583,15 +2643,15 @@ export async function 同步检查(ctx, options = {}) {
     }
   }
 
-  const waiting = adoptedManifests.episodes.flatMap(ep => ep.serialTailShots.map(s => ({
+  const waiting = adoptedManifests.episodes.flatMap(ep => ep.scope.waiting.map(s => ({
     镜号: s.seg, 上游: s.refs[0].from, 采用版本: ep.ownerTag, 状态: '待实尾，禁止送出',
   })));
   const allErrors = [...errors, ...syncReport.错误, ...adoptedShotCheck.errors];
   if (waiting.length && options.豁免清单) allErrors.push('串行实尾分批须按完整剧本核对，禁止与补拍豁免混用。');
-  if (waiting.length && !options.批次 && syncReport.模式 !== 'offline') {
+  if (waiting.length && !batch && syncReport.模式 !== 'offline') {
     allErrors.push('仍有串行实尾待取，不能签发整集。请指定 --集 与 --批次 全能首批 或 --批次 画布首批。');
   }
-  const allWarnings = [...new Set([...warnings, ...(syncReport.warnings || syncReport.警告 || [])])];
+  const allWarnings = [...new Set([...warnings, ...adoptedManifests.episodes.flatMap(e=>e.priorWarnings||[]), ...(adoptedManifests?.pendingContinuity || []), ...(syncReport.warnings || syncReport.警告 || [])])];
   const allPasses = [
     ...ssotPasses,
     ...syncReport.通过项,
@@ -2615,6 +2675,7 @@ export async function 同步检查(ctx, options = {}) {
       const dirMissingDialogues = [];
       for (const ep of adoptedManifests.episodes) {
         const loaded = loadAdoptedEpStoryboardItems(ctx, {
+          manifests:adoptedManifests,
           assetId: ep.assetId,
           version: ep.version,
           syncPolicy: effectiveSyncPolicy,
@@ -2629,6 +2690,7 @@ export async function 同步检查(ctx, options = {}) {
           requireScript: true,
           exemptions: options.豁免清单 || null,
           epFilter: options.集 || null,
+          upstreamDialogue: loaded.upstreamDialogue,
           preloadedItems: loaded.items,
           preloadedSourceKind: loaded.sourceKind,
           sourceLabel: loaded.sourceLabel,
@@ -2705,19 +2767,21 @@ export async function 同步检查(ctx, options = {}) {
     ? 'blocked_by_sync'
     : (!directorReady
       ? 'blocked_by_director_qa'
-      : (isOffline ? 'local_verified_offline_only' : 'ready_for_paid_generation'));
-  const paidReady = handoffConclusion === 'ready_for_paid_generation';
+      : (isOffline ? 'local_verified_offline_only' : 'technical_verified'));
 
   const result = {
     状态: (ok && directorReady) ? 'checked' : 'blocked',
     本地核对通过: ok,
-    允许付费手点: paidReady,
-    允许手点: paidReady,
+    技术核验通过: handoffConclusion === 'technical_verified',
+    过词确认: '待主创核对', 付费授权: false, 实际提交: '未核实',
+    允许付费手点: false,
+    允许手点: false,
     送生成交接结论: handoffConclusion,
     导演体检摘要: directorSummary,
     ...(waiting.length ? { 串行待取: waiting } : {}),
-    ...(options.批次 ? {
-      批次: options.批次,
+    ...(repair ? { 分集范围: adoptedManifests.episodes.map(ep => ({ 采用版本: ep.ownerTag, ...describeScope(ep.scope) })) } : {}),
+    ...(batch ? {
+      批次: batch,
       仅限镜号: ok && directorReady ? adoptedShotCheck.verifiedShots.map(s => s.seg) : [],
       ...(adoptedShotCheck.webFrames ? { 网页锁帧核验: adoptedShotCheck.webFrames } : {}),
       批外锁帧镜头: adoptedShotCheck.excludedLocks || [],
@@ -2725,6 +2789,7 @@ export async function 同步检查(ctx, options = {}) {
     } : {}),
     项目编号: ctx.id,
     模式: syncReport.模式,
+    返修成本: adoptedManifests.episodes.map(ep => ({ 版本:ep.ownerTag, ...ep.attemptCosts })),
     主源规则: '项目数据库.sqlite + 冻结快照 为唯一主源；Toonflow 画布、OiiOii 远端、净稿清单均为单向编译产物，禁止反向写回',
     工作区目录: toonsDir,
     远端空间ID: syncReport.远端空间ID,

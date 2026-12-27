@@ -90,6 +90,15 @@ test('同一图改用须另审，同镜换图先停用旧件，不按时间猜�
   const other = { ...start, sha256: SHA(b) };
   const match = (reviews, sha = SHA(a), seg = 'EP09-S05', role = '首帧') =>
     匹配静帧验收(reviews, sha, { seg, role });
+  for(const status of ['pending','rejected']) {
+    const alt={...start,shot:'S05_R2',position:'end',status};
+    const reviews=writeReviews(dir,[start,alt]);
+    assert.ok(match(reviews).validApproved);
+    assert.equal(match(reviews,SHA(a),'EP09-S05_R2','尾帧').verdict,status);
+    assert.ok(match(writeReviews(dir,[start,{...start,status,retired:true}])).validApproved);
+  }
+  assert.equal(match(writeReviews(dir,[start,{...start,status:'rejected'}])).conflict,true);
+  assert.equal(match(writeReviews(dir,[start,{sha256:SHA(a),status:'rejected'}])).rejected,true);
   const ambiguous = writeReviews(dir, [start, other]);
   assert.match(match(ambiguous).scopeError, /其他通过件/u);
   const current = writeReviews(dir, [other, { ...start, retired: true }, reused]);
@@ -98,11 +107,24 @@ test('同一图改用须另审，同镜换图先停用旧件，不按时间猜�
   assert.equal(match(current, SHA(a), 'E09-S08A1', '过程参考').evidence, reused.evidence);
   assert.ok(match(current, SHA(a), 'E09-S08A', '过程参考').scopeError);
   assert.ok(match(current, SHA(a), 'E09-S08A1', '尾帧').scopeError);
+  for (const sub of ['S05_R2','S05-UI']) {
+    const review=writeReviews(dir,[{...pass,sha256:SHA(a),scope:sub+' 首帧'}]);
+    assert.ok(match(review,SHA(a),'EP09-'+sub).validApproved);
+    assert.ok(match(review).scopeError);
+  }
   const legacy = writeReviews(dir, [{ ...pass, sha256: SHA(a), scope: 'S05 松弦接触静态起幅' },
     { ...pass, sha256: SHA(b), scope: '场景母版' }]);
   assert.ok(match(legacy).validApproved);
   assert.ok(match(legacy, SHA(a), 'EP09-S08').scopeError);
   assert.ok(match(legacy, SHA(b), 'EP10-S08', '外景').validApproved);
+  assert.ok(match(legacy, SHA(b), 'EP10-S08', '首帧').scopeError);
+  const state = {...start,stateIntent:'闭眼',comparisonSha256:SHA(b)};
+  const verified = writeReviews(dir,[state]);
+  const check = (values={}) => 匹配静帧验收(verified, SHA(a), { ...state, seg:'EP09-S05',role:'首帧',...values });
+  assert.ok(check().validApproved);
+  assert.ok(check({stateIntent:'睁眼'}).scopeError);
+  assert.ok(check({comparisonSha256:SHA(a)}).scopeError);
+  assert.ok(check({frame:'尾帧'}).scopeError);
   const mixed = writeReviews(dir, [start, { ...pass, sha256: SHA(b), scope: '场景母版' }]);
   assert.ok(match(mixed, SHA(b), 'EP09-S05', '场景母版').validApproved);
   assert.ok(match(mixed, SHA(b)).scopeError);

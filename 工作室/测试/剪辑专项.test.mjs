@@ -1,3 +1,4 @@
+import { reviewContext, testObservation } from './终审样例.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -641,7 +642,7 @@ test('终审回执单源契约：工程根 final_review.json 为唯一工作真�
   const outputs = { cleanMaster: { sha256: cleanSha }, subMaster: { sha256: subSha } };
   const handoff = { status: 'passed', digest: SHA('handoff-digest'), beats: [], comments: [] };
   const baseReceipt = {
-    reviewedBy: '独立盲审员',
+    ...testObservation(outputs), reviewedBy: '独立盲审员',
     reviewedAt: '2026-12-17T20:00:00+08:00',
     verdict: 'PASS',
     handoffSha256: handoff.digest,
@@ -653,14 +654,14 @@ test('终审回执单源契约：工程根 final_review.json 为唯一工作真�
 
   // 1) 仅放 exports/final_review.json 而缺工程根回执 -> pending 且指明唯一工作真源
   fs.writeFileSync(path.join(projDir, 'exports', 'final_review.json'), JSON.stringify(baseReceipt), 'utf8');
-  const misplaced = auditOpenFilmReleaseEvidence({ projDir, handoff, outputs });
+  const misplaced = auditOpenFilmReleaseEvidence({ ...reviewContext, projDir, handoff, outputs });
   assert.equal(misplaced.status, 'pending');
   assert.match(misplaced.errors.join('\n'), /唯一工作真源.*exports\/final_review\.json/u);
 
   // 2) 工程根写入真源后通过，归档副本附加合法 rootSha256 可透传，损坏 rootSha256 被拦截
   const rootBytes = Buffer.from(JSON.stringify(baseReceipt, null, 2) + '\n', 'utf8');
   fs.writeFileSync(path.join(projDir, 'final_review.json'), rootBytes);
-  const rootOk = auditOpenFilmReleaseEvidence({ projDir, handoff, outputs });
+  const rootOk = auditOpenFilmReleaseEvidence({ ...reviewContext, projDir, handoff, outputs });
   assert.equal(rootOk.status, 'passed', rootOk.errors.join('\n'));
 
   const rootSha256 = SHA(rootBytes);
@@ -669,7 +670,7 @@ test('终审回执单源契约：工程根 final_review.json 为唯一工作真�
     JSON.stringify({ ...baseReceipt, rootSha256 }, null, 2) + '\n',
     'utf8',
   );
-  const archivedOk = auditOpenFilmReleaseEvidence({
+  const archivedOk = auditOpenFilmReleaseEvidence({ ...reviewContext,
     projDir,
     handoff,
     outputs,
@@ -678,7 +679,7 @@ test('终审回执单源契约：工程根 final_review.json 为唯一工作真�
   assert.equal(archivedOk.status, 'passed', archivedOk.errors.join('\n'));
   assert.equal(archivedOk.review.rootSha256, rootSha256);
 
-  const badRootSha = auditOpenFilmReleaseEvidence({
+  const badRootSha = auditOpenFilmReleaseEvidence({ ...reviewContext,
     projDir,
     handoff,
     outputs,

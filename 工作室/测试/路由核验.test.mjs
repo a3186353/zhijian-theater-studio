@@ -1,3 +1,4 @@
+import { reviewContext, testObservation } from './终审样例.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -12,7 +13,7 @@ import { requestReviewViaMcp } from '../源码/红队网页桥/控制与调用.m
 
 const neon = 'gemini-4-neon', carbon = 'gemini-4-carbon', hydrogen = 'gemini-4-hydrogen';
 const final = {
-  task: '成片终审', host: 'antigravity', Model: 'pro', modelMode: neon, thinkingLevel: 'high',
+  task: '成片终审', modelVerified:true, host: 'antigravity', Model: 'pro', modelMode: neon, thinkingLevel: 'high',
   inputs: ['audio', 'video'], local: true, independent: true, subagent: true,
   EnableWriteTools: false, EnableSubagentTools: false, EnableMCPTools: false,
 };
@@ -30,19 +31,19 @@ test('网页桥实际档位自相矛盾不能标记已核，保留请求与实�
   }
 });
 
-test('终审文件按实际路由拦截静默降档、网页和越权子任务，未记录路由的旧稿兼容', t => {
+test('终审文件按实际路由拦截静默降档、网页和越权子任务，新稿必须核宿主凭证', t => {
   const projDir = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-route-'));
   t.after(() => fs.rmSync(projDir, { recursive: true, force: true }));
   const handoff = { status: 'passed', digest: SHA('paper') };
   const outputs = { cleanMaster: {sha256: SHA('clean')}, subMaster: {sha256: SHA('sub')} };
   const check = modelRoute => {
-    const item = { modelRoute, handoffSha256: handoff.digest, reviewedBy: '盲审样例',
+    const item = { ...testObservation(outputs), modelRoute, handoffSha256: handoff.digest, reviewedBy: '盲审样例',
       reviewedAt: '2026-01-01T00:00:00Z', verdict: 'PASS', masters: outputs,
       passes: { silentStory: true, isolatedAudio: true, continuousPlayback: true } };
     fs.writeFileSync(path.join(projDir,'final_review.json'), JSON.stringify(item));
-    return auditOpenFilmReleaseEvidence({ projDir, handoff, outputs, signedBy: '签发样例' });
+    return auditOpenFilmReleaseEvidence({ ...reviewContext, projDir, handoff, outputs, signedBy: '签发样例' });
   };
-  assert.equal(check(undefined).status, 'passed');
+  assert.equal(check(undefined).status, 'blocked');
   assert.equal(check(final).status, 'passed');
   assert.equal(check({...final, thinkingLevel:'xhigh'}).status, 'passed');
   assert.equal(check({...final, Model:'inherit'}).status, 'passed');

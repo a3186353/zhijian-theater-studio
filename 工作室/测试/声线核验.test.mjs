@@ -133,3 +133,11 @@ test('声线：实采样本旧表头可核，多来源合写不猜单条音频',
   });
   assert.deepEqual([angled.errors, angled.warnings, angled.metrics.matched], [[], [], 1]);
 });
+
+test('换源仅对同一角色、阶段、声场提示并听，原母版不重复填',()=>{
+  const make=(seg,sha256,voiceField='现场',voiceStage='成年')=>({seg,refs:[{mediaType:'audio',voiceKey:'小汐',sha256,voiceField,voiceStage}]});
+  const shots=[make('S01','a'),make('S02','b','电话'),make('S03','c','现场','少年'),make('S04','a'),make('S05','d')];
+  const {metrics,warnings}=auditVoiceTable({markdown:table(),samples:[sample],shots});
+  assert.deepEqual(metrics.换源.map(c=>[c.prev.seg,c.next.seg]),[['S04','S05']]);
+  assert.equal(warnings.length,1);
+});

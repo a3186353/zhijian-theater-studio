@@ -30,14 +30,22 @@ function fixture(t) {
         采用版本(c, { ...target, 依据: '测试' });
         return { asset_id: id, version: '1.0.0' };
       };
-      const ep = make('EP', [make('SC', [], {})], { epNum: n, episode: 'EP0' + n });
+      const content='原稿'+n,source_file='EP'+n+'.md',sha256=SHA(content);
+      put(source_file,content);
+      const script=make('SC', [], {format:'markdown',source_file,content,sha256});
+      const ep=make('EP',[script],{epNum:n,episode:'EP0'+n,script:{path:source_file,sha256}});
+      const projectPath='交付/OpenFilm工程/EP'+n,dirOut=projectPath+'/exports/';
+      fs.mkdirSync(file(dirOut),{recursive:true});
       const base = '交付/定稿成片/第' + n + '集_';
-      const item = { 集: n, 分集: ep.asset_id + '@1.0.0', 签发单: '交付/EP' + n + '.json' };
-      const files = [];
+      const item = { 集: n, 历史补登:true, 分集: ep.asset_id + '@1.0.0', 签发单: '交付/EP' + n + '.json' };
+      const files = [], outputs={subtitles:{}};
       for (const [role, name] of Object.entries({纯净母版:'纯净母版.mp4', 字幕版:'手机大字字幕版.mp4', ASS:'手机字幕.ass', VTT:'手机字幕.vtt'})) {
         const bytes = n + name;
         const tag = n === 2 && name.endsWith('.mp4') ? '9x16竖屏_1080p_' : '1080p_';
-        const src = '交付/OpenFilm工程/EP' + n + '_' + tag + name;
+        const filename='EP'+n+'_'+tag+name,src=dirOut+filename;
+        const artifact={file:'exports/'+filename,sha256:SHA(bytes)};
+        if(name.endsWith('.mp4'))outputs[role==='字幕版'?'subMaster':'cleanMaster']=artifact;
+        else outputs.subtitles[role.toLowerCase()]=artifact;
         put(src, bytes);
         item[role] = base + name;
         put(item[role], bytes);
@@ -45,6 +53,19 @@ function fixture(t) {
       }
       const signed = JSON.stringify({ files, signedBy: '签发人', signedAt: '2026-12-24', episode: n, durationSec: 10, version: 'V1' });
       put(item.签发单, signed);
+      const batchKey=String(n).repeat(24),digest=SHA('handoff'+n);
+      const snap=精确版本(c,ep.asset_id,ep.version);
+      const editorialHandoff={status:'passed',digest,adopted:{projectId:project,episode:n,episodeAssetId:ep.asset_id,
+        episodeVersion:ep.version,episodeManifestSha256:snap.清单SHA256,snapshot:path.relative(c.dir,snap.dir).split(path.sep).join('/'),
+        script:{assetId:script.asset_id,version:script.version,sha256}}};
+      const masters={cleanMaster:outputs.cleanMaster,subMaster:outputs.subMaster};
+      const technical=JSON.stringify({batchKey,status:'passed',editorialHandoff,outputs:masters,subtitles:outputs.subtitles});
+      const review=JSON.stringify({verdict:'PASS',reviewedBy:'审者',handoffSha256:digest,masters});
+      outputs.technicalReceipt={file:'exports/technical.json',sha256:SHA(technical)};
+      put(dirOut+'technical.json',technical);
+      put(dirOut+'final_review.json',review);
+      put(dirOut+'render_provenance.json',JSON.stringify({schemaVersion:2,batchKey,tier:'master',outputs,
+        editorialHandoff,finalReview:{receiptSha256:SHA(review)}}));
       item.签发单SHA256 = SHA(signed);
       request.条目.push(item);
     }
@@ -89,7 +110,7 @@ test('共享配置、工作副本和后续分集采用变化不追溯已封存�
   seal();
   const before = audit();
   put('配置/同步规则.json', '{"fps":60,"新增下一集豁免":true}');
-  fs.unlinkSync(file('交付/OpenFilm工程/EP1_1080p_纯净母版.mp4'));
+  fs.unlinkSync(file('交付/OpenFilm工程/EP1/exports/EP1_1080p_纯净母版.mp4'));
   run(true, c => {
     const [id, v] = item.分集.split('@');
     const body = 精确版本(c, id, v).body;
@@ -120,7 +141,7 @@ test('签发单、字幕、母版、防篡改快照均须复验，不能换清�
 });
 test('竖屏封存只匹配编译器导出的无画幅标签字幕', t => {
   const { put, seal } = fixture(t);
-  put('交付/OpenFilm工程/EP2_9x16竖屏_1080p_手机字幕.ass', '其他字幕');
+  put('交付/OpenFilm工程/EP2/exports/EP2_9x16竖屏_1080p_手机字幕.ass', '其他字幕');
   assert.equal(seal().条目[1].结论, '已定稿封存');
 });
 test('首次封存拒绝跨集、换签发单、错误字幕和不符导出，失败整批回滚', t => {
@@ -131,7 +152,30 @@ test('首次封存拒绝跨集、换签发单、错误字幕和不符导出，�
     assert.throws(() => audit(), /尚无/);
   }
   assert.throws(() => seal({ ...request, 条目:[item, item] }), /重复/);
-  put('交付/OpenFilm工程/EP2_1080p_手机字幕.ass', '其他版本');
+  put('交付/OpenFilm工程/EP2/exports/EP2_1080p_手机字幕.ass', '其他版本');
   assert.throws(() => seal(), /同批导出/);
   assert.equal(run(false, c => c.db.prepare("SELECT COUNT(*) AS n FROM 资产 WHERE 类型='REPORT'").get().n), 0);
+});
+
+test('旧档补登须有双片、外挂与同批技术凭证，挪目录和仅有手签无效',t=>{
+  const {seal,put,file,item}=fixture(t);
+  const doc=JSON.parse(fs.readFileSync(file(item.签发单)));
+  const before=JSON.stringify(doc);
+  for (const r of doc.files) {
+    const alias='交付/OpenFilm工程/'+path.basename(r.file);
+    fs.copyFileSync(file(r.file),file(alias));
+    r.file=alias;
+  }
+  for(const ext of ['ass','vtt']){
+    const name='EP1_1080p_手机字幕.'+ext;
+    fs.copyFileSync(file('交付/OpenFilm工程/EP1/exports/'+name),file('交付/OpenFilm工程/'+name));
+  }
+  const replacement=JSON.stringify(doc);
+  put(item.签发单,replacement);
+  item.签发单SHA256=SHA(replacement);
+  assert.throws(()=>seal(),/历史补登/);
+  put(item.签发单,before);
+  item.签发单SHA256=SHA(before);
+  put('交付/OpenFilm工程/EP1/exports/technical.json','{}');
+  assert.throws(()=>seal(),/历史补登/);
 });

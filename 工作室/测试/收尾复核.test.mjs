@@ -401,6 +401,8 @@ test('--盘点多轮残留 纯只读扫描 preview 孤本风险、多版旧字�
   });
   assert.equal(badCli.status, 1);
 
+  const tree = () => fs.readdirSync(dir, {recursive: true}).sort();
+  const before = tree();
   const okCli = spawnSync(process.execPath, [cli, '--项目目录', dir, '--全部工程', '--哈希缓存', cacheFile, '--盘点多轮残留'], {
     encoding: 'utf8',
     windowsHide: true,
@@ -425,5 +427,8 @@ test('--盘点多轮残留 纯只读扫描 preview 孤本风险、多版旧字�
   for (const f of [fArchivedPreview, fUnarchivedPreview, fActiveSub, fOldSub, fActiveBatch, fOldBatch]) {
     assert.ok(fs.existsSync(f), `只读盘点不得删除任何文件: ${f}`);
   }
+  assert.equal(inv.cache, 'memory');
   assert.ok(inventoryMultiRoundResidue({ projDir: dir, shaCachePath: cacheFile }).readOnly);
+  assert.deepEqual(tree(), before);
+  assert.equal(fs.existsSync(cacheFile), false);
 });

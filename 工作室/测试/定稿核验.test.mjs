@@ -11,9 +11,9 @@ import { auditScreenplayQuality } from '../源码/剧本体检.mjs';
 
 const sample = ['# 晚渡','> 原著行号：L1–L50｜目标时长：6–10s','## 场 1｜渡口 · 夜','> **戏眼**：末班船能不能赶上？',
   '她抓住船票。','**小汐〔开口〕**　等等。','## 集末状态','票在她手里。','## 原著逐段对照',
-  '| 理由 | 处理 | 行号 | 原著要点 |','|---|---|---|---|',
-  '| 减少重复 | S1删 | L1–L5 | 重报时间 |','| 压缩转场 | S2 剪 | L6–L9 | 半日排队 |',
-  '| 补上弯腰 | L1因果修补 | L10 | 拾票 |','| 保持转折 | 保留 | L11–L12 | 叫住船家 |'].join('\n');
+  '| 理由 | 处理 | 行号 | 原著要点 | 补桥落点 |','|---|---|---|---|---|',
+  '| 减少重复 | S1删 | L1–L5 | 重报时间 | 场1 末班船汽笛 |','| 压缩转场 | S2 剪 | L6–L9 | 半日排队 | 场1 票根湿透 |',
+  '| 补上弯腰 | L1因果修补 | L10 | 拾票 | 场1 抓票 |','| 保持转折 | 保留 | L11–L12 | 叫住船家 | — |'].join('\n');
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(),'studio-final-'));
   t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
@@ -106,13 +106,14 @@ test('改编清单逐区间对照已标 S1 删除与 L1 微补，兼容换列，
   assert.match(marked([item],sample.replace('S2 剪','保留'),false).警告.join(),/处理不符/);
 });
 
-test('S2 只在明示单段快剪时核三至十二秒，时间跳切和潜台词沿用原规则', () => {
+test('S2 单段快剪常用秒数提示，不作硬门槛，时间跳切和潜台词沿用原规则', () => {
   for(const 单段快剪秒 of [3,3.1,12])assert.deepEqual(marked([{...item,单段快剪秒}]).错误,[]);
-  for(const 单段快剪秒 of [null,'',true,2.999,12.001,Infinity,'3s'])assert.match(marked([{...item,单段快剪秒}]).错误.join(),/单段快剪/);
+  for(const 单段快剪秒 of [2.999,12.001])assert.match(marked([{...item,单段快剪秒}]).警告.join(),/快剪/);
+  for(const 单段快剪秒 of [null,'',true,0,-1,Infinity,'3s'])assert.match(marked([{...item,单段快剪秒}]).错误.join(),/单段快剪/);
   assert.deepEqual(marked([{行号:'L6–L9',分级:'S2'}]).错误,[]);
 });
 
-test('S3 与明确超两成改幅查两套不同方案及确认记录，任何记录均不自动签发', () => {
+test('S3 与跨集改动查两套不同方案及确认记录，比例仅作线索，任何记录均不自动签发', () => {
   const request={行号:'L11–12',分级:'S3',方案:['留人','留事'],确认记录:'回执 23'};
   const check=p=>marked([{...request,...p}]);
   assert.match(check({}).警告.join(),/人工核对.*确认/);
@@ -120,15 +121,15 @@ test('S3 与明确超两成改幅查两套不同方案及确认记录，任何�
   for(const 确认记录 of [true,undefined,'','待填','待确认','主创未确认','待确认。','待定。','无。','已确认','—','未获主创确认','待主创拍板','尚未得到批准']) assert.match(check({确认记录}).错误.join(),/确认记录/);
   const change=改幅百分比=>check({分级:'L2',改幅百分比,方案:undefined,确认记录:undefined});
   for(const p of [0,19.9,20])assert.deepEqual(change(p).错误,[]);
-  for(const p of [20.1,100])assert.match(change(p).错误.join(),/确认记录/);
+  for(const p of [20.1,100])assert.deepEqual(change(p).错误,[]);
   for(const p of [-1,101,false,'20%',Infinity,null])assert.match(change(p).错误.join(),/改幅百分比/);
 });
 
-test('L3 复核来源仅认有定位的总纲或后续三至五章，缺方案和记录不放行', () => {
+test('L3 复核依据要有总纲定位或明确连续章号，缺方案和记录不放行', () => {
   const item={分级:'L3',行号:'L14',方案:['保留限制','核实上限'],确认记录:'原稿审阅 5'};
   const check=复核依据=>marked([{...item,复核依据}]);
-  for(const x of [{总纲:'第六节'},{后续章:[5,6,7]},{后续章:[11,12,13,14,15]}])assert.deepEqual(check(x).错误,[]);
-  for(const x of [null,{},true,{总纲:'待补'},{后续章:[1,2]},{后续章:[1,1,2]},{后续章:[1,2,0]},{后续章:[1,2,3,4,5,6]}]){
+  for(const x of [{总纲:'第六节'},{后续章:[5,6,7]},{后续章:[1,2]},{后续章:[11,12,13,14,15]}])assert.deepEqual(check(x).错误,[]);
+  for(const x of [null,{},true,{总纲:'待补'},{后续章:[]},{后续章:[1,1,2]},{后续章:[1,2,0]},{后续章:[1,3]}]){
     assert.match(check(x).错误.join(),/复核依据/);
   }
   assert.match(marked([{...item,复核依据:{总纲:'第六节'},方案:[]}]).错误.join(),/两套/);
@@ -139,7 +140,7 @@ test('定稿命令与流式预检共用同一份改编判定，拒绝畸形清�
   const cli=()=>run(['--正式定稿','--目标时长','8','--改编清单','改编.json']);
   fs.writeFileSync(path.join(dir,'改编.json'),JSON.stringify([item]));
   assert.equal(cli().成功,true);
-  const bad=[{...item,单段快剪秒:2}];
+  const bad=[{...item,单段快剪秒:0}];
   fs.writeFileSync(path.join(dir,'改编.json'),JSON.stringify(bad));
   const batch=inspectDraft({专项:'编剧',script:sample,adaptations:bad,finalDraft:true,targetSec:8});
   assert.deepEqual(cli().结果.错误,batch.错误);
@@ -166,4 +167,17 @@ test('定稿批检实跑 JSONL 混流，沿用样板原词、题头范围，拒�
   for (const [i,issue] of [/目标时长/,/确认记录/,/复核依据/,/题头/].entries()) assert.match(rows[i+1].错误.join(),issue);
   assert.match(rows[5].警告.join(),/未核目标时长/);
   assert.deepEqual(rows[6].指标,rows[0].指标);
+});
+
+test('定稿核取材行、补桥与跨集去向，注释不掩盖越界，普通重排无需改幅审批',()=>{
+  const full=sample.replace('L1–L50','L1–L50（过渡段）');
+  assert.deepEqual(marked(undefined,full).错误,[]);
+  for(const [source,pattern] of [
+    [full.split('## 原著')[0],/缺原著对照/u],
+    [full.replace('L1–L50','L1–L8'),/超出题头/u],
+    [full.replace('场1 抓票','场99 撕票'),/不存在的场次/u],
+    [full.replace('场1 抓票','……'),/缺补桥/u],
+    [full.replace('场1 抓票','交 EP02 开场'),/跨集挪位/u],
+    [full.replace('L1–L50','待商定'),/可核的全书行号/u]
+  ])assert.match(marked(undefined,source).错误.join(),pattern);
 });

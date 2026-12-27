@@ -493,7 +493,7 @@ test('verify_all_sync 拦截时长、提示词哈希、图音 ID 漂移及净词
         return { ok: true, data: { assets: liveOk } };
       },
     });
-    assert.equal(okReport.允许手点, true, JSON.stringify(okReport.错误));
+    assert.equal(okReport.技术核验通过, true, JSON.stringify(okReport.错误));
     assert.equal(okReport.状态, 'checked');
 
     // 1. Duration mismatch blocks
@@ -503,7 +503,7 @@ test('verify_all_sync 拦截时长、提示词哈希、图音 ID 漂移及净词
       toonsDir,
       oiioii: args => (args[0] === 'points' ? { data: { points: 1000 } } : { data: { assets: badDurLive } }),
     });
-    assert.equal(durFail.允许手点, false);
+    assert.equal(durFail.技术核验通过, false);
     assert.match(durFail.错误.join('\n'), /duration=8 != local 12/);
 
     // 2. Prompt hash mismatch blocks
@@ -513,7 +513,7 @@ test('verify_all_sync 拦截时长、提示词哈希、图音 ID 漂移及净词
       toonsDir,
       oiioii: args => (args[0] === 'points' ? { data: { points: 1000 } } : { data: { assets: badPromptLive } }),
     });
-    assert.equal(promptFail.允许手点, false);
+    assert.equal(promptFail.技术核验通过, false);
     assert.match(promptFail.错误.join('\n'), /prompt SHA256/);
 
     // 3. Reference image/audio ID mismatch blocks
@@ -523,7 +523,7 @@ test('verify_all_sync 拦截时长、提示词哈希、图音 ID 漂移及净词
       toonsDir,
       oiioii: args => (args[0] === 'points' ? { data: { points: 1000 } } : { data: { assets: badRefLive } }),
     });
-    assert.equal(refFail.允许手点, false);
+    assert.equal(refFail.技术核验通过, false);
     assert.match(refFail.错误.join('\n'), /reference IDs\/order mismatch/);
 
     // 4. Audio > 15s and leaked meta terms fail Toonflow canvas check
@@ -676,7 +676,7 @@ test('studio sync --check CLI 端到端核验主源并阻断清单漂移', () =>
     const passJson = JSON.parse(passRun.stdout);
     assert.equal(passJson.成功, true);
     assert.equal(passJson.结果.本地核对通过, true);
-    assert.equal(passJson.结果.允许手点, false);
+    assert.equal(passJson.结果.技术核验通过, false);
 
     // Mutate checklist duration -> CLI must block with exit code 1
     const mdPath = path.join(entryDir, '00_清单.md');
@@ -685,7 +685,7 @@ test('studio sync --check CLI 端到端核验主源并阻断清单漂移', () =>
     assert.equal(failRun.status, 1);
     const failJson = JSON.parse(failRun.stdout);
     assert.equal(failJson.成功, false);
-    assert.equal(failJson.结果.允许手点, false);
+    assert.equal(failJson.结果.技术核验通过, false);
     assert.match(failJson.结果.错误.join('\n'), /duration=9s != 12s/);
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
@@ -701,7 +701,7 @@ test('双端互斥去重与分端时长/分辨率门禁（OiiOii 仅限 <20s、T
     dr.mapping[0].seg = 'EP2-SEG04';
     fs.writeFileSync(drPath, JSON.stringify(dr, null, 2));
     const dupFail = verifyAllSync({ toonsDir, offline: true });
-    assert.equal(dupFail.允许手点, false);
+    assert.equal(dupFail.技术核验通过, false);
     assert.match(dupFail.错误.join('\n'), /Duplicate video generation node for EP2-SEG04/);
     dr.mapping[0].seg = 'EP2-SEG05';
     fs.writeFileSync(drPath, JSON.stringify(dr, null, 2));
@@ -714,7 +714,7 @@ test('双端互斥去重与分端时长/分辨率门禁（OiiOii 仅限 <20s、T
     fs.writeFileSync(drPath, JSON.stringify(dr, null, 2));
     fs.writeFileSync(compPath, JSON.stringify(comp, null, 2));
     const longInOiioiiFail = verifyAllSync({ toonsDir, offline: true });
-    assert.equal(longInOiioiiFail.允许手点, false);
+    assert.equal(longInOiioiiFail.技术核验通过, false);
     assert.match(longInOiioiiFail.错误.join('\n'), />= 20s/);
     dr.mapping[0].duration = 12;
     comp.nodes[0].generation_config.duration = 12;
@@ -742,31 +742,31 @@ test('双端互斥去重与分端时长/分辨率门禁（OiiOii 仅限 <20s、T
     c42.nodes.push(mixNode);
     fs.writeFileSync(c42Path, JSON.stringify(c42, null, 2));
     const shortInToonflowBlocked = verifyAllSync({ toonsDir, offline: true });
-    assert.equal(shortInToonflowBlocked.允许手点, false);
+    assert.equal(shortInToonflowBlocked.技术核验通过, false);
     assert.match(shortInToonflowBlocked.错误.join('\n'), /duration=12s < 20s/);
 
     const pureToonflowOk = verifyAllSync({ toonsDir, enableOiioii: false, offline: true });
     assert.equal(pureToonflowOk.本地核对通过, true, pureToonflowOk.错误.join('\n'));
-    assert.equal(pureToonflowOk.允许手点, false);
+    assert.equal(pureToonflowOk.技术核验通过, false);
 
     mixNode.data.allowShortSeedance = true;
     fs.writeFileSync(c42Path, JSON.stringify(c42, null, 2));
     const shortSeedanceOk = verifyAllSync({ toonsDir, offline: true });
     assert.equal(shortSeedanceOk.本地核对通过, true, shortSeedanceOk.错误.join('\n'));
-    assert.equal(shortSeedanceOk.允许手点, false);
+    assert.equal(shortSeedanceOk.技术核验通过, false);
 
     mixNode.data.model = '["newApiVideo","magi-2"]';
     mixNode.data.resolution = '720p';
     fs.writeFileSync(c42Path, JSON.stringify(c42, null, 2));
     const magi720Fail = verifyAllSync({ toonsDir, offline: true });
-    assert.equal(magi720Fail.允许手点, false);
+    assert.equal(magi720Fail.技术核验通过, false);
     assert.match(magi720Fail.错误.join('\n'), /Magi-2 must use 1080p/);
 
     mixNode.data.resolution = '1080p';
     fs.writeFileSync(c42Path, JSON.stringify(c42, null, 2));
     const magi1080Ok = verifyAllSync({ toonsDir, offline: true });
     assert.equal(magi1080Ok.本地核对通过, true, magi1080Ok.错误.join('\n'));
-    assert.equal(magi1080Ok.允许手点, false);
+    assert.equal(magi1080Ok.技术核验通过, false);
 
     c42.nodes = c42.nodes.filter(n => n.id !== 'vg-mix');
 
@@ -825,7 +825,7 @@ test('双端互斥去重与分端时长/分辨率门禁（OiiOii 仅限 <20s、T
       JSON.stringify({ mapping: [{ seg: 'EP7-LONG', client_id: 'c7', duration: 22, status: 'empty', targetChannel: 'oiioii' }] }),
     );
     const siblingFail = verifyAllSync({ toonsDir, offline: true, syncPolicy: { oiioiiPrimaryModel: 'magi-2' } });
-    assert.equal(siblingFail.允许手点, false);
+    assert.equal(siblingFail.技术核验通过, false);
     assert.match(siblingFail.错误.join('\n'), /OiiOii_extra\/EP7-LONG:.*>= 20s/);
     fs.rmSync(siblingDir, { recursive: true, force: true });
 
@@ -996,7 +996,7 @@ test('双端互斥去重与分端时长/分辨率门禁（OiiOii 仅限 <20s、T
       }),
     );
     const tf480Sync = verifyAllSync({ toonsDir, offline: true });
-    assert.equal(tf480Sync.允许手点, false);
+    assert.equal(tf480Sync.技术核验通过, false);
     assert.match(tf480Sync.错误.join('\n'), /49 bad480\.json EP9-BAD: resolution=480p is forbidden/);
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
@@ -1016,7 +1016,7 @@ test('EP10+ 画布命名覆盖、cancelled_empty 状态、replaceEmpty 更新与
       }),
     );
     const ep10Fail = verifyAllSync({ toonsDir, offline: true });
-    assert.equal(ep10Fail.允许手点, false);
+    assert.equal(ep10Fail.技术核验通过, false);
     assert.match(ep10Fail.错误.join('\n'), /50 制作｜第10集\.json EP10-S01: resolution=480p is forbidden/);
     fs.rmSync(path.join(toonsDir, '50 制作｜第10集.json'));
 
@@ -1034,7 +1034,7 @@ test('EP10+ 画布命名覆盖、cancelled_empty 状态、replaceEmpty 更新与
     fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
     const cancelledOk = verifyAllSync({ toonsDir, oiioiiDir: entryDir, offline: true });
     assert.equal(cancelledOk.本地核对通过, true, cancelledOk.错误.join('\n'));
-    assert.equal(cancelledOk.允许手点, false);
+    assert.equal(cancelledOk.技术核验通过, false);
 
     // 2b. Non-empty OiiOii segment matched flag must be per-segment (prior segment error must not taint later valid segment)
     const perSegReport = checkOiioiiManifestAndRemote({
@@ -1120,7 +1120,7 @@ test('EP10+ 画布命名覆盖、cancelled_empty 状态、replaceEmpty 更新与
     );
     assert.equal(driftRes.status, 1);
     const driftJson = JSON.parse(driftRes.stdout);
-    assert.equal(driftJson.结果.允许手点, false);
+    assert.equal(driftJson.结果.技术核验通过, false);
     assert.match(driftJson.结果.错误.join('\n'), /已采用设定磁盘与 SQLite 主源漂移/);
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
@@ -1202,9 +1202,9 @@ test('[R7] verify_all_sync 提示词长度门禁：超 4000 字记入 warnings�
     fs.writeFileSync(c42Path, JSON.stringify(c42, null, 2));
     const warnRes = verifyAllSync({ toonsDir, offline: true });
     assert.equal(warnRes.本地核对通过, true, warnRes.错误.join('\n'));
-    assert.equal(warnRes.允许手点, false);
+    assert.equal(warnRes.技术核验通过, false);
     assert.ok(warnRes.warnings.length >= 1, '超 4000 字应记入 warnings');
-    assert.match(warnRes.warnings.join('\n'), /超出创作硬顶 4000 字/);
+    assert.match(warnRes.warnings.join('\n'), /超出创作提醒线 4000 字/);
 
     // 2. >5000 chars -> blocked (ok: false) with per-segment breakdown and updated wording
     const blockPrompt = `【00.0–12.0 秒｜前段】${origPrompt}${'镜头跟拍踏雪推进。'.repeat(300)}\n【12.0–25.0 秒｜后段】${'主角侧身警觉张望。'.repeat(300)}`;
@@ -1213,11 +1213,11 @@ test('[R7] verify_all_sync 提示词长度门禁：超 4000 字记入 warnings�
     vg.data.promptModel = blockPrompt.split('\n').map(line => [{ text: line }]);
     fs.writeFileSync(c42Path, JSON.stringify(c42, null, 2));
     const blockRes = verifyAllSync({ toonsDir, offline: true });
-    assert.equal(blockRes.允许手点, false);
+    assert.equal(blockRes.技术核验通过, false);
     assert.equal(blockRes.状态, 'blocked');
     const errText = blockRes.错误.join('\n');
     assert.match(errText, /超出本地上限 5000 字/);
-    assert.match(errText, /整段展开目标 ≤ 4500 字（创作硬顶 ≤ 4000 字）/);
+    assert.match(errText, /整段展开目标 ≤ 4500 字（创作提醒线 4000 字）/);
     assert.match(errText, /逐段明细（共 2 段/);
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
@@ -1346,7 +1346,7 @@ test('排雷专项：isClear4ViewPath 三层判定、元词不误杀、剧集画
     fs.rmSync(entryDir, { recursive: true, force: true });
     const noOiioiiOk = verifyAllSync({ toonsDir, offline: true });
     assert.equal(noOiioiiOk.本地核对通过, true, noOiioiiOk.错误.join('\n'));
-    assert.equal(noOiioiiOk.允许手点, false);
+    assert.equal(noOiioiiOk.技术核验通过, false);
     assert.ok(noOiioiiOk.通过项.some(p => p.includes('已跳过 OiiOii 校验')));
     const allShotsUseToonflow = { toonsDir, enableOiioii: true, requirePrimaryOiioiiManifest: false, offline: true };
     const allToonflowOk = verifyAllSync(allShotsUseToonflow);
@@ -1354,7 +1354,7 @@ test('排雷专项：isClear4ViewPath 三层判定、元词不误杀、剧集画
 
     fs.mkdirSync(entryDir, { recursive: true });
     const brokenOiioii = verifyAllSync({ toonsDir, offline: true });
-    assert.equal(brokenOiioii.允许手点, false);
+    assert.equal(brokenOiioii.技术核验通过, false);
     assert.match(brokenOiioii.错误.join('\n'), /Missing oiioii_drafts_result\.json/);
     assert.match(verifyAllSync(allShotsUseToonflow).错误.join('\n'), /Missing oiioii_drafts_result\.json/);
     assert.equal(Object.prototype.hasOwnProperty.call(JSON.parse(JSON.stringify(brokenOiioii)), 'warnings'), false, 'JSON 序列化仅输出中文「警告」键不重复输出 warnings');
@@ -1660,7 +1660,7 @@ test('sync --check 联动导演体检阻断，离线验证与付费手点结论�
   const blockedQaRes = await 运行项目(tmpRoot, 'PJSYNC46', false, ctx => 同步检查(ctx, { offline: true }));
   assert.equal(blockedQaRes.状态, 'blocked', '导演体检存在 P0 硬阻断时，offline sync --check 必须返回 blocked 以触发 CLI 非零退出码');
   assert.equal(blockedQaRes.本地核对通过, true);
-  assert.equal(blockedQaRes.允许手点, false);
+  assert.equal(blockedQaRes.技术核验通过, false);
   assert.equal(blockedQaRes.送生成交接结论, 'blocked_by_director_qa');
 
   运行项目(tmpRoot, 'PJSYNC46', true, ctx => {
@@ -1687,13 +1687,12 @@ test('sync --check 联动导演体检阻断，离线验证与付费手点结论�
 
   const offlineOk = await 运行项目(tmpRoot, 'PJSYNC46', false, ctx => 同步检查(ctx, { offline: true }));
   assert.equal(offlineOk.本地核对通过, true);
-  assert.equal(offlineOk.允许手点, false);
+  assert.equal(offlineOk.技术核验通过, false);
   assert.equal(offlineOk.送生成交接结论, 'local_verified_offline_only');
 
   const onlineReady = await 运行项目(tmpRoot, 'PJSYNC46', false, ctx => 同步检查(ctx, { offline: false }));
-  assert.equal(onlineReady.允许手点, true);
-  assert.equal(onlineReady.允许付费手点, true);
-  assert.equal(onlineReady.送生成交接结论, 'ready_for_paid_generation');
+  assert.equal(onlineReady.技术核验通过, true);
+  assert.equal(onlineReady.送生成交接结论, 'technical_verified');
 });
 
 test('Toonflow 画布写前校验：4000 字分页补读全量 SHA-256，截断/尾部差异阻断，VueFlow 拖拽坐标免疫', async (t) => {
@@ -1854,7 +1853,7 @@ test('阶段资产版本锁 stageAssetRules、无头人台拦截、OiiOii 漂移
 
 test('提示词策略.json 唯一参数真源、时长越界路由、交接单 15s 音频门禁与手点入口挑选', (t) => {
   const policy = JSON.parse(fs.readFileSync(path.join(ROOT, '配置', '提示词策略.json'), 'utf8'));
-  assert.equal(policy.创作硬顶, 4000);
+  assert.equal(policy.创作提醒线, 4000);
   assert.equal(policy.目标长度上限, 4500);
   assert.equal(policy.本地长度上限, 5000);
   assert.deepEqual(DEFAULT_PROMPT_POLICY.短镜推荐甜区, policy.短镜推荐甜区);
@@ -2192,7 +2191,7 @@ test('sync --check 静帧独立复审硬门禁：拦截未审新图、换图重�
             shots: [{
               seg: 'EP01-S01', duration: 22, ratio: '16:9', platform: 'toonflow', resolution: '720p',
               refs: [
-                { mediaType, rel: imgRel, sha256: imgSha },
+                { mediaType, rel: imgRel, sha256: imgSha, role:'首帧' },
                 { mediaType: 'audio', rel: '04_声音/v_main.wav' },
               ],
               prompt: '22 秒，16:9，720p。0-22s：按 {{ref 1}} 首帧固定中景，苏璃扣紧引信 {{ref 2}}[画内开口]：“三秒后引爆气密栓！”',
@@ -2216,26 +2215,26 @@ test('sync --check 静帧独立复审硬门禁：拦截未审新图、换图重�
   // 1) 新项目从未建静帧验收记录 -> 必须阻断
   saveAdoptDerive('1.0.0', null, img1Rel, img1Sha, false, 'image/png');
   const r1 = await runOnlineCheck();
-  assert.equal(r1.允许付费手点, false);
+  assert.equal(r1.技术核验通过, false);
   assert.equal(r1.状态, 'blocked');
   assert.match(r1.错误.join('\n'), /未经独立复审/u);
 
   // 2) 只写 sha256 和 approved，无审图人或依据 -> 必须阻断
   fs.writeFileSync(reviewFile, JSON.stringify({ records: [{ sha256: img1Sha, status: 'approved' }] }), 'utf8');
   const r2 = await runOnlineCheck();
-  assert.equal(r2.允许付费手点, false);
+  assert.equal(r2.技术核验通过, false);
   assert.match(r2.错误.join('\n'), /缺少审图人或审图依据/u);
 
   // 3) 顶层直接放数组（未包在 records/记录 中） -> 必须阻断
   fs.writeFileSync(reviewFile, JSON.stringify([{ sha256: img1Sha, status: 'rejected' }]), 'utf8');
   const r3 = await runOnlineCheck();
-  assert.equal(r3.允许付费手点, false);
+  assert.equal(r3.技术核验通过, false);
   assert.match(r3.错误.join('\n'), /结构无效/u);
 
   // 4) 损坏 JSON -> 必须阻断
   fs.writeFileSync(reviewFile, '{broken', 'utf8');
   const r4 = await runOnlineCheck();
-  assert.equal(r4.允许付费手点, false);
+  assert.equal(r4.技术核验通过, false);
   assert.match(r4.错误.join('\n'), /解析失败/u);
 
   // 5) 同摘要先列 12-22 退回、再列 12-21 通过 -> 冲突必须阻断
@@ -2246,7 +2245,7 @@ test('sync --check 静帧独立复审硬门禁：拦截未审新图、换图重�
     ],
   }), 'utf8');
   const r5 = await runOnlineCheck();
-  assert.equal(r5.允许付费手点, false);
+  assert.equal(r5.技术核验通过, false);
   assert.match(r5.错误.join('\n'), /冲突结论/u);
 
   // 6) 当前摘要明确退回 -> 必须阻断
@@ -2254,15 +2253,15 @@ test('sync --check 静帧独立复审硬门禁：拦截未审新图、换图重�
     records: [{ sha256: img1Sha, status: 'rejected', reviewer: '独立审图', note: '手部穿帮' }],
   }), 'utf8');
   const r6 = await runOnlineCheck();
-  assert.equal(r6.允许付费手点, false);
+  assert.equal(r6.技术核验通过, false);
   assert.match(r6.错误.join('\n'), /独立审图已退回.*手部穿帮/u);
 
-  const pass = { sha256: img1Sha, status: 'approved', reviewer: '审图A', evidence: '核对手部接触点' };
+  const pass = { sha256: img1Sha, episode:1, shot:'S01',position:'start',status: 'approved', reviewer: '审图A', evidence: '核对手部接触点' };
   for (const extra of [{ 结论: '退回' }, { reviewer: false }, { evidence: {} }, { reviewer: {} }, { evidence: false },
     { 审图者: '审图B' }, { status: ['approved'] }]) {
     fs.writeFileSync(reviewFile, JSON.stringify({ records: [{ ...pass, ...extra }] }));
     const res = await runOnlineCheck();
-    assert.equal(res.允许付费手点, false, JSON.stringify(extra));
+    assert.equal(res.技术核验通过, false, JSON.stringify(extra));
     assert.match(res.错误.join(), /静帧验收阻断/u);
   }
   const missing = { sha256: img1Sha, status: 'approved' };
@@ -2270,19 +2269,19 @@ test('sync --check 静帧独立复审硬门禁：拦截未审新图、换图重�
     { sha256: img1Sha, status: 'pending', reviewedAt: '2026-11-02' }, { ...pass, reviewedAt: '2026-11-01' },
   ]]) {
     fs.writeFileSync(reviewFile, JSON.stringify({ records }));
-    assert.equal((await runOnlineCheck()).允许付费手点, false);
+    assert.equal((await runOnlineCheck()).技术核验通过, false);
   }
   fs.writeFileSync(reviewFile, JSON.stringify({ records: [
     { sha256: img1Sha, status: 'pending' }, { ...pass, 结论: '通过' },
   ] }));
-  assert.equal((await runOnlineCheck()).允许付费手点, true);
+  assert.equal((await runOnlineCheck()).技术核验通过, true);
   // 7) 当前摘要有完整通过回执 -> 放行
   fs.writeFileSync(reviewFile, JSON.stringify({
-    records: [{ sha256: img1Sha, status: 'approved', reviewer: '独立审图', note: '1:1 实看无穿帮' }],
+    records: [{ ...pass, reviewer: '独立审图', note: '1:1 实看无穿帮' }],
   }), 'utf8');
   const r7 = await runOnlineCheck();
-  assert.equal(r7.允许付费手点, true);
-  assert.equal(r7.送生成交接结论, 'ready_for_paid_generation');
+  assert.equal(r7.技术核验通过, true);
+  assert.equal(r7.送生成交接结论, 'technical_verified');
 
   // 8) 通过后换图并重新采用 1.1.0、派生，保留 1.0.0 旧回执 -> 新摘要必须阻断
   saveAdoptDerive('1.1.0', '1.0.0', img2Rel, img2Sha, true, 'IMAGE');
@@ -2293,8 +2292,8 @@ test('sync --check 静帧独立复审硬门禁：拦截未审新图、换图重�
     assert.deepEqual(history.classify(img2Sha, img2Rel).历史采用, [epAssetId + '@1.1.0']);
   });
   const r8 = await runOnlineCheck();
-  assert.equal(r8.允许付费手点, false);
-  assert.match(r8.错误.join('\n'), /未经独立复审/u);
+  assert.equal(r8.技术核验通过, false);
+  assert.match(r8.错误.join('\n'), /已有其他通过件/u);
 
   // 9) 已有正式签发证据（signed_for_release REPORT 绑定 EP 1.2.0 含 img1）的历史静帧可免补录验收文件，但改版 1.3.0 换新图 img2 仍必拦
   saveAdoptDerive('1.2.0', '1.1.0', img1Rel, img1Sha, true);
@@ -2317,18 +2316,18 @@ test('sync --check 静帧独立复审硬门禁：拦截未审新图、换图重�
   }
   // 免签旧分镜只能只读比对，不能代替签发；任意同名文件也不能授权。
   fs.writeFileSync(signoff, JSON.stringify(valid));
-  assert.equal((await runOnlineCheck()).允许付费手点, false);
+  assert.equal((await runOnlineCheck()).技术核验通过, false);
   legacy({ 仅离线: true });
   const checkOffline = () => 运行项目(tmpRoot, 'PJSTILL', false, ctx => 同步检查(ctx, { offline: true }));
   assert.equal((await checkOffline()).状态, 'checked');
-  assert.equal((await runOnlineCheck()).允许付费手点, false);
+  assert.equal((await runOnlineCheck()).技术核验通过, false);
   legacy({ 仅离线: true, 清单SHA256: img2Sha });
   assert.equal((await checkOffline()).状态, 'blocked');
   legacy({ 签发单SHA256: 文件摘要(signoff).sha256 });
-  assert.equal((await runOnlineCheck()).允许付费手点, true);
+  assert.equal((await runOnlineCheck()).技术核验通过, true);
   fs.writeFileSync(signoff, JSON.stringify({ ...valid, episode: 2 }));
   legacy({ 签发单SHA256: 文件摘要(signoff).sha256 });
-  assert.equal((await runOnlineCheck()).允许付费手点, false);
+  assert.equal((await runOnlineCheck()).技术核验通过, false);
 
   let repId, last;
   const subtitle = '交付/EP01_测试字幕.vtt';
@@ -2352,27 +2351,27 @@ test('sync --check 静帧独立复审硬门禁：拦截未审新图、换图重�
     { episode: [1] }, { project_id: 'PJOTHER' }, { signedBy: '' }, { signedAt: '2000-01-01' },
     { files: [video, { ...video, file: '交付/缺片.mp4' }] }, { files: [{ ...video, sha256: img1Sha }] }].entries()) {
     adoptReport('1.0.' + i, { ...valid, ...patch });
-    assert.equal((await runOnlineCheck()).允许付费手点, false, JSON.stringify(patch));
+    assert.equal((await runOnlineCheck()).技术核验通过, false, JSON.stringify(patch));
   }
   // 有 REPORT 不能在其摘要失效后退回旧制。
   fs.writeFileSync(signoff, JSON.stringify(valid));
   legacy({ 签发单SHA256: 文件摘要(signoff).sha256 });
-  assert.equal((await runOnlineCheck()).允许付费手点, false);
+  assert.equal((await runOnlineCheck()).技术核验通过, false);
   adoptReport('1.1.0', valid);
   const r9a = await runOnlineCheck();
-  assert.equal(r9a.允许付费手点, true, r9a.错误.join());
+  assert.equal(r9a.技术核验通过, true, r9a.错误.join());
   fs.writeFileSync(path.join(projDir, subtitle), '字幕发生漂移');
-  assert.equal((await runOnlineCheck()).允许付费手点, false);
+  assert.equal((await runOnlineCheck()).技术核验通过, false);
   fs.writeFileSync(path.join(projDir, subtitle), 'WEBVTT\n\n');
   fs.writeFileSync(reviewFile, JSON.stringify({ records: [{ ...pass, status: 'rejected' }] }));
-  assert.equal((await runOnlineCheck()).允许付费手点, false);
+  assert.equal((await runOnlineCheck()).技术核验通过, false);
   fs.rmSync(reviewFile);
   // 随后改版 1.3.0 塞入未经复审的新图 img2 -> 即使存在旧签发 REPORT，新图仍必须阻断
   saveAdoptDerive('1.3.0', '1.2.0', img2Rel, img2Sha, true);
   const r9b = await runOnlineCheck();
-  assert.equal(r9b.允许付费手点, false);
+  assert.equal(r9b.技术核验通过, false);
   assert.match(r9b.错误.join('\n'), /未经独立复审/u);
   saveAdoptDerive('1.4.0', '1.3.0', img1Rel, img1Sha, true);
-  assert.equal((await runOnlineCheck()).允许付费手点, false, '旧签发不能豁免新版对同图的新取用');
+  assert.equal((await runOnlineCheck()).技术核验通过, false, '旧签发不能豁免新版对同图的新取用');
   assert.throws(() => saveAdoptDerive('1.5.0', '1.4.0', img1Rel, img1Sha, true, 'video'), /媒体类型/);
 });

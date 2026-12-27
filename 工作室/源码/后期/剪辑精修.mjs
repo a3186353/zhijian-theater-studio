@@ -76,6 +76,80 @@ export function timelineCutaway(cutaway, index) {
   return { id, filmId: `c${index + 1}_${slug}`, video };
 }
 
+// 返回实际主轨和整画幅插镜的半开帧窗，不把被覆盖的主轨当作已看素材。
+export function visibleShotUses(plan,timeline={}) {
+  const main=new Map((timeline.shots??[]).map(s=>[s.id,s]));
+  const inserts=new Map((timeline.cutaways??[]).map((s,i)=>[timelineCutaway(s,i).filmId,s]));
+  const on=s=>!(s.nativeHidden || s.videoDisabled || s.mode==='defect');
+  const over=(plan.solvedCutaways??[]).filter(on);
+  const uses=[];
+  function take(shot,layer,above,source) {
+    const {startFrame:start,endFrame:end}=shot;
+    if(!Number.isSafeInteger(start)||!Number.isSafeInteger(end)||end<=start)return;
+    let ranges=[[Math.max(0,start),Math.min(plan.totalFrames,end)]];
+    for(const s of above) ranges=ranges.flatMap(([a,b])=>s.startFrame>=b||s.endFrame<=a ? [[a,b]]
+      : [[a,s.startFrame],[s.endFrame,b]].filter(([l,r])=>r>l));
+    for(const [a,b] of ranges) {
+      if(!(b>a))continue;
+      const head=shot.clipIn??shot.in??0,tail=shot.clipOut??shot.out;
+      const step=(shot.speed??1)/plan.fps;
+      const full=start===a && b===end;
+      // 变速冲击或倒放局部窗不猜原片位置。可查成片位置，不能自动认领原片。
+      const exact=full || !(shot.impactFramePlan||shot.nativeReverse);
+      const inSec=full?head:head+(a-start)*step;
+      const outSec=full?tail:Math.min(tail,head+(b-start)*step);
+      const adoptedShotId=shot.sourceReplaced?null:(source?.adoptedShotId??source?.id??shot.id);
+      uses.push({shot,layer,adoptedShotId,frames:[a,b],inSec,outSec,
+        traceable:exact && !shot.sourceReplaced && Number.isFinite(outSec) && outSec>inSec});
+    }
+  }
+  for(const s of (plan.solvedShots??plan.shots??[]).filter(on))take(s,'main',over,main.get(s.id));
+  over.forEach((s,i)=>take(s,'cutaway',over.slice(i+1),inserts.get(s.id)));
+  return uses.sort((a,b)=>a.frames[0]-b.frames[0]);
+}
+
+// 从实际剪辑复算。相同来源重复上片可增加出镜时间，同一帧被多个声拍保护只记一次。
+// 声音仅统计核过的声拍窗，不推断其余原声可用，也不据此折抵费用。
+export function sourceEvidence(plan,timeline,handoff) {
+  const groups=new Map(), hashes=new Map();
+  const digest=file=>{
+    if (!file || !fs.existsSync(file)) return null;
+    if (!hashes.has(file)) hashes.set(file,文件摘要(file).sha256);
+    return hashes.get(file);
+  };
+  const add=(sha,which,range)=>{
+    if (!groups.has(sha)) groups.set(sha,{picture:[],hold:[],sound:[]});
+    groups.get(sha)[which].push(range);
+  };
+  const sourceShots=visibleShotUses(plan,timeline).map(({shot:s,frames,adoptedShotId,layer,inSec,outSec,traceable})=>{
+    const rawSha256=traceable && digest(s.rawVideoAbs);
+    const sha256=digest(s.absVideoPath);
+    add(rawSha256 || sha256,'picture',frames);
+    const impact=s.impact;
+    if (impact?.holdTotal>1 && Number.isSafeInteger(impact.atFrame)) {
+      const from=s.startFrame+impact.atFrame;
+      const a=Math.max(frames[0],from+1),b=Math.min(frames[1],from+impact.holdTotal);
+      if (b>a) add(rawSha256 || sha256,'hold',[a,b]);
+    }
+    return {id:s.id,frames,adoptedShotId,layer,assetRel:s.assetRel||null,inSec,outSec,sha256,
+      ...(rawSha256 ? {rawSha256,rawWindowSec:[inSec,outSec].map(t=>t/(s.timeScale??1)+(s.sourceOffset??0))} : {})};
+  });
+  for (const beat of handoff?.beats??[]) for (const b of beat.bindings??[]) {
+    if (b.channel==='sound' && b.sourceSha256 && b.frames) add(b.sourceSha256,'sound',b.frames);
+  }
+  const count=ranges=>{
+    let total=0,end=0;
+    for(const [a,b] of ranges.sort((x,y)=>x[0]-y[0])) {
+      total+=Math.max(0,b-Math.max(end,a));
+      end=Math.max(end,b);
+    }
+    return total;
+  };
+  const sourceUse=[...groups].map(([sha256,v])=>({sha256,fps:plan.fps,pictureFrames:count(v.picture),
+    addedHoldFrames:count(v.hold),protectedSoundFrames:count(v.sound)}));
+  return {sourceShots,sourceUse};
+}
+
 export function resolveLutFilePath(lutRef, projDir = null) {
   if (!lutRef || typeof lutRef !== 'string') return null;
   const trimmed = lutRef.trim();

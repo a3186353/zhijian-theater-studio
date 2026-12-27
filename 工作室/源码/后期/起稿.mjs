@@ -1,3 +1,4 @@
+import {productionAspect,deliverySizes} from '../画幅.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -7,6 +8,7 @@ import { normalizeTransitionSpec } from './剪辑精修.mjs';
 import { findStaticNotoBoldFont, probeMedia, resolveMediaBinaries, resolveTargetDir, snapToFrame } from './环境与锁.mjs';
 import { auditOpenFilmHandoff, sameEditorialIdentity } from './剪辑交接.mjs';
 import { readAdoptedEditorialHandoff } from './采用版剪辑交接.mjs';
+import { assembleFrameCuts } from './按帧取段.mjs';
 import { openFilmClipSpan, openFilmLocalRef, parseOpenFilmDocument, withOpenFilmWriteLock } from './原生工程.mjs';
 import { applyVerifiedUsableBands } from './可用带.mjs';
 import { syncOpenFilmProjectSkill } from './工程技能.mjs';
@@ -636,11 +638,10 @@ function writeScaffold(ctx, req, outProjDir, outJsonPath) {
   const explicitFps = req.帧率 ? Number(req.帧率) : null;
   const syncFps = Number(syncRule?.fps);
   const fps = explicitFps ?? ([24, 25, 30].includes(syncFps) ? syncFps : 24);
-  if (![24, 25, 30].includes(fps)) throw new Error(`不支持的帧率: ${fps}（请使用 24 或 30）`);
+  if (![24, 25, 30].includes(fps)) throw new Error(`不支持的帧率: ${fps}（请使用 24、25 或 30）`);
   const rawAspectReq = String(req.画幅 || req.比例 || '').trim();
-  const effectiveAspect = rawAspectReq || String(syncRule?.aspectRatio || '16:9').trim();
-  const isVerticalReq = effectiveAspect === '9:16';
-  const defaultDims = isVerticalReq ? { width: 1080, height: 1920 } : { width: 1920, height: 1080 };
+  const effectiveAspect = productionAspect(rawAspectReq || syncRule?.aspectRatio || '16:9');
+  const defaultDims=deliverySizes[effectiveAspect];
 
   let timeline;
   let adoptedInfo;
@@ -655,11 +656,11 @@ function writeScaffold(ctx, req, outProjDir, outJsonPath) {
     const sourceJson = path.join(path.dirname(sourceFilm), 'timeline.json');
     sourceTimeline = fs.existsSync(sourceJson) ? 读JSON(sourceJson) : null;
     adoptedInfo = loadAdoptedClipsSpec({ rawSpec: req.采用清单, outProjDir, ctxDir: ctx.dir });
+    if (adoptedInfo.raw?.frameCuts) throw Error('按帧清单已给出取段次序，不能同时从来源工程或 HTML 反解');
     timeline = decompileFromFilmHtml(sourceFilm, outProjDir, bins, explicitFps);
-    if (isVerticalReq) {
-      timeline.width = 1080;
-      timeline.height = 1920;
-    }
+    if (rawAspectReq) Object.assign(timeline,defaultDims);
+    else if (syncRule?.aspectRatio && timeline.width*defaultDims.height!==timeline.height*defaultDims.width)
+      throw Error('导入画幅与项目不符。核对裁切后用 --画幅 显式指定，避免换画幅变形');
   } else {
     const resolveMediaSubdir = (rawOpt, defaultSub) => {
       if (!rawOpt) return path.join(outProjDir, defaultSub);
@@ -674,7 +675,21 @@ function writeScaffold(ctx, req, outProjDir, outJsonPath) {
     const audioDir = resolveMediaSubdir(req.音频目录, 'raw_audio');
     const videoDir = resolveMediaSubdir(req.底片目录, 'raw_video');
     adoptedInfo = loadAdoptedClipsSpec({ rawSpec: req.采用清单, outProjDir, videoDir, audioDir, ctxDir: ctx.dir });
-    timeline = scaffoldFromMediaDirs(outProjDir, audioDir, videoDir, fps, bins, {
+    if (!adoptedInfo.raw && req.分集资产) {
+      const truth = readAdoptedEditorialHandoff(ctx, req.分集资产);
+      if (truth.draft?.frameCuts) adoptedInfo.raw = { editorialIdentity:truth.adopted, ...truth.draft, requiredBeats:truth.editorial?.beats };
+    }
+    if (adoptedInfo.raw?.frameCuts) {
+      const id=req.分集资产 ?? adoptedInfo.raw.editorialIdentity?.episodeAssetId;
+      if (!id) throw Error('按帧清单须指定 --分集资产 或使用「后期 取段」的采用凭证');
+      if (req.档位==='master' && !adoptedInfo.raw.editorialIdentity) throw Error('正式起稿须保留「后期 取段」的 editorialIdentity 剪辑凭证');
+      const truth=readAdoptedEditorialHandoff(ctx,id);
+      adoptedInfo.raw={...adoptedInfo.raw,editorialIdentity:adoptedInfo.raw.editorialIdentity??truth.adopted,requiredBeats:truth.editorial?.beats??[]};
+    }
+    if (adoptedInfo.raw?.frameCuts && req.静音底片) throw Error('按帧取段请在取段单中逐段指定 sound，禁止批量抹声');
+    timeline = adoptedInfo.raw?.frameCuts ?
+      assembleFrameCuts({ctx,outProjDir,spec:adoptedInfo.raw,fps,bins,...defaultDims}) :
+      scaffoldFromMediaDirs(outProjDir, audioDir, videoDir, fps, bins, {
       ...defaultDims,
       preserveNativeAudio: req.静音底片 ? false : (req.保留原声 !== undefined ? Boolean(req.保留原声) : true),
       adoptedInfo,
@@ -700,9 +715,16 @@ function writeScaffold(ctx, req, outProjDir, outJsonPath) {
       timeline.episodeId = `EP${String(validIdentity.episode).padStart(2, '0')}`;
     }
   }
-  if (supplied?.beatBindings ?? sourceTimeline?.beatBindings) timeline.beatBindings = supplied?.beatBindings ?? sourceTimeline.beatBindings;
+  if (supplied?.frameCuts && supplied.beatBindings?.length) {
+    // 补录字幕等例外，不能覆盖按实取源片匹配的画声落点。
+    for (const b of supplied.beatBindings) {
+      if (!timeline.beatBindings.some(x=>x.beatId===b.beatId && x.clipId===b.clipId && x.channel===b.channel)) timeline.beatBindings.push(b);
+    }
+  } else if (!supplied?.frameCuts && (supplied?.beatBindings ?? sourceTimeline?.beatBindings)) {
+    timeline.beatBindings = supplied?.beatBindings ?? sourceTimeline.beatBindings;
+  }
   if (supplied?.comments ?? sourceTimeline?.comments) timeline.comments = supplied?.comments ?? sourceTimeline.comments;
-  const autoShotIds = new Set(sourceFilm ? [] : timeline.shots.filter(shot => shot.video && !shot.voice).map(shot => shot.id));
+  const autoShotIds = new Set(sourceFilm || supplied?.frameCuts ? [] : timeline.shots.filter(shot => shot.video && !shot.voice).map(shot => shot.id));
   const usableBands = applyVerifiedUsableBands({ projDir: outProjDir, timeline, autoShotIds });
   const handoff = auditOpenFilmHandoff({ ctx, projDir: outProjDir, timeline, formal });
   if (handoff.errors.length) throw new Error(`正式起稿阻断：${handoff.errors.join('；')}`);

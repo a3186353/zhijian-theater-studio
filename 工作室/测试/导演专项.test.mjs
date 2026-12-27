@@ -168,7 +168,8 @@ test('导演：刚体接触只校验明示镜型，精确到 3 和 5 秒，不�
     { duration, channel: 'oiioii_happywan', ...extra }));
   for (const duration of [2.99, 5.01, 18]) {
     const report = inspect(duration, { contentProfile: '刚体接触' });
-    assert.match(report.errors.join(' '), /刚体接触时长P0.*S01.*3.*5/u);
+    assert.match(report.warnings.join(' '), /刚体接触时长提醒.*S01.*3.*5/u);
+    assert.doesNotMatch(report.errors.join(' '), /刚体接触时长/u);
   }
   for (const duration of [3, 4, 5]) {
     const report = inspect(duration, { rawData: { 拍摄重点: '刚体接触' } });
@@ -184,7 +185,7 @@ test('导演：空拍摄重点不能遮住底层刚体接触，明确重点仍�
   const inspect = (contentProfile, duration) => analyzeShotDirectingRisks(item('杯沿相碰。', [], {
     duration, contentProfile, 拍摄重点: ' ', rawData: { contentProfile: null, 拍摄重点: '刚体接触' },
   }));
-  for (const value of ['', '   ', false]) assert.match(inspect(value, 10).errors.join(' '), /刚体接触时长P0/u);
+  for (const value of ['', '   ', false]) assert.match(inspect(value, 10).warnings.join(' '), /刚体接触时长提醒/u);
   for (const duration of [null, '6s']) assert.match(inspect('', duration).warnings.join(' '), /刚体接触时长待核/u);
   assert.doesNotMatch(inspect('长段连戏', 10).errors.join(' '), /刚体/u);
 });

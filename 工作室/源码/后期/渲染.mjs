@@ -1,3 +1,4 @@
+import { deliveryList } from './交付清单.mjs';
 import { MASTER_ENCODE_ARGS } from './交付编码.mjs';
 import { auditCharacterDebuts } from '../人物首秀.mjs';
 import fs from 'node:fs';
@@ -25,9 +26,10 @@ import { auditMasterDigitalSilence, auditOpenFilmProjectDir } from '../OpenFilm�
 import { HUD_OPTICAL_TUNING, renderCharBadgePage } from './HUD模板.mjs';
 import { compileOrbit, patchOrbitAudio } from './星轨人物.mjs';
 import { LIGHT_VERSION, attachGlassLight, hasClearGlassMarker, sampleGlassWindow } from './清透采光.mjs';
-import { WORKBENCH_HANDOFF_REL, applyOpenFilmRuntimeEdits, withOpenFilmWriteLock, writeWorkbenchHandoff } from './原生工程.mjs';
+import { WORKBENCH_HANDOFF_REL, workbenchCut, applyOpenFilmRuntimeEdits, withOpenFilmWriteLock, writeWorkbenchHandoff } from './原生工程.mjs';
 export { WORKBENCH_HANDOFF_REL, writeWorkbenchHandoff };
 import { auditOpenFilmHandoff, auditOpenFilmReleaseEvidence } from './剪辑交接.mjs';
+import { reviewPackets } from './终审材料.mjs';
 import { auditUsableBands } from './可用带.mjs';
 import { checkMasterLoudness, collectOpenFilmQualityWindows, runOpenFilmLookGate } from './Look质检.mjs';
 import { openOpenFilmStudio, runOpenfilmFilmCli } from './原生CLI.mjs';
@@ -40,7 +42,7 @@ import {
   buildXfadeRunFilterGraph,
   isDuckTriggerEvent,
   resolveLutFilePath,
-  snapshotRenderEffects,
+  snapshotRenderEffects, sourceEvidence,
 } from './剪辑精修.mjs';
 
 const HUD_DUAL_PASS_MARKER = '<!-- HUD_DUAL_PASS_V2 -->';
@@ -1173,7 +1175,7 @@ function readReusableCandidate({ projDir, candidateDir, episodeId, stemEvents, r
 }
 
 function writeRenderProvenanceManifest({
-  projDir,
+  projDir,timeline,
   batchKey,
   tier,
   plan,
@@ -1187,26 +1189,14 @@ function writeRenderProvenanceManifest({
   stemFiles,
   attachments,
   renderEffects,
+  approval, policySha256,
   provenanceDir,
   qualityGates,
   editorialHandoff,
   finalReview,
 }) {
-  const sourceShots = (plan?.solvedShots || plan?.shots || []).map(s => {
-    const absV = s.absVideoPath && fs.existsSync(s.absVideoPath) ? s.absVideoPath : null;
-    const rawV = s.rawVideoAbs && fs.existsSync(s.rawVideoAbs) ? s.rawVideoAbs : null;
-    return {
-      id: s.id,
-      assetRel: s.assetRel || null,
-      inSec: s.clipIn ?? s.in ?? 0,
-      outSec: s.clipOut ?? s.out ?? null,
-      sha256: absV ? 文件摘要(absV).sha256 : null,
-      ...(rawV ? { rawSha256: 文件摘要(rawV).sha256 } : {}),
-    };
-  });
-
   const provenance = {
-    schemaVersion: 2,
+    schemaVersion: 3,
     batchKey,
     renderedAt: new Date().toISOString(),
     episodeId: plan.episodeId,
@@ -1214,6 +1204,8 @@ function writeRenderProvenanceManifest({
     ...(qualityGates ? { qualityGates } : {}),
     ...(editorialHandoff ? { editorialHandoff } : {}),
     ...(finalReview ? { finalReview } : {}),
+    ...(approval ? { approvedCut: approval.cut, approvedAt: approval.handoff.approvedAt } : {}),
+    policySha256,
     tools: {
       openfilmPkgSpec: bins.openfilmPkgSpec || DEFAULT_OPENFILM_PKG_SPEC,
       ffmpegPath: bins.ffmpeg,
@@ -1236,7 +1228,7 @@ function writeRenderProvenanceManifest({
     },
     fingerprints: {
       ...renderEffects,
-      sourceShots,
+      ...sourceEvidence(plan,timeline,editorialHandoff),
     },
     outputs: {
       cleanMaster: outputs?.cleanMaster ?? {
@@ -1252,51 +1244,48 @@ function writeRenderProvenanceManifest({
       loudness,
     },
   };
+  if (tier === 'master' && qualityGates) provenance.delivery = deliveryList(provenance.outputs);
   const provPath = path.join(provenanceDir, 'render_provenance.json');
   fs.writeFileSync(provPath, JSON.stringify(provenance, null, 2) + '\n', 'utf8');
   return provPath;
 }
 
-/**
- * 正式 master 渲染前的工作台确认门禁：
- * - 校验当前 timeline.json 已通过「后期 送审台」提交到 OpenFilm Studio（主创在 Studio 中手改 film.html 不改 timeline.json，天然放行）；
- * - 校验已获主创确认开关（--工作台已确认）；仅当本版 timeline.json 此前已获主创确认渲染过且终审回执 final_review.json 已就绪（晋级阶段）时，允许免复传开关直接晋级，杜绝旧版残留回执绕过主创审台。
- */
-export function verifyWorkbenchApproval(projDir, { timelineSha256, confirmed = false, hasFinalReview = false } = {}) {
+// 首次明确确认才登记实际剪辑。预检查不落笔，升档后复核，候选晋级仍须逐项验终审。
+export function verifyWorkbenchApproval(projDir, {
+  timelineSha256, confirmed = false, hasFinalReview = false, checkOnly = false, mediaDigest, reviewedCut,
+} = {}) {
   const handoffPath = path.join(projDir, WORKBENCH_HANDOFF_REL);
   let handoff = null;
-  if (fs.existsSync(handoffPath)) {
-    try { handoff = 读JSON(handoffPath); } catch { handoff = null; }
+  try { handoff = 读JSON(handoffPath); } catch { /* 未送审或损坏 */ }
+  const reject = (error, changes = []) => ({ ok: false, handoff, error, changes });
+  if (!handoff?.submittedCut || !timelineSha256 || handoff.timelineSha256 !== timelineSha256) {
+    return reject(handoff
+      ? 'timeline.json 在上次送审台后发生变更或缺少有效剪辑凭据，请重跑「后期 送审台」。'
+      : '尚未将本工程提交至 OpenFilm 工作台，请先运行「后期 送审台」，预览满意再加 --工作台已确认。');
   }
-  const matchedHandoff = Boolean(handoff && handoff.timelineSha256 === timelineSha256);
-  const previouslyApproved = Boolean(matchedHandoff && handoff.approvedTimelineSha256 === timelineSha256);
-  if (hasFinalReview && previouslyApproved) {
-    return { ok: true, handoff, promoted: true };
+  let cut;
+  try { cut = workbenchCut(projDir, { mediaDigest }); }
+  catch (e) { return reject('无法核实工作台有效剪辑，请重新送审台。' + e.message); }
+  const changed = base => Object.keys(cut).filter(k => base?.[k] !== cut[k]);
+  if (!cut.素材 || cut.素材 !== handoff.submittedCut.素材) {
+    return reject('输入素材或声画配置变化，请重新送审台。', ['素材']);
   }
-  if (!matchedHandoff) {
-    const reason = handoff
-      ? 'timeline.json 在上次送审台后发生变更，请先重跑「后期 送审台」同步进 OpenFilm Studio，待主创预览满意后再带 --工作台已确认 渲染正式母版。'
-      : '尚未将本工程提交至 OpenFilm 工作台：请先运行「后期 送审台 --项目 <编号> --工程 <工程>」推送进 OpenFilm Studio，待主创满意后再带 --工作台已确认 运行正式渲染。';
-    return { ok: false, handoff, error: reason };
+  if (reviewedCut && changed(reviewedCut).length) {
+    const changes = changed(reviewedCut);
+    return reject('升档期间有效剪辑发生变化，请先复看 ' + changes.join('、') + ' 再确认。', changes);
   }
-  if (!confirmed) {
-    return {
-      ok: false,
-      handoff,
-      error: '工程已推送 OpenFilm 工作台但尚未获主创确认满意：请等主创在工作台确认满意后，显式加 --工作台已确认 再触发正式母版渲染。',
-    };
+  const changes = changed(handoff.approvedCut ?? handoff.submittedCut);
+  const same = handoff.approvedTimelineSha256 === timelineSha256 && handoff.approvedCut && !changes.length;
+  if (hasFinalReview && same) return { ok: true, handoff, cut, promoted: true };
+  if (confirmed !== true) {
+    return reject((changes.length ? '工作台变动 ' + changes.join('、') + '。' : '') +
+      '当前剪辑尚未获主创确认满意，复看后显式加 --工作台已确认。', changes);
   }
-  if (!previouslyApproved) {
-    handoff = {
-      ...handoff,
-      approvedTimelineSha256: timelineSha256,
-      approvedAt: new Date().toISOString(),
-    };
-    try {
-      fs.writeFileSync(handoffPath, JSON.stringify(handoff, null, 2) + '\n', 'utf8');
-    } catch { /* ignore best-effort persistence */ }
+  if (!checkOnly && !same) {
+    handoff = { ...handoff, approvedTimelineSha256: timelineSha256, approvedCut: cut, approvedAt: new Date().toISOString() };
+    fs.writeFileSync(handoffPath, JSON.stringify(handoff, null, 2) + '\n', 'utf8');
   }
-  return { ok: true, handoff, promoted: false };
+  return { ok: true, handoff, cut, changes, promoted: false };
 }
 
 /**
@@ -1333,13 +1322,15 @@ async function renderUnderLock(ctx, projDir, req) {
   const manifestPath = path.join(projDir, '.pipeline-cache', 'manifest.json');
   const curTimelineSha = 文件摘要(timelinePath).sha256;
   const curTimelineObj = 读JSON(timelinePath);
-  if (tier === 'master' && req.需工作台确认 === true) {
+  let reviewedCut = req._reviewedCut;
+  if (tier === 'master' && !reviewedCut) {
     const hasFinalReview = fs.existsSync(path.join(projDir, 'final_review.json'));
     const wbGate = verifyWorkbenchApproval(projDir, {
       timelineSha256: curTimelineSha,
       confirmed: Boolean(req.工作台已确认),
-      hasFinalReview,
+      hasFinalReview, checkOnly: true,
     });
+    reviewedCut = wbGate.cut;
     if (!wbGate.ok) {
       return {
         状态: 'blocked',
@@ -1389,8 +1380,15 @@ async function renderUnderLock(ctx, projDir, req) {
   const sourceSubtitles = Object.fromEntries(Object.entries({ ass: plan.assRel, vtt: plan.vttRel })
     .filter(([key, rel]) => formal || key === 'ass' || (rel && fs.existsSync(path.join(projDir, rel))))
     .map(([key, rel]) => [key, fingerprintArtifact(projDir, rel)]));
+  let approval;
+  if (formal) {
+    approval = verifyWorkbenchApproval(projDir, { timelineSha256: curTimelineSha, mediaDigest: curMediaDigest,
+      confirmed: req.工作台已确认 === true, hasFinalReview: fs.existsSync(path.join(projDir, 'final_review.json')), reviewedCut });
+    if (!approval.ok) return { 状态: 'blocked', 项目编号: ctx.id, 工程目录: projDir, 档位: tier,
+      工作台门禁: 'awaiting_workbench_approval', 变动: approval.changes, 错误: [approval.error] };
+  }
   const batchKey = SHA(JSON.stringify({
-    rev: 4, tier, timeline: curTimelineSha, source: curMediaDigest, native: plan.nativeState.hash,
+    rev: 5, tier, timeline: curTimelineSha, source: curMediaDigest, native: plan.nativeState.hash,
     subtitles: Object.values(sourceSubtitles).map(subtitle => subtitle.sha256), windows, renderEffects,
   })).slice(0, 24);
   const reviewDir = path.join(projDir, 'render_reviews', batchKey);
@@ -1594,11 +1592,17 @@ async function renderUnderLock(ctx, projDir, req) {
     if (qualityErrors.length) {
       return { 状态: 'blocked', 项目编号: ctx.id, 工程目录: projDir, 档位: tier, 证据目录: reviewDir, 错误: qualityErrors, 待审母版: candidateOutputs };
     }
-    const evidence = auditOpenFilmReleaseEvidence({ ctx, projDir, timeline: curTimelineObj, handoff: editorialHandoff, outputs: candidateOutputs });
+    const reviewInput = {batchKey,totalFrames:plan.totalFrames,stems:candidateStems,handoff:editorialHandoff,outputs:candidateOutputs};
+    const packets=reviewPackets(reviewInput);
+    for (const [key,body] of Object.entries(packets)) {
+      fs.writeFileSync(path.join(reviewDir,'review_'+key+'.json'),JSON.stringify(body,null,2)+'\n','utf8');
+    }
+    const evidence = auditOpenFilmReleaseEvidence({ projDir, ...reviewInput });
     if (evidence.errors.length) {
       return {
         状态: evidence.status === 'pending' ? 'pending_review' : 'blocked', 项目编号: ctx.id, 工程目录: projDir,
         档位: tier, 证据目录: reviewDir, 期望终审回执路径: path.join(projDir, 'final_review.json'),
+        首看材料:path.join(reviewDir,'review_first.json'), 对稿底单:path.join(reviewDir,'review_compare.json'),
         待审母版: candidateOutputs, 待审分轨: stagedStems, 错误: evidence.errors,
       };
     }
@@ -1632,9 +1636,10 @@ async function renderUnderLock(ctx, projDir, req) {
     subtitles: releasedArtifacts(candidateSubtitles), stemFingerprints: releasedArtifacts(candidateStems),
   };
   const technicalPath = path.join(candidateDir, 'technical.json');
+  const delivery = formal ? deliveryList({ ...publishedOutputs, ...attachments }) : null;
   let candidateTechnical;
   if (formal) {
-    const publishedReceipt = { ...technicalReceipt, outputs: publishedOutputs, subtitles: attachments.subtitles, stems: attachments.stemFingerprints };
+    const publishedReceipt = { ...technicalReceipt, delivery, outputs: publishedOutputs, subtitles: attachments.subtitles, stems: attachments.stemFingerprints };
     const technicalBytes = JSON.stringify(publishedReceipt, null, 2) + '\n';
     fs.writeFileSync(technicalPath, technicalBytes, 'utf8');
     candidateTechnical = { file: toProjRelSlash(projDir, technicalPath), sha256: SHA(technicalBytes) };
@@ -1642,7 +1647,7 @@ async function renderUnderLock(ctx, projDir, req) {
   }
   const provenancePath = path.join(outputDir, 'render_provenance.json');
   writeRenderProvenanceManifest({
-    projDir,
+    projDir,timeline:curTimelineObj,
     batchKey,
     tier,
     plan,
@@ -1656,12 +1661,14 @@ async function renderUnderLock(ctx, projDir, req) {
     stemFiles,
     attachments,
     renderEffects,
+    approval, policySha256: SHA(JSON.stringify(读取项目同步规则(ctx?.dir) ?? {})),
     provenanceDir: candidateDir,
     qualityGates,
     editorialHandoff,
     finalReview,
   });
-  if (formal && (文件摘要(timelinePath).sha256 !== curTimelineSha
+  if (formal && (!isDeepStrictEqual(workbenchCut(projDir), approval.cut)
+    || 文件摘要(timelinePath).sha256 !== curTimelineSha
     || computeTimelineMediaDigest(projDir, curTimelineObj, ctx?.dir) !== curMediaDigest
     || applyOpenFilmRuntimeEdits({ projDir, plan: cachedPlan, bins, tier }).nativeState.hash !== plan.nativeState.hash
     || !isDeepStrictEqual(snapshotRenderEffects(projDir, plan), renderEffects)
@@ -1702,7 +1709,7 @@ async function renderUnderLock(ctx, projDir, req) {
     复现凭证: provenancePath,
     交付分轨: stemFiles,
     OpenFilm透明叠层窗口: overlayStats,
-    ...(formal ? { 复用候选母版: Boolean(reusable) } : {}),
+    ...(formal ? { 交付清单: delivery, 复用候选母版: Boolean(reusable) } : {}),
     响度验收: loudness,
     LookFull验收: formal,
     纯净母版: {
@@ -1773,15 +1780,17 @@ export async function 一键出片(ctx, req = {}) {
   const projDir = resolveTargetDir(ctx, req.工程, path.join('交付', 'OpenFilm工程', '新建后期工程'), { writable: true });
   return withOpenFilmWriteLock(projDir, 'one-click', async () => {
     recoverProjectBatches(projDir);
+    let reviewedCut;
     const tier = req.档位 === 'master' && !req.跳过验收 && !req.跳过体检 ? 'master' : 'preview';
-    if (tier === 'master' && req.需工作台确认 === true) {
+    if (tier === 'master') {
       const timelinePath = path.join(projDir, 'timeline.json');
       if (!fs.existsSync(timelinePath)) throw new Error(`找不到 timeline.json: ${timelinePath}`);
       const wbGate = verifyWorkbenchApproval(projDir, {
         timelineSha256: 文件摘要(timelinePath).sha256,
         confirmed: Boolean(req.工作台已确认),
-        hasFinalReview: fs.existsSync(path.join(projDir, 'final_review.json')),
+        hasFinalReview: fs.existsSync(path.join(projDir, 'final_review.json')), checkOnly: true,
       });
+      reviewedCut = wbGate.cut;
       if (!wbGate.ok) {
         return {
           状态: 'blocked',
@@ -1801,6 +1810,7 @@ export async function 一键出片(ctx, req = {}) {
       工程: projDir,
       强制超分: false,
       强制超分镜头: '',
+      _reviewedCut: reviewedCut,
       _preStandardized: stdRes,
       _preCompiled: compRes,
     });

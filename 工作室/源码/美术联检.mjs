@@ -6,7 +6,7 @@ import { imageHeader } from './图片头.mjs';
 import { parseEpisodeNumber } from './连戏与批处理门禁.mjs';
 import { 读取美术取用, 读取静帧验收记录, 匹配静帧验收, 停用图源原因 } from './美术取用.mjs';
 import { framePosition, frameUse, frameOrLayoutPattern } from './参考图用途.mjs';
-import { markdownTables } from './卡片表格.mjs';
+import { directorReferenceRows } from './卡片表格.mjs';
 
 const rel = (dir, f) => path.relative(dir, f).replaceAll('\\', '/');
 const key = f => path.parse(f).name;
@@ -197,15 +197,10 @@ export function 挂图编号(cell) {
 // 调序后旧图号可以保留。只认导演表参考取舍的明确绑定，不看待验结果图的路径。
 function directorShots(director) {
   const shots = new Map();
-  for (const { headers, rows } of markdownTables(director)) {
-    const id = headers.findIndex(h => /^(段号|镜号|镜头编号)$/u.test(h));
-    const refs = headers.findIndex(h => h.includes('参考取舍'));
-    if (id < 0 || refs < 0) continue;
-    for (const { cells, line } of rows) {
-      for (const entry of directorRefs(cells[refs])) {
-        if (!shots.has(entry.id)) shots.set(entry.id, []);
-        shots.get(entry.id).push({ ...entry, line, seg: cells[id].replaceAll('**', '') });
-      }
+  for (const {seg,line,value} of directorReferenceRows(director)) {
+    for (const entry of directorRefs(value)) {
+      if (!shots.has(entry.id)) shots.set(entry.id, []);
+      shots.get(entry.id).push({ ...entry, line, seg });
     }
   }
   return shots;
@@ -370,6 +365,7 @@ export function 美术联检({ ctx, source, header, director = '', directorSourc
       }
     }
 
+    const comparisonSha256 = SHA(JSON.stringify([label, mode, list.剧本 || null, refs.map(r => r?.sha256), result?.sha256, mask?.sha256, text]));
     // 5. 同图跨镜须逐一有据。错用时不把其他镜的通过意见带到当前对照页。
     let review = result && job.process ? reviews.bySha256.get(result.sha256) || null : null;
     if (result && !job.process) {
@@ -387,8 +383,9 @@ export function 美术联检({ ctx, source, header, director = '', directorSourc
           review = { sha256: result.sha256, approved: false, validApproved: false, scopeError };
           break;
         }
-        review = 匹配静帧验收(reviews, result.sha256, { episode, seg: binding.seg, role, isKeyFrame: Boolean(job.isKf || (job.isLayoutRef && !pos)) }) || null;
-        if (review?.scopeError) break;
+        review = 匹配静帧验收(reviews, result.sha256, { episode, seg: binding.seg, role, isKeyFrame: Boolean(job.isKf || (job.isLayoutRef && !pos)),
+          stateIntent: job.stateIntent, comparisonSha256, comparisonGenerated: true }) || null;
+        if (!review?.validApproved) break;
       }
     }
     if (review?.scopeError) {
@@ -429,7 +426,9 @@ export function 美术联检({ ctx, source, header, director = '', directorSourc
     };
     if (parent) row.一代底图 = parent.一代底图 || parent.参考[0]?.路径;
     if (list.上集实片) row.上集实片 = list.上集实片;
-    row.对照摘要 = SHA(JSON.stringify([row.名称, row.制作方式, row.来源, refs.map(r => r?.sha256), result?.sha256, mask?.sha256, text]));
+    if(job.stateIntent) row.状态要求=job.stateIntent;
+    row.对照摘要 = comparisonSha256;
+    if (review?.legacyComparison) warnings.push(label + ' 旧审图未绑定对照摘要，只证明原图原用途，请实看当前状态');
     row.验收 = reviewStatus;
     rows.push(row);
     if (result) outputs.set(result.路径, row);

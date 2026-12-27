@@ -3,7 +3,8 @@ import { execFileSync } from 'node:child_process';
 import { openSync, readSync, closeSync, existsSync, lstatSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { basename, dirname, join, posix, relative, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { 文件摘要, 本地路径, SHA } from './存储.mjs';
 import { isIgnoredPreviewSubdir } from './画布预览.mjs';
 import { parseEpisodeNumber } from './连戏与批处理门禁.mjs';
 import { classifyReleaseMaster } from './后期/交付编码.mjs';
@@ -46,7 +47,7 @@ const RETIRED_SKILL_FILES = [
 const GITIGNORED_TOP_DIRS = new Set(['任务记录', '项目', '素材库']);
 
 // 嵌套 AGENTS.md 扫描时跳过的第三方/大体积目录（相对仓库根，/ 分隔）。
-const NESTED_AGENTS_SKIP_DIRS = new Set(['.git', '.ref_repos', 'node_modules', '工作室/本地模型', '工作室/工具/安装包', '工作室/工具/中转部署包']);
+const NESTED_AGENTS_SKIP_DIRS = new Set(['.git', '.ref_repos', '.scratch', 'node_modules', '工作室/本地模型', '工作室/工具/安装包', '工作室/工具/中转部署包']);
 
 /** 查找仓库根以外的嵌套 AGENTS.md（Agent 进入子目录会自动叠加加载，易与根规则冲突）。 */
 export function findNestedAgentsFiles(rootDir) {
@@ -89,11 +90,11 @@ export function checkWebHelperThresholds(rootDir, policy) {
   const specs = [
     {
       file: '漫剧分镜质检助手_提示词.md',
-      metadata: [/字速预算（([^)）]+)）/u, [...shortBand,...longBand,policy.创作硬顶,policy.目标长度上限,policy.本地长度上限,policy.参考音频总长上限秒]],
+      metadata: [/字速预算（([^)）]+)）/u, [...shortBand,...longBand,policy.创作提醒线,policy.目标长度上限,policy.本地长度上限,policy.参考音频总长上限秒]],
       values: [
         [/短镜甜区([\d.]+)–([\d.]+)字/u,shortBand],
         [/长段(?:甜区)?([\d.]+)–([\d.]+)字/u,longBand],
-        [/创作硬顶([\d.]+)(?![\d.])/u,[policy.创作硬顶]],
+        [/创作提醒线([\d.]+)(?![\d.])/u,[policy.创作提醒线]],
         [/展开预警([\d.]+)(?![\d.])/u,[policy.目标长度上限]],
         [/本地硬阻断([\d.]+)(?![\d.])/u,[policy.本地长度上限]],
         [/参考音频≤([\d.]+)(?:s|秒)/u,[policy.参考音频总长上限秒]],
@@ -616,7 +617,7 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
   const openfilmMd = join(skillsRoot, 'openfilm', 'SKILL.md');
   if (existsSync(openfilmMd)) {
     const oText = readFileSync(openfilmMd, 'utf8');
-    for (const kw of ['1080p', '720p', '-14', 'LUFS', 'film.html']) {
+    for (const kw of ['1080p', 'film.html', '工作台已确认', 'delivery.external', '纯净母版', '硬字幕版']) {
       if (!oText.includes(kw)) issues.push(`openfilm/SKILL.md 缺少必需关键词: ${kw}`);
     }
   }
@@ -640,40 +641,21 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
     issues.push('缺少 配置/提示词策略.json');
   } else {
     const policy = JSON.parse(readFileSync(policyPath, 'utf8'));
-    if (policy.目标长度上限 !== 4500 || policy.本地长度上限 !== 5000) {
-      issues.push(`提示词策略.json 限额不符预期: ${JSON.stringify(policy)}`);
+    const ascending = arr => arr.every((x,i)=>Number.isFinite(x) && x>0 && (!i || arr[i-1]<x));
+    if (!ascending([policy.创作提醒线,policy.目标长度上限,policy.本地长度上限]) ||
+        !ascending([policy.语速档位字每秒?.偏快提醒,policy.语速档位字每秒?.爆窗阻断]) ||
+        ![policy.短镜推荐甜区,policy.长镜推荐甜区].every(arr=>Array.isArray(arr)&&arr.length===2&&ascending(arr)) ||
+        !['画内开口','画外与OS','闭口心声连写'].every(k=>ascending([policy.对白气口上限?.[k]]))) {
+      issues.push('提示词策略.json 缺少有效的预算、气口或语速档位');
     }
-    if (existsSync(reviewChecklistMd)) {
-      const bText = normalizeNumberText(readFileSync(reviewChecklistMd, 'utf8'));
-      const expected = [
-        ['创作硬顶', policy.创作硬顶], ['目标长度上限', policy.目标长度上限], ['本地长度上限', policy.本地长度上限],
-        ['短镜推荐甜区下沿', policy.短镜推荐甜区?.[0]], ['短镜推荐甜区上沿', policy.短镜推荐甜区?.[1]],
-        ['长镜推荐甜区下沿', policy.长镜推荐甜区?.[0]], ['长镜推荐甜区上沿', policy.长镜推荐甜区?.[1]],
-      ];
-      for (const [k, v] of expected) {
-        if (v && !bText.includes(String(v))) {
-          issues.push(`改稿与送前核对.md 缺少与提示词策略.json 一致的 ${k} (${v})`);
-        }
-      }
-    }
-    const studioSkillMd = join(skillsRoot, 'comic-studio', 'SKILL.md');
-    if (existsSync(studioSkillMd)) {
-      const sText = normalizeNumberText(readFileSync(studioSkillMd, 'utf8')).replace(/[\x60* \t]/gu, '').replace(/(?<=\d)[—~～-](?=\d)/gu, '–');
-      const speech = policy.语速档位字每秒 || {};
-      const breath = policy.对白气口上限 || {};
-      const studioChecks = [
-        ['画内开口气口', /画内[^，。；\n]*?≤([\d.]+)字/u, [breath.画内开口]],
-        ['画外与OS气口', /画外[^，。；\n]*?≤([\d.]+)字/u, [breath['画外与OS']]],
-        ['闭口心声连写', /连写≤([\d.]+)字/u, [breath.闭口心声连写]],
-        ['偏快提醒区间', /([\d.]+)–([\d.]+)字\/秒/u, [speech.偏快提醒, speech.爆窗阻断]],
-        ['爆窗阻断语速', />([\d.]+)字\/秒判P0/u, [speech.爆窗阻断]],
-      ];
-      for (const [label, re, exp] of studioChecks) {
-        if (!exp.length || exp.some(n => n === undefined)) continue;
-        const vals = sText.match(re)?.slice(1).map(Number);
-        if (vals?.length !== exp.length || exp.some((n, i) => n !== vals[i])) {
-          issues.push(`comic-studio/SKILL.md 缺少与提示词策略.json 一致的 ${label} (${exp.join('–')})`);
-        }
+    for (const file of [reviewChecklistMd,join(skillsRoot,'comic-studio','SKILL.md')]) {
+      if (!existsSync(file)) continue;
+      const text = readFileSync(file,'utf8');
+      const connected = [...text.matchAll(/\]\(([^()\s]*配置\/提示词策略\.json)\)/gu)]
+        .some(m=>resolve(dirname(file),m[1])===resolve(policyPath));
+      if (!connected) issues.push(relative(skillsRoot,file).replaceAll('\\','/')+' 应引用唯一的提示词策略.json');
+      if (/甜区.{0,10}\d|(?:画内|画外|连写).{0,16}≤\s*\d+\s*字|\d+\s*字\s*\/\s*秒|\d{4}\D{0,4}(?:字|字符).{0,5}(?:提醒|硬限|预警|阻断)/u.test(text)) {
+        issues.push(relative(skillsRoot,file).replaceAll('\\','/')+' 重复维护提示词数值，请只引用统一策略');
       }
     }
     for (const p of checkWebHelperThresholds(rootDir, policy)) issues.push(p);
@@ -1123,6 +1105,7 @@ export function auditContextGovernance(rootDir = resolve('.'), opts = {}) {
   return {
     ok: issues.length === 0,
     totalBytes,
+    readCoverage: '未知，库存体积不能证明实读，提供本次 --读取记录 核对',
     fileSizes,
     skills,
     brokenLinks,
@@ -1145,75 +1128,72 @@ export function auditProjectAssetParity(projDir, rootDir = projDir) {
 
   const rawClipsRoot = join(projDir, '生产过程', '回片素材');
   const archivedClipsRoot = join(tfDir, '02_回片');
-  if (existsSync(rawClipsRoot) && existsSync(archivedClipsRoot)) {
-    const archivedBases = new Set(
-      walkFiles(archivedClipsRoot).filter(f => videoExtRe.test(f)).map(f => normKey(basename(f))),
-    );
+  if (existsSync(rawClipsRoot)) {
+    const archived = new Map();
+    for (const f of existsSync(archivedClipsRoot) ? walkFiles(archivedClipsRoot) : []) {
+      if (!videoExtRe.test(f)) continue;
+      const name = normKey(basename(f));
+      if (!archived.has(name)) archived.set(name, []);
+      archived.get(name).push(f);
+    }
     for (const f of walkFiles(rawClipsRoot)) {
       if (!videoExtRe.test(f)) continue;
-      if (!archivedBases.has(normKey(basename(f)))) {
-        const rel = relative(rootDir, f).replace(/\\/g, '/');
-        issues.push(`收尾资产孤岛C5: ${rel} 尚未归入 Toonflow工作区/02_回片/ 建预览`);
+      const copies = archived.get(normKey(basename(f))) ?? [];
+      const rel = relative(rootDir, f).replaceAll('\\', '/');
+      if (!copies.length) issues.push('收尾资产孤岛C5: ' + rel + ' 尚未归入 Toonflow工作区/02_回片/ 建预览');
+      else {
+        const source = 文件摘要(f).sha256;
+        if (copies.some(candidate => 文件摘要(candidate).sha256 !== source)) {
+          issues.push('收尾资产异源C5: ' + rel + ' 存在同名不同内容，按来源和摘要核对');
+        }
       }
     }
   }
 
   const dbPath = join(projDir, '项目数据库.sqlite');
-  const frozenRoot = join(projDir, '冻结快照');
-  if (existsSync(dbPath) && existsSync(tfDir)) {
-    const adoptedMediaFiles = new Set();
-    let db = null;
+  const check = [];
+  const kfRoot = join(tfDir, '03_资产', '分集关键帧');
+  const uiRoot = join(tfDir, '03_资产', 'UI与HUD');
+  if (existsSync(kfRoot)) for (const d of walkDirs(kfRoot)) {
+    if (basename(d) !== '终版2K首帧') continue;
+    for (const e of readdirSync(d, { withFileTypes:true })) if (e.isFile() && imgExtRe.test(e.name)) check.push(join(d,e.name));
+  }
+  if (existsSync(uiRoot)) for (const e of readdirSync(uiRoot, { withFileTypes:true })) {
+    if (e.isFile() && /^UI_.*\.png$/iu.test(e.name)) check.push(join(uiRoot,e.name));
+  }
+  if (check.length) {
+    const wanted = new Set(check.map(f => normKey(basename(f))));
+    const verified = new Map();
+    let db;
     try {
-      db = new DatabaseSync(dbPath, { readOnly: true });
-      const rows = db.prepare(
-        "SELECT a.编号 AS id, c.版本号 AS ver FROM 采用 c JOIN 资产 a ON a.编号 = c.资产编号 WHERE a.类型 = 'MEDIA'",
-      ).all();
+      if (!existsSync(dbPath) || !lstatSync(dbPath).isFile()) throw Error('无项目库');
+      if (['-journal','-wal'].some(s => lstatSync(dbPath+s,{throwIfNoEntry:false})?.size)) throw Error('有未合并写入，不能安全读取静态库');
+      db = new DatabaseSync(pathToFileURL(dbPath).href+'?immutable=1', { readOnly:true });
+      db.exec('PRAGMA query_only=ON; PRAGMA temp_store=MEMORY; PRAGMA trusted_schema=OFF;');
+      const rows = db.prepare("SELECT a.编号 AS id, c.版本号 AS ver, v.清单 AS manifest FROM 采用 c JOIN 资产 a ON a.编号=c.资产编号 LEFT JOIN 版本 v ON v.资产编号=c.资产编号 AND v.版本号=c.版本号 WHERE a.类型='MEDIA'").all();
       for (const row of rows) {
-        const verDir = join(frozenRoot, row.id, row.ver);
-        if (!existsSync(verDir)) continue;
-        for (const f of walkFiles(verDir)) {
-          const b = basename(f);
-          if (b === 'asset.json') {
-            try {
-              const doc = JSON.parse(readFileSync(f, 'utf8'));
-              for (const att of (doc?.data?.附件列表 || [])) {
-                if (att?.文件) adoptedMediaFiles.add(normKey(basename(att.文件)));
-                if (att?.工作区路径) adoptedMediaFiles.add(normKey(basename(att.工作区路径)));
-              }
-            } catch { /* ignore malformed historical json */ }
-          } else {
-            adoptedMediaFiles.add(normKey(b));
+        const base = 本地路径(projDir, '冻结快照/'+row.id+'/'+row.ver+'/'+SHA(row.manifest));
+        const files = JSON.parse(row.manifest);
+        const doc = 本地路径(base,'asset.json');
+        if (文件摘要(doc).sha256 !== files['asset.json']?.sha256) throw Error(row.id + ' 采用正文摘要不符');
+        const attachments = JSON.parse(readFileSync(doc,'utf8').replace(/^\uFEFF/u,''))?.data?.附件列表 ?? [];
+        for (const [rel, entry] of Object.entries(files)) {
+          if (!imgExtRe.test(rel)) continue;
+          const names = [basename(rel), ...attachments.filter(a => a.文件 === rel && a.工作区路径).map(a => basename(a.工作区路径))];
+          for (const name of names.map(normKey).filter(n => wanted.has(n))) {
+            if (文件摘要(本地路径(base,rel)).sha256 !== entry.sha256) throw Error(row.id + ' 采用图片已变化');
+            if (!verified.has(name)) verified.set(name,new Set());
+            verified.get(name).add(entry.sha256);
           }
         }
       }
-    } catch { /* ignore non-standard test db */ } finally {
-      if (db) db.close();
-    }
-    if (adoptedMediaFiles.size > 0) {
-      const kfRoot = join(tfDir, '03_资产', '分集关键帧');
-      if (existsSync(kfRoot)) {
-        for (const d of walkDirs(kfRoot)) {
-          if (basename(d) !== '终版2K首帧') continue;
-          for (const e of readdirSync(d, { withFileTypes: true })) {
-            if (!e.isFile() || !imgExtRe.test(e.name)) continue;
-            if (!adoptedMediaFiles.has(normKey(e.name))) {
-              const rel = relative(rootDir, join(d, e.name)).replace(/\\/g, '/');
-              issues.push(`收尾资产孤岛C5: ${rel} 尚未登记并冻结采用入 SQLite MEDIA 主库`);
-            }
-          }
+      for (const f of check) {
+        if (!verified.get(normKey(basename(f)))?.has(文件摘要(f).sha256)) {
+          issues.push('收尾资产孤岛C5: ' + relative(rootDir,f).replaceAll('\\','/') + ' 未找到同名、同摘要的已采用 MEDIA 冻结附件');
         }
       }
-      const uiRoot = join(tfDir, '03_资产', 'UI与HUD');
-      if (existsSync(uiRoot)) {
-        for (const e of readdirSync(uiRoot, { withFileTypes: true })) {
-          if (!e.isFile() || !/^UI_.*\.png$/iu.test(e.name)) continue;
-          if (!adoptedMediaFiles.has(normKey(e.name))) {
-            const rel = relative(rootDir, join(uiRoot, e.name)).replace(/\\/g, '/');
-            issues.push(`收尾资产孤岛C5: ${rel} 尚未登记并冻结采用入 SQLite MEDIA 主库`);
-          }
-        }
-      }
-    }
+    } catch (e) { issues.push('收尾资产待核C5: ' + relative(rootDir,projDir) + ' ' + e.message); }
+    finally { db?.close(); }
   }
 
   // C6: 已定稿归档剧集的 STATE-* 集末结余不得仍滞留「在制/待终剪/待落盘/待重拍」防下集吃书
@@ -1271,15 +1251,20 @@ export function auditProjectAssetParity(projDir, rootDir = projDir) {
   // C7: 存在验收看板生成器时，HTML 看板不得早于最新定稿成片超过 60s
   const boardDir = join(projDir, '文档', '验收看板');
   if (newestFinalMp4Mtime > 0 && existsSync(boardDir) && existsSync(join(boardDir, '生成验收看板.mjs'))) {
+    let foundBoard = false;
     for (const e of readdirSync(boardDir, { withFileTypes: true })) {
       if (!e.isFile() || !/验收看板\.html$/iu.test(e.name)) continue;
       const htmlAbs = join(boardDir, e.name);
-      const htmlMtime = statSync(htmlAbs).mtimeMs;
+      const boardStat = statSync(htmlAbs);
+      if (!boardStat.size) continue;
+      foundBoard = true;
+      const htmlMtime = boardStat.mtimeMs;
       if (newestFinalMp4Mtime - htmlMtime > 60_000) {
         const rel = relative(rootDir, htmlAbs).replace(/\\/g, '/');
         issues.push(`收尾看板滞后C7: ${rel} 早于最新定稿成片，请更新并重跑 生成验收看板.mjs`);
       }
     }
+    if (!foundBoard) issues.push('收尾看板缺失C7: ' + relative(rootDir,boardDir) + ' 有生成器但未见有效验收看板 HTML');
   }
   return issues;
 }
@@ -1329,7 +1314,8 @@ export function auditReadTrace(events, root) {
   if (cards.size > 1) issues.push('单次智能体任务取卡超过一张');
   const returnedLines = [...files.values()].reduce((s,lines) => s + lines.size,0);
   const skills = root ? verifiedReads(events,root,issues) : undefined;
-  return { ok: !issues.length, issues, skills, cards:[...cards], returnedFiles:files.size, returnedLines };
+  return { ok: !issues.length, issues, skills, cards:[...cards], returnedFiles:files.size, returnedLines,
+    readCoverage: !returnedLines ? '实读未知' : !root ? '仅统计返回行，版本未核' : issues.length ? '读取记录存在缺口' : '仅核已登记返回行与版本，未记录部分未知' };
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))) {

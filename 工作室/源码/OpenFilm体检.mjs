@@ -1,3 +1,5 @@
+import { materialSources } from './后期/素材来源.mjs';
+import { releaseEpisode,verifyDelivery,signedFilesOf,wrongProject } from './后期/交付清单.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -6,16 +8,16 @@ import { fileURLToPath } from 'node:url';
 import { SHA, 写入派生文稿, 安全输出路径, 本地路径, 读JSON, 文件摘要, 读取项目同步规则, 解析项目输入路径 } from './存储.mjs';
 import { wavDurationSeconds } from './同步检查.mjs';
 import { loadAdoptedEpisodeManifests } from './分集派生与核验.mjs';
-import { parseEpisodeNumber } from './连戏与批处理门禁.mjs';
+import { parseEpisodeNumber, episodeTiming } from './连戏与批处理门禁.mjs';
 import { characterDebutIndex, debutEpisode, isDebutDeclaration } from './人物首秀.mjs';
 import { auditReleaseEncoding, classifyReleaseMaster, MASTER_ENCODE_ARGS } from './后期/交付编码.mjs';
 import { auditAudioReviewWindows } from './后期/声画动态.mjs';
 import { measureLoudnessAsync, probeMedia, resolveMediaBinaries } from './后期/环境与锁.mjs';
-import { auditChineseSubtitleAlignment, iterTimelineAudioTracks, probeFrameSignalStats, resolveSilenceDropTargetSections, SILENCE_DROP_TRACK_ALIASES, snapshotRenderEffects } from './后期/剪辑精修.mjs';
+import { auditChineseSubtitleAlignment, iterTimelineAudioTracks, probeFrameSignalStats, resolveSilenceDropTargetSections, SILENCE_DROP_TRACK_ALIASES, sourceEvidence, snapshotRenderEffects } from './后期/剪辑精修.mjs';
 import { auditOpenFilmHandoff, auditOpenFilmReleaseEvidence } from './后期/剪辑交接.mjs';
 import { auditUsableBands } from './后期/可用带.mjs';
-import { computeTimelineMediaDigest } from './后期/编译与分流.mjs';
-import { applyOpenFilmRuntimeEdits, parseOpenFilmDocument, splitOpenFilmSrc } from './后期/原生工程.mjs';
+import { computeTimelineMediaDigest,legacyTimelineMediaDigest } from './后期/编译与分流.mjs';
+import { applyOpenFilmRuntimeEdits, workbenchCut, parseOpenFilmDocument, splitOpenFilmSrc } from './后期/原生工程.mjs';
 import { OPENFILM_LOOK_VERSION } from './后期/原生CLI.mjs';
 import { hasPendingPublish } from './后期/发布批次.mjs';
 import { collectOpenFilmInlineOverlays, resolveOpenFilmCueWindow } from './后期/字幕与叠层时窗.mjs';
@@ -2282,6 +2284,13 @@ export function auditOpenFilmProjectDir(
     );
   }
 
+  let sourceReport;
+  try {
+    sourceReport = materialSources({ ctx, projDir, html: rawHtml, plan: effectivePlan ?? compiledPlan });
+    warnings.push(...sourceReport.errors);
+    if (tier==='master' && sourceReport.pending.length) warnings.push('签发前需核外来素材来源 ' + sourceReport.pending.length + ' 份，见素材来源.pending。');
+  } catch (e) { warnings.push('待核素材来源 ' + e.message); }
+
   // Check cache residue
   for (const cacheRel of ['.openfilm/cache', '.openfilm/logs', '.openfilm/chat', '.film/cache', 'pages/.openfilm/cache', 'pages/.film/cache']) {
     const abs = path.join(projDir, cacheRel);
@@ -2296,6 +2305,7 @@ export function auditOpenFilmProjectDir(
     错误: errors,
     警告: warnings,
     剪辑交接: handoff,
+    素材来源: sourceReport,
     ...(dynamics ? { 声画动态: dynamics.measurements } : {}),
     ...(tier === 'master' ? { 静音豁免区间: mergedExempt } : {}),
     统计: {
@@ -2432,7 +2442,7 @@ function auditPublishedAttachments(pack, unit, checkedFiles) {
       return null;
     }
   };
-  if (provenance.schemaVersion !== 2 || !/^[a-f0-9]{24}$/u.test(provenance.batchKey)) {
+  if (![2,3].includes(provenance.schemaVersion) || !/^[a-f0-9]{24}$/u.test(provenance.batchKey)) {
     return [`${unit} 缺少新版发布批次凭证，请按正式出片流程重新验收`];
   }
   for (const role of MASTER_ROLES) readArtifact(outputs[role], /^exports\/[^/\\]+\.mp4$/u);
@@ -2453,6 +2463,9 @@ function auditPublishedAttachments(pack, unit, checkedFiles) {
     && Object.keys(candidate).length === Object.keys(published).length
     && Object.entries(published).every(([role, media]) => sameArtifact(candidate[role], media)));
   const receipt = technical?.value;
+  try {
+    verifyDelivery(outputs, ...(provenance.schemaVersion >= 3 ? [provenance.delivery, receipt?.delivery] : []));
+  } catch (e) { errors.push(unit + ' ' + e.message); }
   if (!receipt || technical.sha256 !== outputs.technicalReceipt?.sha256 || receipt.batchKey !== provenance.batchKey
     || receipt.status !== 'passed' || receipt.filmSha256 !== provenance.timeline?.filmSha256
     || !isDeepStrictEqual(receipt.qualityGates, provenance.qualityGates)
@@ -2464,7 +2477,9 @@ function auditPublishedAttachments(pack, unit, checkedFiles) {
   return errors;
 }
 
-async function verifyReleaseEditorialEvidence(ctx, fileReports, bundles, signedBy, bins, measuredFiles) {
+async function verifyReleaseEditorialEvidence(ctx, fileReports, bundles, signDoc, bins, measuredFiles, deliveries) {
+  const { delivery:signDelivery, sourceCredits }=signDoc;
+  const signedBy=signDoc.signedBy.trim();
   const { requiredAudioStemRoles } = await import('./后期/渲染.mjs');
   const checked = new Set();
   const checkedFiles = new Map();
@@ -2483,7 +2498,15 @@ async function verifyReleaseEditorialEvidence(ctx, fileReports, bundles, signedB
       continue;
     }
     checkedFiles.set(pack.provenanceFile, pack.provenanceSha256);
-    errors.push(...auditPublishedAttachments(pack, report.unit, checkedFiles));
+    const attachmentErrors = auditPublishedAttachments(pack, report.unit, checkedFiles);
+    errors.push(...attachmentErrors);
+    if (!attachmentErrors.length) {
+      try {
+        const scope = verifyDelivery(provenance.outputs, ...(signDelivery === undefined ? [] : [signDelivery]));
+        deliveries.push({ 工程: path.relative(ctx.dir, projDir).split(path.sep).join('/'), 批次: provenance.batchKey,
+          终审摘要:provenance.finalReview?.receiptSha256, 渲染凭证摘要:pack.provenanceSha256, ...scope });
+      } catch (e) { errors.push(report.unit + ' ' + e.message); }
+    }
     const outputs = provenance.outputs;
     const twoMasters = MASTER_ROLES.map(role => {
       const target = fileReports.find(file => file.fullSha256 === outputs?.[role]?.sha256);
@@ -2521,6 +2544,28 @@ async function verifyReleaseEditorialEvidence(ctx, fileReports, bundles, signedB
       errors.push(`${report.unit} 有效工程无法复验：${error.message}`);
       continue;
     }
+    if (provenance.schemaVersion >= 3) {
+      try {
+        const episode=provenance.editorialHandoff?.adopted?.episode ?? timeline.editorialIdentity?.episode ??
+          parseEpisodeNumber(timeline.episodeNumber ?? timeline.episodeId);
+        if (episode && (releaseEpisode(signDoc.episode)!==releaseEpisode(episode) || !signDoc.version?.trim?.() ||
+            !(signDoc.durationSec>0 && Number.isFinite(signDoc.durationSec)) ||
+            twoMasters.some(m=>!m || Math.abs(m.durationSec-signDoc.durationSec)>1/effectivePlan.fps+0.001))) {
+          errors.push(report.unit + ' 正剧签发单缺集号、成片版本或时长与本轮双片不符');
+        }
+        if (signDoc.reviewSha256!==undefined && ![provenance.finalReview?.receiptSha256,provenance.finalReview?.rootSha256].includes(signDoc.reviewSha256)) {
+          errors.push(report.unit + ' 签发单上的终审摘要与同批实物不符');
+        }
+        const scope = workbenchCut(projDir, { plan });
+        if (!isDeepStrictEqual(scope, provenance.approvedCut) || !Number.isFinite(Date.parse(provenance.approvedAt))) {
+          errors.push(report.unit + ' 主创确认的有效剪辑与当前声画、叠层或字幕不符');
+        }
+        const ledger = materialSources({ ctx, projDir, html: fs.readFileSync(filmPath, 'utf8'), plan: effectivePlan,
+          credits: sourceCredits, checkedFiles });
+        errors.push(...ledger.errors);
+        for (const x of ledger.pending) errors.push(report.unit + ' 签发待核 ' + x.kind + ' ' + x.file + ' ' + x.sha256);
+      } catch (e) { errors.push(report.unit + ' 工作台或来源核验异常 ' + e.message); }
+    }
     if (!provenance.timeline.dependencyHash || effectivePlan.nativeState.dependencySha256 !== provenance.timeline.dependencyHash) {
       errors.push(`${report.unit} 有效工程的素材或页面依赖已变化，须重新核对封版`);
       continue;
@@ -2534,7 +2579,8 @@ async function verifyReleaseEditorialEvidence(ctx, fileReports, bundles, signedB
     }
     const bands = auditUsableBands({ projDir, timeline, plan: effectivePlan, formal: true });
     errors.push(...bands.errors.map(error => `${report.unit} ${error}`));
-    if (!provenance.timeline.mediaDigest || computeTimelineMediaDigest(projDir, timeline, ctx.dir) !== provenance.timeline.mediaDigest) {
+    const mediaDigest=provenance.schemaVersion===2?legacyTimelineMediaDigest:computeTimelineMediaDigest;
+    if (!provenance.timeline.mediaDigest || mediaDigest(projDir, timeline, ctx.dir) !== provenance.timeline.mediaDigest) {
       errors.push(`${report.unit} 时间线输入摘要与发布批次不符，须重新核对封版`);
     }
     const { luts, irs } = snapshotRenderEffects(projDir, effectivePlan);
@@ -2550,8 +2596,16 @@ async function verifyReleaseEditorialEvidence(ctx, fileReports, bundles, signedB
     checkedFiles.set(planPath, planSnapshot.sha256);
     const handoff = auditOpenFilmHandoff({ ctx, projDir, timeline, plan: effectivePlan, html: fs.readFileSync(filmPath, 'utf8'), formal: true });
     errors.push(...handoff.errors);
+    if(provenance.schemaVersion>=3) {
+      const {sourceShots,sourceUse}=sourceEvidence(effectivePlan,timeline,handoff);
+      if(!isDeepStrictEqual(sourceShots,provenance.fingerprints?.sourceShots) ||
+         !isDeepStrictEqual(sourceUse,provenance.fingerprints?.sourceUse)) {
+        errors.push(report.unit+' 实际取段、来源或声画使用帧数与本批不符');
+      }
+    }
     if (handoff.digest !== provenance.editorialHandoff?.digest) errors.push(`${report.unit} 逐节拍兑现回执与当前工程不符`);
-    const review = auditOpenFilmReleaseEvidence({ projDir, handoff, outputs, signedBy, receiptFile: 'exports/final_review.json' });
+    const review = auditOpenFilmReleaseEvidence({ projDir, handoff, outputs, signedBy, receiptFile: 'exports/final_review.json',
+      archive:provenance,batchKey:provenance.batchKey,totalFrames:effectivePlan.totalFrames,stems:outputs.stemFingerprints });
     errors.push(...review.errors.map(error => `${report.unit} ${error}`));
     if (!review.review?.receiptSha256 || review.review.receiptSha256 !== provenance.finalReview?.receiptSha256) {
       errors.push(`${report.unit} 独立终审回执与母版发布凭证不符`);
@@ -2646,24 +2700,6 @@ function inferReleaseUnitTag(nameOrPath) {
     if (parentEp !== null) return `EP${String(parentEp).padStart(2, '0')}`;
   }
   return 'UNSCOPED';
-}
-
-function resolveApprovedEpisodeMaxSec(syncPolicy, unit, filePath) {
-  const baseMax = Number(syncPolicy?.approvedMaxDurationSec);
-  if (!Number.isFinite(baseMax) || baseMax <= 0) return null;
-  if (unit === 'TRAILER' || /预告/u.test(path.basename(String(filePath || '')))) return null;
-  const epNum = parseEpisodeNumber(unit) ?? parseEpisodeNumber(path.basename(String(filePath || '')));
-  const waivers = syncPolicy?.durationWaivers;
-  if (epNum !== null && waivers && typeof waivers === 'object') {
-    const entry = waivers[String(epNum)]
-      ?? waivers[`EP${String(epNum).padStart(2, '0')}`]
-      ?? waivers[`EP${epNum}`];
-    const waiverMax = Number(typeof entry === 'number' ? entry : entry?.maxSec);
-    if (Number.isFinite(waiverMax) && waiverMax > 0) {
-      return { maxSec: waiverMax, baseMax, waived: true };
-    }
-  }
-  return { maxSec: baseMax, baseMax, waived: false };
 }
 
 function parseAssStyleMargins(assPath) {
@@ -2772,6 +2808,7 @@ function parseAssStyleMargins(assPath) {
  */
 export async function 核验平台发布包(ctx, r = {}) {
   if (r.正式母版 !== undefined && typeof r.正式母版 !== 'boolean') throw Error('正式母版须为布尔值');
+  const deliveries = [];
   const formal = Boolean(r.签发单) || r.正式母版 === true;
   const encodingErrors = [];
   const bins = resolveMediaBinaries(r._bins);
@@ -2968,8 +3005,18 @@ export async function 核验平台发布包(ctx, r = {}) {
       integratedLufs: loud.integratedLufs, truePeakDb: loud.truePeakDb,
       sha256: digest.sha256.slice(0, 16), fullSha256: digest.sha256,
     };
-    const durationGate = resolveApprovedEpisodeMaxSec(syncPolicy, unit, vf);
-    if (durationGate && rep.durationSec > durationGate.maxSec) {
+    const evidence=bundles.find(b=>MASTER_ROLES.some(role=>b.provenance.outputs?.[role]?.sha256===rep.fullSha256));
+    const episode=evidence?.provenance.editorialHandoff?.adopted?.episode;
+    const durationGate=!episode && unit==='TRAILER'?null:episodeTiming(syncPolicy,episode??unit);
+    if (episode && unit!=='UNSCOPED' && parseEpisodeNumber(unit)!==parseEpisodeNumber(episode))
+      errors.push('[成片集号不符] '+rel+' 与本轮采用版集号不同');
+    const pictureSec=probe.videoDuration>0?probe.videoDuration:probe.duration;
+    if ((episode || unit!=='UNSCOPED') && durationGate?.minSec && pictureSec+0.0005<durationGate.minSec) {
+      errors.push('[成片时长不足P0] '+rel+' 实测画面 '+pictureSec+'s 低于底线 '+durationGate.minSec+'s');
+    }
+    if (durationGate?.preferredMax && pictureSec>durationGate.preferredMax+0.0005)
+      warnings.push('[集长取舍] '+rel+' 超出建议区间 '+durationGate.preferredMax+'s，核自然切点，拆集须主创拍板');
+    if (durationGate?.maxSec && rep.durationSec > durationGate.maxSec) {
       errors.push(
         `[成片时长超限P0] ${rel}: 实测时长 ${rep.durationSec}s 超出上限 ${durationGate.maxSec}s（项目 approvedMaxDurationSec=${durationGate.baseMax}s；确需豁免请在 同步规则.json 的 durationWaivers 登记）`,
       );
@@ -3094,8 +3141,12 @@ export async function 核验平台发布包(ctx, r = {}) {
       const signSnapshot = readReleaseJsonSnapshot(signAbs);
       const signDoc = signSnapshot?.value;
       const signErrors = [];
-      const signedFiles = Array.isArray(signDoc?.files) ? signDoc.files : [];
-      const signedByMap = new Map(signedFiles.map(x => [String(x?.file || '').replace(/\\/g, '/'), String(x?.sha256 || '').trim().toLowerCase()]));
+      if (wrongProject(signDoc,ctx.id)) signErrors.push('签发单项目与当前项目不一致');
+      const signedFiles = signedFilesOf(signDoc?.files);
+      const signedByMap = new Map(signedFiles.map(x=>[x.file,x.sha256]));
+      if (signedFiles.length !== fileReports.length || signedByMap.size !== fileReports.length) {
+        signErrors.push('签发单 files 应与本次实测成片一一对应，禁止夹带未核文件或重复条目');
+      }
       for (const rep of fileReports) {
         const expectedHash = signedByMap.get(rep.file);
         if (!expectedHash) signErrors.push(`成片 "${rep.file}" 未在签发单 files 清单中登记 SHA-256`);
@@ -3104,7 +3155,7 @@ export async function 核验平台发布包(ctx, r = {}) {
       if (typeof signDoc?.signedBy !== 'string' || !signDoc.signedBy.trim()) signErrors.push('签发单缺少封版确认人 signedBy');
       if (!Number.isFinite(Date.parse(signDoc?.signedAt))) signErrors.push('签发单缺少有效的封版时间 signedAt');
       if (!signErrors.length && !errors.length) {
-        signErrors.push(...await verifyReleaseEditorialEvidence(ctx, fileReports, bundles, String(signDoc.signedBy).trim(), bins, measuredFiles));
+        signErrors.push(...await verifyReleaseEditorialEvidence(ctx, fileReports, bundles, signDoc, bins, measuredFiles, deliveries));
         if (releaseFileStamp(signAbs)?.sha256 !== signSnapshot.sha256) signErrors.push('发布签发单在核验期间发生变更');
       }
       if (signErrors.length > 0) {
@@ -3117,6 +3168,9 @@ export async function 核验平台发布包(ctx, r = {}) {
           signedAt: String(signDoc.signedAt || new Date().toISOString()).trim(),
           platforms: approvals.filter(a => a?.platform).map(a => a.programNumber ? `${a.platform}:${a.programNumber}` : String(a.platform)),
           verifiedFileCount: fileReports.length,
+          release: { status:'signed_for_release', signoff:path.relative(ctx.dir,signAbs).replaceAll('\\','/'),
+            signoffSha256:signSnapshot.sha256, episode:signDoc.episode, version:signDoc.version, durationSec:signDoc.durationSec,
+            files:signedFiles, batches:deliveries },
         };
       }
     }
@@ -3144,6 +3198,10 @@ export async function 核验平台发布包(ctx, r = {}) {
     '| :--- | :--- | :--- | :--- | ---: | :--- | :--- | :--- |',
     ...fileReports.map(f => `| \`${f.unit}\` | \`${f.file}\` | ${f.aspect} | ${f.resolution}@${f.fps}fps | ${f.durationSec}s | ${f.colorSpace} | ${f.integratedLufs !== null ? f.integratedLufs.toFixed(1) : '-'} LUFS / ${f.truePeakDb !== null ? f.truePeakDb.toFixed(1) : '-'} dBTP | \`${f.sha256}\` |`),
     '',
+    ...(signoffReceipt && !errors.length ? deliveries.flatMap(d => [
+      '内部留存（禁止外发） ' + d.internalOnly[0].file,
+      '对外交付范围（仍需发布授权） ' + d.external.map(x => x.file).join('、'), '',
+    ]) : []),
     '## 二、阻断项（P0）',
     '',
     ...(errors.length ? errors.map(e => `- ❌ ${e}`) : ['- 无阻断项。']),
@@ -3184,7 +3242,8 @@ export async function 核验平台发布包(ctx, r = {}) {
     警告: warnings,
     待核项: pendingChecks,
     溯源信息: provenance,
-    ...(signoffReceipt ? { 签发回执: signoffReceipt } : {}),
+    授权发布: false,
+    ...(signoffReceipt && !errors.length ? { 签发回执: signoffReceipt, 交付批次: deliveries } : {}),
     成片明细: fileReports,
     ...(proxy ? { 审片代理: proxy } : {}),
     输出文件: outRel,

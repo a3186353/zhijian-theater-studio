@@ -235,7 +235,7 @@ test('分章导出、批量建章、编剧备稿包防剧透切片与设定同�
     const ch1Raw = '第1章 起步\n林野拿着旧铁勺站在风雪里。\n';
     const ch2Raw = '第2章 入洞\n林野与阿青在山洞里生起火堆。\n';
     const ch3Raw = '第3章 远行\n远方大妖在第十章才会登场。\n';
-    const ch4Raw = '第4章 遇险\n遇险伏笔。\n';
+    const ch4Raw = '第4章 遇险\n直播间里的主持紧急播报现场。\n';
     const ch5Raw = '第5章 破局\n破局伏笔。\n';
     const ch6Raw = '第6章 远期巨兽\n第六章的绝密巨兽。\n';
     const fullNovel = `序言\n${ch1Raw}${ch2Raw}${ch3Raw}${ch4Raw}${ch5Raw}${ch6Raw}`;
@@ -372,10 +372,10 @@ test('分章导出、批量建章、编剧备稿包防剧透切片与设定同�
     assert.doesNotMatch(packMd, /第十章后期大湖木屋/);
     assert.match(packMd, /已自动屏蔽未出场后期场景\/营地阶段（>2章）：共 1 项（自第10章起）/);
     assert.doesNotMatch(packMd, /反派大妖｜静态卡/);
-    // 卷卡窗口裁剪（maxCh=2 => 仅保留至第4章含2章防撞车前瞻，第5/6章应被折叠）
-    assert.match(packMd, /### 第4章 遇险（L8–L9）【下集衔接防撞车预警：严禁提前写出或透支道具】/);
+    // 未选章节不给内容，只显示折叠数。
+    assert.doesNotMatch(packMd,/### 第[34]章/u);
     assert.doesNotMatch(packMd, /不可剧透的远期巨兽绝密内容/);
-    assert.match(packMd, /已自动折叠远期章节索引（>第 4 章）：共 2 章/);
+    assert.match(packMd, /已自动折叠远期章节索引（>第 2 章）：共 4 章/);
     // 目标章正文带真实原著行号，角色卡无 frontmatter/双层加粗破损
     assert.match(packMd, /\[L4\] 第2章 入洞/);
     assert.match(packMd, /\[L5\] 林野与阿青在山洞里生起火堆。/);
@@ -383,7 +383,7 @@ test('分章导出、批量建章、编剧备稿包防剧透切片与设定同�
     assert.doesNotMatch(packMd, /STATE-001\)\r?\n/);
     assert.match(packMd, /\[主线\]\(\.\.\/\.\.\/制作资料\/剧情与设定\/PLOT-001_主线\.md#主线\)/, '备稿包拼接后应自动将设定内相对链接重写为相对输出目录的路径');
     assert.doesNotMatch(packMd, /折叠堡垒绝密能力/, '角色卡内超过maxCh的后期剧透必须被屏蔽');
-    assert.match(packMd, /仅供下集衔接防撞车/);
+    assert.doesNotMatch(packMd, /仅供下集衔接防撞车/);
     // 未命中 --上集 时严禁静默兜底最后一行并直接硬阻断出包
     const missRes = spawnSync(
       process.execPath,
@@ -501,6 +501,7 @@ test('分章导出、批量建章、编剧备稿包防剧透切片与设定同�
       `${fullNovel}\n第4章 遇险补段\n直播间里的主持紧急播报现场。\n`,
       'utf8',
     );
+    const original4=fs.readFileSync(path.join(project, '制作资料/原著分章/正文/Ch004.md'));
     fs.writeFileSync(
       path.join(project, '制作资料/原著分章/正文/Ch004.md'),
       '# Ch004 第4章 遇险\n\n<!-- ORIGINAL_BODY_START -->\n第4章 遇险\n直播间里的主持紧急播报现场。\n',
@@ -519,6 +520,17 @@ test('分章导出、批量建章、编剧备稿包防剧透切片与设定同�
         { 类型: 'CHAR', 标题: '高菁菁', 版本号: '1.0.0', 文件: '制作资料/剧情与设定/角色/05_高菁菁.md', 采用: true, 依据: '新增主持角色卡' },
       ],
     });
+    const save4=bytes=>fs.writeFileSync(path.join(project, '制作资料/原著分章/正文/Ch004.md'),bytes);
+    const read4=()=>cli('编剧 备稿包',['--章','4','--上集','EP03']);
+    assert.throws(read4,/分章缺来源编号/);
+    save4(original4.toString().replace('紧急播报','擅改原文'));
+    assert.throws(read4,/与登记原稿不符/);
+    save4(original4.toString().replaceAll(导入编号,'another-original'));
+    assert.throws(()=>cli('编剧 备稿包',['--章','3-4','--上集','EP03']),/混入多个原文导入编号/);
+    save4(original4);
+    const one=cli('编剧 备稿包',['--章','4','--上集','EP03','--行号','L8-L8']);
+    assert.doesNotMatch(one.备稿正文,/\[L9\]/u);
+    assert.equal(one.取材范围[0].已验源,true);
     const packCh4 = cli('编剧 备稿包', ['--章', '4', '--上集', 'EP03']);
     assert.match(packCh4.备稿正文, /^## 【必看基准】已锁定拍板关键高潮\/大场面$/m);
     assert.match(packCh4.备稿正文, /^> - 已锁定拍板裁定（直接按此执行，勿重复请示）：\*\*【雨夜方案裁定】\*\* 保留窗光与台词「谁在门外？」。$/m);
@@ -813,7 +825,7 @@ test('备稿跨章只保留目标及各自衔接摘要，间隔索引和高潮�
   const pack = 生成备稿包(ctx,{章:'9,1'});
   const text = pack.备稿正文;
   assert.deepEqual(pack.目标章节,[1,9]);
-  assert.deepEqual([...text.matchAll(/FACT_(\d+)_/gu)].map(m=>Number(m[1])),[1,2,3,8,9,10,11]);
+  assert.deepEqual([...text.matchAll(/FACT_(\d+)_/gu)].map(m=>Number(m[1])),[1,8,9]);
   assert.deepEqual([...text.matchAll(/HIDDEN_(\d+)_/gu)].map(m=>Number(m[1])),[1,9]);
   assert.match(text,/第九章正文锚点/);
   assert.match(pack.命中高潮预警.join(' '),/雨棚接点/);

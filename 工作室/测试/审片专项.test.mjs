@@ -105,6 +105,7 @@ test('严格初筛不得自授终审签收资格，旧离线回执仍按原协�
 });
 
 test('严格初筛七项均不适用不能直接签 PASS，部分不适用与待复核仍可读', () => {
+  assert.throws(()=>signKeep(Object.fromEntries(MEDIA_CHECKS.map(k=>[k,'warn']))),/只有警告/u);
   const empty = Object.fromEntries(MEDIA_CHECKS.map((key,i) => [key, [' NA ', 'n/a', {status:'不适用'}][i%3]]));
   assert.throws(() => signKeep(empty), /全部不适用/u);
   assert.throws(() => read({...trim, checks:empty}, {verdict:'PASS'}, {inspectedCapabilities:fullAudio}), /全部不适用/u);
@@ -367,14 +368,14 @@ test('同批返修逐片核对并在交接单保留拆短和轮次，不串镜�
   assert.throws(preview,/flow_round/u);
 });
 
-test('B 轨按本镜同方案连续结果核验，成功或切换方案不叠加前次失败', () => {
+test('B 轨按本镜连续结果核验，成功清零，方案改名不能绕过拆短', () => {
   const fail = {plan_id:'方案甲',result:'failed'};
   const pass = {...fail,result:'passed'};
   const other = {...fail,plan_id:'方案乙'};
   const attempts = (...b_track_attempts)=>({b_track_attempts,reroll_scope:'full'});
   assert.throws(()=>retake(attempts(pass,fail,fail)),/拆短/u);
   assert.equal(retake(attempts(fail,pass,fail)).b_track_failure_streak,1);
-  assert.equal(retake(attempts(fail,other)).b_track_failure_streak,1);
+  assert.throws(()=>retake(attempts(fail,other)),/拆短/u);
   assert.equal(retake(attempts(fail,fail,pass)).b_track_failure_streak,0);
   assert.throws(()=>retake({...attempts(fail,fail),b_track_failure_streak:1}),/不一致/u);
   const history = {b_track_attempts:[fail,fail]};

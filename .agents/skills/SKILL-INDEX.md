@@ -1,21 +1,21 @@
 ---
 name: skill-index
-version: "4.2.13"
+version: "4.3.0"
 description: 五个生产岗位与一个手动工具的路由、分支与上下文治理。
 ---
 
 # 制作 Skill 路由索引
 
-常规出集只走五个生产岗位，磨刀须主创点名。单岗直进决策树，按需读 `references/` 或 `assets/`。仅路由审计、排查版本或主创要求时列**加载清单**（实际已载技能及版本）。
+常规出集只走五个生产岗位，磨刀须主创点名。单岗直进决策树，按需读 `references/` 或 `assets/`。仅路由审计、排查版本或主创要求时列**加载清单**（仅列有据的实读技能与版本，未记录为未知）。
 
 | Skill | 版本 | 职责 | 触发词 | 排除与转交 |
 | --- | --- | --- | --- | --- |
-| [comic-studio](comic-studio/SKILL.md) | 4.1.7 | 小说改编、单集因果链、删必补桥、活人对白与纯戏剧分场 | 分集改编、分场写作、对白改稿 | 禁写镜号与焦距→`jimeng-video-prompts`；不出定妆图→`comic-image-assets` |
-| [comic-image-assets](comic-image-assets/SKILL.md) | 4.1.12 | 定妆、场景道具、镜间构图与首尾帧 | 出图、换装、片内 UI、同框站位与遮挡 | 运镜归导演，签收归审片 |
-| [jimeng-video-prompts](jimeng-video-prompts/SKILL.md) | 4.2.13 | 镜头组合、声画接力、攻守与受力 | 导演分镜、视频出词、分流选端 | 静帧归美术，混音归剪辑 |
-| [openfilm](openfilm/SKILL.md) | 4.1.3 | 原声保护、补音混音、精剪叠层与母版导出 | 剪辑补音、混音、改时间线、导出成片 | 不伪造片内 3D 交互；终审→`comic-media-review` |
-| [comic-media-review](comic-media-review/SKILL.md) | 4.1.6 | 独立盲审、三色分级验收与最小代价返修 | 静帧复审、媒体盲审、回片验收、返修定级 | 不直接改剪辑轨→`openfilm`；不改剧本→`comic-studio` |
-| [drama-sharpen](drama-sharpen/SKILL.md) | 1.0.0 | 分诊卡点、核一手证据、选控制词、纸面比较 | 主创手动输入 `/drama-sharpen` 加卡点描述，无需指定类别 | 常规出集禁用。改稿交编剧，调度交导演，出图交美术，验收交审片，成片交剪辑 |
+| [comic-studio](comic-studio/SKILL.md) | 4.2.0 | 小说改编、单集因果链、删必补桥、活人对白与纯戏剧分场 | 分集改编、分场写作、对白改稿 | 禁写镜号与焦距→`jimeng-video-prompts`；不出定妆图→`comic-image-assets` |
+| [comic-image-assets](comic-image-assets/SKILL.md) | 4.2.0 | 定妆、场景道具、镜间构图与首尾帧 | 出图、换装、片内 UI、同框站位与遮挡 | 运镜归导演，签收归审片 |
+| [jimeng-video-prompts](jimeng-video-prompts/SKILL.md) | 4.3.0 | 导演短表、高危段粗排、实挂与返修批 | 导演分镜、视频出词、分流选端 | 静帧归美术，混音归剪辑 |
+| [openfilm](openfilm/SKILL.md) | 4.2.0 | 按帧取段、保画保声、混音与交付分流 | 剪辑补音、混音、改时间线、导出成片 | 不伪造片内 3D 交互；终审→`comic-media-review` |
+| [comic-media-review](comic-media-review/SKILL.md) | 4.2.0 | 独立盲审、三色分级验收与最小代价返修 | 静帧复审、媒体盲审、回片验收、返修定级 | 不直接改剪辑轨→`openfilm`；不改剧本→`comic-studio` |
+| [drama-sharpen](drama-sharpen/SKILL.md) | 1.1.0 | 分诊卡点、核一手证据、选控制词、纸面比较 | 主创手动输入 `/drama-sharpen` 加卡点描述，无需指定类别 | 常规出集禁用。改稿交编剧，调度交导演，出图交美术，验收交审片，成片交剪辑 |
 
 ## 治理要点
 

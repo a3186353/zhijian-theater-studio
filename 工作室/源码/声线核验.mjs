@@ -48,9 +48,32 @@ function checkSettings(text, mode, warn) {
   } else if (/平叙/u.test(mode) && (cfgLow < 1.15 || cfgHigh > 1.4)) warn('平叙建议 cfg 1.15–1.40');
 }
 
-export function auditVoiceTable({ markdown, samples = [] } = {}) {
+// 只比已声明的声源。同一角色在不同身份阶段、电话和现场可各留一个基准。
+export function changedVoices(shots) {
+  const latest=new Map(),changes=[];
+  for (const shot of shots) for (const [index,r] of (shot.refs??[]).entries()) {
+    if (r?.mediaType!=='audio' || !r.sha256) continue;
+    const who=r.voiceKey || (r.characterIds?.length===1?r.characterIds[0]:r.speaker||r.role);
+    if (!who || /^(?:音色|音频|样音|音效|环境声|配乐|音色参考)$/u.test(who)) continue;
+    const scope=[who,r.voiceStage,r.voiceField].filter(Boolean).join(' · ');
+    const next={seg:shot.seg,order:index+1,sha256:r.sha256};
+    const prev=latest.get(scope);
+    if (prev && prev.sha256!==next.sha256) changes.push({scope,prev,next});
+    latest.set(scope,next);
+  }
+  return changes;
+}
+
+export function auditVoiceTable({ markdown, samples = [], shots } = {}) {
   const errors = [], warnings = [], metrics = { rows: 0, matched: 0, ids: 0 };
   const index = indexSamples(samples, errors);
+  if (shots!==undefined) {
+    if (!Array.isArray(shots)||shots.some(r=>!r?.seg||!Array.isArray(r.refs))) errors.push('声源对照需要有镜号及实绑的 shots');
+    else {
+      metrics.换源=changedVoices(shots);
+      for (const {scope,prev,next} of metrics.换源) warnings.push(scope+' 换源 '+prev.seg+' → '+next.seg+'，并听两句核身份和声场');
+    }
+  }
   for (const {headers, rows} of markdownTables(typeof markdown === 'string' ? markdown : '')) {
     const isBinding = h => /^(?:锁定母版(?:\s*[/／]\s*voice_id(?:\s*[/／]\s*实采样本)?)?|voice_id)(?:\s*[（(][^()（）]*[）)])?$/iu.test(h);
     const binding = headers.findIndex(isBinding);
@@ -80,7 +103,7 @@ export function auditVoiceTable({ markdown, samples = [] } = {}) {
       }
       const linkMatch = /^\[[^\]]*\]\(\s*(?:<([^<>\n]+)>|([^()\n]+))\s*\)$/u.exec(ref);
       const linkPath = linkMatch ? (linkMatch[1] ?? linkMatch[2]).trim() : undefined;
-      const labeledAudio = !linkPath && /(?:母版|定稿参考|主推母版|现场|通话|演播室无滤波直麦态|战略部电话滤波态|样本)\s*[:：]\s*([^\s（()）<>|]+?\.(?:wav|mp3|m4a))/iu.exec(ref)?.[1];
+      const labeledAudio = !linkPath && /(?:母版|定稿参考|主推母版|现场|通话|[^|：:]{1,24}态|样本)\s*[:：]\s*([^\s（()）<>|]+?\.(?:wav|mp3|m4a))/iu.exec(ref)?.[1];
       const file = linkPath ?? labeledAudio ?? ref;
       const sample = id === undefined && index.get(key(file));
       if (!sample) {

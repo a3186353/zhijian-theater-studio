@@ -1,3 +1,4 @@
+import { reviewContext, testObservation } from './终审样例.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -90,9 +91,9 @@ test('演练与执行冲突不能落盘', t => {
 test('独立审片与签发均非空，规范化两侧空格再比较', () => {
   const outputs = { cleanMaster: { sha256: 'a'.repeat(64) }, subMaster: { sha256: 'b'.repeat(64) } };
   const handoff = { status: 'passed', digest: 'c'.repeat(64) };
-  const check = (reviewedBy, signedBy) => auditOpenFilmReleaseEvidence({
+  const check = (reviewedBy, signedBy) => auditOpenFilmReleaseEvidence({ ...reviewContext,
     projDir: '.', outputs, signedBy, handoff,
-    receipt: { reviewedBy, reviewedAt: '2026-01-01T00:00:00Z', verdict: 'PASS', masters: outputs, handoffSha256: handoff.digest,
+    receipt: { ...testObservation(outputs), reviewedBy, reviewedAt: '2026-01-01T00:00:00Z', verdict: 'PASS', masters: outputs, handoffSha256: handoff.digest,
       passes: { silentStory: true, isolatedAudio: true, continuousPlayback: true } },
   }).status;
   assert.equal(check('小夏', '小满'), 'passed');
@@ -235,9 +236,9 @@ test('结构配置的范围、顺序、必填项和实际消费对象保持一�
   for (const k of ['前摇秒', '闭口余量秒', '停顿标点折算秒', '画内有效语速提醒']) {
     assert.ok(positive(tailGuard[k]), `单镜发声护尾.${k} 须为正数`);
   }
-  assert.ok(increasing([config.创作硬顶, config.目标长度上限, config.本地长度上限]));
-  assert.ok(config.长镜推荐甜区[1] <= config.创作硬顶);
-  assert.ok(config.短镜推荐甜区[1] <= config.创作硬顶);
+  assert.ok(increasing([config.创作提醒线, config.目标长度上限, config.本地长度上限]));
+  assert.ok(config.长镜推荐甜区[1] <= config.创作提醒线);
+  assert.ok(config.短镜推荐甜区[1] <= config.创作提醒线);
   for (const key of ['画内开口', '画外与OS', '闭口心声连写']) {
     assert.ok(positive(config.对白气口上限[key]));
   }
@@ -505,12 +506,19 @@ test('冻结 SHOT 回读：单附件默认入槽，文字溯源不入槽，显�
     shot('EP01-C',[multi]);
     shot('EP01-D',[source,single,voice,{...multi,file:'背.png'},video],{prompt:'@图片1 @音频1 @图片2 @视频1'});
     shot('EP01-E',[{...single,输入标签:'@图片1'}]);
-    const {standaloneShots}=loadAdoptedEpisodeManifests(ctx);
+    shot('EP01-F',[multi,single],{refs:[{...multi,mediaType:'image'},single]});
+    const {standaloneShots,bindingErrors}=loadAdoptedEpisodeManifests(ctx);
     const get=k=>standaloneShots.find(s=>s.seg==='EP01-'+k);
     const paths=k=>get(k).refs.map(r=>r.rel);
     assert.deepEqual(paths('A'),['票面.png']);
     assert.deepEqual(paths('B'),[]);
-    assert.deepEqual(paths('C'),[]);
+    // 多图禁止猜选，保留一个明确阻断的空位。否则后面的实图会被静默当成图一。
+    assert.deepEqual(paths('C'),['']);
+    assert.equal(get('C').refs[0].sha256,null);
+    assert.deepEqual(paths('F'),['','票面.png']);
+    assert.deepEqual(get('F').refs.map(r=>r.slot),[1,2]);
+    for(const code of ['C','F']) assert.ok(bindingErrors.some(e=>e.includes('EP01-'+code+' 参考槽 1 无法唯一定位冻结附件')));
+    assert.equal(bindingErrors.length,2);
     assert.deepEqual(paths('D'),['票面.png','人声.wav','背.png','接点.mp4']);
     assert.deepEqual(paths('E'),['票面.png']);
     const mixed=get('D');

@@ -35,20 +35,23 @@ test('实际 PROP 模板按列名查缺、重复和错章号，未填模板与�
   assert.deepEqual(auditPropLedger({markdown:markdown.replace('第三章','Ch003')}).errors,[]);
 });
 
-test('道具跨镜、核心因果、视觉及情感锚点要有母版，单次普通道具留待复核', () => {
+test('核核心道具，跨镜按逐镜实绑提示，普通背景复用不硬要净底母版', () => {
   const missing = markdown.replace('PJ901-MEDIA-008','待补');
   const run = (items, body=missing) => auditPropLedger({markdown:body,items});
   assert.deepEqual(run([shot('S1',[])]).errors,[]);
-  for (const r of [run([shot('S1',[]),shot('S2',[])]),run([shot('S1',[],{id:'PROP-001',core:true})]),
+  assert.deepEqual(run([shot('S1',[]),shot('S2',[])]).errors,[]);
+  for (const r of [run([shot('S1',[],{id:'PROP-001',core:true})]),
     run([],missing.replace('蓝鲸','[视觉锚点]蓝鲸')),
     run([],missing.replace('蓝鲸','[情感锚点]蓝鲸'))]) {
     assert.match(r.errors.join(' '),/母版/u);
   }
   const valid=run([shot('S1',[]),shot('S2',[ref])],markdown);
   assert.deepEqual(valid.errors,[]);
-  assert.equal(valid.metrics.bound,1);
-  assert.equal(valid.metrics.required,1);
-  assert.doesNotMatch(valid.warnings.join(' '),/未见单品/u);
+  assert.equal(valid.metrics.bound,0);
+  assert.equal(valid.metrics.required,0);
+  assert.match(valid.warnings.join(' '),/S1 未见单品/u);
+  assert.doesNotMatch(valid.warnings.join(' '),/S2 未见单品/u);
+  assert.match(run([],markdown).warnings.join(),/未核跨镜/u);
   const mismatch=run([shot('S1',[]),shot('S2',[{...ref,asset_id:'MEDIA-008'}])],markdown);
   assert.match(mismatch.warnings.join(' '),/未见单品/u);
 });
@@ -56,7 +59,7 @@ test('道具跨镜、核心因果、视觉及情感锚点要有母版，单次�
 test('已合首帧不重复要求单品，未实际挂首帧不算已合，音频不能冒充单品', () => {
   const first={mediaType:'image',role:'首帧',asset_id:'PJ901-MEDIA-005'};
   const run=refs=>auditPropLedger({markdown,items:[shot('S1',refs,{id:'PROP-001',core:true,inStartFrame:true})]});
-  assert.deepEqual(run([first]).warnings,[]);
+  assert.match(run([first]).warnings.join(),/状态待看/u);
   assert.match(run([first,ref]).warnings.join(' '),/重复/u);
   assert.match(run([{...ref,mediaType:'audio'}]).warnings.join(' '),/未见首帧/u);
   assert.equal(run([{...ref,mediaType:'audio'}]).metrics.bound,0);
@@ -114,7 +117,7 @@ test('道具实绑不把扩展名、否定首帧和占位对象当有效素材',
     assert.ok(r.warnings.length);
   }
   assert.equal(run([{mediaType:'image',file:'单品.png'}]).metrics.bound,1);
-  assert.equal(run([{mediaType:'image',assetId:'MEDIA-099',role:'首帧'}],true).metrics.bound,1);
+  assert.equal(run([{mediaType:'image',assetId:'MEDIA-099',role:'首帧'}],true).metrics.bound,0);
 });
 
 test('台账兼容旧时点、起始章后缀与特性列，不冒认已确认材质', () => {

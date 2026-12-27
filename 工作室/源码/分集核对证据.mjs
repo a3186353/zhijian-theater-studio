@@ -35,7 +35,11 @@ function candidate(dir, rel, source, info) {
     source, state, name: path.basename(file),
     duration: Number.isFinite(info.durationSec) ? info.durationSec : null,
     resolution: /^\d+x\d+$/u.test(info.resolution) ? info.resolution : null,
-    digest: sha(info.downloadedSha256) ? info.downloadedSha256.slice(0, 12) : null,
+    digest: sha(info.downloadedSha256) ? info.downloadedSha256.slice(0, 12) : sha(info.sha256) ? info.sha256.slice(0,12) : null,
+    ...(Array.isArray(info.selectedCuts) && sha(info.sha256) ? {
+      selectedCuts: info.selectedCuts.filter(c => c?.sha256 === info.sha256 && windowOk(c.sourceFrames) && Number(c.fps)>0)
+        .map(c=>({ episode:c.episode, id:c.id, sourceFrames:c.sourceFrames, fps:c.fps, excludedSec:c.excludedSec ?? [], disputed:c.disputed===true })),
+    } : {}),
   };
 }
 

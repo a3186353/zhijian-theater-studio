@@ -827,3 +827,54 @@ test('C6–C8 门禁与安全收尾清理回归: STATE滞后阻断/验收看板�
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('subtitleStyleDefaults: 横屏编译时间线自动继承项目大字字幕默认配置且支持单集覆盖', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(TEST_BASE, '.audit-subdef-'));
+  try {
+    const bins = resolveMediaBinaries();
+    const init = 初始化(tmpDir, { 项目: 'IP_SUBDEF', 名称: '大字字幕继承测试' });
+    fs.mkdirSync(path.join(init.项目目录, '配置'), { recursive: true });
+    fs.writeFileSync(path.join(init.项目目录, '配置', '同步规则.json'), JSON.stringify({
+      subtitleStyleDefaults: {
+        mainFontSize: 104,
+        innerFontSize: 98,
+        systemFontSize: 98,
+        spacing: 1.5,
+        mainOutline: 7.2,
+        innerOutline: 6.8,
+        systemOutline: 6.8,
+        mainShadow: 3.2,
+        innerShadow: 2.8,
+        systemShadow: 2.8,
+        marginL: 56,
+        marginR: 56,
+        marginV: 56,
+      },
+    }, null, 2), 'utf8');
+    const projDir = path.join(init.项目目录, '交付', 'OpenFilm工程', 'EP_SUBDEF');
+    fs.mkdirSync(path.join(projDir, 'raw'), { recursive: true });
+    const clipPath = path.join(projDir, 'raw', 'clip_3s.mp4');
+    execFileSync(bins.ffmpeg, [
+      '-y', '-v', 'error', '-f', 'lavfi', '-i', 'color=c=black:s=320x180:r=24:d=3.0',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-an', clipPath,
+    ], { env: bins.env });
+    fs.writeFileSync(path.join(projDir, 'timeline.json'), JSON.stringify({
+      schemaVersion: '1.0',
+      episodeId: 'EP_SUBDEF',
+      fps: 24,
+      width: 1920,
+      height: 1080,
+      subtitleStyle: { mainFontSize: 100 },
+      shots: [{ id: 'S1', video: { src: 'raw/clip_3s.mp4', in: 0, out: 2.5, muted: true } }],
+      subtitles: [{ start: 0.2, end: 1.8, text: '测试大字默认继承', style: 'main' }],
+    }, null, 2), 'utf8');
+    const comp = await 编译时间线({ id: 'IP_SUBDEF', dir: init.项目目录 }, { 工程: projDir, 跳过体检: true });
+    assert.equal(comp.状态, 'passed');
+    const assText = fs.readFileSync(path.join(projDir, 'exports', 'EP_SUBDEF_1080p_手机字幕.ass'), 'utf8');
+    assert.match(assText, /^Style: MobileMain,[^,]+,100,.*?,1\.5,0,1,7\.2,3\.2,2,56,56,56,1$/m, `单集显式 mainFontSize=100 应覆盖默认 104: ${assText}`);
+    assert.match(assText, /^Style: MobileInner,[^,]+,98,.*?,1\.5,0,1,6\.8,2\.8,2,56,56,56,1$/m, `未覆盖的 innerFontSize 应继承默认 98: ${assText}`);
+    assert.match(assText, /^Style: MobileSystem,[^,]+,98,.*?,1\.5,0,1,6\.8,2\.8,2,56,56,56,1$/m, `未覆盖的 systemFontSize 应继承默认 98: ${assText}`);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

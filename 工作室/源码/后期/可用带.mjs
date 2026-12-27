@@ -9,14 +9,30 @@ const LEDGER_REL = '.pipeline-cache/usable_bands.json';
 const SHEETS_REL = '.pipeline-cache/usable_sheets';
 const TOLERANCE = 0.001;
 
-function ledgerAt(projDir) {
+export function ledgerAt(projDir) {
   const filename = path.join(projDir, LEDGER_REL);
   if (!fs.existsSync(filename)) return { schemaVersion: '1.0', clips: {} };
   const ledger = JSON.parse(fs.readFileSync(filename, 'utf8'));
   if (ledger?.schemaVersion !== '1.0' || !ledger.clips || Array.isArray(ledger.clips) || typeof ledger.clips !== 'object') {
     throw new Error('usable_bands.json 的结构或版本无效。');
   }
+  // 仅以批量确认时列明的实物摘要复用全长判断，新增片、例外和已退回条目不得搭车。
+  const batch=ledger.fullLength;
+  if (batch && typeof batch.verifiedBy==='string' && batch.verifiedBy.trim() && Number.isFinite(Date.parse(batch.verifiedAt))
+      && Array.isArray(batch.sources)) {
+    const approved=new Set(batch.sources.filter(k=>/^[a-f0-9]{64}$/u.test(k)));
+    for (const row of Object.values(ledger.clips)) {
+      if (!wholeCandidate(row) || !approved.has(row.srcSha256)) continue;
+      Object.assign(row,{status:'verified',verifiedAt:batch.verifiedAt,verifiedBy:batch.verifiedBy,
+        safeIn:0,safeOut:row.durationSec});
+    }
+  }
   return ledger;
+}
+
+function wholeCandidate(row) {
+  return row?.status==='pending' && row.safeIn==null && row.safeOut==null && row.durationSec>0 && row.fps>0 &&
+    !row.headDefectNote && !row.tailDefectNote && !row.excludedSec?.length;
 }
 
 function srcKey(projDir, src) {
@@ -35,8 +51,13 @@ function verified(band, sha256) {
     && typeof band.verifiedAt === 'string' && Number.isFinite(Date.parse(band.verifiedAt))
     && [band.safeIn, band.safeOut, band.durationSec, band.fps].every(Number.isFinite) && band.fps > 0
     && band.safeIn >= 0 && band.safeOut > band.safeIn
-    && band.safeOut <= band.durationSec + TOLERANCE;
+    && band.safeOut <= band.durationSec + TOLERANCE
+    && (band.excludedSec === undefined || (Array.isArray(band.excludedSec) && band.excludedSec.every(win =>
+      Array.isArray(win) && win.length === 2 && win.every(Number.isFinite)
+      && win[0] >= 0 && win[1] > win[0] && win[1] <= band.durationSec + TOLERANCE)));
 }
+
+const hitsBad = (band,start,end) => band.excludedSec?.some(([a,b]) => start < b-TOLERANCE && end > a+TOLERANCE);
 
 function protectedWindows(timeline, shot) {
   return [
@@ -77,7 +98,7 @@ export function applyVerifiedUsableBands({ projDir, timeline, autoShotIds = new 
         end = start + autoTrimmedDuration;
       }
     }
-    if (!(speed >= 1) || !(end <= band.safeOut + TOLERANCE) ||
+    if (!(speed >= 1) || !(end <= band.safeOut + TOLERANCE) || hitsBad(band,start,end) ||
         protectedWindows(timeline, shot).some(win => !contains(start, end, win, video.muted === false && !shot.filmId ? 0.12 : 0))) {
       pending.push({ shotId: shot.id, reason: '可用带、镜长或同期声护尾冲突，保留原裁点' });
       continue;
@@ -135,6 +156,7 @@ export function auditUsableBands({ projDir, timeline, plan, formal = false }) {
       continue;
     }
     const override = video.usableBandOverride ?? shot.usableBandOverride;
+    if (hitsBad(band,start,end)) issues.push(shot.id + ' 实取画面碰到已标记的中段坏帧，请绕剪或换条');
     const approved = override?.srcSha256 === sha256 && typeof override.approvedBy === 'string' && override.approvedBy.trim()
       && typeof override.reason === 'string' && override.reason.trim();
     if (!contains(band.safeIn, band.safeOut, [start, end]) && !approved) {
@@ -210,7 +232,7 @@ export async function 排查可用带(ctx, request = {}) {
           await fs.promises.rm(scratch, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
         }
       }
-      const original = verified(prior, sha256) ? prior : {};
+      const original = prior?.srcSha256===sha256 ? prior : {};
       Object.defineProperty(clips, src, { enumerable: true, configurable: true, writable: true, value: {
         ...original, srcSha256: sha256, durationSec: dur, fps: probe.fps,
         safeIn: original.safeIn ?? null, safeOut: original.safeOut ?? null,
@@ -219,6 +241,9 @@ export async function 排查可用带(ctx, request = {}) {
       } });
       audit.push({ src, status: clips[src].status, sheet: sheetPath });
     }
+    const fullLength=[...new Set([...sources].map(src=>clips[src]).filter(wholeCandidate).map(r=>r.srcSha256))];
+    // 每次排雷只预列尚未核过的条目。绝不把过去的签名扩展给新来源。
+    ledger.fullLength={sources:fullLength,verifiedBy:null,verifiedAt:null};
     const staged = ledgerPath + '.tmp.' + process.pid;
     try {
       fs.writeFileSync(staged, JSON.stringify({ ...ledger, updatedAt: new Date().toISOString() }, null, 2) + '\n');

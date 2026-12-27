@@ -1,6 +1,6 @@
 # OpenFilm 剪辑交接与签发
 
-正式起稿使用工作副本。导演确认剧情取舍后，将下例放入当前分集资产的 `data.editorialHandoff`。采用分集需在 `refs` 中引用当前采用的 `SC` 剧本版本。导演派生分集会输出 `<EP资产号>_剪辑交接.json`。历史工程缺少锁版或逐节拍证据时处于待核对状态。
+只在工作副本剪。分集 `refs` 引用唯一采用的 `SC`，有返修小稿时用 `fullScript` 锁整集。导演只确认不能剪丢的事实与例外，冻结在 `data.editorialHandoff`，不重抄拍摄表。无批准节拍或稿件漂移只给待核候选。
 
 ```json
 {
@@ -8,9 +8,9 @@
   "script": {"assetId": "PJ001-SC-001", "version": "1.2.0", "sha256": "<冻结剧本 SHA-256>"},
   "publicOverlayDomains": ["live"],
   "beats": [{
-    "beatId": "EP05-water-check",
-    "scriptRef": "场1／溪水可饮",
-    "fact": "田啸通过私域面板确认溪水可以饮用",
+    "beatId": "EP05-key",
+    "scriptRef": "场1／换钥匙",
+    "fact": "观众看清对方调换了钥匙",
     "kind": "required",
     "shotIds": ["EP05-S00R"],
     "channels": ["picture"],
@@ -21,15 +21,27 @@
 
 `required` 锁定对应通道的批准原片和保护秒窗。`replaceable` 允许从采用镜头中选择另一种拍法。两者都要逐项兑现同一事实。`optional` 允许省略。`migrated` 需要 `migration.approvedBy`、`migration.targetEpisode` 和 `migration.continuity`；沿用制作规则中的必停问。
 
-**留用旧片**时，在 `data.editorialHandoff.retainedShots` 逐镜填写 `{"seg":"EP06-S06A","sha256":"<留用原片 SHA-256>"}`。镜号用本集编号，每镜至少一个独立的 `required` 画面节拍，`shotIds` 只写该镜，`protectedSources` 锁定同一原片的哈希及保护秒窗。新拍清单 `data.shots` 保持原样，留用镜只参加后期核对。
+**整镜沿用旧版登记方式**。`data.editorialHandoff.retainedShots` 可填 `{"seg":"EP06-S06A","sha256":"<留用原片 SHA-256>"}`。每镜至少一个独立的 `required` 画面节拍，锁同一原片与保护秒窗。只参加后期核对。
 
 分集的 `data.exempt_path` 指向项目内的留用豁免清单。保存分集版本时以同名附件冻结这份 JSON，原件与附件须逐字节一致。清单的 `retainedShots` 字符串列表与剪辑留用镜一一对应，可在镜号后用括号注明来源，如 `"EP06-S06A (EP5-S11A1 · 闭口窗)"`。无留用时省略交接中的 `retainedShots`。
 
-剪辑人把派生文件中的 `editorialIdentity` 原样带进采用清单，再加入素材选择和 `beatBindings`。采用清单的 `clips` 沿用原有映射。每条绑定使用零基、右端不含的成片帧窗及原片的秒窗。一个长镜头可绑定多个独立节拍。
+**同镜多条、旧头接新尾**。先运行 `node 工作室/入口/工作室.mjs 后期 取段 --项目 PJ001 --集 EP05 --json`，取结果对象，保留 `editorialIdentity`。旧片 `retainedClips[].frames` 须声明 `frameConvention` 为 `inclusive` 或 `halfOpen`，旧单明确“帧段含首尾”也可转换。已回片、已回上游或 `selectedTakes` 可自带 `seg`、`file` 或 `source` 和 `sourceFrames:[[0,48]]`。核实摘要后列成 `candidates`，只供选条。
+
+补 `fps` 及按播放顺序的 `frameCuts`，也可在采用版交接中已给出，起稿直接用 `--分集资产`。每段用项目相对路径、实际 SHA-256 和从零起的左闭右开源帧。同一镜号可重复。下例演示保声 52 帧、画面先切，下一段要给尾字留 4 帧。原声随画可省略 `sound`，纯过画填 `"mute"`。实听关键声拍后才填 `heard*`，换条重核。跨画面只调时间线 `atFrame`，同轨禁叠句。
+
+```json
+{"fps":24,"frameCuts":[
+  {"seg":"EP05-S01","source":{"path":"回片/甲.mp4","sha256":"<甲摘要>"},"frames":[0,48],
+   "sound":{"frames":[0,52],"heardFrames":[2,52],"heardBy":"<实听者>","heardSha256":"<甲摘要>","atFrame":0,"track":"main"}},
+  {"seg":"EP05-S02","source":{"path":"回片/乙.mp4","sha256":"<乙摘要>"},"frames":[10,34],"sound":"mute"}
+]}
+```
+
+声音与画面按批准的原片和保护窗自动定位，必要时只补字幕等例外。原有 `clips` 映射仍支持 `beatBindings`，例如下面这条画面落点。
 
 ```json
 {
-  "beatId": "EP05-water-check",
+  "beatId": "EP05-key",
   "clipId": "EP05-S00R",
   "channel": "picture",
   "aspect": "16:9",
@@ -49,40 +61,26 @@ node 工作室/入口/工作室.mjs 后期 起稿 --项目 PJ001 --工程 交付
 
 有声弹幕还要填写 `voice: {disposition: "voiced", eventId, speaker, sourceSha256, allowedFrames}`；音频事件写同一 `commentId` 和 `speaker`，字卡填写 `voiceVip: true` 和同名 `user`。跨镜声桥登记 `bridge: {sameAction: true, shotIds, evidence}`。独听或混音失败时，保留文字和 `commentId`，移除声轨并登记 `voice: {disposition: "text-only", reason, reviewedBy}`。原因取 `dry-failed` 或 `mix-failed`。
 
-剪辑就绪后先运行 `后期 送审台` 推送进 OpenFilm Studio 供主创预览或微调；获主创确认满意后运行 `后期 渲染 --档位 master --工作台已确认` 先生成可看片的候选双母版。独立只读看片人先静音复述因果，再拆独立 WAV 听表演和尾音，最后在 1× 看前后镜并对照已采用剧本，输出结构化回执；由剪辑统筹原样落盘至工程根目录 `final_review.json`（唯一工作真源；正式出片时管线自动在 `exports/final_review.json` 生成带 `rootSha256` 的发布归档副本，切勿手放 `exports/`）。示例中的哈希从该轮候选报告读取。
+## 从看片到签发
 
-```json
-{
-  "reviewedBy": "独立看片人",
-  "reviewedAt": "2026-12-11T10:00:00+08:00",
-  "verdict": "PASS",
-  "handoffSha256": "<候选剪辑交接 digest>",
-  "masters": {
-    "cleanMaster": {"sha256": "<该轮纯净母版 SHA-256>"},
-    "subMaster": {"sha256": "<该轮字幕母版 SHA-256>"}
-  },
-  "passes": {"silentStory": true, "isolatedAudio": true, "continuousPlayback": true},
-  "beats": [{
-    "beatId": "EP05-water-check",
-    "verdict": "PASS",
-    "windows": [{"channel": "picture", "frames": [60, 101]}],
-    "evidence": "扫描卡清楚出现，田啸确认水质后转向枯竹"
-  }],
-  "comments": []
-}
-```
+1. 在 OpenFilm 先绕开坏段、保好画和原声。确实救不回来再列局部返修，平台实选编辑源和授权都要另核。用 `后期 送审台` 回看实际工程。主创确认当前剪法后才可用 `后期 渲染 --档位 master --工作台已确认`。改裁点、音量、字幕、叠层或素材后重新看相应内容。
+2. `pending_review` 时只给独立只读审者 `review_first.json` 指向的双片与 WAV。先静音看、独听、1× 连播，记下哪里看懂和哪里跟丢。再交 `review_compare.json` 和采用稿。沿用底单带出的批号、材料摘要、帧窗和节拍，不照抄通过样例。
+
+3. 用实际宿主凭证填写 `modelRoute` 和 `modelVerified`，按[模型路由](../配置/模型路由策略.md)核真实声画输入与隔离。未听、材料变动或证据不全均不签。主创或剪辑人将独立回执原样存为工程根 `final_review.json`，归档副本由程序生成。
 
 每条弹幕回执包含 `commentId`、`verdict`、`textFrames`、`evidence`。有实景反应的项附上已核对的 `reactionWindows`。有声项加 `voiceFrames`、`dryAudio: "PASS"`、`mixedAudio: "PASS"`。转纯字的项回填 `disposition` 和相同的 `reason`。
 
-提交终审回执后重跑母版渲染。另由签发人提交含 `signedBy`、`signedAt`、`files: [{file, sha256}]` 的签发单，`file` 使用相对项目根目录的成片路径。发布核验核对两份母版、当前剪辑工程、同一轮编码的技术记录和独立终审回执。签发与终审由不同人员完成。
+重跑母版渲染。签发人另交 `signedBy`、`signedAt`、`files:[{file,sha256}]`，列两份 MP4 的项目相对路径。用同批技术、实物、首看与独立终审核验，签发人与终审者分开。来源缺口看 `素材来源.pending`，同一摘要只补一次 `{sha256,source,evidence}`，放项目 `配置/素材来源.json` 数组或签发单 `sourceCredits`。登记内容还须本人确认。
 
-正剧签发单另记集号 `episode`、成片版本 `version` 和实测秒数 `durationSec`。主创确认定稿归档后按[正剧定稿封存](../工作室/入口/使用.md#正剧定稿封存)保存历史清单。日常查档走 `质检 封存核验`，重新发布仍按上面的流程执行。
+**交付范围固定**。内部保留无字幕纯净母版。对外清单仅硬字幕 MP4、ASS 与 VTT，复制路径不会授权外发。签发单如带 `delivery`，原样沿用当批清单。
+
+正剧签发单另记集号 `episode`（正整数、`EP05` 或 `第5集`，不夹展示标题）、成片版本 `version` 和实测秒数 `durationSec`。主创确认定稿归档后按[正剧定稿封存](../工作室/入口/使用.md#正剧定稿封存)保存历史清单。新片首次封存复核采用的 REPORT 及同批 `release`。旧制补登只收原 v2 正式批，须有原签发单、技术凭证、独立终审、四件实物及相符的分集和剧本。日常查档走 `质检 封存核验`，重新发布仍按上面的流程执行。
 
 ```powershell
 node 工作室/入口/工作室.mjs 质检 发布核验 --项目 PJ001 --工程 交付/OpenFilm工程/EP05_工作副本 --签发单 交付/EP05_发布签发单.json
 ```
 
-`signed_for_release` 表示签发通过（项目配 `approvedMaxDurationSec` 时一并核验成片时长与 `durationWaivers` 豁免表）；取得签发结论后，须作为收尾必跑步骤把该集成片采用版本、实测秒数及签发单哈希回写进 `项目数据库.sqlite`。省略签发单时，`passed` 表示技术核验通过。
+`signed_for_release` 后，把 `签发回执.release` 原样登记为关联该集精确版本的 REPORT 并采用。封存自动比对这批证据，缺件或换批即停。无签发单的 `passed` 仅代表技术核验。
 
 ## Studio 编辑与正式出片能力
 

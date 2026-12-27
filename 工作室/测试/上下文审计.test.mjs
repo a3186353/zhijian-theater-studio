@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { auditContextGovernance, auditProjectAssetParity, auditReadTrace, checkWebHelperThresholds } from '../源码/上下文审计.mjs';
+import { auditContextGovernance, auditProjectAssetParity, auditReadTrace, checkWebHelperThresholds, findNestedAgentsFiles } from '../源码/上下文审计.mjs';
 import { 刷新画布预览 } from '../源码/画布预览.mjs';
 import { DEFAULT_PROMPT_POLICY } from '../源码/镜头正文.mjs';
 
@@ -177,6 +177,8 @@ test('读取记录只认回传行和实际出包卡号，不能靠只扫目录�
     return report;
   };
   const hit = (p,lines=[1]) => ({args:{file:p},hits:[{p,lines}],scanned:[p]});
+  assert.equal(auditReadTrace([{hits:[],scanned:[book]}],ROOT).readCoverage,'实读未知');
+  assert.equal(auditReadTrace([hit('README.md')]).readCoverage,'仅统计返回行，版本未核');
   const single = {结果:{命中知识卡:['卡 01'],备稿正文:'示例正文不回显'}};
   const ok = audit({hits:[],scanned:[book]},hit('README.md',[1,2]),hit('README.md',[1]),single,
     {推荐知识卡:['卡 01','卡 02'],命中知识卡:['卡 1']});
@@ -251,7 +253,7 @@ test('收尾 C6 核对 README 和 STATE 的完片声明，规划与剧本定稿�
 });
 
 test('提示词策略.json 唯一真源、3份网页盲审提示词规范与 CLI 静态依赖树完整性', () => {
-  assert.equal(DEFAULT_PROMPT_POLICY.创作硬顶, 4000);
+  assert.equal(DEFAULT_PROMPT_POLICY.创作提醒线, 4000);
   assert.equal(DEFAULT_PROMPT_POLICY.目标长度上限, 4500);
   assert.equal(DEFAULT_PROMPT_POLICY.本地长度上限, 5000);
   assert.equal(DEFAULT_PROMPT_POLICY.参考音频总长上限秒, 15.0);
@@ -726,19 +728,19 @@ test('上下文审计阻断未登记 Skill、超限文件、断链、重复规�
     assert.ok(rHelper3.issues.some(x => x.includes('严禁在 docs/ 下残留伪 *_SKILL.md')));
     fs.rmSync(staleDocsSkill, { force: true });
 
-    // 10f. 改稿与送前核对.md 与 comic-studio/SKILL.md 必须与提示词策略.json 阈值一致
+    // 10f. 本地正文只引策略，独立网页端仍核阈值。
     const checklistPath = path.join(tmp, '.agents', 'skills', 'jimeng-video-prompts', 'references', '改稿与送前核对.md');
     const origChecklist = fs.readFileSync(checklistPath, 'utf8');
-    fs.writeFileSync(checklistPath, origChecklist.replace(/(?<!\d)350(?!\d)/gu, '300'), 'utf8');
+    fs.writeFileSync(checklistPath, origChecklist.replace('配置/提示词策略.json','配置/失效.json'), 'utf8');
     let rChecklist = auditContextGovernance(tmp);
-    assert.ok(rChecklist.issues.some(x => x.includes('改稿与送前核对.md') && x.includes('350')));
+    assert.ok(rChecklist.issues.some(x => x.includes('改稿与送前核对.md') && x.includes('唯一')));
     fs.writeFileSync(checklistPath, origChecklist, 'utf8');
 
     const studioSkillPath = path.join(tmp, '.agents', 'skills', 'comic-studio', 'SKILL.md');
     const origStudioSkill = fs.readFileSync(studioSkillPath, 'utf8');
-    fs.writeFileSync(studioSkillPath, origStudioSkill.replace('≤ 24', '≤ 28'), 'utf8');
+    fs.writeFileSync(studioSkillPath, origStudioSkill+'\n画内开口 ≤ 28 字\n','utf8');
     const rStudioSkill = auditContextGovernance(tmp);
-    assert.ok(rStudioSkill.issues.some(x => x.includes('comic-studio/SKILL.md') && x.includes('画内开口气口')));
+    assert.ok(rStudioSkill.issues.some(x => x.includes('comic-studio/SKILL.md') && x.includes('重复维护')));
     fs.writeFileSync(studioSkillPath, origStudioSkill, 'utf8');
 
     // 10g. 复盘回归：角色卡中少一层 ../ 解析落入 项目/工作室/... 必须拦截，不得被误判为未检出项目而静默放行
@@ -764,4 +766,15 @@ test('上下文审计阻断未登记 Skill、超限文件、断链、重复规�
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('嵌套规则仅豁免仓根 .scratch，业务子目录同名和相似前缀仍拦截', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-nested-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const governed = ['项目/示例/.scratch', '工作室/源码', '.scratch-copy'];
+  for (const dir of ['.scratch/vendor/core', '.ref_repos/vendor', ...governed]) {
+    fs.mkdirSync(path.join(root, dir), { recursive: true });
+    fs.writeFileSync(path.join(root, dir, 'AGENTS.md'), '# 测试规则\n');
+  }
+  assert.deepEqual(findNestedAgentsFiles(root), governed.map(dir => dir + '/AGENTS.md').sort());
 });

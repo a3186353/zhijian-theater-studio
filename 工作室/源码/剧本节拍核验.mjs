@@ -37,6 +37,8 @@ function locateCues(text, cues, cursor) {
 export function reviewScriptBeats(parsed, items, compatible, matched = []) {
   const lines = new Map(), silent = new Set(), linked = new Set(), candidates = new Set();
   const hints = new Set(), lastStep = new Map(), disputed = new Set();
+  const contacts=new Map();
+  const watch=(seg,line,why)=>{ if(seg && !contacts.has(seg)) contacts.set(seg,{seg,line,why}); };
   const shotNumbers = new Map(items.map((it, i) => [it.seg, i]));
   const dialogueStarts = new Map(matched.map(d => [d.lineNo, shotNumbers.get(String(d.matchedSeg || '').split('+')[0])]));
   for (const scene of parsed.scenes) {
@@ -88,6 +90,7 @@ export function reviewScriptBeats(parsed, items, compatible, matched = []) {
       }
       if (issue) {
         disputed.add(source.line);
+        watch(shot.seg,source.line,issue);
         hints.add('[节拍接续待核] ' + shot.seg + ' 剧本 L' + source.line + ' ' + issue + '，核对起因、反应和下一步');
       } else linked.add(source.line);
     }
@@ -112,6 +115,7 @@ export function reviewScriptBeats(parsed, items, compatible, matched = []) {
     if (offsets.length < 2) continue;
     candidates.add(line);
     if (hiddenEyeTurn(shot.text, lines.get(line).text, offsets)) {
+      watch(shot.seg,line,'核视线转折');
       hints.add('[眼神转折待核] 剧本 L' + line + ' 对应 ' + shot.seg + ' 的背面段，核对观众能否看见眼神变化');
     }
     // 单个词前置或后置（例如环境或旁人）很常见。移除任一孤立词即可恢复顺序时不报警。
@@ -128,14 +132,29 @@ export function reviewScriptBeats(parsed, items, compatible, matched = []) {
     if (flip < 1) continue;
     const multiple = !sortedWithout(offsets[flip]) && !sortedWithout(offsets[flip - 1]);
     if (multiple || reversedNumberedBeats(shot.text, offsets[flip], offsets[flip - 1])) {
+      watch(shot.seg,line,'核动作先后');
       hints.add('[默演顺序待核] 剧本 L' + line + ' 与 ' + shot.seg + ' 的画面词次序不同，核对动作或反应有无跳步');
     }
   }
   for (const n of disputed) linked.delete(n);
+  const unlocatedLines=[...silent].filter(n=>!linked.has(n) && !candidates.has(n));
+  // 没找到动作只能定位相邻对话的接点。既不认作动作已拍，也不硬猜另一场的镜号。
+  for(const n of unlocatedLines) {
+    const scene=lines.get(n)?.scene;
+    if (!scene) continue;
+    const adjacent=[...lines.values()].filter(row=>row.scene===scene);
+    const index=adjacent.findIndex(row=>row.line===n);
+    for (const row of [adjacent[index-1],adjacent[index+1]]) {
+      const shot=shots[dialogueStarts.get(row?.line)];
+      if (!shot || shot.text==='' || !compatible(shot.i,scene)) continue;
+      watch(shot.seg,n,'默演未定位，连看相邻台词');
+      break;
+    }
+  }
   return {
     silentLines: [...silent], markedLines: [...linked],
     candidateLines: [...candidates].filter(n => !linked.has(n)),
-    unlocatedLines: [...silent].filter(n => !linked.has(n) && !candidates.has(n)),
+    unlocatedLines, contacts:[...contacts.values()],
     warnings: [...hints],
   };
 }

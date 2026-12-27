@@ -104,7 +104,19 @@ test('首取上镜实尾时，模式和槽序全对也不能同批并发或用�
   first.sourceVideo = tail.sourceVideo;
   assert.match(check().errors.join(), /预制图.*复审/u);
   shot.refs[0] = tail;
-  assert.equal(check().ok, true);
+  const verified=check();
+  assert.equal(verified.ok,true,JSON.stringify(verified));
+  assert.ok(verified.shots[0].tailEvidence.possible.includes(46));
+  tail.sourceFrame=4;
+  assert.match(check().errors.join(),/取帧位置/);
+  tail.sourceFrame=46;
+  tail.sourceVideoSha256='1'.repeat(64);
+  assert.match(check().errors.join(),/原片摘要/);
+  const hidden={...shot,mode:'omni2Video',contentProfile:'精确分镜',refs:[{...tail,role:'构图参考'}]};
+  assert.match(check({shots:[hidden]}).errors.join(),/原片摘要/);
+  hidden.refs.unshift({...tail,from:undefined,role:'位置参考'});
+  assert.match(check({shots:[hidden]}).errors.join(),/错槽/);
+  delete tail.sourceVideoSha256;
   const prior = { ...CONTACT, seg: 'EP12-S08A', refs: [FIRST, LAST] };
   assert.match(check({ shots: [shot, prior] }).errors.join(), /S08A.*不可同批/u);
   delete tail.from;
@@ -127,6 +139,7 @@ test('首取上镜实尾时，模式和槽序全对也不能同批并发或用�
   assert.match(check({ shots: [{ ...prior, seg: 'EP11-S08B' }, shot] }).errors.join(), /不可同批/u);
   delete tail.from;
   delete tail.sourceVideo;
+  delete tail.sourceFrame;
   set('CHAIN_TAIL_FRAME，接上镜实尾');
   assert.match(check(board).pending.join(), /上镜 from/u);
   set('ANGLE_CUT_REFRAME，不接上镜实尾，S08A 实尾作过程参考');

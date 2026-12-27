@@ -10,26 +10,37 @@ import { buildLeakedMetaRegex } from './同步检查.mjs';
 const actionLines = script => (script?.scenes || []).flatMap(s => s.events.filter(e => e.kind === 'action'));
 const endText = script => script.endStateLines.join('\n');
 // 仅在明确的读数或计量单位旁转写中文数词。保留“多、余”等约数，避免把六十多亿写成六十亿。
-function normalizeReadings(text) {
+function readingPatterns(policy) {
+  // 可加项目计量单位，只接收短文字，不能让配置注入正则。
+  const extra=Array.isArray(policy?.readingUnits)?policy.readingUnits.filter(w=>typeof w==='string' && /^[\p{L}]{1,12}$/u.test(w)):[];
+  const units=[...new Set([...extra,...'积分|点数|千克|公斤|斤|吨|小时|分钟|秒|天|元|倍|次|枚|支|发|把|包|颗|只|个|%|kg|km|m|米|克'.split('|')])].sort((a,b)=>b.length-a.length).join('|');
+  const count='(?:多|余)?(?:万亿|亿|万|千(?!克))?';
+  return {
+    zh:new RegExp('(?<![\\d万亿零〇一二两三四五六七八九十百千])([零〇一二两三四五六七八九十百千]+?)(?='+count+'(?:'+units+'))','giu'),
+    arabic:new RegExp('(?<![\\w.-])([+-]?(?:\\d{1,3}(?:,\\d{3})+|\\d+)(?:\\.\\d+)?)(?!\\d)(?:[ \\t]*('+count+')('+units+'|万|亿))?','giu'),
+  };
+}
+function normalizeReadings(text,pattern) {
   const toArabic = word => parseZhOrArabicInt(word) ?? word;
   return text.normalize('NFKC').replace(/[*\x60]/gu, '')
     .replace(/\[动作默演[^\]]*\]|(?:[A-Z]+[-_])?\d+\.\d+\.\d+|\bL\d+(?:[–—-]L?\d+)?/giu, '')
-    .replace(/(?<![\d万亿零〇一二两三四五六七八九十百千])([零〇一二两三四五六七八九十百千]+?)(?=(?:多|余)?(?:万亿|亿|万)?(?:积分|点数|国运值|千克|公斤|斤|吨|倍|小时|分钟|秒|元))/gu, toArabic)
+    .replace(pattern.zh, (w,i,raw)=> w==='一' && /^(?:把|个|发|只|次|支)/u.test(raw.slice(i+1)) && !/库存|剩|余|仅|最后|还/u.test(raw.slice(Math.max(0,i-3),i)) ? w : toArabic(w))
     .replace(/(?<=余额|负债|奖励|库存|合计|结余)([零〇一二两三四五六七八九十百千]+)(?=[万亿，,。；;！!？?\s]|$)/gu, toArabic);
 }
 
 // 余额等短读数也要纳入。按场和所属字段保留次数，不能靠全剧出现过同一个数字消掉改动。
-function readings(script) {
+function readings(script,policy) {
+  const patterns=readingPatterns(policy);
   const result = new Map();
   const regions = [...script.scenes.map(c => ['场' + c.sceneCode, c.bodyLines]), ['集末', script.endStateLines], ['弹幕', script.danmakuLayerLines]];
   for (const [region, lines] of regions) {
     for (const raw of lines) {
-      const line = normalizeReadings(raw);
-      const pattern = /(?<![\w.-])([+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(?!\d)(?:[ \t]*((?:多|余)?(?:万亿|亿|万|千)?)(积分|点数|国运值|千克|公斤|斤|吨|小时|分钟|秒|天|元|倍|次|枚|支|发|把|颗|只|个|%|kg|km|m|米|克|万|亿))?/giu;
+      const line = normalizeReadings(raw,patterns);
+      const pattern=patterns.arabic;
       for (const match of line.matchAll(pattern)) {
         const before = line.slice(Math.max(0, match.index - 20), match.index);
         if (/第\s*$/u.test(before) || /^(?:章|集|场|s\b)/iu.test(line.slice(match.index + match[0].length))) continue;
-        const label = before.match(/(余额|结余|积分|国运值|负债|奖励|合计|共计|入账|扣除|花费|售价|总价|库存|剩余|倒计时|重量|折扣|免疫力|倍率|血量|HP|MP)\s*(?:为|是|还剩|达|约|[:×=])?\s*$/iu)?.[1] || '';
+        const label = before.match(/(余额|结余|积分|负债|奖励|合计|共计|入账|扣除|花费|售价|总价|库存|剩余|倒计时|重量|折扣|免疫力|倍率|血量|HP|MP)\s*(?:为|是|还剩|达|约|[:×=])?\s*$/iu)?.[1] || '';
         const number = match[1].replaceAll(',', '').replace(/^\+/u, '');
         const unit = ((match[2] || '') + (match[3] || '')).toLowerCase().replace(/(?:千克|公斤)$/u, 'kg');
         if (!label && !unit && number.length < 4 && !/[×=+~]\s*$/u.test(before)) continue;
@@ -42,8 +53,8 @@ function readings(script) {
   return result;
 }
 
-function readingChanges(old, current) {
-  const before = readings(old), after = readings(current);
+export function readingChanges(old, current, policy) {
+  const before = readings(old,policy), after = readings(current,policy);
   const values = new Set([...after.values()].flat());
   const onlyOld = [...new Set([...before.values()].flat().filter(x => !values.has(x)))];
   const changes = [];
@@ -127,7 +138,7 @@ function continuity(script, previous, next) {
   return result.sort((a, b) => weight(b) - weight(a));
 }
 
-function compareScript(old, current) {
+function compareScript(old, current,policy) {
   const scenes = s => new Map(s.scenes.map((c, i) => [c.sceneCode, JSON.stringify([i, c.heading, c.metaLines, c.bodyLines])]));
   const a = scenes(old), b = scenes(current);
   const changed = [...new Set([...a.keys(), ...b.keys()])].filter(k => a.get(k) !== b.get(k));
@@ -141,7 +152,7 @@ function compareScript(old, current) {
   }
   return {
     变化场: changed, 同词同声态: same, 旧稿句数: old.dialogueLines.length,
-    ...readingChanges(old, current),
+    ...readingChanges(old, current,policy),
     集末变化: endText(old) !== endText(current),
     弹幕变化: old.danmakuLayerLines.join('\n') !== current.danmakuLayerLines.join('\n'),
   };
@@ -180,7 +191,7 @@ function scriptEvidence(ctx, ep, parsed, policy, versions, notes) {
   result.采用 = id + '@' + version;
   if (script.baseSha256 !== parsed.baseSha256) {
     notes.push('输入正文与采用稿不同，按待核稿比较，不改变采用。');
-    result.对照.push({ 版本: version, ...compareScript(script, parsed) });
+    result.对照.push({ 版本: version, ...compareScript(script, parsed,policy) });
   }
   // 只用同一资产的较早冻结版。不把素材文件夹内的版号当作已采用关系。
   const oldVersions = ctx.db.prepare('SELECT 版本号 FROM 版本 WHERE 资产编号=? ORDER BY rowid DESC').all(id);
@@ -196,7 +207,7 @@ function scriptEvidence(ctx, ep, parsed, policy, versions, notes) {
     const old = read(id, row.版本号, ep);
     if (!old || old.baseSha256 === parsed.baseSha256) continue;
     matchedPrevious = true;
-    result.对照.push({ 版本: row.版本号, ...compareScript(old, parsed) });
+    result.对照.push({ 版本: row.版本号, ...compareScript(old, parsed,policy) });
   }
   return result;
 }
@@ -367,7 +378,7 @@ export function 核对分集复用(ctx, { files, stage, parsed, policy, previous
     if (old && hit.场次.length) hit.对应旧稿变化场 = old.变化场.filter(scene => hit.场次.includes(scene));
     if (old?.旧稿独有数字.length && /^(?:KF|IF|REF_LAYOUT|UI)/iu.test(path.basename(hit.路径))) {
       const name = path.parse(hit.路径).name;
-      const named = readings({ scenes: [], endStateLines: [name], danmakuLayerLines: [] });
+      const named = readings({ scenes: [], endStateLines: [name], danmakuLayerLines: [] },policy);
       const overlap = [...named.values()].flat().filter(x => old.旧稿独有数字.includes(x));
       if (overlap.length) {
         hit.旧数线索 = overlap;

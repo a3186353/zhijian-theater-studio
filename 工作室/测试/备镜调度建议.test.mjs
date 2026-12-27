@@ -105,3 +105,33 @@ test('伏击、扑杀与弓箭要有受力提示，大屏文字或转播不算�
   assert.match(scene('大屏前两人拼刀。').stagingAdvice.join(''), /受力/u);
   assert.match(scene('猎手挥拳击碎身后的大屏。').stagingAdvice.join(''), /受力/u);
 });
+
+test('跨场转场、B轨电影感光影、打斗环境反馈与特效两给一不挡按场自动提示', () => {
+  const multi = parseScriptForDirector([
+    '# 第 1 集',
+    '## 场 1｜书房 · 夜',
+    '他合上日记。',
+    '## 场 2｜林道 · 晨',
+    '他踏进薄雾。',
+    '## 场 3｜林道 · 晨',
+    '他继续前行。',
+  ].join('\n')).scenes;
+  assert.doesNotMatch(multi[0].stagingAdvice.join(''), /跨场转场/u);
+  assert.match(multi[1].stagingAdvice.join(''), /跨场转场/u);
+  assert.doesNotMatch(multi[2].stagingAdvice.join(''), /跨场转场/u);
+
+  const bTrack = scene('两人迎来生死对决。');
+  assert.match(bTrack.stagingAdvice.join(''), /电影感光影与纵深/u);
+  const quiet = scene('他喝了一口温水。');
+  assert.doesNotMatch(quiet.stagingAdvice.join(''), /电影感光影与纵深/u);
+
+  const fight = scene('猎手伏击。');
+  assert.match(fight.stagingAdvice.join(''), /防过家家.*环境反馈/u);
+  const broadcast = scene('大屏文字：伏击');
+  assert.doesNotMatch(broadcast.stagingAdvice.join(''), /防过家家/u);
+
+  const vfx = scene('冰青扫光掠过树干。');
+  assert.match(vfx.stagingAdvice.join(''), /特效两给一不挡/u);
+  assert.doesNotMatch(scene('**小兰〔开口〕**　刚才有扫光？').stagingAdvice.join(''), /特效两给一不挡/u);
+  assert.doesNotMatch(scene('本场不拍能量波纹。').stagingAdvice.join(''), /特效两给一不挡/u);
+});

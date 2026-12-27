@@ -11,7 +11,8 @@ const run = (...args) => auditProductionCost({markdown:head+row(...args)});
 
 test('按真实台账表头核预算与每有效秒成本，重排、全角、显式单位和千分位可读', () => {
   const normal = run();
-  assert.deepEqual(normal, {errors:[],warnings:[],metrics:{rows:1,budgets:1,costs:1,rates:1}});
+  assert.deepEqual(normal.metrics,{rows:1,budgets:1,costs:1,rates:0});
+  assert.match(normal.warnings.join(),/仅供参考/);
   const source = (head + row('1,000 积分','在途 30 pts ＋ 本批 970 积分 = 1000','900 pts','100积分','20 秒','５积分／秒 · 重抽率 １０％'))
     .split('\n').map(line=>line.startsWith('|') ? '|'+line.split('|').slice(1,-1).reverse().join('|')+'|' : line).join('\r\n');
   assert.deepEqual(auditProductionCost({markdown:source}), normal);
@@ -33,7 +34,7 @@ test('在途与本批按已填积分或同单位按秒、按条单价累计，�
 });
 
 test('小数按登记位数做十进制比较，无浮点进位误报，零秒不得冒充零成本', () => {
-  assert.deepEqual(run('0.3','0.1 + 0.2','0.2','0.1','3s','0.03 pts/s · 重抽 0%').warnings,[]);
+  assert.deepEqual(run('0.3','0.1 + 0.2','0.2','0.1','3s','0.03 pts/s').warnings,[]);
   assert.deepEqual(run('1000','1000','799','201','200','1.01 积分/秒 · 重抽100%').errors,[]);
   assert.match(run('1000','1000','799','201','200','1.00 pts/s · 重抽 0%').errors.join(),/均价/u);
   const zero=run('0','0','0','0','0','— · 重抽 0%');
@@ -69,7 +70,7 @@ test('重抽率与均价分别检查，不推测缺失字段和重抽分母', ()
   }
   const partial = run('1000','100','900','100','20','重抽率 10%');
   assert.equal(partial.metrics.costs,0);
-  assert.equal(partial.metrics.rates,1);
+  assert.equal(partial.metrics.rates,0);
   const unknown = run('1000','100','900','100','20','5 pts/s · 重抽 110%');
   assert.deepEqual(unknown.errors,[]);
   assert.match(unknown.warnings.join(),/口径/u);

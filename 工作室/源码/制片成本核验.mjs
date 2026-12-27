@@ -1,4 +1,5 @@
 import { markdownTables } from './卡片表格.mjs';
+import { summarizeAttempts } from './返修决策.mjs';
 
 const columns = ['开工前余额','在途+本批预计上界','完工后实测余额','实耗积分','成片有效秒数','每有效秒成本/重抽率'];
 const clean = text => text.normalize('NFKC').replace(/^\*\*(.+)\*\*$/u,'$1').trim();
@@ -65,10 +66,10 @@ function readResult(field) {
   return {cost, rate};
 }
 
-export function auditProductionCost({markdown} = {}) {
+export function auditProductionCost({markdown,attempts} = {}) {
   const errors = [], warnings = [], metrics = {rows:0,budgets:0,costs:0,rates:0};
   for (const {headers,line,rows} of markdownTables(typeof markdown==='string' ? markdown : '')) {
-    const names = headers.map(s=>clean(s).replace(/\s/gu,''));
+    const names = headers.map(s=>clean(s).replace(/\s/gu,'').replace(/^每有效秒成本$/u,columns[5]));
     const indexes = columns.map(s=>names.indexOf(s));
     if (indexes.filter(i=>i>=0).length < 3) continue;
     if (indexes.some(i=>i<0 || names.lastIndexOf(names[i])!==i)) {
@@ -106,10 +107,10 @@ export function auditProductionCost({markdown} = {}) {
       if (start && end && spent && diff(start,add(end,spent))) warn('余额差与实耗不符，请核对充值或共享批次');
       if (spent && cap && diff(spent,cap)>0n) warn('实耗超过预计上界，请核对批次范围');
       const {cost, rate} = readResult(fields[5]);
-      if (!rate) warn('重抽率未填或非明确百分比');
+      if (!rate) { /* 已取消手填重抽率 */ }
       else if (rate.n<0n) error('重抽率为负');
       else if (rate.n>100n*rate.d) warn('重抽率超过 100%，请核对分母口径');
-      else metrics.rates++;
+      else warn('旧表重抽率仅供参考，按同批已结算付费条次核算');
       if (duration?.n === 0n) {
         if (cost) error('有效秒数为零，均价未定义，不能填数值');
         else warn('有效秒数为零，均价未定义');
@@ -123,6 +124,14 @@ export function auditProductionCost({markdown} = {}) {
       }
     }
   }
-  if (!metrics.rows) errors.push('未找到可核的成本台账行');
+  if (attempts !== undefined) {
+    try {
+      const costs=summarizeAttempts(attempts);
+      metrics.byChannel=costs.groups;
+      metrics.rates=costs.groups.length;
+      if (costs.unknown) warnings.push(costs.unknown+' 条缺结算证据，重抽率仅覆盖已核条次');
+    } catch(err) { errors.push(err.message); }
+  }
+  if (!metrics.rows && !metrics.rates) errors.push('未找到可核的成本台账行');
   return {errors,warnings,metrics};
 }

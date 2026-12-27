@@ -43,9 +43,53 @@ function 核对(ctx, id) {
     throw Error('正式原稿与登记的来源不一致。');
   return { index, bytes };
 }
+// 工作台只取核过的集内原文。多次导入时须有唯一来源，不能按数据库末行猜。
+export function 只读取材行段(ctx,range,importId) {
+  if (!range || !ctx.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='原文'").get()) return [];
+  const imports=ctx.db.prepare('SELECT 导入编号 FROM 原文').all();
+  if (!imports.length) return [];
+  const id=importId || (imports.length===1 && imports[0].导入编号);
+  if (!id) throw Error('多份原著，当前集缺唯一来源编号');
+  const {index,bytes}=核对(ctx,id);
+  const [a,b]=range;
+  const chapters=index.片段.filter(p=>p.类型==='章节');
+  if (!Number.isSafeInteger(a)||!Number.isSafeInteger(b)||a<1||a>b||a<chapters[0]?.起始行||b>chapters.at(-1)?.结束行)
+    throw Error('取材行号超出登记原文');
+  return chapters.flatMap((p,i)=>{
+    if (p.起始行>b||p.结束行<a) return [];
+    const from=Math.max(a,p.起始行),to=Math.min(b,p.结束行);
+    const text=章节数据(index,bytes,p.序号).body.replace(/^\uFEFF/u,'').replaceAll('\r\n','\n')
+      .split('\n').slice(from-p.起始行,to-p.起始行+1).join('\n');
+    return [{chapter:i+1,from,to,text,title:p.标题}];
+  });
+}
+
 export function 核验原文(ctx, r) {
   const { index } = 核对(ctx, r.导入编号);
   return { 导入编号: index.导入编号, 原文SHA256: index.原文SHA256, 章节数: index.章节数 };
+}
+
+// 在消费端复核原稿、索引、元数据和导出的正文。仅缓存本次请求，避免每章重读整本。
+export function 分章复核器(ctx) {
+  const imports=new Map();
+  const registered=ctx?.db?.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='原文'").get()
+    && ctx.db.prepare('SELECT 1 FROM 原文 LIMIT 1').get();
+  return (chapterNo,meta,body)=>{
+    if (!registered) {
+      if(meta.import_id && ctx?.db) throw Error('分章来源未登记，无法核实第 '+chapterNo+' 章');
+      return false;
+    }
+    if (!meta.import_id) throw Error('分章缺来源编号，请从已登记原稿重新导出第 '+chapterNo+' 章');
+    if (imports.size && !imports.has(meta.import_id)) throw Error('同一取材包混入多个原文导入编号，请先锁定同一份原稿');
+    if (!imports.has(meta.import_id)) imports.set(meta.import_id,核对(ctx,meta.import_id));
+    const {index,bytes}=imports.get(meta.import_id);
+    const part=index.片段.filter(p=>p.类型==='章节')[chapterNo-1];
+    if (!part || meta.chapter_no!==chapterNo || meta.segment_index!==part.序号 || meta.sha256!==part.SHA256 ||
+        meta.title!==part.标题 || meta.start_line!==part.起始行 || meta.end_line!==part.结束行 ||
+        章节数据(index,bytes,part.序号).body.replace(/^\uFEFF/u,'').replaceAll('\r\n','\n')!==body.replaceAll('\r\n','\n'))
+      throw Error('第 '+chapterNo+' 章正文、行号或指纹与登记原稿不符，拒绝取材');
+    return true;
+  };
 }
 function 章节数据(index, bytes, i) {
   const part = index.片段[i - 1];

@@ -16,6 +16,8 @@ function checkSource(rows, label, field, warnings) {
   const marker = /第\s*(?![0零〇]+\s*[章节场行])[一二三四五六七八九十百千两零〇\d]+\s*[章节场行]|(?<![0零〇])(?:章|场|行号?)\s*[:：]?\s*0*[1-9]\d*|(?<![a-z])(?:Ch|L|S|SC|Scene)\s*0*[1-9]\d*\b/iu;
   if (!values.length || values.some(body => !marker.test(body))) {
     warnings.push(label + ' 未识别到章号、行号或场次，请核对出处');
+  } else if (values.some(body=>!/[\p{L}\p{N}]/u.test(body.replace(marker,'').replace(/出处|见原文/gu,'')))) {
+    warnings.push(label+' 只有出处，缺人物事实或可演的行为界限');
   }
 }
 
@@ -48,6 +50,7 @@ export function auditCharacterCard({ markdown } = {}) {
 
   const asset = textValue(field('asset_id'));
   if (asset === '未登记') warnings.push('角色资产未登记');
+  else if (/^(?:id|asset_?id|待填|未定)$/iu.test(asset)) warnings.push('角色资产号仍为占位');
   else if (!/^[\p{L}\p{N}_][\p{L}\p{N}_.-]*$/u.test(asset)) errors.push('asset_id 须填写资产号或未登记');
   const name = textValue(field('name'));
   if (!name) errors.push('name 须为非空主名');

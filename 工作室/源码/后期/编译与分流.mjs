@@ -73,8 +73,23 @@ function formatSmpte(sec, fps) {
 
 export { escapeFfmpegFilterPath } from './环境与锁.mjs';
 
+function effectiveSubtitleStyleOf(timeline, rules) {
+  const defaults = rules?.subtitleStyleDefaults;
+  return Number(timeline.height || 1080) <= Number(timeline.width || 1920) && defaults && typeof defaults === 'object'
+    ? { ...defaults, ...(timeline.subtitleStyle || {}) }
+    : (timeline.subtitleStyle || {});
+}
+
+// v2 仅用于复核既有归档。生产编译一律按字节和生效配置取摘要。
+export function legacyTimelineMediaDigest(projDir,timeline,ctxDir) {
+  return timelineMediaDigest(projDir,timeline,ctxDir,null,true);
+}
 export function computeTimelineMediaDigest(projDir, timeline, ctxDir = null, projectRefs = null) {
+  return timelineMediaDigest(projDir,timeline,ctxDir,projectRefs,false);
+}
+function timelineMediaDigest(projDir,timeline,ctxDir,projectRefs,legacy) {
   const refs = [];
+  const fingerprints = new Map();
   const pushRef = (src, baseDir = projDir) => {
     if (!src || typeof src !== 'string') return;
     const clean = src.split('#')[0].split('?')[0].trim();
@@ -83,8 +98,13 @@ export function computeTimelineMediaDigest(projDir, timeline, ctxDir = null, pro
     const relative = path.relative(projDir, abs).replaceAll('\\', '/');
     if (/^(?:assets|pages)\//u.test(relative)) projectRefs?.add(relative);
     try {
-      const st = fs.statSync(abs);
-      refs.push(`${clean}:${st.size}:${Math.trunc(st.mtimeMs)}`);
+      if (legacy) {
+        const st=fs.statSync(abs);
+        refs.push(clean+':'+st.size+':'+Math.trunc(st.mtimeMs));
+        return;
+      }
+      if (!fingerprints.has(abs)) fingerprints.set(abs, 文件摘要(abs).sha256);
+      refs.push(clean + ':' + fingerprints.get(abs));
     } catch {
       refs.push(`${clean}:missing`);
     }
@@ -140,8 +160,11 @@ export function computeTimelineMediaDigest(projDir, timeline, ctxDir = null, pro
     }
   }
   const helpers = ['./HUD模板.mjs', './剪辑精修.mjs'];
-  const defaults = 读取项目同步规则(ctxDir)?.hudDefaults;
+  const rules = 读取项目同步规则(ctxDir);
+  const defaults = rules?.hudDefaults;
   const allHud = addOrbitDebuts([...(timeline?.overlays || []), ...collectOpenFilmInlineOverlays(timeline)], timeline, defaults);
+  if (!legacy && allHud.length) refs.push('hudDefaults:' + JSON.stringify(defaults ?? {}));
+  if (!legacy) refs.push('subtitleStyle:' + JSON.stringify(effectiveSubtitleStyleOf(timeline, rules)));
   if (ctxDir && allHud.some(o => usesOrbit(o, defaults))) {
     helpers.push('./星轨人物.mjs');
     for (const item of orbitFiles) pushRef(item, orbitRoot(ctxDir));
@@ -175,8 +198,7 @@ export function computeTimelineMediaDigest(projDir, timeline, ctxDir = null, pro
     if (fs.existsSync(path.join(projDir, 'raw', sfxName))) pushRef(`raw/${sfxName}`, projDir);
   }
   if (ctxDir) {
-    const syncRuleAbs = path.join(ctxDir, '配置', '同步规则.json');
-    if (fs.existsSync(syncRuleAbs)) pushRef('配置/同步规则.json', ctxDir);
+    if (legacy && fs.existsSync(path.join(ctxDir,'配置','同步规则.json'))) pushRef('配置/同步规则.json',ctxDir);
     for (const sfxName of autoUiSfxNames) {
       if (fs.existsSync(path.join(ctxDir, '素材', '音效', sfxName))) {
         pushRef(`素材/音效/${sfxName}`, ctxDir);
@@ -1636,6 +1658,7 @@ async function compileProject(ctx, req, projDir, timelinePath, tx) {
       durationFrames: cwActualDurationFrames,
       assetRel: cwRel,
       absVideoPath: cwDst,
+      rawVideoAbs: rawAbs,
       sourceOffset: cwOffset,
       timeScale: cwScale,
       clipIn: cwIn,
@@ -1872,9 +1895,10 @@ ${nativeTracks.audioHtml}${audioSectionsHtml}
   const assRel = `${subtitleDir}/${epBase}_1080p_手机字幕.ass`;
   const vttRel = `${subtitleDir}/${epBase}_1080p_手机字幕.vtt`;
   const assFontFamily = fontSrc ? readAssFontFamily(fontSrc) : 'Noto Sans SC';
+  const effectiveSubtitleStyle = effectiveSubtitleStyleOf(timeline, 读取项目同步规则(ctx?.dir));
   tx.write(
     assRel,
-    buildAssContent(timeline.title || epBase, finalSubs, timeline.subtitleStyle || {}, { width, height, fontFamily: assFontFamily }),
+    buildAssContent(timeline.title || epBase, finalSubs, effectiveSubtitleStyle, { width, height, fontFamily: assFontFamily }),
     { resource: false },
   );
   tx.write(vttRel, buildVttContent(finalSubs), { resource: false });
@@ -1964,6 +1988,7 @@ ${nativeTracks.audioHtml}${audioSectionsHtml}
     hasTopRightHud,
     assRel,
     vttRel,
+    subtitleFontRel: fontSrc ? fontRel : null,
     solvedShots,
     solvedCutaways,
     audioEvents,

@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { recommendRoughPass } from '../源码/声画试排.mjs';
 import { inspectDraft } from '../入口/专项预检.mjs';
 import { auditDirectorSheet } from '../源码/导演表核验.mjs';
-import { reconcileScriptWithStoryboard } from '../源码/导演体检.mjs';
+import { reconcileScriptWithStoryboard, auditSequenceDirecting } from '../源码/导演体检.mjs';
 
 const script = '## 场 1｜码头\n**柳舟〔开口〕**　这是她留下的。\n船工看清针脚，收回右手。[动作默演约 2s]';
 const say = { seg: 'S01', duration: 4, prompt: '画外柳舟 [画内开口]：“这是她留下的。”' };
@@ -21,6 +22,13 @@ test('文戏允许同义改写，台词齐全仍可发现默演没定位或反�
   const deleted = audit(say);
   assert.equal(deleted.coveragePct, 100);
   assert.deepEqual(deleted.actionReview.unlocatedLines, [3]);
+  assert.match(recommendRoughPass([say],deleted.actionReview)[0].reason,/L3 默演未定位/);
+  assert.deepEqual(recommendRoughPass([say,look],good.actionReview),[]);
+  const crowd=Array.from({length:15},(_,i)=>({seg:'A'+i,hud:i%4?[]:['字']}));
+  const picks=recommendRoughPass([...crowd,look,say],audit(look,say).actionReview);
+  assert.equal(picks.length,3);
+  assert.match(picks.at(-1).reason,/L3.*早于/);
+  assert.equal(picks.at(-1).to,'S01');
   assert.match(audit(look, say).actionReview.warnings.join(), /S02.*L3.*早于.*L2/u);
   assert.equal(audit(look).missingCount, 1);
   assert.match(audit(look).actionReview.warnings.join(), /未定位触发台词/u);
@@ -130,4 +138,25 @@ test('同镜分拍不能重复消费或颠倒动作，折叠镜不补判，跨�
   assert.deepEqual(table('5A').metrics.silentLinesWithoutMark, []);
   assert.deepEqual(table('5B').metrics.silentLinesWithoutMark, [2]);
   assert.match(table('5B').warnings.join(), /行号.*场次/u);
+});
+
+test('返修清单的相邻两行不等于相邻镜，跨镜补齐一句须有真实接点',()=>{
+  const lines='## 场 1｜渡口\n**柳舟〔开口〕**　请将信物交还船主。';
+  const a={seg:'S01',prompt:'柳舟 [画内开口]：“请将信物”',rawData:{partialBoard:true}};
+  const b={seg:'S03',prompt:'柳舟 [画内开口]：“交还船主”',rawData:{partialBoard:true}};
+  assert.equal(reconcileScriptWithStoryboard(lines,[a,b]).missingCount,1);
+  b.refs=[{from:a.seg}];
+  assert.equal(reconcileScriptWithStoryboard(lines,[a,b]).missingCount,0);
+});
+
+test('返修批不得把隔镜当作跳切，取用只按已知帧率换算',()=>{
+  const items=['S01','S03'].map(seg=>({seg,duration:5,prompt:'小舟停靠。',rawData:{partialBoard:true,mode:'firstframe2Video',editFrames:24},
+    refs:[{mediaType:'image',role:'首帧',rel:'one.png',sha256:'a'.repeat(64)}]}));
+  const audit=()=>auditSequenceDirecting(items,items);
+  assert.doesNotMatch(audit().errors.join(),/相邻镜复用/);
+  assert.equal(audit().metrics.coverage.planned,0);
+  items[1].refs[0].from=items[0].seg;
+  items[0].rawData.fps=24;
+  assert.match(audit().errors.join(),/相邻镜复用/);
+  assert.equal(audit().metrics.coverage.planned,1);
 });

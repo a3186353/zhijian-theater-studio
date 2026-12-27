@@ -127,7 +127,7 @@ test('逐行隔离，单行失败不会吞后续，更不能执行写入、联�
   assert.deepEqual(rows.map(x => x.行), [1, 3, 4, 5]);
   assert.deepEqual(rows.map(x => x.状态), ['prechecked', 'blocked', 'blocked', 'prechecked']);
   assert.deepEqual(rows[0].指标, rows.at(-1).指标);
-  assert.doesNotMatch(r.stdout, /ready_for_paid_generation/);
+  assert.doesNotMatch(r.stdout, /technical_verified/);
   assert.equal(pipe(' \n').status, 1);
   assert.equal(pipe(good).status, 0);
 });
@@ -199,6 +199,24 @@ test('交接结构按需返回可回读的分场模板，符合格式的正文�
   assert.ok(out.指标.默演累计秒 > 0);
   assert.doesNotMatch(out.警告.join(' '), /缺戏眼|对照|缺集末状态/);
   assert.equal(out.契约, undefined);
+});
+
+test('导演短表从同一份 items 带出，两种写法冲突时留空，不用占位话冒签',()=>{
+  const items=[
+    {seg:'S08',directing:{subjectId:'甲',mustSee:'推开门',handoff:'门缝漏光'}},
+    {seg:'S09',directing:{subjectId:'乙',change:'缩回手',handoff:'握住信纸'}},
+  ];
+  const draft=()=>JSON.parse(pipe(JSON.stringify({id:'short',专项:'导演表',items}),['--起草']).stdout);
+  const check=()=>inspectDraft({专项:'导演表',items,markdown:draft().markdown});
+  assert.deepEqual(check().错误,[]);
+  assert.equal(check().指标.shots,2);
+  assert.deepEqual(draft().待核,[]);
+  items[1].directing.mustSee='伸手';
+  assert.equal(draft().待核.length,1);
+  assert.match(check().错误.join(),/可见变化/);
+  delete items[1].directing.mustSee;
+  items[0].directing.handoff='待填';
+  assert.match(check().错误.join(),/承接未填/);
 });
 
 for (const role of ['编剧', '美术', '导演', '剪辑', '审片']) {

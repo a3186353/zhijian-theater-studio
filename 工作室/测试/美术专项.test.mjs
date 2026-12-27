@@ -599,9 +599,11 @@ test('美术实绑：明确近景露脸时脸图必须在同镜且属于对应�
   }
 });
 
-test('美术实绑：同框两人按各自色标核三至五字，群戏不套用双人要求', () => {
+test('美术实绑：同框两人按各自色标核区分度，群戏不套用双人要求', () => {
   assert.deepEqual(bind([a,b],[pic(a)]).errors,[]);
-  for(const colorTag of ['白色','青灰外套靛蓝',' 青 灰 ','',[]]) {
+  for(const colorTag of ['白色','青灰外套靛蓝',' 青 灰 ']) assert.deepEqual(bind([a,{...b,colorTag}],[pic(a)]).errors,[]);
+  assert.match(bind([a,{...b,colorTag:a.colorTag}],[pic(a)]).warnings.join(),/主色相同/u);
+  for(const colorTag of ['',[]]) {
     assert.match(bind([a,{...b,colorTag}],[pic(a)]).errors.join(' '),/S2.*PJ901-CHAR-002.*主色/u);
   }
   assert.deepEqual(bind([b,c],[]).errors,[]);

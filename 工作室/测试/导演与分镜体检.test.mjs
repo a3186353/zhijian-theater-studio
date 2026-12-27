@@ -1094,8 +1094,8 @@ test('对白气口单源按无停顿连气子句判定、空 modelVer 禁错配 
   });
   const h1Warns = hudOverRep.逐镜明细.find(s => s.seg === 'EP01-H1').warnings.join('\n');
   const h2Warns = hudOverRep.逐镜明细.find(s => s.seg === 'EP01-H2').warnings.join('\n');
-  assert.match(h1Warns, /\[横屏HUD超载提醒\].*单屏项数 5 项 > 4 项.*单次停留 8s > 6s/u);
-  assert.doesNotMatch(h2Warns, /\[横屏HUD超载提醒\]/u);
+  assert.match(h1Warns, /\[HUD超载提醒\].*单屏项数 5 项 > 4 项.*单次停留 8s > 6s/u);
+  assert.doesNotMatch(h2Warns, /\[HUD超载提醒\]/u);
 
   // 4) 未消权全身命名绕过（全身立绘 / 后期妆造候选v3 / 战损派生）在导演体检触发警告，且导演备镜包对缺消权回退清晰全身显式提示 [待消权提醒]
   const bypassAudit = auditStoryboardDirecting({
@@ -1231,4 +1231,14 @@ test('导演体检：画内开口扣前摇闭口余量与停顿折算防吞尾�
   assert.doesNotMatch(w3, /\[跨镜悬空断句提醒\]/u);
   assert.match(w4, /\[画内净窗吞尾提醒\]/u);
   assert.doesNotMatch(w4, /\[全镜语速偏快提醒\]/u);
+});
+
+test('只算发声，重音和落字不重复计字，连续呼喊仍逐次计入',()=>{
+  const q=analyzePromptSpeechRate('0–3s 小岚 [画内开口]：“风声这么大，灯怎么还亮着？”重读“风声”，“着”字收住。',3);
+  assert.deepEqual(q.performanceQuotes,['风声','着']);
+  assert.equal(q.totalSpokenChars,11);
+  assert.equal(q.peakSubWindow.chars,11);
+  const calls=analyzePromptSpeechRate('0–3s 小岚 [画内开口]：“停！”[画内开口]：“停！”',3);
+  assert.equal(calls.totalSpokenChars,2);
+  assert.deepEqual(calls.performanceQuotes,[]);
 });

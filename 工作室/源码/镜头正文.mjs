@@ -12,7 +12,7 @@ function loadPromptPolicyFallback() {
   return {
     短镜推荐甜区: [350, 800],
     长镜推荐甜区: [900, 1600],
-    创作硬顶: 4000,
+    创作提醒线: 4000,
     目标长度上限: 4500,
     本地长度上限: 5000,
     参考音频总长上限秒: 15.0,
@@ -162,7 +162,7 @@ export function 格式化分段超限明细(report, 前缀 = '正文') {
     ? '按 8 段权重配额分配（头2段 15% / 时间线与动作 55% / 尾5段 30%）'
     : `单段均分目标 ≤ ${分段明细[0]?.建议上限 ?? 长度.目标上限} 字 / 均分硬线 ≤ ${分段明细[0]?.均分上限 ?? 长度.上限} 字`;
   const lines = [
-    `${前缀}超出本地上限 ${长度.上限} 字（正文 ${长度.正文UTF16} 字 / JSON字段 ${长度.JSON字段UTF16} 字，共超 ${超出上限} 字；整段展开目标 ≤ ${长度.目标上限} 字（创作硬顶 ≤ ${DEFAULT_PROMPT_POLICY.创作硬顶 ?? 4000} 字））。`,
+    `${前缀}超出本地上限 ${长度.上限} 字（正文 ${长度.正文UTF16} 字 / JSON字段 ${长度.JSON字段UTF16} 字，共超 ${超出上限} 字；整段展开目标 ≤ ${长度.目标上限} 字（创作提醒线 ${DEFAULT_PROMPT_POLICY.创作提醒线 ?? 4000} 字））。`,
     `逐段明细（共 ${分段数} 段，${modeDesc}）：`,
   ];
   const hardLabel = 分配模式 === 'weighted_8' ? '加权硬线' : '均分硬线';
@@ -395,7 +395,7 @@ function 统计画内开口轮次与说话人(raw) {
     const pos = m.index ?? 0;
     const beforeAll = raw.slice(Math.max(0, pos - 90), pos);
     const sentence = (beforeAll.split(/[。！？!；;\n”"」』]/u).at(-1) || '').trim();
-    if (/\[(?:闭口心声|闭口\s*OS|OS|画外系统|画外公告|画外)\]|闭口|默念|画外|系统[^，。]{0,6}播报|宇宙意志/iu.test(sentence)) {
+    if (/\[(?:闭口心声|闭口\s*OS|OS|画外系统|画外公告|画外)\]|闭口|默念|画外|系统[^，。]{0,6}播报/iu.test(sentence)) {
       continue;
     }
     turnCount += 1;
@@ -431,7 +431,7 @@ function 估算画内开口净字数(raw, fallbackSpokenChars) {
     const start = qm.index ?? 0;
     const before = (raw.slice(Math.max(lastEnd, start - 48), start).split(/[。！？!；;\n]/u).at(-1) || '');
     lastEnd = start + qm[0].length;
-    if (/\[(?:闭口心声|闭口\s*OS|OS|画外系统|画外公告)\]|闭口心声|贴耳心声|心中默念|系统[^。]{0,6}播报|宇宙意志/iu.test(before)) {
+    if (/\[(?:闭口心声|闭口\s*OS|OS|画外系统|画外公告)\]|闭口心声|贴耳心声|心中默念|系统[^。]{0,6}播报/iu.test(before)) {
       sawExplicitMode = true;
       continue;
     }

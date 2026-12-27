@@ -137,21 +137,35 @@ export function parseDialogueLine(trimmedLine) {
   return null;
 }
 
-export function classifyDialogueMode(speaker, mode) {
+// 声源由表演标记和项目登记决定。职业、绰号里的字不能改变可见范围。
+export function classifyDialogueMode(speaker, mode, policy = {}) {
   const sp = String(speaker || '').trim();
   const md = String(mode || '');
   if (isPrivateVoiceMode(md)) return '闭口心声';
-  const isOffCamMode = /画外|系统|公告|广播|通话|电话|对讲|电台|无线电/u.test(md);
-  const isExplicitOnCam = /(?:开口|画内)/u.test(md) && !isOffCamMode;
-  if (!isExplicitOnCam) {
-    if (/世界广播|全服公告|法则|公告/u.test(sp)) return '画外公告';
-    if (/系统|向导|提示/u.test(sp)) return '画外系统';
-  } else {
-    if (/^(?:世界广播|全服公告|宇宙意志|天道公告)$/u.test(sp)) return '画外公告';
-    if (/^(?:系统|系统小向导|系统提示|系统播报|系统音)$/u.test(sp)) return '画外系统';
-  }
+  if (/画内|开口/u.test(md) && !/画外/u.test(md)) return '画内开口';
+  if (/系统/u.test(md)) return '画外系统';
+  if (/公告/u.test(md)) return '画外公告';
+  const registered = key => Array.isArray(policy?.[key]) && policy[key].includes(sp);
+  const entries = policy?.characterDebuts?.entries;
+  const record = Array.isArray(entries) && entries.find(e=>e?.name===sp || (Array.isArray(e?.aliases) && e.aliases.includes(sp)));
+  if (registered('systemSpeakers') || record?.exclude==='属于私域声源' || /^(?:系统|系统音|系统提示音?|系统播报)$/u.test(sp)) return '画外系统';
+  if (registered('announcementSpeakers') || record?.exclude==='属于公播声源' || /^(?:世界广播|全服公告|公告|广播)$/u.test(sp)) return '画外公告';
   if (/画外|广播|通话|电话|对讲|电台|无线电/u.test(md)) return '画外声源';
   return '画内开口';
+}
+
+// 仅拦明确公开展示。信息受众含糊或被否定时交给看图者，不凭一个名词断言泄密。
+export function publicDisplayRisks(text, pattern) {
+  const exposed = [], uncertain = [];
+  if (pattern) for (const part of String(text).split(/[。！？；;\n]/u)) {
+    const leak = part.match(pattern)?.[0];
+    if (!leak || !/(?:屏|公播|公示|公告|显示|投影|字幕|公开|HUD|看板|告示|看见)/iu.test(part)) continue;
+    const publicCue = /(?:公播|公示|公开|全场(?:可见|看见)|所有人(?:都能)?(?:可见|看见)|直播大屏|公共屏|众人可见|广播屏)/u.test(part);
+    const limited = /(?:禁止|别让|不(?:得|再|可|对外|显示|公开|可见)|没有|未曾|未向|仅[^。]{0,8}可见|只给|屏蔽|遮住|隐藏|不入|不可见)/u.test(part);
+    if (publicCue && !limited) exposed.push(leak);
+    else if (!/(?:私域|仅[^。]{0,8}可见|闭口|禁止|严禁|不入公播)/u.test(part)) uncertain.push(leak);
+  }
+  return {exposed:[...new Set(exposed)],uncertain:[...new Set(uncertain)]};
 }
 
 export function estimateDurationRange({
@@ -202,7 +216,7 @@ export function classifyDanmakuBulletContent(innerLine) {
 }
 
 /**
- * 统一判定剧本中的引用行 `> ...` 是否属于公播弹幕（含龙国段有声、海外段有声、无声刷屏洪峰等分段前缀）。
+ * 统一判定剧本中的引用行 `> ...` 是否属于公播弹幕（含本地段有声、海外段有声、无声刷屏洪峰等分段前缀）。
  */
 export function classifyScreenplayDanmakuQuoteLine(trimmedLine) {
   const t = String(trimmedLine ?? '').trim();
@@ -454,7 +468,7 @@ export function parseScreenplayMarkdown(
 
     if (sectionMode !== 'scene' || !curScene) continue;
 
-    // 场内引用块：场头元信息 或 后期公播弹幕层（兼容标题块、分段前缀“龙国段有声/海外段有声”与跨动作行续弹幕）
+    // 场内引用块：场头元信息 或 后期公播弹幕层（兼容标题块、分段前缀“本地段有声/海外段有声”与跨动作行续弹幕）
     if (trimmed.startsWith('>')) {
       const inner = trimmed.replace(/^>\s*/u, '').trim();
       const metaMatch = trimmed.match(/^>\s*\*\*([^*]+)\*\*[：:\s]*(.*)$/u);
@@ -562,7 +576,7 @@ export function parseScreenplayMarkdown(
         .map(seg => countPureSpokenChars(seg))
         .filter(n => n > 0);
       const maxClauseChars = clauses.length ? Math.max(...clauses) : pureChars;
-      const category = classifyDialogueMode(dlg.speaker, dlg.mode);
+      const category = classifyDialogueMode(dlg.speaker, dlg.mode, syncPolicy);
       const isOffScreen = category !== '画内开口';
       const maxBreath = isOffScreen ? speechPolicy.offCamMaxChars : speechPolicy.onCamMaxChars;
       const dlgRec = {

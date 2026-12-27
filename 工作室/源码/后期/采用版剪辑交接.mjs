@@ -5,7 +5,11 @@ import { 精确版本 } from '../资产.mjs';
 import { extractCanonicalShotKey, parseEpisodeNumber } from '../连戏与批处理门禁.mjs';
 import { 剥离参考职责头 } from '../镜头正文.mjs';
 import { findFragmentSecondRanges } from '../同步检查.mjs';
-import { 本地路径, 文件摘要, 读JSON } from '../存储.mjs';
+import { 本地路径, 文件摘要, 读JSON, SHA } from '../存储.mjs';
+import { episodeShotRows,episodeScope, describeScope, verifiedFile,readDialogueScope } from '../分集批次.mjs';
+import {shotSegment} from '../镜号.mjs';
+import {manifestPrompt} from '../分集派生与核验.mjs';
+import { frameCandidates } from './按帧取段.mjs';
 
 export const isEditorialSha = value => /^[\da-f]{64}$/iu.test(String(value ?? ''));
 export const editorialSourceWindow = value => Array.isArray(value) && value.length === 2
@@ -140,16 +144,16 @@ function readAdoptedEditorialHandoffWithDb(ctx, episodeAssetId, episodeHint = nu
     FROM 资产 a JOIN 采用 c ON c.资产编号 = a.编号
     WHERE a.类型 = 'EP'
   `).all();
-  const candidates = episodeAssetId
+  const episodes = episodeAssetId
     ? rows.filter(row => row.id === episodeAssetId)
     : (episodeNumber === null ? [] : rows.filter(row => {
       const snap = 精确版本(ctx, row.id, row.version);
       return parseEpisodeNumber(snap.body.data.epNum ?? snap.body.data.episode ?? row.title) === episodeNumber;
     }));
-  if (candidates.length !== 1) {
-    return { errors: [`未锁定唯一采用分集（${episodeAssetId || episodeHint || '缺少分集编号'}，匹配 ${candidates.length} 条）`] };
+  if (episodes.length !== 1) {
+    return { errors: [`未锁定唯一采用分集（${episodeAssetId || episodeHint || '缺少分集编号'}，匹配 ${episodes.length} 条）`] };
   }
-  const row = candidates[0];
+  const row = episodes[0];
   const snap = 精确版本(ctx, row.id, row.version);
   const { data } = snap.body;
   const episode = parseEpisodeNumber(data.epNum ?? data.episode ?? row.title);
@@ -158,9 +162,11 @@ function readAdoptedEditorialHandoffWithDb(ctx, episodeAssetId, episodeHint = nu
     errors.push(`播出集号漂移：工程第 ${episodeNumber} 集，采用快照第 ${episode} 集`);
   }
   const editorial = data.editorialHandoff;
-  const script = editorial?.script ?? {};
-  const scriptPath = data.script?.path ?? data.script_file;
-  const declaredScriptSha = data.script?.sha256 ?? data.script_sha256;
+  const scriptPath = data.fullScript?.path ?? data.script?.path ?? data.script_file;
+  const declaredScriptSha = data.fullScript?.sha256 ?? data.script?.sha256 ?? data.script_sha256;
+  const refs = snap.body.refs.filter(ref => ctx.db.prepare("SELECT 1 FROM 资产 WHERE 编号=? AND 类型='SC'").get(ref.asset_id));
+  const script = editorial?.script ?? (refs.length === 1 && declaredScriptSha ?
+    { assetId:refs[0].asset_id, version:refs[0].version, sha256:declaredScriptSha } : {});
   let frozenScript = null;
   if (editorialText(script.assetId) && editorialText(script.version)) {
     const current = ctx.db.prepare(`
@@ -175,7 +181,10 @@ function readAdoptedEditorialHandoffWithDb(ctx, episodeAssetId, episodeHint = nu
       const scriptSnap = 精确版本(ctx, script.assetId, script.version);
       const matches = Object.entries(scriptSnap.files).filter(([file, { sha256 }]) =>
         /\.md$/iu.test(file) && sha256 === script.sha256);
-      if (matches.length !== 1) errors.push('剧本 SHA-256 未匹配唯一冻结剧本文件');
+      const embedded = scriptSnap.body.data;
+      const exactMarkdown = embedded?.format === 'markdown' && typeof embedded.content === 'string' &&
+        embedded.source_file === scriptPath && embedded.sha256 === script.sha256 && SHA(embedded.content) === script.sha256;
+      if (matches.length !== 1 && !(matches.length === 0 && exactMarkdown)) errors.push('剧本 SHA-256 未匹配唯一冻结剧本文件');
       else frozenScript = { assetId: script.assetId, version: script.version, sha256: script.sha256 };
     }
   } else {
@@ -195,24 +204,60 @@ function readAdoptedEditorialHandoffWithDb(ctx, episodeAssetId, episodeHint = nu
     snapshot: path.relative(ctx.dir, snap.dir).replaceAll('\\', '/'),
     script: frozenScript,
   };
-  const shots = [...(data.shots ?? [])];
-  for (const ref of snap.body.refs) {
+  const shots = [];
+  for (const {raw,ref} of episodeShotRows(data,snap.body.refs)) {
+    if(!ref) { shots.push({...raw,seg:shotSegment(raw),prompt:manifestPrompt(raw)}); continue; }
     const asset = ctx.db.prepare(`
       SELECT a.标题 AS title, c.版本号 AS version
       FROM 资产 a LEFT JOIN 采用 c ON c.资产编号 = a.编号
       WHERE a.编号 = ? AND a.类型 = 'SHOT'
     `).get(ref.asset_id);
-    if (!asset) continue;
+    if (!asset) throw Error('分集镜头缺失 '+ref.asset_id);
     if (asset.version !== ref.version) errors.push(`镜头 ${ref.asset_id}@${ref.version} 与当前采用版不符`);
     else {
-      const shot = 精确版本(ctx, ref.asset_id, ref.version).body.data;
-      shots.push({ ...shot, seg: shot.seg ?? asset.title });
+      const body = 精确版本(ctx,ref.asset_id,ref.version).body, shot=body.data;
+      const owner=shot.episodeAssetId??shot.episodeId??shot.所属集;
+      if (body.project_id!==ctx.id || body.asset_id!==ref.asset_id || body.type!=='SHOT' || body.version!==ref.version ||
+          (owner && (owner.assetId??owner.id??owner)!==row.id)) errors.push('采用镜头身份或所属集不符 '+ref.asset_id);
+      shots.push({...shot,seg:shotSegment(shot,asset.title),prompt:manifestPrompt(shot,true)});
     }
   }
+  if (shots.some(s=>!s.seg) || new Set(shots.map(s=>s.seg)).size!==shots.length)
+    errors.push('分集内嵌镜与引用镜缺少镜号或重号');
+  const batch = episodeScope(data, shots);
+  if (batch.repair || batch.waiting.length) shots.push(...batch.completed, ...batch.held.map(r => r.shot), ...batch.waiting);
   const adoptedShots = shots.map(shot => shot.seg).filter(editorialText);
+  let candidates = [];
+  if (data.retainedClips || data.selectedTakes || data.editorialPlan || editorial?.frameCuts ||
+      [...batch.upstream,...batch.completed].some(s=>s.sourceFrames!==undefined)) {
+    try {
+      const plan = data.editorialPlan?.path ? 读JSON(verifiedFile(ctx.dir, data.editorialPlan, '取段依据')) : {};
+      const inconsistent=[plan.full,plan.script].filter(r=>r?.sha256 && r.sha256!==declaredScriptSha);
+      if (inconsistent.length) errors.push('取段依据与整集剧本不一致，已核片源只列候选，重核落点后再定剪');
+      const checked = frameCandidates({...data,episode:data.episode ?? 'EP'+String(episode).padStart(2,'0')}, plan);
+      const files = new Set();
+      for (const cut of checked) {
+        const key = JSON.stringify(cut.source);
+        if (!files.has(key)) verifiedFile(ctx.dir,cut.source,cut.seg);
+        files.add(key);
+        candidates.push(cut);
+        if (!inconsistent.length && !adoptedShots.includes(cut.seg) && cut.origin!=='定剪') adoptedShots.push(cut.seg);
+      }
+      for (const cut of editorial?.frameCuts ?? []) {
+        if (!adoptedShots.includes(cut.seg)) errors.push('定剪镜号未登记在采用版 '+cut.seg);
+        const src = cut.sound?.source;
+        if (src && !files.has(JSON.stringify(src))) {
+          verifiedFile(ctx.dir,src,cut.seg+' 声音');
+          files.add(JSON.stringify(src));
+        }
+      }
+    } catch (err) { errors.push('剪辑取段依据无效 ' + err.message); }
+  }
+  if (batch.repair) batch.speech=readDialogueScope(ctx.dir,data,batch);
+  const draft = { candidates, scope:describeScope(batch), frameCuts:editorial?.frameCuts, fps:editorial?.fps };
   if (!editorialText(editorial?.approvedBy) || !Array.isArray(editorial?.beats) || !editorial.beats.length) {
     errors.push(`采用版 ${row.id}@${row.version} 缺少导演确认的必兑现节拍清单`);
-    return { adopted, adoptedShots, errors };
+    return { adopted, adoptedShots, draft, errors };
   }
   adoptedShots.push(...retainedShotIds(ctx, snap, episode, adoptedShots, errors));
   const shotKeys = new Set(adoptedShots.map(extractCanonicalShotKey));
@@ -245,17 +290,24 @@ function readAdoptedEditorialHandoffWithDb(ctx, episodeAssetId, episodeHint = nu
     }
     if (!Array.isArray(beat.channels) || !beat.channels.length
       || beat.channels.some(channel => !['picture', 'sound', 'subtitle'].includes(channel))
-      || !beat.channels.some(channel => channel !== 'subtitle')) {
+      || !beat.channels.some(channel => channel !== 'subtitle') || (beat.listen===true && !beat.channels.includes('sound'))) {
       errors.push(`节拍 ${id} 缺少需兑现的画面/声音通道`);
     }
-    if (!Array.isArray(beat.protectedSources) || (beat.kind === 'required' && !beat.protectedSources.length)
+    if (!Array.isArray(beat.protectedSources) || (beat.kind==='required' && (!beat.protectedSources.length ||
+        (Array.isArray(beat.channels) && beat.channels.some(c=>c!=='subtitle'&&!beat.protectedSources.some(p=>p?.channel===c)))))
       || beat.protectedSources.some(source => !isEditorialSha(source?.sha256)
         || !editorialSourceWindow(source.windowSec) || !beat.channels?.includes(source.channel))) {
       errors.push(`节拍 ${id} 缺少合法保护片源、哈希或源秒窗`);
     }
   }
   if (!requiredCount) errors.push('导演剪辑交接缺少本集要兑现的节拍');
-  return { adopted, adoptedShots, editorial, pictureWindows: directorPictureWindows(shots), errors };
+  return { adopted, adoptedShots, editorial, draft, pictureWindows: directorPictureWindows(shots), errors };
+}
+
+export function 剪辑取段草案(ctx, req) {
+  const r = readAdoptedEditorialHandoff(ctx,req.分集资产,req.集);
+  return { 状态:r.errors.length ? 'pending' : 'bound', editorialIdentity:r.adopted, requiredBeats:r.editorial?.beats,
+    ...r.draft, 取段口径:'源帧从 0 起，含入帧、不含出帧。候选不是次序，缺画面或实听证据不得代签。', 待核:r.errors };
 }
 
 function fsHashMatches(base, relative, expected) {

@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { SHA, 本地路径, 安全输出路径, 解析项目输入路径 } from './存储.mjs';
+import { 签发选段 } from './签发线索.mjs';
+import { SHA, 文件摘要, 本地路径, 安全输出路径, 解析项目输入路径 } from './存储.mjs';
 import { discoverToonflowWorkspace } from './同步检查.mjs';
 import { commitFileBatchAtomically, verifyCanvasSnapshot } from './分集派生与核验.mjs';
 import { extractCanonicalShotKey, naturalCompare, parseEpisodeNumber } from './连戏与批处理门禁.mjs';
@@ -280,6 +281,7 @@ export function 构建原片索引(ctx, r = {}) {
       key,
       file: base,
       rel,
+      sha256: 文件摘要(abs).sha256,
       durationSec: Number(probe.duration.toFixed(2)),
       resolution: `${probe.width}x${probe.height}`,
       fps: Number((probe.fps || 0).toFixed(2)),
@@ -327,16 +329,34 @@ export function 构建原片索引(ctx, r = {}) {
     };
   }
 
+  const notes = [], byHash = new Map();
+  if (ctx.db?.prepare) {
+    const episodes = new Set(items.map(it => parseEpisodeNumber(it.key)).filter(Boolean));
+    // 跨集沿用的片段可能只有早一集的文件名。
+    for (const r of ctx.db.prepare("SELECT 标题 FROM 资产 WHERE 类型='REPORT' AND 标题 LIKE '定稿封存 EP%'").all()) {
+      const n = parseEpisodeNumber(r.标题);
+      if (n) episodes.add(n);
+    }
+    for (const ep of episodes) for (const cut of 签发选段(ctx,ep,notes)) {
+      if (!byHash.has(cut.sha256)) byHash.set(cut.sha256,[]);
+      byHash.get(cut.sha256).push(cut);
+    }
+  }
+  for (const it of items) it.selectedCuts = byHash.get(it.sha256) ?? [];
+  const describe = it => it.selectedCuts.map(c => 'EP' + c.episode + '/' + c.id + ' [' + c.sourceFrames.join(',') + ') @' + c.fps +
+    (c.excludedSec.length ? ' 禁用秒 ' + JSON.stringify(c.excludedSec) : '') + (c.disputed ? ' 有冲突待复核' : '')).join('、') || '仅库存';
   const lines = [
     `# ${ctx.id} 可复用视频原片索引（ffprobe 自动扫描）`,
     '',
     `- **扫描目录**：\`${path.relative(ctx.dir, scanDir).replace(/\\/g, '/')}\``,
     `- **有效视频总数**：\`${items.length}\` 条｜**含多版本镜号**：\`${multiVersionKeys.length}\` 组｜**疑似低码假1080p**：\`${items.filter(x => x.likelyFake1080p).length}\` 条`,
     '',
-    '| 规范镜号 | 文件名 | 时长 | 分辨率/帧率 | 音轨 | 色彩 | 码率 | 备注 |',
+    '签发画面为原片帧 [入,出)，声音与跨集可用性另核。手工只记例外。',
+    ...notes.map(x => '- 待核 ' + x), '',
+    '| 规范镜号 | 文件名 | 时长 | 分辨率/帧率 | 音轨 | 色彩 | 码率 | 画面选段与例外 |',
     '| :--- | :--- | ---: | :--- | :--- | :--- | ---: | :--- |',
     ...(items.length
-      ? items.map(it => `| \`${it.key}\` | \`${it.file}\` | ${it.durationSec}s | ${it.resolution}@${it.fps}fps | ${it.hasAudio ? '有声' : '无声'} | ${it.colorSpace}/${it.colorTransfer} | ${it.bitRateKbps}k | ${it.likelyFake1080p ? '⚠疑似假1080p' : '可用'} |`)
+      ? items.map(it => `| \`${it.key}\` | \`${it.file}\` | ${it.durationSec}s | ${it.resolution}@${it.fps}fps | ${it.hasAudio ? '有声' : '无声'} | ${it.colorSpace}/${it.colorTransfer} | ${it.bitRateKbps}k | ${it.likelyFake1080p ? '⚠疑似假1080p ' : ''}${describe(it)} |`)
       : ['| *(未扫描到视频文件)* | — | — | — | — | — | — | — |']),
     '',
   ];
@@ -346,7 +366,7 @@ export function 构建原片索引(ctx, r = {}) {
   if (!r.演练) {
     commitFileBatchAtomically([
       { targetPath: outAbs, content: md },
-      { targetPath: jsonAbs, content: JSON.stringify({ projectId: ctx.id, generatedAt: new Date().toISOString(), items }, null, 2) + '\n' },
+      { targetPath: jsonAbs, content: JSON.stringify({ projectId: ctx.id, generatedAt: new Date().toISOString(), items, notes }, null, 2) + '\n' },
     ]);
     outRel = path.relative(ctx.dir, outAbs).replace(/\\/g, '/');
     jsonRel = path.relative(ctx.dir, jsonAbs).replace(/\\/g, '/');
@@ -359,6 +379,7 @@ export function 构建原片索引(ctx, r = {}) {
     扫描目录: path.relative(ctx.dir, scanDir).replace(/\\/g, '/'),
     扫描文件数: files.length,
     原片总数: items.length,
+    选段待核: notes,
     探测失败数: 0,
     探针不可用: false,
     探测失败明细: [],

@@ -12,9 +12,9 @@ import { imageHeader, mimeFromPath } from '../源码/同步检查.mjs';
 import { analyzeShotDirectingRisks, auditSequenceDirecting, reconcileScriptWithStoryboard } from '../源码/导演体检.mjs';
 import { REVIEW_PASSES } from '../源码/后期/剪辑交接.mjs';
 import { mediaReviewContract, parseMediaAuditReply } from '../源码/盲审打包与回填.mjs';
-import { handoffFields, handoffNotes } from '../源码/审片交接核验.mjs';
+import { handoffFields, handoffNotes, observation } from '../源码/审片交接核验.mjs';
 import { auditTimelineFilterAndSpeedHazards, collectFakeMontageWarnings, collectSubtitleWarnings } from '../源码/OpenFilm体检.mjs';
-import { auditDirectorSheet } from '../源码/导演表核验.mjs';
+import { auditDirectorSheet, draftDirectorSheet } from '../源码/导演表核验.mjs';
 import { auditVoiceTable } from '../源码/声线核验.mjs';
 import { auditProductionCost } from '../源码/制片成本核验.mjs';
 import { auditCharacterCard } from '../源码/角色卡核验.mjs';
@@ -49,15 +49,14 @@ function checkHappyWanRefTags({ channel, seg, refs }, errors) {
 }
 
 function screenplayContract() {
-  const line = mode => '**〈人物〉〔' + mode + '〕**　〈原话〉';
   const block = [
-    '# 〈集名〉',
-    '> 单集因果链：因为〈X〉→ 必须〈Y〉→ 否则失〈Z〉',
-    '## 场 1｜〈地点 · 时间〉', '> **戏眼**：承接上场〈前场结果〉；〈这一场的转折〉',
-    '〈开场动作〉', line('开口'), line('闭口 OS'), '[动作默演 2 秒] 〈动作〉',
-    '> **后期公播弹幕层**：', '> - 有声：〈网友〉「〈原话〉」', '> - 无声滚动：〈网友〉「〈原文〉」',
-    '## 集末状态', '- 〈道具与去向〉', '## 原著逐段对照',
-    '| 行号 | 原著要点 | 处理 | 补桥落点 | 理由 |', '| --- | --- | --- | --- | --- |', '| L1 | 〈情节〉 | 保留 | — | 〈理由〉 |',
+    '# 末班船',
+    '> 单集因果链：船要离岸 → 小汐得证明票是真的 → 否则弟弟会被留在岸上',
+    '## 场 1｜渡口 · 黄昏', '> **戏眼**：跳板已抬起，小汐用票上缺口与船工的票根对上。',
+    '跳板升起，弟弟被拦在岸上。', '**小汐〔开口〕**　等等！', '**小汐〔闭口 OS〕**　缺口还在。', '[动作默演 2 秒] 两截纸严丝合缝，船工放下跳板。',
+    '> **后期公播弹幕层**：', '> - 有声：看客「对上了！」', '> - 无声滚动：行人「快上船！」',
+    '## 集末状态', '- 船工收回两截船票，姐弟同船。', '## 原著逐段对照',
+    '| 行号 | 原著要点 | 处理 | 补桥落点 | 理由 |', '| --- | --- | --- | --- | --- |', '| L1 | 票根合缝 | 保留 | — | 解释船工为何放行 |',
   ];
   return { 分场格式: block.join('\n') };
 }
@@ -70,7 +69,7 @@ export function inspectDraft(r, imageDir = null) {
     case '编剧': {
       requireInput(hasText(r.script), '缺少 script 分场正文');
       const report = auditScreenplayQuality(r.script, {
-        targetSec:r.targetSec, syncPolicy:r.syncPolicy, finalDraft:r.finalDraft, adaptations:r.adaptations,
+        targetSec:r.targetSec, syncPolicy:r.syncPolicy, finalDraft:r.finalDraft, adaptations:r.adaptations, cast:r.cast,
       });
       errors.push(...report.错误);
       warnings.push(...report.警告);
@@ -151,6 +150,7 @@ export function inspectDraft(r, imageDir = null) {
         if (!parsed.scenes.length || parsed.danmakuIntrusionLines.length) break;
         const match = reconcileScriptWithStoryboard(r.script, r.items, r.syncPolicy, parsed);
         metrics.coveragePct = match.coveragePct;
+        metrics.coverageScope = '只计正场台词，默演、触发与动作另看 actionReview';
         metrics.actionReview = match.actionReview;
         warnings.push(...match.actionReview.warnings);
         metrics.missingLines = match.missingDialogues.map(d => d.lineNo);
@@ -240,6 +240,8 @@ export function inspectDraft(r, imageDir = null) {
         clipDurationSecMap: Object.fromEntries(r.clips.map(c => [c.clipId, c.videoDurationSec])),
       });
       if (parsed.skipped) errors.push('缺少有效回执，转人工复核');
+      if (r.materialSha256 !== undefined) requireInput(/^[a-f0-9]{64}$/u.test(r.materialSha256) && parsed.materialSha256===r.materialSha256, '回执未绑定本批材料 material_sha256');
+      if (!r.materialSha256 || !observation(parsed.firstLook)) warnings.push('只核格式，缺材料摘要或独立首看，不可作剪辑候选');
       for (const item of parsed.items) {
         for (const note of handoffNotes(item).warnings) warnings.push(item.clip_id + ' ' + note);
       }
@@ -283,8 +285,8 @@ export function inspectDraft(r, imageDir = null) {
 }
 
 const samples = {
-  导演表: () => ({markdown:'| 段号 | 观众看谁 | 必须看见什么变化 | 交给下一镜什么 | 机位·声源·参考取舍 |\n| --- | --- | --- | --- | --- |\n| S01 | 小汐 | 她伸掌护住票心 | 右手停在票角 | 固定近景，画内开口 |'}),
-  声线表: () => ({markdown:'| 角色 / 声域 | 冻结基底音色锚定词 | 默认出声策略 | 锁定母版 / voice_id | 推荐 cfg / temp |\n|---|---|---|---|---|\n| 小汐 | 清脆克制青年女声 | 视频原生直出 | 小汐.wav | 1.35 / 0.72 |',
+  导演表: () => ({markdown:draftDirectorSheet([{seg:'S01',directing:{subjectId:'小汐',change:'她伸掌护住票心',handoff:'右手停在票角'}}]).markdown}),
+  声线表: () => ({markdown:'| 角色 / 声域 | 基底音色（需要时写辨认特征） | 默认出声策略 | 锁定母版 / voice_id | 推荐 cfg / temp |\n|---|---|---|---|---|\n| 小汐 | 清脆克制青年女声 | 视频原生直出 | 小汐.wav | 1.35 / 0.72 |',
     samples:[{file:'小汐.wav',durationSec:4,source:'frozen',integratedLufs:-16,group:false}]}),
   制片成本: () => ({markdown:'| 批次 / 集数 | 通道与计费口径 | 开工前余额 | 在途 + 本批预计上界 | 完工后实测余额 | 实耗积分 | 成片有效秒数 | 每有效秒成本 / 重抽率 |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| EP01 | HappyWan 按秒 | 1000 | 50 + 120 | 900 | 100 | 20 | 5 pts/s · 重抽 10% |'}),
   角色卡: () => ({markdown:'---\nasset_id: PJ901-CHAR-001\nname: 小汐\naliases: []\nfirst_chapter: 1\n---\n| 字段 | 内容 |\n| --- | --- |\n| 身份定位 | 第1章 L1，渡口乘客 |\n| 可检查底线 | 场1，护住票心 |'}),
@@ -351,9 +353,9 @@ const samples = {
 const validClipName = id => hasText(id) && id === id.trim() && !/[\\/:<>"|?*\x00-\x1f]/u.test(id) && !/^\.+$/u.test(id);
 
 function draftReview(r) {
-  const allowed = r.manifest ? ['manifest', 'batch'] : ['sha256', 'clips', 'baseVersion'];
+  const allowed = r.manifest ? ['manifest', 'batch'] : ['sha256', 'clips', 'baseVersion', 'materialSha256'];
   requireInput(Object.keys(r).every(k => ['id', '专项', ...allowed].includes(k)), '起草只接收空白批次，不覆盖回执或已有判断');
-  let { clips, sha256, baseVersion } = r;
+  let { clips, sha256, baseVersion, materialSha256 } = r;
   if (r.manifest) {
     const m = r.manifest;
     const keys = mediaReviewContract().requiredChecks;
@@ -381,6 +383,8 @@ function draftReview(r) {
     }
     const entry = m.batches.find(b => b.batch === selected);
     requireInput(entry, '需指定清单中唯一批号 batch');
+    if (m.scopeVersion>=2) requireInput(/^[a-f0-9]{64}$/u.test(entry.materialSha256), '清单缺本批材料摘要');
+    materialSha256=entry.materialSha256;
     sha256 = m.baseSha256;
     baseVersion = m.baseVersion;
     clips = entry.clips.map(clipId => ({ clipId, videoDurationSec: m.clipDurationSecMap?.[clipId] }));
@@ -396,7 +400,8 @@ function draftReview(r) {
     seen.add(c.clipId.toLowerCase());
     return { clip_id: c.clipId, tier: null, checks: pendingChecks() };
   });
-  return { verdict: 'PROVISIONAL', base_sha256: sha256, ...(baseVersion ? { base_version: baseVersion.trim() } : {}), items };
+  if (materialSha256!==undefined) requireInput(/^[a-f0-9]{64}$/u.test(materialSha256), '材料摘要无效');
+  return { verdict: 'PROVISIONAL', base_sha256: sha256, ...(materialSha256?{material_sha256:materialSha256,first_look:''}:{}), ...(baseVersion ? { base_version: baseVersion.trim() } : {}), items };
 }
 
 function pendingChecks() {
@@ -404,12 +409,13 @@ function pendingChecks() {
 }
 
 function draftHandoff(r) {
+  if (r.专项 === '导演表') return { 状态:'draft', ...draftDirectorSheet(r.items) };
   if (r.专项 === '审片') return {
     状态: 'draft', 草稿: draftReview(r),
     可选交接: { review_handoff: handoffFields },
     待终审: Object.entries(REVIEW_PASSES).map(([key, 核对]) => ({key, 核对, 结论:null})),
   };
-  requireInput(r.专项 === '编剧' && hasText(r.script), '起草需编剧 script 或审片清单');
+  requireInput(r.专项 === '编剧' && hasText(r.script), '起草需编剧 script、导演表 items 或审片清单');
   return { 状态: 'draft', ...draftScreenplayHandoff(r.script, r.syncPolicy) };
 }
 
@@ -431,17 +437,17 @@ async function run() {
     const usage = { 输入: '标准输入，每行一个 JSON 对象',
       适用边界: '仅用于未落盘内存草稿与8类设定卡片快速预检；已落盘正式稿直跑 质检 剧本/分镜/OpenFilm工程，已入库分集直跑 sync --check，勿重复双跑',
       '--格式': Object.keys(samples),
-      '--起草': { 编剧: ['script'], 审片: [['sha256', 'clips[{clipId,videoDurationSec}]', 'baseVersion?'], ['manifest', 'batch?']] },
+      '--起草': { 编剧: ['script'], 导演表:['items[{seg,directing?}]'], 审片: [['sha256', 'clips[{clipId,videoDurationSec}]', 'baseVersion?', 'materialSha256?'], ['manifest', 'batch?']] },
       字段: { 导演表: ['markdown','script?','complex?','items[{seg,ep?}]?（同集整单）'], 声线表: ['markdown','samples[{file,durationSec,source?,integratedLufs?,group?}]?'], 制片成本: ['markdown'],
-      角色卡: ['markdown'], 世界观: ['markdown'], 道具台账: ['markdown','items[{seg,props,refs?}]?'],
+      角色卡: ['markdown'], 世界观: ['markdown','requiredChapters?:本集依赖规则的起始章号数组'], 道具台账: ['markdown','items[{seg,props,refs?}]?'],
       逐章索引: ['markdown','chapters[{chapter,startLine,lines}]?','currentChapter?','totalChapters?'], 原片索引: ['markdown','clips[{clipId,videoDurationSec,durationSec?}]?'],
-      编剧: ['script', 'targetSec', 'syncPolicy.requireSourceMap?', 'finalDraft?:boolean', 'adaptations?[{行号,分级,单段快剪秒?,改幅百分比?,方案?,确认记录?,复核依据?}]'],
+      编剧: ['script', 'targetSec', 'syncPolicy.requireSourceMap?', 'finalDraft?:boolean', 'cast?{cards:[[主名,别名…]],required?,incidental?}', 'adaptations?[{行号,分级,方案?,确认记录?,复核依据?}]'],
       美术: ['images[{name,base64,mime?,role?,asset_id?}]', 'prompt?', 'ownerTag?',
-        '有 prompt 与 CHAR/GRP ownerTag 时按人物静态生图查同剧锚点，顶层 role 可标立项首图、双参考换装',
+        '人物制作按对象、用途与明确的定妆指令查本剧锚点。MEDIA 产物可用 subjectType=CHAR/GRP，role 可标立项首图、双参考换装',
         '图 role 可标常驻空景、清晰四视图、服装正背图或画风锚点纯图', '--图片目录 <本地目录> 时可省略 base64，指定画风基准目录时省略 images 核全目录'],
       关键帧: ['items[{id,label?,prompt,refs[{file,label?,tag?}],pending?}] | markdown | canvas', 'catalog?{characters,props}', 'onlyPending?:boolean'],
       导演: ['items[{seg,prompt,duration,ep?,editSec?,refs?,hud?,directing?}]', 'script?'], 剪辑: ['timeline', 'videoTimeline?', 'transitionShotIds?'],
-      审片: ['reply', 'sha256', 'clips[{clipId,videoDurationSec}]', 'inspectedCapabilities?', 'baseVersion?'] },
+      审片: ['reply', 'sha256', 'clips[{clipId,videoDurationSec}]', 'inspectedCapabilities?', 'baseVersion?', 'materialSha256?'] },
       示例: { id: 'EP01', 专项: '编剧', script: '## 场 1\n她接过船票。', targetSec: 5 } };
     console.log(JSON.stringify(usage, null, 2));
     if (args.length !== 1 || !['--help', '--帮助'].includes(args[0])) process.exitCode = 1;

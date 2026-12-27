@@ -67,8 +67,14 @@ function durationBand(value, fallback) {
 const singleBand = durationBand(fastCut.单镜默认生成区间秒, '4–8s');
 const packBand = durationBand(fastCut.精选长段打包区间秒, '12–22s');
 
+function sceneLocationTag(heading) {
+  const parts = String(heading || '').split(/[｜|]/u);
+  return parts.length > 1 ? parts.slice(1).join('｜').replace(/\s+/g, ' ').trim() : '';
+}
+
 // 同一场可以兼有对话与打斗。剧本里的信号只用来提醒选拍法，不代替镜头的实际申报。
-function suggestStaging(sc, signalText, onCamSpeakers, hasRigidImpact) {
+function suggestStaging(sc, signalText, onCamSpeakers, hasRigidImpact, opts = {}) {
+  const { hasVfx = false, isBTrack = false, hasSceneTransition = false } = opts;
   const advice = [];
   if (onCamSpeakers.length >= 2) {
     advice.push('先看这句话想让对方做什么。关系清楚可守双人中景，答案藏在听者脸上时再移焦或切近，给沉默留时间。');
@@ -81,9 +87,19 @@ function suggestStaging(sc, signalText, onCamSpeakers, hasRigidImpact) {
   if (hasRigidImpact || FIGHT_CUE_RE.test(signalText)) {
     advice.push('晚进早出，4–6s 只留 1–2 个主动作节拍。生死主峰留在现场，禁插场外解说或无关切镜，长界面等脱险再接。');
     advice.push('按一回合交代距离与支点，拍清谁受阻、怎样变招或借力。接触时看清受力方向，前一招的余势如何带出下一招？');
+    advice.push('防过家家：禁长连招硬赌贴身互殴，拍三拍快切并写实环境反馈（裂皮、犁泥、雪落、震退）出重量。');
   }
   if (hasRigidImpact) {
-    advice.push('核对接触前后的形变与位置。需精确锁定两端时评估单拆，明确申报刚体接触仍须 3–5s 首尾帧双锁。');
+    advice.push('核对接触前后的形变与位置。需精确锁定两端时评估单拆，明确申报刚体接触建议 3–5s，双锁须首尾实图。');
+  }
+  if (hasVfx) {
+    advice.push('特效两给一不挡：加前景遮挡、打亮人物与地面环境回光，严禁光效烟雾遮死接触点（细查 07 核查卡）。');
+  }
+  if (isBTrack) {
+    advice.push('电影感光影与纵深：守唯一物理主光源并敢压暗背景做冷暖对比，叠一层虚焦前景与空气介质，稳机为主、转折刹那再动（细查 01 光影分册）。');
+  }
+  if (hasSceneTransition) {
+    advice.push('跨场转场：优先用 J/L-Cut 声桥、动作/形状/光色 Match Cut、前景遮挡擦镜或反差硬切 Smash Cut，禁跨场硬变形（细查 04 转场分册）。');
   }
   if (!advice.length) advice.push('先让观众看清人物或环境的变化，静默能传意就停留。需要看清新的线索或位置时再动镜。');
   return advice;
@@ -96,7 +112,7 @@ export function parseScriptForDirector(scriptText, syncPolicy = {}) {
   const base = parseScreenplayMarkdown(scriptText, { syncPolicy });
   const speakerStats = new Map();
 
-  const analyzedScenes = base.scenes.map(sc => {
+  const analyzedScenes = base.scenes.map((sc, idx) => {
     const signalText = extractSceneActionSignalText(sc);
     // 只排除屏内转播和屏上文字，保留同一场、屏前或后续分句的真实动作。
     const actionText = signalText.replace(
@@ -118,7 +134,16 @@ export function parseScriptForDirector(scriptText, syncPolicy = {}) {
     const hasUi = UI_SIGNBOARD_RE.test(signalText) || (!hasPhysicalPlaque && /字样|大字/u.test(signalText));
     const hasFineHand = FINE_HAND_PROP_RE.test(signalText);
     const hasRigidImpact = RIGID_WEAPON_IMPACT_RE.test(actionText);
-    const stagingAdvice = suggestStaging(sc, actionText, onCamSpeakers, hasRigidImpact);
+    const isBTrack = B_TRACK_CUE_RE.test(actionText);
+    const hasVfx = VFX_CUE_RE.test(actionText);
+    const prevTag = idx > 0 ? sceneLocationTag(base.scenes[idx - 1]?.heading) : '';
+    const curTag = sceneLocationTag(sc.heading);
+    const hasSceneTransition = Boolean(prevTag && curTag && prevTag !== curTag);
+    const stagingAdvice = suggestStaging(sc, actionText, onCamSpeakers, hasRigidImpact, {
+      hasVfx,
+      isBTrack,
+      hasSceneTransition,
+    });
 
     if (/[×↔→]/u.test(sc.heading) && hasScreen && onCamSpeakers.length <= 2) {
       longShotFit.push(`实景大屏可向屏直推，同向硬切接下场（${packBand}，单子拍≥3–5s禁morph）`);
@@ -165,7 +190,7 @@ export function parseScriptForDirector(scriptText, syncPolicy = {}) {
     if (sc.dialogues.some(d => d.category === '画外公告')) directIo.push('世界广播/宏大公告直出');
     if (CROWD_CHEER_RE.test(bodyOnly)) directIo.push('群众中文欢呼/群戏现场人声直出（需中文台词时写明前景短句）');
 
-    const suggestedTrack = B_TRACK_CUE_RE.test(actionText) ? 'B 轨（高光反差）' : 'A 轨（快爽稳态）';
+    const suggestedTrack = isBTrack ? 'B 轨（高光反差）' : 'A 轨（快爽稳态）';
     const recommendedCards = [];
     if (sc.index === 1) recommendedCards.push('卡51');
     if (CONTINUITY_HANDOFF_RE.test(signalText)) recommendedCards.push('卡61');
@@ -392,8 +417,8 @@ export function scanProjectDirectorAssets(projectDir, speakers = [], explicitWor
             .split(/[（(。；;、，,]/u)[0]
             .replace(/\*{1,2}|`/gu, '')
             .replace(/^(?:海外)?架空(?:海外)?阵营\s*/u, '')
-            .replace(/^\d{3,4}\s*年(?:蓝星)?\s*/u, '')
-            .replace(/^\d+\+?\s*岁.*?(?=(?:资深|首席|官方|国家|龙国|海东区|星旗|北熊))/u, '')
+            .replace(/^\d{3,4}\s*年\s*/u, '')
+            .replace(/^\d+\+?\s*岁\s*/u, '')
             .trim();
           if (cleanedRole.length > 16) cleanedRole = cleanedRole.slice(0, 16).trim();
           badgeRole = cleanedRole || null;
@@ -670,31 +695,15 @@ export function 生成导演备镜包(ctx, r = {}) {
 
   lines.push(
     '',
-    '## 六、导演案头待填骨架（动笔写提示词正文前必先锁死，对齐唯一正式《导演分镜与调度表》）',
+    '## 六、导演案头待填骨架',
     '',
-    '### 6.0 分镜焦点与取舍表（按场给起始行，展开为实际镜号，标明视角、景别、功能和因果接点）',
-    '| 段号 | 场次·轨别 | 视角 | 景别 | 功能 | 观众看谁 | 必须看见什么变化 | 交给下一镜（接点规则） | 因果接点（为何发生） | 机位·声源·参考取舍 | 分端与时长 |',
-    '| :-: | :-: | :--- | :---: | :---: | :--- | :--- | :--- | :--- | :--- | :--- |',
-    ...parsed.scenes.map(sc => {
-      const planLabel = sc.hardSplitPoints.length
-        ? `必拆[${sc.hardSplitPoints.join('、')}]`
-        : sc.longShotFit.join('、');
-      return `| \`S${String(sc.index).padStart(2, '0')}\` | 场 ${sc.index} · ${sc.suggestedTrack.startsWith('B') ? 'B' : 'A'} | 待填 | 待填 | 待填 | 待填 | 待填 | 待填 | 待填（承接上镜哪一结果） | 待核实图（露脸同挂脸特+打码全身，道具母版必实查） | ${planLabel} · 整场估时 \`${sc.estRangeSec[0]}–${sc.estRangeSec[1]}s\` |`;
-    }),
+    '| 镜号 | 观众看谁 | 必须看见什么变化 | 交给下一镜 |',
+    '| --- | --- | --- | --- |',
+    '| <沿用净稿镜号> | <焦点> | <动作及后果> | <接点> |',
     '',
-    '### 6.1 单集视觉弧线与色彩脚本（复杂调度或主峰场补 6.1、6.2，参考 4–6 段，确立唯一主峰）',
-    '| 场次 / 色段 | 视觉强度 | 主色 → 辅色 | 有动机物理光源 | 光比档位 | 空气介质与主导运镜基调 | 换段触发动作 |',
-    '| :--- | :---: | :--- | :--- | :---: | :--- | :--- |',
-    ...parsed.scenes.map(sc => `| 场 ${sc.index} | 待定 | | | | | |`),
-    '',
-    '### 6.2 分场空间平面与 180° 轴线契约',
-    '| 场次 | 场景与时段 | 固定地标（画左 / 中景 / 画右） | 主光来向 | 180° 观察侧与站位型（I/L/A/O） | 持久状态/伤损/核心道具（只累积不复原） | 允许跨轴重建方式 |',
-    '| :-: | :--- | :--- | :---: | :--- | :--- | :--- |',
-    ...parsed.scenes.map(sc => `| 场 ${sc.index} | | | | | | |`),
-    '',
-    '### 6.3 镜间连戏与送前合检',
-    '- **景别与运镜**　建立、推进、反应、细节按戏选。视线清楚可同景别正反打，交代新方位或发现细节再动镜。方向或距离难辨时，用同框走位或全景回位。',
-    '- **连戏契约**　同场相邻镜禁复用同一实际首帧。连续动作用 `CHAIN_TAIL_FRAME` 抽前镜实尾，换角度用 `ANGLE_CUT_REFRAME` 交代新视点。改图、改尾姿或增删段落后，重核两侧动作、视线、支撑与实绑图。',
+    '场号与镜号分开。前表是整场估时，只用于选镜，不自动把一场当成一镜。分端、生成时长、拟剪、实绑图音沿用采用清单。',
+    '复杂段只展开有争议的地标、视线、持物、知情或落音。接实尾等父镜回片，改图或改尾姿只复看相邻接点。',
+    '高危段选 1–3 处，用已有声画或临读粗排一轮。无需另制图、精配或全片预演。无争议可跳过。',
     '- 草稿按需跑 `质检 分镜工程`。采用并派生后只跑在线 `studio sync --check` 联检。主创授权且在线检查通过后方可付费，冻结状态不变。',
   );
 

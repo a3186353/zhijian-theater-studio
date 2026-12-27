@@ -5,7 +5,8 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { imageHeader } from './图片头.mjs';
-import { markdownTables } from './卡片表格.mjs';
+import { directorReferenceRows } from './卡片表格.mjs';
+import { 文件摘要 } from './存储.mjs';
 import { resolveMediaBinaries } from './后期/环境与锁.mjs';
 import { frameRole, inspectOiiModePlan } from './视频内容路由.mjs';
 
@@ -29,15 +30,13 @@ const shotKey = value => String(value ?? '').trim().toUpperCase().replace(/^EP?\
 const episode = seg => Number(/^EP?(\d+)[-_]/iu.exec(String(seg).trim())?.[1]) || null;
 function directorRefs(base, source) {
   const refs = new Map();
-  for (const { headers, rows } of markdownTables(fs.readFileSync(localFile(base, source), 'utf8'))) {
-    const id = headers.findIndex(h => /^(段号|镜号|镜头编号)$/u.test(h));
-    const col = headers.findIndex(h => h.includes('参考取舍'));
-    if (id < 0 || col < 0) continue;
-    for (const { cells } of rows) {
-      const key = shotKey(cells[id]?.replaceAll('**', ''));
-      if (refs.has(key)) throw Error('导演表镜号重复 ' + key);
-      refs.set(key, cells[col]);
-    }
+  const seen = new Set();
+  for (const {seg, detail, value} of directorReferenceRows(fs.readFileSync(localFile(base, source), 'utf8'))) {
+    const key = shotKey(seg);
+    const slot = (detail ? 'detail/' : 'main/') + key;
+    if (seen.has(slot)) throw Error('导演表镜号重复 ' + key);
+    seen.add(slot);
+    refs.set(key,[refs.get(key),value].filter(Boolean).join('；'));
   }
   return refs;
 }
@@ -56,8 +55,10 @@ function frameHashes(file, tail) {
 export function inspectTailFrame(shot, { director = '', upstream, resolve, errors, pending = errors }) {
   const first = shot.refs?.[0];
   // 实尾作全能图一仍须比对原片，不能因未锁帧而跳过串行检查。
-  const omniTail = shot.mode === 'omni2Video' && /实尾/u.test(first?.role || '');
-  const ref = frameRole(first?.role) === '首帧' || omniTail ? first : null;
+  const declared=r=>r?.from!=null || r?.sourceVideo!=null || r?.sourceFrame!=null || r?.sourceVideoSha256!=null;
+  if (shot.refs?.slice(1).some(declared)) return errors.push('[实尾接镜] '+shot.seg+' 来源凭据须在首图，禁止错槽绕过比对');
+  const omniTail = shot.mode === 'omni2Video' && (/实尾/u.test(first?.role || '') || declared(first));
+  const ref = frameRole(first?.role) === '首帧' || omniTail || declared(first) ? first : null;
   if (omniTail && !first.from) return pending.push('[实尾接镜] ' + shot.seg + ' 全能图一须注明上镜 from');
   const decision = [director, shot.参考取舍].join('；');
   const cue = decision.replace(/[*\x60\s]/gu, '')
@@ -66,7 +67,7 @@ export function inspectTailFrame(shot, { director = '', upstream, resolve, error
   const named = cue.match(/(?:首(?:帧|幅)?(?:取自?|接|用|[:：])|接)((?:EP?\d+[-_])?S\d+[A-Z0-9]*)的?实尾/iu)?.[1]
     || cue.match(/((?:EP?\d+[-_])?S\d+[A-Z0-9]*)的?实尾(?:作|用|当|设)(?:为|作)?首(?:帧|幅)/iu)?.[1];
   const from = shotKey(ref?.from || named);
-  if (!from && !ref?.sourceVideo && !/CHAIN_TAIL_FRAME|(?:取自?|接|用)(?:上|前)一?(?:镜|段)(?:的)?实尾/iu.test(cue)) {
+  if (!from && !declared(ref) && !/CHAIN_TAIL_FRAME|(?:取自?|接|用)(?:上|前)一?(?:镜|段)(?:的)?实尾/iu.test(cue)) {
     // 旧稿可能丢失 from。首图指向另一镜尾幅时，先对导演取舍，避免把预制尾图当成并发许可。
     if (ref && !/切角|换景别|独立(?:起幅|起拍|试拍)|另起|不接(?:上|前)|ANGLE_CUT_REFRAME/iu.test(decision)) {
       const name = path.basename(String(ref.file || ref.rel || ref.path || ''));
@@ -92,11 +93,28 @@ export function inspectTailFrame(shot, { director = '', upstream, resolve, error
   if (!frame || !video) return pending.push(where + '等待 ' + from + ' 回片并抽帧，需实图和原片 sourceVideo');
   try {
     const source = resolve(video);
+    if (prior?.file && ref.sourceVideo && source !== resolve(ref.sourceVideo)) {
+      return errors.push(where + '声明的 sourceVideo 与登记上游原片不一致');
+    }
     if (!/\.(?:mp4|mov|m4v|webm|mkv|avi)$/iu.test(source)) throw Error('需视频原片');
     const tail = frameHashes(source, true);
-    if (tail.length < 2 || !tail.includes(frameHashes(resolve(frame), false)[0])) {
-      errors.push(where + '首帧未对上 ' + from + ' 实尾，预制图不可替代，修脸等改图请按新用途复审');
+    const image=resolve(frame), wanted=frameHashes(image,false)[0];
+    if (tail.length < 2 || !tail.includes(wanted)) {
+      return errors.push(where + '首帧未对上 ' + from + ' 实尾，预制图不可替代，修脸等改图请按新用途复审');
     }
+    const {ffprobe,env}=resolveMediaBinaries();
+    const total=Number(execFileSync(ffprobe,['-v','error','-protocol_whitelist','file','-select_streams','v:0',
+      '-count_frames','-show_entries','stream=nb_read_frames','-of','csv=p=0',source],{
+      env,encoding:'utf8',windowsHide:true,timeout:15000,stdio:['ignore','pipe','pipe']}).trim());
+    if (!Number.isSafeInteger(total) || total<tail.length || tail.length===24) throw Error('无法定位实际帧号');
+    const possible=tail.flatMap((hash,i)=>hash===wanted?[total-tail.length+i]:[]);
+    const sourceSha256=文件摘要(source).sha256;
+    if ((ref.sourceFrame!=null && !possible.includes(ref.sourceFrame)) ||
+        (ref.sourceVideoSha256!=null && ref.sourceVideoSha256!==sourceSha256)) {
+      return errors.push(where+'上游取帧位置或原片摘要变化，请复核动作接点');
+    }
+    return {from:ref.from,sourceSha256,imageSha256:文件摘要(image).sha256,
+      frame:ref.sourceFrame??(possible.length===1?possible[0]:null),possible,scope:'像素出处。另核前后动作与落音'};
   } catch (err) {
     errors.push(where + '无法核验 ' + from + ' 原片与实尾（' + (err.code ?? err.message) + '）');
   }
@@ -205,8 +223,9 @@ export function checkOiiVideoModes(source) {
     const result = inspectShot(shot, base, plan);
     const director = board?.get(shotKey(seg));
     if (board && !director) result.errors.push('导演表未找到本镜参考取舍');
-    inspectTailFrame(shot, { director, upstream: matches => ({ blocked: plan.shots.some(s => matches(s?.seg, s?.epNum)) }),
+    const tail=inspectTailFrame(shot, { director, upstream: matches => ({ blocked: plan.shots.some(s => matches(s?.seg, s?.epNum)) }),
       resolve: name => localFile(base, name), errors: result.errors, pending: result.pending });
+    if (tail?.sourceSha256) result.tailEvidence=tail;
     return result;
   });
   const errors = shots.flatMap(s => s.errors.map(error => s.seg + ' ' + error));

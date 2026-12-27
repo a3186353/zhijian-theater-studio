@@ -963,6 +963,7 @@ export function applyOpenFilmRuntimeEdits({ projDir, plan, bins, tier = 'preview
           }
           map.get(clip.id).shot = {
             ...oldShot, ...(!timingMatches ? props : null),
+            ...(span.src!==oldShot.assetRel?{sourceReplaced:true,rawVideoAbs:null}:{}),
             muted: muted || span.muted, volume: span.volume, nativeReverse: span.reverse,
             ...(own.fade && !isGeneratedFade ? { nativeFade: own.fade.map(value => value * fadeScale) } : {}), ...(gain ? { nativeVolume: gain } : {}),
           };
@@ -978,6 +979,7 @@ export function applyOpenFilmRuntimeEdits({ projDir, plan, bins, tier = 'preview
       if (own.fade?.some(n => n > 0)) errors.push(id + ' 的叠层视频透明淡变尚未验证');
       collectedCutaways.push({
         ...cached, ...(cached && timingMatches ? null : props), id,
+        ...(cached && span.src!==cached.assetRel ? {sourceReplaced:true,rawVideoAbs:null} : {}),
         muted: muted || span.muted, nativeReverse: span.reverse,
       });
       if (!muted && !span.muted && (media ?? probeMedia(bins.ffprobe, resolved.abs, bins.env)).hasAudio) {
@@ -1026,11 +1028,50 @@ export function applyOpenFilmRuntimeEdits({ projDir, plan, bins, tier = 'preview
 
 export const WORKBENCH_HANDOFF_REL = '.pipeline-cache/workbench_handoff.json';
 
+// 只在编译器固定的同源主画面转码间折叠地址。换源、手改文件、字幕、音量和叠层仍分别比较。
+export function workbenchCut(projDir, { plan, mediaDigest, html } = {}) {
+  plan ??= JSON.parse(fs.readFileSync(本地路径(projDir, '.pipeline-cache/compiled_plan.json'), 'utf8'));
+  html ??= fs.readFileSync(本地路径(projDir, 'film.html'), 'utf8');
+  const doc = parseOpenFilmDocument(html);
+  const deps = collectOpenFilmDependencies(projDir, html, { conservative: true });
+  if (deps.missing.size) throw Error('工作台依赖缺失 ' + [...deps.missing].join('、'));
+  const hashes = new Map([...deps.files].map(rel => [rel, stamp(本地路径(projDir, rel))]));
+  const normalized = new Set(), keep = new Set();
+  const parts = { 画面: [], 声音: [], 叠层: [doc.styles.map(doc.raw)] };
+  const sorted = attrs => Object.fromEntries(Object.entries(attrs).sort(([a], [b]) => a.localeCompare(b)));
+  const primary = new Map((plan.solvedShots ?? []).map(s => [s.id, s]));
+  doc.tracks.forEach((track, i) => {
+    for (const clip of track.clips) {
+      const attrs = { ...clip.attrs };
+      const rel = openFilmClipSpan(clip).src;
+      const base = plan.nativeClipBaseline?.[clip.id];
+      const shot = primary.get(clip.id);
+      if (clip.tag === 'video' && shot?.rawVideoAbs && base?.resourceSha256 &&
+          base.resourceSha256 === hashes.get(rel) && base.attrs.src === attrs.src && shot.assetRel === rel) {
+        attrs.src = '@主画面/' + clip.id;
+        normalized.add(rel);
+      } else keep.add(rel);
+      const group = clip.tag === 'audio' ? '声音' : clip.tag === 'video' ? '画面' : '叠层';
+      parts[group].push([i, sorted(track.attrs), clip.tag, sorted(attrs)]);
+    }
+  });
+  const digest = x => SHA(JSON.stringify(x));
+  const subtitles = [plan.assRel, plan.vttRel].map(rel => rel && stamp(本地路径(projDir, rel)));
+  if (subtitles.some(x => !x)) throw Error('工作台字幕文件不齐，请重新送审台');
+  return {
+    素材: mediaDigest ?? plan.mediaDigest, 画面: digest(parts.画面), 声音: digest(parts.声音),
+    叠层: digest(parts.叠层), 字幕: digest(subtitles),
+    引用: openFilmDependencyHash([...hashes.keys()].filter(rel => keep.has(rel) || !normalized.has(rel)), rel => hashes.get(rel)),
+  };
+}
+
 export function writeWorkbenchHandoff(projDir, { timelineSha256, filmSha256, compileTier = 'preview', studioOpened = false } = {}) {
   const handoffPath = path.join(projDir, WORKBENCH_HANDOFF_REL);
   fs.mkdirSync(path.dirname(handoffPath), { recursive: true });
   const payload = {
-    schemaVersion: 1,
+    schemaVersion: 2,
+    submittedCut: workbenchCut(projDir),
+    approvedCut: null,
     submittedAt: new Date().toISOString(),
     timelineSha256,
     filmSha256: filmSha256 || null,

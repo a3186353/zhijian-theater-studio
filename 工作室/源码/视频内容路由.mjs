@@ -7,11 +7,11 @@ const PROFILES = new Map([
   ['精确分镜', { platform: 'oiioii', reason: '优先按指定构图与关键帧对齐' }],
   ['2D动画', { platform: 'oiioii', reason: '优先保住二维动画画风与构图' }],
   ['特效奇观', { platform: 'oiioii', reason: '优先表现风格化特效与运镜' }],
-  ['视频局改', { platform: 'oiioii', reason: '优先使用视频参考保持原构图并续写或局改' }],
+  ['视频局改', { platform: 'edit_pending', reason: '先在 OpenFilm 保画保声。视频参考和续写均不证明平台实选了局部编辑' }],
   ['长段连戏', { platform: 'oiioii', reason: '优先保住同场连拍与跨拍状态' }],
   ['克制微表演', { platform: 'toonflow', reason: '优先保住贴脸文戏里克制的表情与反应' }],
   ['复杂空间调度', { platform: 'toonflow', reason: '优先保住多条动线、前后站位或跨地标空间关系' }],
-  ['刚体接触', { platform: 'oiioii', reason: '精确控制接触终态，明报刚体接触须 3–5s 首尾帧双锁' }],
+  ['刚体接触', { platform: 'oiioii', reason: '精确控制接触终态，双锁须首尾实图，3–5s 只作试排参考' }],
 ]);
 
 const CONTENT_CUES = [
@@ -42,7 +42,7 @@ export function selectHappyWanContentRoute({ title, prompt, refs = [], contentPr
   ));
   const profile = PROFILES.has(explicit) ? explicit : cue;
   const route = hasVideoRef && profile !== '视频局改'
-    ? { platform: 'oiioii', reason: '已绑定视频参考，使用支持视频输入的 HappyWan 通道' }
+    ? { platform: 'oiioii', reason: '已绑视频只作参考，走支持视频输入的通道。复杂调度另核路径，不能据此当作局改' }
     : (PROFILES.get(profile) || { platform: 'oiioii', reason: '常规镜头沿用 HappyWan' });
   // 描述中的接触词可以帮助推荐模型，不能代替导演选择锁定终态。
   const requestedPair = !explicit && shotDescription.some(part => /首尾帧双锁|\bFLF2V\b/iu.test(part));
@@ -64,7 +64,7 @@ export function inspectDeclaredContact({ seg, contentProfile, duration, refs }) 
   if (!Number.isFinite(duration)) {
     warnings.push('[刚体接触时长待核] ' + seg + ' 未提供可核实的秒数');
   } else if (duration < CONTACT_MIN_SEC || duration > CONTACT_MAX_SEC) {
-    errors.push('[刚体接触时长P0] ' + seg + ' 接触镜为 ' + duration + 's，须在 ' + CONTACT_MIN_SEC + '–' + CONTACT_MAX_SEC + 's 内');
+    warnings.push('[刚体接触时长提醒] ' + seg + ' 接触镜为 ' + duration + 's，先看动作能否读清，试排参考 ' + CONTACT_MIN_SEC + '–' + CONTACT_MAX_SEC + 's');
   }
   if (!Array.isArray(refs)) {
     warnings.push('[刚体首尾帧待核] ' + seg + ' 缺少参考槽清单');
@@ -109,6 +109,11 @@ export function inspectOiiModePlan(shot) {
     : mode === 'endframe2Video' || roles.includes('尾帧') ? 'endframe2Video'
       : mode === 'firstframe2Video' || roles.includes('首帧') ? 'firstframe2Video' : null;
   const errors = [];
+  if (String(shot.contentProfile ?? shot.拍摄重点 ?? '').trim() === '视频局改') {
+    const sources = refs.filter(r => r.mediaType === 'video' && (r.rel || r.file) && /^[\da-f]{64}$/iu.test(r.sha256));
+    if (sources.length !== 1) errors.push('视频局改缺唯一实绑源片和摘要');
+    errors.push('先在 OpenFilm 保画保声。常规生成接口不能核实平台局改模式，转独立核对坏窗、实选编辑与付费授权');
+  }
   if (refs.some(layoutLockConflict)) errors.push(layoutConflictMessage);
   if (contact) errors.push(...inspectDeclaredContact(shot).errors);
   if (required === 'endframe2Video' || mode === 'endframe2Video') {

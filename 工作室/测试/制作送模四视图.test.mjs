@@ -289,6 +289,7 @@ test('单视角全身打码 makeVideoSafeSingleView (--single)：仅模糊头部
   const res = makeVideoSafeSingleView({ inputPath: singleIn, neutralBg: true });
   assert.equal(res.ok, true);
   assert.equal(path.basename(res.output), '胡帆_战略部指挥服_正面全身_面部模糊.png');
+  assert.match(res.warnings.join(),/自动框未核眼口.*--preview.*--face/);
   assert.equal(res.diff.lowerBodyMaxDiff, 0);
   assert.ok(res.diff.faceChanged > 100);
   assert.ok(res.neutralOutput && fs.existsSync(res.neutralOutput));

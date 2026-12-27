@@ -49,7 +49,8 @@ export function verifyWebFrames(ticket, ep, locked, report) {
   const ids = new Set();
   for (const seg of locked) {
     const shot = ep.shots.find(s => s.seg === seg);
-    const hits = report.OiiOii明细.filter(r => r.seg === ep.oiioiiDir + '/' + seg);
+    const hits = report.OiiOii明细.filter(r => r.seg === ep.oiioiiDir + '/' + seg ||
+      (r.seg === seg && r.sourceDir === ep.oiioiiDir));
     const live = hits[0], node = live?.frameNode;
     if (hits.length !== 1 || !live.matched || !live.assetId || ids.has(live.assetId)
       || live.status !== 'empty' || !live.remotePromptHash || live.remotePromptHash !== live.promptHash

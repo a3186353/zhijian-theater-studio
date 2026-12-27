@@ -16,7 +16,7 @@ const shot = (seg, fields) => ({ seg, duration: 6, targetChannel: 'oiioii', mode
   prompt: 'internal-prompt', ...fields });
 const handoff = { beats: [{ beatId: 'EP11-S11C_UI', shotIds: [first, second], channels: ['picture', 'sound'] }] };
 
-function fixture(t, before, after) {
+function fixture(t, before, after, linked) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'episode-plan-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const dir = path.join(root, '项目', id);
@@ -36,7 +36,18 @@ function fixture(t, before, after) {
   db.prepare('INSERT INTO 采用 VALUES(?,?)').run(ep, target);
   let manifest, snapshot;
   for (const [version, data] of [[base, before], [target, after]]) {
-    const bytes = JSON.stringify({ project_id: id, asset_id: ep, version, type: 'EP', refs: [],
+    const refs=[];
+    if(linked) {
+      const asset_id=id+'-SHOT-011';
+      if(version===base) db.prepare('INSERT INTO 资产 VALUES(?,?)').run(asset_id,'SHOT');
+      refs.push({asset_id,version});
+      const shotBytes=JSON.stringify({project_id:id,asset_id,version,type:'SHOT',refs:linked(version),
+        data:{段号:'  '+first+'  ',时长:6,画面:'窗外',声音:'鸟叫'}});
+      const snapshot=JSON.stringify({'asset.json':{sha256:SHA(shotBytes),size:Buffer.byteLength(shotBytes)}});
+      db.prepare('INSERT INTO 版本 VALUES(?,?,?)').run(asset_id,version,snapshot);
+      save('冻结快照/'+asset_id+'/'+version+'/'+SHA(snapshot)+'/asset.json',shotBytes);
+    }
+    const bytes = JSON.stringify({ project_id: id, asset_id: ep, version, type: 'EP', refs,
       data: { episode: 'EP11', epNum: 11, oiioii_dir: '手点', ...data } });
     const json = JSON.stringify({ 'asset.json': { sha256: SHA(bytes), size: Buffer.byteLength(bytes) } });
     manifest = SHA(json);
@@ -150,4 +161,17 @@ test('采用版、播出集号、冻结摘要不符和主库有未合并事务�
   } finally { live.close(); }
   fs.appendFileSync(snapshot, ' ');
   assert.throws(() => load({ base: '' }), /校验/);
+});
+
+test('仅顶层引用的冻结镜换图不再显示同版或仅改交接，冻结上下文换版亦须披露',t=>{
+  for(const swap of [true,false]){
+    const {load}=fixture(t,{},{editorialHandoff:handoff},v=>[{...ref,sha256:swap?SHA(v):SHA('画面')}]);
+    const {rows,contextChanged,editorialOnly}=load();
+    assert.equal(rows[0].seg,first);
+    assert.equal(contextChanged,true);
+    assert.equal(editorialOnly,false);
+    assert.equal(rows[0].refCount,1);
+    assert.equal(rows[0].change,swap?'changed':'same');
+    assert.equal(rows[0].slots.length,swap?1:0);
+  }
 });

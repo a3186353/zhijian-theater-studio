@@ -676,7 +676,6 @@ export function inventoryMultiRoundResidue({
   projDir = null,
   episodeProjDir = null,
   allEpisodes = false,
-  shaCachePath = DEFAULT_CLEANUP_SHA_CACHE_PATH,
   shaCacheStats = null,
 }) {
   if (!projDir && !episodeProjDir) {
@@ -688,7 +687,7 @@ export function inventoryMultiRoundResidue({
     throw new Error('--全部工程 与 --工程目录 互斥');
   }
 
-  const hasher = createPersistentShaHasher(shaCachePath, shaCacheStats);
+  const hasher = createPersistentShaHasher(null, shaCacheStats);
   const deliveredBySha = new Map();
   if (projDir && checkedStat(projDir, projDir)?.isDirectory()) {
     const finalMasterDir = path.join(projDir, '交付', '定稿成片');
@@ -821,9 +820,8 @@ export function inventoryMultiRoundResidue({
     });
   }
 
-  hasher.flush();
   return {
-    readOnly: true,
+    readOnly: true, cache: "memory",
     deliveredFinalFileCount: [...deliveredBySha.values()].reduce((s, list) => s + list.length, 0),
     projectCount: projects.length,
     totalPreviewBytes,
@@ -860,7 +858,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToP
       if (!dryRun || options.has('--演练') || planSha256) {
         throw Error('--盘点多轮残留 为纯只读模式，不得与 --执行、--演练 或 --演练摘要 同时使用');
       }
-      const result = inventoryMultiRoundResidue({ projDir, episodeProjDir, allEpisodes, shaCachePath });
+      const result = inventoryMultiRoundResidue({ projDir, episodeProjDir, allEpisodes });
       console.log(JSON.stringify(result, null, 2));
     } else {
       if (!dryRun && options.has('--演练')) throw Error('--执行 与 --演练 互斥');

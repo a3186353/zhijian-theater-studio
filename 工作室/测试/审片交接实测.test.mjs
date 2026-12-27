@@ -29,12 +29,50 @@ function fixture(t) {
   const pack = 导出看片盲审包(ctx,{视频:source,间隔:1});
   const checks = Object.fromEntries(MEDIA_CHECKS.map(k => [k,'unverified']));
   const parse = points => {
-    const body = {verdict:'PROVISIONAL',base_sha256:pack.底稿哈希,items:[{clip_id,tier:'1_keep',checks,review_evidence:points}]};
+    const {materialSha256}=JSON.parse(fs.readFileSync(path.join(dir,pack.附件清单),'utf8')).batches[0];
+    const body = {verdict:'PROVISIONAL',material_sha256:materialSha256,base_sha256:pack.底稿哈希,items:[{clip_id,tier:'1_keep',checks,review_evidence:points}]};
     fs.writeFileSync(path.join(dir,'回执.md'),'<<<MEDIA_AUDIT_JSON>>>'+JSON.stringify(body)+'<<<END_MEDIA_AUDIT_JSON>>>');
     return 解析看片回执(ctx,{回执:'回执.md',清单:pack.附件清单,备审片证据:true});
   };
   return {parse,source,dir,root,pack};
 }
+
+test('只改文件名、批号或手填期望片段均不能替代本批首看材料',t=>{
+  const {parse,dir,pack}=fixture(t);
+  const result=parse([tail]);
+  assert.equal(result.已核本批材料,true);
+  assert.equal(result.初筛材料,'static');
+  assert.equal(result.按条交接[0].可作剪辑候选,false);
+  const ctx={dir,id:'PJ504'},清单=pack.附件清单;
+  const read=()=>解析看片回执(ctx,{清单,回执:'回执.md',期望片段:'声画.mp4'});
+  const manifest=JSON.parse(fs.readFileSync(path.join(dir,清单)));
+  const group=manifest.batches[0];
+  assert.doesNotMatch(fs.readFileSync(group.firstFile,'utf8'),/objectiveDesc|分镜对照|硬指标体检/u);
+  const write=()=>fs.writeFileSync(path.join(dir,清单),JSON.stringify(manifest));
+  const compare=fs.readFileSync(group.compareFile);
+  fs.appendFileSync(group.compareFile,'换对稿');
+  assert.throws(read,/发生变化/);
+  fs.writeFileSync(group.compareFile,compare);
+  const key='声画.mp4',original=manifest.clipPathMap[key],oldHash=manifest.clipSha256Map[key];
+  manifest.clipDurationSecMap[key]+=1;
+  write();assert.throws(read,/发生变化/);
+  manifest.clipDurationSecMap[key]-=1;
+  const swapped=path.join(dir,'另版',key);
+  fs.mkdirSync(path.dirname(swapped));
+  fs.copyFileSync(original,swapped);
+  fs.appendFileSync(swapped,'B');
+  manifest.clipPathMap[key]=swapped;
+  manifest.clipSha256Map[key]=hash(swapped);
+  write();assert.throws(read,/发生变化/);
+  manifest.clipPathMap[key]=original;manifest.clipSha256Map[key]=oldHash;
+  group.batch++;
+  fs.writeFileSync(path.join(dir,清单),JSON.stringify(manifest));
+  assert.throws(read,/发生变化/u);
+  group.batch--;
+  fs.writeFileSync(path.join(dir,清单),JSON.stringify(manifest));
+  fs.appendFileSync(group.media[0],'change');
+  assert.throws(read,/发生变化/u);
+});
 
 test('显式 CLI 备证逐批新建，重复解析不触发备料，不能在另一批复用旧 WAV', t => {
   const {root,dir,pack,parse}=fixture(t);
@@ -132,4 +170,31 @@ test('疑似吞尾从所选音轨独立拆 WAV，保留画面结束后的声音�
   for (const p of points.slice(1)) assert.equal(p.media,undefined);
   fs.appendFileSync(source,'changed');
   assert.throws(() => parse([tail]),/源片指纹漂移/);
+});
+
+test('首看拼板只烧时间码。说明改动仅进入对稿，3B 提示不等于备料授权',t=>{
+  const {source,dir,pack}=fixture(t);
+  const ctx={id:'PJ504',dir};
+  const second=导出看片盲审包(ctx,{视频:source,间隔:1,场次说明:'钥匙从窗台落下',输出:'生产过程/制作准备/第二批'});
+  const manifest=p=>JSON.parse(fs.readFileSync(path.join(dir,p.附件清单)));
+  const batch=manifest(second).batches[0],first=manifest(pack).batches[0];
+  const sheet=b=>b.media.find(f=>f.endsWith('.jpg') && f.includes('_sheet_'));
+  assert.equal(hash(sheet(first)),hash(sheet(batch)));
+  assert.notEqual(first.materialSha256,batch.materialSha256);
+  assert.match(fs.readFileSync(batch.compareFile,'utf8'),/钥匙从窗台落下/);
+  const item={clip_id:'声画.mp4',tier:'3_post_fix',repair_in_sec:.3,repair_out_sec:3.5,flow_pack_hint:'修复背景反光',
+    checks:Object.fromEntries(MEDIA_CHECKS.map(k=>[k,'unverified'])),
+    review_handoff:{repair_area:'右上背景',protect:'前景路人',recheck:'路人的遮挡与前后衔接'}};
+  const parse=flag=>{
+    const body={verdict:'PROVISIONAL',items:[item],material_sha256:batch.materialSha256,base_sha256:second.底稿哈希};
+    fs.writeFileSync(path.join(dir,'回执.md'),'<<<MEDIA_AUDIT_JSON>>>'+JSON.stringify(body)+'<<<END_MEDIA_AUDIT_JSON>>>');
+    return 解析看片回执(ctx,{回执:'回执.md',清单:second.附件清单,备料Flow:flag});
+  };
+  assert.equal(parse().Flow备料数,0);
+  assert.match(parse(true).Flow待核[0].待核.join(),/OpenFilm/);
+  item.openfilm_limit='绕切会剪掉前景表演';
+  assert.equal(parse(false).Flow备料数,0);
+  assert.equal(parse(true).Flow备料数,1);
+  item.flow_pack_hint='';
+  assert.equal(parse(true).Flow备料数,0);
 });

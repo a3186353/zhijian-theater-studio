@@ -1,7 +1,7 @@
 import path from 'node:path';
 
-// 镜号可含连字符（S08B 与 S08B-UI 是两镜）。下划线后只认约定的帧后缀。
-const stemBody = '[A-Z0-9]+(?:-[A-Z0-9]+)*';
+// 拆镜后缀保留在镜号内，末尾的 _START 和 _END 留给帧用途。
+const stemBody = '[A-Z0-9]+(?:(?:-|_(?!(?:START|END)(?![A-Z0-9])))[A-Z0-9]+)*';
 const kf = '(?:KF|IF)_[A-Z0-9]+_' + stemBody + '(?:_START|_END)?';
 const layout = 'REF_LAYOUT_EP?\\d+_' + stemBody;
 const pattern = body => new RegExp('(?<![A-Z0-9])(?:' + body + ')(?![A-Z0-9])', 'giu');

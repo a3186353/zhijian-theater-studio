@@ -32,7 +32,9 @@ function 项目目录(root, id) {
   if (!/^[A-Z][A-Z0-9_-]{1,39}$/u.test(id)) throw Error('项目编号须由大写字母开头，只含大写字母、数字、下划线或短横线。');
   return 本地路径(root, '项目/' + id);
 }
+import {productionAspect} from './画幅.mjs';
 export function 初始化(root, options) {
+  const aspectRatio=productionAspect(options.画幅 || options.aspectRatio || '9:16');
   const name = 文字(options.名称, '项目名称');
   const key = options.幂等键 ?? null;
   const id = options.项目 === '新建' ? 'PJ-' + SHA(key ?? randomUUID()).slice(0, 12).toUpperCase() : options.项目;
@@ -62,11 +64,6 @@ export function 初始化(root, options) {
       '任务记录',
     ]) {
       fs.mkdirSync(本地路径(dir, sub), { recursive: true });
-    }
-    const aspectRatio = String(options.画幅 || options.aspectRatio || '9:16').trim() || '9:16';
-    const ratioMatch = aspectRatio.match(/^(\d+):(\d+)$/u);
-    if (!ratioMatch || Number(ratioMatch[1]) <= 0 || Number(ratioMatch[2]) <= 0) {
-      throw Error(`无效画幅参数：${aspectRatio}（支持如 9:16、16:9 等正整数比例）。`);
     }
     const primaryModelRaw = String(options.主力模型 || options.oiioiiPrimaryModel || 'HappyWan').trim();
     let syncRule;
@@ -154,7 +151,7 @@ export function 初始化(root, options) {
         '',
         '## 2. 单集时长与改编口径',
         '',
-        '- **目标平台与画幅**：`<目标平台 · 16:9 横屏 或 9:16 竖屏 · 1080p @ 24fps>`',
+        '- **目标平台与画幅**：`<目标平台> · '+aspectRatio+' · 1080p @ 24fps`',
         '- **单集时长与断章**：`<按题材与平台自主设定，前 5 秒交代变局与代价，集末留强悬念>`',
         '- **双轨制作策略**：`<信息推进走 A 轨；核心戏眼/动作高潮/情绪核弹走 B 轨>`',
         '',

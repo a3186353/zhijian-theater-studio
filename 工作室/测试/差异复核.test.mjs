@@ -42,6 +42,36 @@ test('差异复核绑定已暂存、工作区与未跟踪内容，工作区相�
   assert.throws(()=>verifyReview(cwd,{...capture(),unresolved:1}),/未决项/);
 });
 
+test('工作台独立仓改一行也失效，跨仓复核必须列各自摘要和工作台实跑范围',t=>{
+  const {cwd,write}=repo(t);
+  write('.gitignore','studio-workbench/\n');
+  const sub=path.join(cwd,'studio-workbench');
+  fs.mkdirSync(sub);
+  assert.throws(()=>reviewSnapshot(cwd),/独立仓库/);
+  const git=(...args)=>execFileSync('git',['-c','core.autocrlf=false','-c','commit.gpgSign=false',...args],{cwd:sub,windowsHide:true,stdio:'pipe'});
+  git('init','-q');
+  const file=path.join(sub,'front.vue');
+  fs.writeFileSync(file,'第一版\n');
+  git('add','front.vue');
+  git('-c','user.name=temporary','-c','user.email=temporary@localhost','commit','-qm','fixture');
+  const capture=()=>({...reviewSnapshot(cwd),independent:true,readOnly:true,fullDiff:true,links:true,unresolved:0});
+  const first=capture();
+  verifyReview(cwd,first);
+  fs.writeFileSync(file,'第二版\n');
+  const current=capture();
+  assert.equal(first.repositories.studio.sha256,current.repositories.studio.sha256);
+  assert.notEqual(first.sha256,current.sha256);
+  assert.throws(()=>verifyReview(cwd,first),/送审/);
+  assert.throws(()=>verifyReview(cwd,{...current,repositories:undefined}),/双仓/);
+  assert.throws(()=>verifyReview(cwd,current),/实跑范围/);
+  current.repositories.workbench.tests={scope:'工作台前端夹具',passed:2,failed:1};
+  assert.throws(()=>verifyReview(cwd,current),/实跑范围/);
+  current.repositories.workbench.tests.failed=0;
+  verifyReview(cwd,current);
+  fs.writeFileSync(path.join(sub,'new.mjs'),'// 未跟踪\n');
+  assert.throws(()=>verifyReview(cwd,current),/送审/);
+});
+
 test('收尾验收拒绝仅有格式结果、漏查链接和旧回执，不能跳过上下文审计',t=>{
   const {cwd,write}=repo(t);
   const s=JSON.parse(execFileSync(process.execPath,[cli],{cwd,windowsHide:true,encoding:'utf8'}));

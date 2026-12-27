@@ -1453,4 +1453,16 @@ test('质检 发布核验：approvedMaxDurationSec 成片时长超限硬阻断�
   }), 'utf8');
   const waivedOk = await 核验平台发布包({ dir: temp, id: 'TEST' }, { _bins: bins });
   assert.equal(waivedOk.状态, 'passed', JSON.stringify(waivedOk.错误));
+  const measure=async durationWaivers=>{
+    fs.writeFileSync(path.join(cfgDir,'同步规则.json'),JSON.stringify({aspectRatio:'16:9',durationWaivers,
+      episodeDurationGuide:{minDurationSec:2.6,singleChapterSec:[2.6,2.8],mergedOrClimaxSec:[2.8,3]}}));
+    return 核验平台发布包({dir:temp,id:'TEST'},{_bins:bins});
+  };
+  const short=await measure();
+  assert.equal(short.状态,'blocked');
+  assert.match(short.错误.join(),/成片时长不足P0.*第8集/);
+  assert.doesNotMatch(short.错误.join(),/第7集|主预告/);
+  assert.match(short.警告.join(),/集长取舍.*第7集/);
+  const shortOk=await measure({EP08:{minSec:2.4,reason:'当集已获短片授权'}});
+  assert.equal(shortOk.状态,'passed',shortOk.错误.join());
 });

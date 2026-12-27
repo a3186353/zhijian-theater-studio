@@ -1281,3 +1281,17 @@ export function parseLedgerFirstChapter(cell) {
   const leading = raw.match(/^(第\s*\S+?\s*章|Ch\s*\d+)\s*(?=[(/])/iu);
   return parseCardChapter(leading?.[1] ?? raw);
 }
+
+// 播出底线和创作区间分开。剧本只报估时风险，发行只拿实片与明确配置比较。
+export function episodeTiming(policy={},episode) {
+  const n=parseEpisodeNumber(episode);
+  const guide=policy?.episodeDurationGuide??{}, waivers=policy?.durationWaivers??{};
+  const waiver=n==null ? null : waivers[String(n)] ?? waivers['EP'+String(n).padStart(2,'0')] ?? waivers['EP'+n];
+  const sec=value=>(typeof value==='number'||typeof value==='string') && Number.isFinite(+value) && +value>0 ? +value : null;
+  const range=pair=>Array.isArray(pair) && pair.length===2 && pair.every(sec) && +pair[0]<=+pair[1] ? pair.map(Number) : null;
+  const regular=range(guide.singleChapterSec),climax=range(guide.mergedOrClimaxSec);
+  const baseMax=sec(policy?.approvedMaxDurationSec);
+  return {regular,climax,baseMax,preferredMax:climax?.[1]??regular?.[1]??null,
+    minSec:sec(waiver?.minSec)??sec(guide.minDurationSec),
+    maxSec:sec(typeof waiver==='number'?waiver:waiver?.maxSec)??baseMax};
+}

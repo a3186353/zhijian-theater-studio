@@ -167,7 +167,8 @@ test('质检 剧本工程：阻断慢热注水与受控目录覆写，高留存�
   const goodRep = 检查剧本工程({ id: 'PJ852', dir: projDir }, { 剧本: scriptRel, 输出: '生产过程/盲审包/EP01_剧本体检.md' });
   assert.equal(goodRep.状态, 'passed', JSON.stringify(goodRep));
   assert.equal(goodRep.错误.length, 0);
-  assert.equal(goodRep.警告.length, 0);
+  assert.equal(goodRep.警告.filter(x=>!x.includes('[角色对照]')).length, 0);
+  assert.deepEqual(goodRep.指标.角色对照.待核,['林默','周部']);
   assert.equal(goodRep.指标.有声弹幕句数, 1);
   assert.ok(fs.existsSync(path.join(projDir, goodRep.报告文件)));
 
@@ -326,7 +327,7 @@ test('剧本体检自动预警公播泄露私域精确数值与同场多条有�
     '## 集末状态',
     '- 撤回木屋。',
   ].join('\n');
-  const rep3 = auditScreenplayQuality(zhPrivateScript, { syncPolicy: { soloProtagonistSpeakers: ['田啸'] } });
+  const rep3 = auditScreenplayQuality(zhPrivateScript, { syncPolicy: { systemSpeakers:['系统小向导'], soloProtagonistSpeakers: ['田啸'] } });
   const leakWarns3 = rep3.警告.filter(w => w.includes('[公播疑似泄露私域精确数值]'));
   assert.equal(leakWarns3.length, 1, leakWarns3.join('\n'));
   assert.match(leakWarns3[0], /专家.*三百一公斤/u);
@@ -381,8 +382,8 @@ test('回归：放行「阿西吧/八嘎呀路」破防语气词、照拦原国�
 test('回归：真人实体角色含向导/公告词尊重显式开口、涉外超长有声弹幕不双报、HappyWan/Prime 尾缀剥离正确', () => {
   assert.equal(classifyDialogueMode('老向导', '开口'), '画内开口');
   assert.equal(classifyDialogueMode('公告员', '开口'), '画内开口');
-  assert.equal(classifyDialogueMode('系统小向导', '画外'), '画外系统');
-  assert.equal(classifyDialogueMode('系统小向导', '开口'), '画外系统');
+  assert.equal(classifyDialogueMode('系统小向导', '画外',{systemSpeakers:['系统小向导']}), '画外系统');
+  assert.equal(classifyDialogueMode('系统小向导', '开口'), '画内开口');
   assert.equal(classifyDialogueMode('老向导', '闭口 OS'), '闭口心声');
 
   const parsed = parseScreenplayMarkdown([
@@ -453,7 +454,7 @@ test('演播室今昔对比情绪放大器放行、纯复读照拦，且原著�
   const parrotRep = auditScreenplayQuality(parrotScript, { syncPolicy });
   assert.ok(parrotRep.警告.some(w => w.includes('演播室复读已知动作')), parrotRep.警告.join('\n'));
 
-  // 正式定稿若沿用旧 4 列表且含删改行，须温和提醒升级为 5 列表写明补桥落点
+  // 正式定稿若沿用旧 4 列表且含删改行，须补上实际落点
   const legacy4Col = amplifierScript
     .replace('| 行号 | 原著要点 | 处理 | 补桥落点 | 理由 |', '| 行号 | 原著要点 | 处理 | 理由 |')
     .replace('| --- | --- | :---: | --- | --- |', '| --- | --- | :---: | --- |')
@@ -463,5 +464,5 @@ test('演播室今昔对比情绪放大器放行、纯复读照拦，且原著�
   const legacyDraft = auditScreenplayQuality(legacy4Col, { syncPolicy, targetSec: 120, finalDraft: false });
   assert.equal(legacyDraft.警告.some(w => w.includes('未设「补桥落点」列')), false, legacyDraft.警告.join('\n'));
   const legacyFinal = auditScreenplayQuality(legacy4Col, { syncPolicy, targetSec: 120, finalDraft: true });
-  assert.ok(legacyFinal.警告.some(w => w.includes('未设「补桥落点」列')), legacyFinal.警告.join('\n'));
+  assert.ok(legacyFinal.错误.some(w => w.includes('未设「补桥落点」列')), legacyFinal.错误.join('\n'));
 });

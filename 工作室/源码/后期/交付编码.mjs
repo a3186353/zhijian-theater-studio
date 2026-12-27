@@ -1,3 +1,4 @@
+import {aspectOf} from '../画幅.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -63,7 +64,7 @@ export function auditReleaseEncoding({ file, probe, formal = false, aspect } = {
   if (hasVideo !== true) errors.push('未核实正式成片的视频流');
   if (videoCodec !== 'h264' || !['High','high'].includes(videoProfile)) errors.push('视频编码须为 H.264 High');
   if (pixFmt !== 'yuv420p') errors.push('视频像素格式须为 yuv420p');
-  const actual = width === 1920 && height === 1080 ? '16:9' : width === 1080 && height === 1920 ? '9:16' : null;
+  const actual = aspectOf(width,height);
   if (!actual || (aspect !== undefined && aspect !== actual)) errors.push('须符合目标画幅，横屏 1920×1080，竖屏 1080×1920');
   try {
     metrics.faststart = faststart(file);

@@ -4,6 +4,14 @@ import { execFileSync } from 'node:child_process';
 import { 文件摘要, 安全输出路径 } from './存储.mjs';
 import { resolveMediaBinaries } from './后期/环境与锁.mjs';
 
+// 只挡空壳与明确占位。能否看懂、听清仍由独立审者判断。
+export function observation(value) {
+  if (typeof value!=='string') return false;
+  const text=value.replace(/[\p{Cf}\p{Cc}]/gu,'').trim();
+  return !!text && !/^<[^>]+>$/u.test(text) &&
+    !/^(?:已看过?|已听过?|已核|看过|同上|无|通过|无问题|正常|待核|待补|待填|未看|未听|未核|暂无|pass|ok|n\/a|tbd)?[\s\p{P}]*$/iu.test(text);
+}
+
 export const handoffFields = Object.freeze({
   entry_state: '入点动作和物件状态', exit_state: '出点未完动作和物件位置', audio_guard: '尾字与气口保护',
   repair_area: '局修区域', protect: '保护对象', recheck: '复查范围（含修补边缘和前后接缝）',
@@ -41,6 +49,8 @@ export function handoffNotes(item) {
   const filled = key => fields[key] && !/^(?:待定|待补|未核|暂无|无|待确认|TBD|N\/A)?[\s\p{P}]*$/iu.test(fields[key]);
   const missing = required.filter(key => !filled(key));
   const warnings = [];
+  if(tier==='1_keep' && !points.length && !['entry_state','exit_state','audio_guard'].some(k=>observation(fields[k]) && filled(k)))
+    warnings.push('保留段待定位，给一个实看片段点或一句实际出入点、声音保护说明');
   if (missing.length) warnings.push('待补交接：' + missing.map(key => handoffFields[key]).join('、'));
   if (audio) warnings.push('独立 WAV 待复听');
   const plan = Object.keys(handoffFields).filter(filled).map(key =>

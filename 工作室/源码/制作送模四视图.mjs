@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
 import { isHeadlessMannequinAsset, parseEpisodeNumber } from './连戏与批处理门禁.mjs';
-import { markdownTables } from './卡片表格.mjs';
+import { directorReferenceRows } from './卡片表格.mjs';
 import { checkRequiredRefs } from './声明参考核验.mjs';
 import { 美术联检, directorRefs } from './美术联检.mjs';
 import { shotMode, refCharacterIds, frameUse, extractKfStem, extractLayoutStem, stripNegatedLockWords } from './参考图用途.mjs';
@@ -77,19 +77,22 @@ export function isUnblurredFrontOrSideBodyName(text) {
   return !UNBLURRED_BODY_EXEMPT_RE.test(s);
 }
 
+function characterSheet(request, target) {
+  const rawPrompt = typeof request?.prompt === 'string' ? request.prompt.trim() : '';
+  const role = typeof request?.role === 'string' ? request.role.trim() : '';
+  if (['CHAR','GRP'].includes(target?.kind) || ['CHAR','GRP'].includes(request.subjectType)) return true;
+  if (['LOC', 'PROP'].includes(target?.kind)) return false;
+  if (role && /(?:空景|场景|关键帧|首帧|尾帧|剧情帧|道具|VFX|特效)/iu.test(role)) return false;
+  const images = Array.isArray(request?.images) ? request.images : [];
+  return request.fourView !== undefined
+    || (Boolean(role) && /(?:定妆|四视图|换装|立绘|人设|角色|人物|材质返修|洗材质|立项首图)/u.test(role))
+    || /(?:角色(?:定妆|设定)|人物(?:定妆|设定)|定妆照|(?:制作|生成|绘制|输出|角色|人物)四视图|胸上正脸特写|A-Pose)/iu.test(rawPrompt)
+    || (images.some(i => /(?:清晰四视图|服装正背图)/u.test(i?.role)) && /定妆|换装|四视图/u.test(rawPrompt));
+}
+
 function checkCharacterSheetPromptPollution(request, target, warnings) {
   const rawPrompt = typeof request?.prompt === 'string' ? request.prompt.trim() : '';
-  if (!rawPrompt) return;
-  const role = typeof request?.role === 'string' ? request.role.trim() : '';
-  if (['LOC', 'PROP'].includes(target?.kind)) return;
-  if (role && /(?:空景|场景|关键帧|首帧|尾帧|剧情帧|道具|VFX|特效)/iu.test(role)) return;
-  const images = Array.isArray(request?.images) ? request.images : [];
-  const isCharContext = ['CHAR', 'GRP'].includes(target?.kind)
-    || request?.fourView !== undefined
-    || (Boolean(role) && /(?:定妆|四视图|换装|立绘|人设|角色|人物|材质返修|洗材质|立项首图)/u.test(role))
-    || images.some(i => typeof i?.role === 'string' && /(?:清晰四视图|服装正背图)/u.test(i.role))
-    || /(?:角色(?:定妆|设定)|人物(?:定妆|设定)|四视图|胸上正脸特写|A-Pose)/iu.test(rawPrompt);
-  if (!isCharContext) return;
+  if (!rawPrompt || !characterSheet(request,target)) return;
 
   const cleanedInline = rawPrompt.replace(/(?:去除|去掉|消除|去)油亮?水光/gu, '');
   const positiveClauses = cleanedInline
@@ -138,7 +141,7 @@ export function checkArtPrompt(request, errors, warnings) {
   const comedy = ['夸张喜剧', '夸张颜艺', '超现实喜剧'].includes(role);
   if (!prompt && !comedy && !refine) return;
   if (comedy && !images.some(i => /^(?:夸张)?(?:表情|动作|表情\/动作)(?:垫图|参考图?)$/u.test(i?.role))) {
-    errors.push('夸张喜剧缺表情或动作垫图');
+    warnings.push('夸张喜剧未附表情或动作垫图，按需要核关键表演');
   }
   if (role === '双参考换装') {
     if (images[0]?.role !== '清晰四视图' || images[1]?.role !== '服装正背图') errors.push('双参考换装需图 1 清晰四视图、图 2 服装正背图');
@@ -146,7 +149,7 @@ export function checkArtPrompt(request, errors, warnings) {
     if (target?.kind !== 'CHAR' || original?.kind !== 'CHAR') warnings.push('图 1 与换装对象缺少可核对的角色编号');
     else if (original.id !== target.id) errors.push('图 1 的角色编号与换装对象不符');
   }
-  if ((comedy || ['CHAR', 'GRP'].includes(target?.kind)) && !anchors.length) {
+  if ((comedy || characterSheet(request, target)) && !anchors.length) {
     if (role === '立项首图') warnings.push('请核实立项首图豁免，未核拍板记录。');
     else errors.push('人物生图或返修缺本剧画风锚点纯图');
   }
@@ -272,9 +275,8 @@ function checkCastImages(seg, cast, refs, errors, warnings) {
     if (closeUpFace != null && typeof closeUpFace !== 'boolean') warnings.push(seg + ' ' + id + ' 近景露脸标记无效，脸图待核');
     if (ids.length === 2) {
       if (colorTag == null) warnings.push(seg + ' ' + id + ' 双人服装主色待核');
-      else if (typeof colorTag !== 'string' || ![3,4,5].includes([...colorTag.replace(/\s/gu,'')].length)) {
-        errors.push(seg + ' ' + id + ' 服装主色须为 3–5 字');
-      }
+      else if (typeof colorTag !== 'string' || !colorTag.trim()) errors.push(seg + ' ' + id + ' 服装主色需非空文本');
+      else if (i && colorTag.trim() === cast[0].colorTag?.trim?.()) warnings.push(seg + ' 双人服装主色相同，请用轮廓或位置区分');
     }
     const ownImages = slots.filter(s => s.image && s.id === id);
     const hasBoard = ownImages.some(s => s.role === '送模四视图');
@@ -1436,7 +1438,7 @@ export function computeSingleViewFaceBlurPlan(rgb, W, H, options = {}) {
   }
   const face = options.face ? clampEllipse(options.face, 0, W - 1, H) : autoFace;
   const protectBelowY = Math.min(H - 1, face.cy + face.ry + 4);
-  return { bg, headInfo, viewMode, sideDir, face, protectBelowY };
+  return { bg, headInfo, viewMode, sideDir, face, protectBelowY, placement: options.face ? 'manual' : 'estimated' };
 }
 
 function buildSingleCropPreview(origPath, outPath, previewPath, W, H, el, ffmpeg) {
@@ -1561,6 +1563,7 @@ export function makeVideoSafeSingleView({
   const bytes = fs.statSync(absOut).size;
   const readiness = imageReadiness(W, H, bytes);
   const warnings = [];
+  if (plan.placement === 'estimated' && !previewPath) warnings.push('自动框未核眼口。新画风首例、Q 版或异形请用 --preview 对照，必要时 --face 手调。');
   if (neutralBg) warnings.push(NEUTRAL_BG_DEPRECATION_WARNING);
   if (Math.min(...plan.bg) < 245) warnings.push(`边角采样 RGB(${plan.bg.join(',')})，请核对单图底色是否符合本剧要求。原生灰底无需换白。`);
   if (readiness.belowMinDim300) warnings.push(`${path.basename(absOut)} 短边 ${readiness.minEdgePx}px < 300px，不可送模。`);
@@ -1858,7 +1861,7 @@ function stripKfNonOnscreenText(prompt) {
     .replace(/(?:严禁|禁止|绝不|绝无|切勿|不得|不可|不要|严守无|绝对无|无任何|不含|屏蔽|排除|零|禁(?!军|区|卫|地|闭|锢))[^，。；！？,\n）)】\]]*/gu, ' ')
     // 剥离“比XX还要庞大/大数倍”尺度比喻句
     .replace(/比[^，。；！？,\n]{1,18}(?:还要|更)?(?:庞大|巨大|大上?|小|快|粗|宽)/gu, ' ')
-    // 剥离武器归属修饰前缀（防止“田啸特制合金直刀”在无人的纯道具特写镜误判田啸本人出镜）
+    // 剥离武器归属修饰前缀（避免从道具名误判物主出镜）
     .replace(/[\u4e00-\u9fa5]{2,3}(?:特制|专属|同款)/gu, ' ');
 }
 
@@ -1981,41 +1984,36 @@ function kfVisibility(markdown, header, items, errors, onlyPending, projectDir) 
   if (full && boardEpisode && sheetEpisode && boardEpisode !== sheetEpisode) errors.push('[KF整单] 导演表与出图单集号不一致');
   const episode = boardEpisode || sheetEpisode;
   const required = new Map();
-  for (const { headers, rows } of markdownTables(markdown)) {
-    const id = headers.findIndex(h => /^(段号|镜号|镜头编号)$/u.test(h));
-    const refs = headers.findIndex(h => h.includes('参考取舍'));
-    if (id < 0 || refs < 0) continue;
-    for (const { cells, line } of rows) {
-      const cell = (cells[refs] || '').replaceAll('**', '').replace(/<br\s*\/?>/giu, '；');
-      const roles = { 必见: new Set(), 画外: new Set(), line };
-      for (const part of cell.split(/[；;。]/u)) {
-        const m = /^(必见|画外)\s*[:：](.+)$/u.exec(part.trim());
-        if (!m) continue;
-        for (const name of m[2].split(/[、,，]/u).map(s => s.trim()).filter(Boolean)) roles[m[1]].add(name);
-      }
-      // 片中镜号可与旧图号错位。写了图号只认所指图，区分首、尾；否则按集号和完整段号匹配。
-      const bindings = directorRefs(cell);
-      const keys = [...new Set(bindings.map(b => b.id))];
-      // 已成图交美术联检逐图核对。出图前也要拦住导演表中互斥的职责。
-      for (const key of new Set(bindings.filter(b => b.roleConflict).map(b => b.id))) {
-        const item = items.find(i => !i.process && extractFrameOrLayoutStem(i.id || i.label) === key);
-        if ((!item && !full) || (onlyPending && item?.pending === false) || (projectDir && item?.output)) continue;
-        errors.push('[KF用途冲突] 导演表 L' + line + ' ' + key + ' REF_LAYOUT 布局图不得声明为起幅或尾幅，请改写为布局参考或构图参考');
-      }
-      // 整单只数参考取舍中明确指定的本集图号。实际末帧接镜没有独立出图任务。
-      if (full) for (const key of keys) {
-        const ep = /_EP?(\d+)_/iu.exec(key);
-        if (!ep || !episode || Number(ep[1]) === episode) required.set(key, line);
-      }
-      if (!roles.必见.size && !roles.画外.size) continue;
-      if (!keys.length) keys.push(kfShotKey(cells[id]?.replaceAll('**', ''), episode));
-      for (const key of keys) {
-        if (!key) continue;
-        const prev = map.get(key);
-        if (!prev) map.set(key, roles);
-        else map.set(key, { line: prev.line + '、' + line,
-          必见: new Set([...prev.必见, ...roles.必见]), 画外: new Set([...prev.画外, ...roles.画外]) });
-      }
+  for (const {seg,line,value} of directorReferenceRows(markdown)) {
+    const cell = value.replaceAll('**', '').replace(/<br\s*\/?>/giu, '；');
+    const roles = { 必见: new Set(), 画外: new Set(), line };
+    for (const part of cell.split(/[；;。]/u)) {
+      const m = /^(必见|画外)\s*[:：](.+)$/u.exec(part.trim());
+      if (!m) continue;
+      for (const name of m[2].split(/[、,，]/u).map(s => s.trim()).filter(Boolean)) roles[m[1]].add(name);
+    }
+    // 片中镜号可与旧图号错位。写了图号只认所指图，区分首、尾；否则按集号和完整段号匹配。
+    const bindings = directorRefs(cell);
+    const keys = [...new Set(bindings.map(b => b.id))];
+    // 已成图交美术联检逐图核对。出图前也要拦住导演表中互斥的职责。
+    for (const key of new Set(bindings.filter(b => b.roleConflict).map(b => b.id))) {
+      const item = items.find(i => !i.process && extractFrameOrLayoutStem(i.id || i.label) === key);
+      if ((!item && !full) || (onlyPending && item?.pending === false) || (projectDir && item?.output)) continue;
+      errors.push('[KF用途冲突] 导演表 L' + line + ' ' + key + ' REF_LAYOUT 布局图不得声明为起幅或尾幅，请改写为布局参考或构图参考');
+    }
+    // 整单只数参考取舍中明确指定的本集图号。实际末帧接镜没有独立出图任务。
+    if (full) for (const key of keys) {
+      const ep = /_EP?(\d+)_/iu.exec(key);
+      if (!ep || !episode || Number(ep[1]) === episode) required.set(key, line);
+    }
+    if (!roles.必见.size && !roles.画外.size) continue;
+    if (!keys.length) keys.push(kfShotKey(seg, episode));
+    for (const key of keys) {
+      if (!key) continue;
+      const prev = map.get(key);
+      if (!prev) map.set(key, roles);
+      else map.set(key, { line: prev.line + '、' + line,
+        必见: new Set([...prev.必见, ...roles.必见]), 画外: new Set([...prev.画外, ...roles.画外]) });
     }
   }
   if (full) {
@@ -2094,6 +2092,7 @@ function parseCanvasKfItems(canvasObj) {
       limit: node.data?.参考上限,
       mask: node.data?.遮罩,
       mode: node.data?.制作方式,
+      stateIntent: node.data?.stateIntent ?? node.data?.状态要求 ?? node.data?.入口状态,
       domain: node.data?.界面归属,
       isKf,
       isLayoutRef: isLayoutRefLabel(label),
@@ -2145,6 +2144,7 @@ function parseMarkdownKfItems(markdownText) {
       refs,
       output, process: published?.[1] === '过程参照',
       mask, mode, tool, model, use, domain,
+      stateIntent:field('stateIntent')??field('状态要求')??field('入口状态'),
       limit: rawLimit === undefined ? undefined : Number(rawLimit),
       pending: !output,
       isKf: isKfGenerationLabel(heading),

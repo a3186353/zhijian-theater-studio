@@ -34,7 +34,8 @@ test('未传生图正文也核已列配色、站姿、喜剧垫图与二轮母�
   assert.match(result.错误.join(),/主色.*4 种/u);
   assert.match(result.错误.join(),/缺少匹配的实绑参考/u);
   assert.match(result.警告.join(),/站姿/u);
-  assert.match(art({...plain,role:'夸张喜剧'}).错误.join(),/垫图/u);
+  assert.match(art({...plain,role:'夸张喜剧'}).警告.join(),/垫图/u);
+  assert.match(art({...plain,role:'夸张喜剧'}).错误.join(),/画风锚点/u);
 });
 
 test('四栏顺序、朝向、角度和空手站姿分别提醒，未标注的旧图不推断', () => {
@@ -59,12 +60,13 @@ test('高领与独立露锁骨指令互斥，否定、引语和普通剪裁放�
   assert.match(guess.警告.join(), /疑似高领/u);
 });
 
-test('夸张喜剧同时核表情或动作垫图与同剧画风锚点', () => {
+test('夸张喜剧可按需用表情或动作垫图，同剧画风锚点仍拦缺失与错剧', () => {
   const expression = { name:'垫图.png', base64, role:'夸张表情垫图' };
   const check = (...images) => art({ role:'夸张喜剧', ownerTag:'PJ901-MEDIA-099', images }).错误;
   assert.deepEqual(check(anchor, expression), []);
   assert.deepEqual(check(anchor, {...expression,role:'动作参考图'}), []);
-  assert.match(check(anchor).join(), /垫图/u);
+  assert.deepEqual(check(anchor), []);
+  assert.match(art({role:'夸张喜剧',images:[anchor]}).警告.join(),/垫图/u);
   assert.match(check(expression).join(), /锚点/u);
   assert.match(check(expression, {...anchor,asset_id:'PJ902-MEDIA-001'}).join(), /归属/u);
   assert.deepEqual(art({prompt:'平静地回忆那段夸张喜剧。'}).错误, []);

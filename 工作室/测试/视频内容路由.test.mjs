@@ -66,8 +66,8 @@ test('刚体接触的内容路由保留长段拆短提醒，时长下限不被�
     assert.equal(route.platform, 'oiioii');
     assert.equal(route.needsSplit, duration > 5 ? true : undefined);
     const result = inspectDeclaredContact(shot);
-    assert.equal(result.errors.length, duration < 3 || duration > 5 ? 1 : 0);
-    assert.deepEqual(result.warnings, []);
+    assert.equal(result.warnings.length, duration < 3 || duration > 5 ? 1 : 0);
+    assert.deepEqual(result.errors, []);
   }
 });
 

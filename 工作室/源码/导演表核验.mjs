@@ -16,6 +16,33 @@ function filled(s) {
     }).trim();
   return !empty.test(value) && !/[<〈][^>〉]+[>〉]/u.test(value);
 }
+// 一份镜头清单可以直接投影成短表。旧 mustSee 和现用 change 同时存在时，冲突留给主创看。
+export function directorFocus(item) {
+  const d=item?.directing ?? item?.rawData?.directing ?? {};
+  const actual=v=>typeof v==='string' && filled(v)?v.trim():'';
+  const change=actual(d.change), prior=actual(d.mustSee);
+  const row={subject:actual(d.subjectId),change:change||prior,handoff:actual(d.handoff)};
+  const provided=['change','mustSee','handoff'].some(k=>Object.hasOwn(d,k));
+  const missing=Object.keys(row).filter(k=>!row[k]);
+  const conflict=!!(prior && change && clean(prior)!==clean(change));
+  return {...row,provided,missing,conflict,...(conflict?{mustSee:prior}:{})};
+}
+export function draftDirectorSheet(items) {
+  if (!Array.isArray(items) || !items.length) throw Error('需提供本集镜头 items');
+  const seen=new Set(), notes=[];
+  const cell=v=>String(v).replace(/\r?\n/gu,' ').replace(/\|/gu,'｜').trim();
+  const lines=['| 镜号 | 观众看谁 | 必须看见什么变化 | 交给下一镜 |','| --- | --- | --- | --- |'];
+  for (const item of items) {
+    const seg=item?.seg;
+    if (typeof seg!=='string' || !filled(seg) || seen.has(clean(seg)) || /[\r\n|]/u.test(seg)) throw Error('短表需唯一有效镜号');
+    seen.add(clean(seg));
+    const f=directorFocus(item);
+    if (f.conflict) notes.push(seg+' 的 change 与 mustSee 不一致，旧值 '+f.mustSee);
+    lines.push('| '+[seg,f.subject,f.conflict?'':f.change,f.handoff].map(cell).join(' | ')+' |');
+  }
+  return {markdown:lines.join('\n'),待核:notes};
+}
+
 const focus = [/^(?:段号|镜号|镜头编号)$/u, /看谁|^(?:视觉)?主体$/u, /可见变化|看见什么变化/u, /交给下一镜|^承接$|^下一镜承接$/u, /声源/u];
 const arc = [/情绪段|色段/u, /视觉强度/u, /主色.*辅色/u, /光源/u, /光比/u, /介质/u, /触发/u];
 const space = [/^场次$/u, /地标/u, /主光/u, /观察侧|站位型/u];
@@ -96,7 +123,7 @@ function checkScript(markdown, script, {errors,warnings,metrics}, shots) {
     metrics.silentLinesWithoutMark = review.silentLines.filter(n => !refs.has(n));
     warnings.push(...review.warnings);
   }
-  if (!row) { warnings.push('缺少已填的依据剧本行，未核对导演表数字'); return; }
+  if (!row) return; // 短表直接沿用本次解析结果，旧表写过的数字仍查冲突。
   const stated = [
     ['纯有声字数', /纯有声字数\s*[:=]?\s*(\d+)\s*字/u, metrics.spokenChars],
     ['默演累计', /默演累计\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(?:s|秒)/iu, metrics.silentSec],
@@ -170,12 +197,23 @@ export function auditDirectorSheet({markdown,script,complex=false,items} = {}) {
   if (typeof markdown !== 'string' || !markdown.trim()) errors.push('缺少导演表正文');
   if (typeof complex !== 'boolean') errors.push('complex 须为布尔值');
   if (errors.length) return result;
-  const seen=new Set(), shots=[];
+  const seen=new Set(), shots=[], expanded=new Set();
   let hasRhythmCols = false;
   const rhythm = { establish: 0, advance: 0, reaction: 0, detail: 0, maxNonEstablishRun: 0 };
   let curSceneKey = null, nonEstRun = 0;
   for (const {line,headers,rows} of markdownTables(markdown)) {
     const cols=headers.map(s => clean(s).replace(/\s+/gu,''));
+    if (cols.includes('展开依据')) {
+      const columns=['镜号','展开依据','空间或声画起落'].map(k=>cols.indexOf(k));
+      if(columns.some(i=>i<0)) errors.push('L'+line+' 展开列不完整');
+      for (const r of rows) {
+        const [key,why,how]=columns.map(i=>clean(r.cells[i]));
+        if (!key || key==='<同上镜号>') continue;
+        if (r.cells.length!==cols.length || expanded.has(key) || ![key,why,how].every(filled)) errors.push('L'+r.line+' 展开镜号重复或起落缺失');
+        expanded.add(key);
+      }
+      continue;
+    }
     const bridge = cols.indexOf('动作起末态与转场跳板');
     if (bridge >= 0 && !cols.some(c => focus[3].test(c))) cols[bridge] = '下一镜承接';
     const indices = locate(cols,focus);
@@ -200,7 +238,7 @@ export function auditDirectorSheet({markdown,script,complex=false,items} = {}) {
         if (row.cells.length!==cols.length) { errors.push(at+'分镜列数不匹配'); continue; }
         if (!filled(seg) || seen.has(seg)) errors.push(at+'段号缺失或重复');
         if (![who,change,next].every(filled)) errors.push(at+'看谁、可见变化或下一镜承接未填');
-        if (!filled(sound)) warnings.push(at+'未识别声源，需发声时核对');
+        if (indices[4]>=0 && !filled(sound)) warnings.push(at+'未识别声源，需发声时核对');
         if (causalCol >= 0 && !filled(clean(row.cells[causalCol]))) {
           warnings.push(at+'因果接点未填，建议补齐本镜为何发生');
         }
@@ -278,8 +316,9 @@ export function auditDirectorSheet({markdown,script,complex=false,items} = {}) {
     if (shot.bridge) checkTransition({ ...shot, next:shot.bridge }, shots[i + 1], errors, warnings);
   });
   if (!metrics.shots) errors.push('未找到已填的分镜焦点行');
-  if (complex && !metrics.phases) errors.push('复杂场缺少已填写的视觉弧线');
-  if (complex && !metrics.spaces) errors.push('复杂场缺少已填写的空间表');
+  for (const seg of expanded) if (!seen.has(seg)) errors.push('展开镜号未在短表出现 '+seg);
+  if (complex && !expanded.size && !metrics.phases) errors.push('复杂场请展开对应镜头或沿用旧版视觉弧线');
+  if (complex && !expanded.size && !metrics.spaces) errors.push('复杂场请展开空间或声画起落，兼容旧版空间表');
   if (metrics.phases && (metrics.phases<4 || metrics.phases>6)) warnings.push('视觉弧线宜有 4–6 个已填色段');
   if (metrics.phases && metrics.peaks!==1) warnings.push('未识别唯一主峰，请核对强度和段名');
   if (hasRhythmCols && metrics.shots > 0) metrics.rhythm = rhythm;

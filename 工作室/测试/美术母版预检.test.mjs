@@ -59,6 +59,11 @@ test('人物定妆、群像与材质返修核实附图的同剧编号，立项�
     assert.match(art({ role, images:[{ ...anchor, base64:'YWJj' }] }).错误.join(), /PNG/u);
   }
   assert.match(art({ ownerTag:'PJ901-GRP-001', images:[image] }).错误.join(), /缺本剧/u);
+  for (const fields of [{role:'人物定妆'},{subjectType:'CHAR'},{prompt:'制作四视图，保持位置。'}]) {
+    const viaMedia={ownerTag:'PJ901-MEDIA-019',...fields};
+    assert.match(art({...viaMedia,images:[image]}).错误.join(),/缺本剧画风锚点/);
+    assert.deepEqual(art({...viaMedia,images:[anchor]}).错误,[]);
+  }
   assert.deepEqual(art({ ownerTag:'PJ901-LOC-001', images:[image] }).错误, []);
   assert.deepEqual(art({ images:[{ ...anchor, assetId:'PJ901-MEDIA-002@1.0.0' }] }).错误, []);
   const first = art({ role:'立项首图', images:[] });
@@ -268,10 +273,11 @@ test('同编号底图不能免检角色道具。显式局修核遮罩像素0漂�
   assert.equal(ok.待看图数, 1);
   // 独立审图通过（按 SHA-256 绑定）后状态转 passed；一旦改图（SHA 变）自动回到 pending_review
   write('生产过程/制作准备/静帧验收记录.json', JSON.stringify({
-    records: [{ sha256: destInfo.sha256, status: 'approved', reviewer: '独立审图子代理', note: '1:1 无穿帮' }],
+    records: [{ sha256: destInfo.sha256, episode:1, shot:'S01', position:'start', 对照摘要:ok.美术核对[0].对照摘要, status: 'approved', reviewer: '独立审图子代理', note: '1:1 无穿帮' }],
   }));
   const reviewedOk = run(src);
-  assert.equal(reviewedOk.状态, 'passed');
+  assert.equal(reviewedOk.状态, 'passed',reviewedOk.错误.join());
+  assert.match(run(src.replace('天空','海面')).错误.join(),/对照摘要/u);
   assert.equal(reviewedOk.待看图数, 0);
   // 独立审图退回则直接阻断
   write('生产过程/制作准备/静帧验收记录.json', JSON.stringify({

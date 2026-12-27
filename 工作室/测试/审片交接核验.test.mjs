@@ -20,10 +20,23 @@ const cut = {tier:'2_trim',in_sec:.2,out_sec:3.8};
 const fix = {tier:'3_post_fix',repair_in_sec:.6,repair_out_sec:3.6,flow_pack_hint:'修窗边的反光'};
 const edit = {entry_state:'目光停在窗外',exit_state:'窗帘刚离手',audio_guard:'留足尾字后的换气'};
 const local = {repair_area:'窗框左缘的光斑',protect:'左手和帘角',recheck:'复查窗框边缘和遮挡变化'};
-const receiptFor = item => '<<<MEDIA_AUDIT_JSON>>>'+JSON.stringify({
-  verdict:['4_optional_reroll','5_must_reroll','6_edit_recover'].includes(item.tier) ? 'REVISE' : 'PROVISIONAL',base_sha256:sha,
+const receiptFor = (item,evidence={}) => '<<<MEDIA_AUDIT_JSON>>>'+JSON.stringify({
+  verdict:['4_optional_reroll','5_must_reroll','6_edit_recover'].includes(item.tier) ? 'REVISE' : 'PROVISIONAL',base_sha256:sha,...evidence,
   items:[{clip_id:id,tier:'1_keep',checks,...item}]})+'<<<END_MEDIA_AUDIT_JSON>>>';
-const inspect = item => inspectDraft({专项:'审片',reply:receiptFor(item),clips:[{clipId:id,videoDurationSec:4}],sha256:sha});
+const inspect = item => {
+  const reply=receiptFor(item,{first_look:'听见脚步后她才转向门边',material_sha256:sha});
+  return inspectDraft({专项:'审片',reply,clips:[{clipId:id,videoDurationSec:4}],sha256:sha,materialSha256:sha});
+};
+
+test('无同批材料摘要或缺独立首看时仅核格式，不能作剪辑候选',()=>{
+  const base={专项:'审片',clips:[{clipId:id,videoDurationSec:4}],sha256:sha};
+  assert.match(inspectDraft({...base,reply:receiptFor({})}).警告.join(),/只核格式.*不可作剪辑候选/);
+  assert.throws(()=>inspectDraft({...base,reply:receiptFor({}),materialSha256:sha}),/未绑定本批/);
+  for(const first_look of ['已看。','<独立首看原话，未看填空>','\u200b','通过']) {
+    const reply=receiptFor({},{material_sha256:sha,first_look});
+    assert.match(inspectDraft({...base,reply,materialSha256:sha}).警告.join(),/只核格式/);
+  }
+});
 
 test('裁切与剪辑追回按镜提示入点、出点和尾字气口，缺项只提醒，静帧不能代听',()=>{
   for(const item of [cut,{tier:'6_edit_recover'},{review_evidence:[seam]}]){
@@ -34,7 +47,9 @@ test('裁切与剪辑追回按镜提示入点、出点和尾字气口，缺项�
     assert.doesNotMatch(filled.警告.join(),/待补.*(?:入点|出点|气口)/u);
     assert.match(filled.警告.join(),/待复听/u);
   }
-  assert.deepEqual(inspect({}).警告,[]);
+  assert.match(inspect({}).警告.join(),/保留段待定位/);
+  assert.deepEqual(inspect({review_evidence:[{kind:'reference',at_sec:'1.0'}]}).警告,[]);
+  assert.deepEqual(inspect({review_handoff:{exit_state:'手离开门把手'}}).警告,[]);
   const audio=inspect({review_evidence:[tail]}).警告.join();
   assert.match(audio,/气口/u);
   assert.doesNotMatch(audio,/入点|出点/u);
